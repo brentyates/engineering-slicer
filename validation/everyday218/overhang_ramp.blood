@@ -1,0 +1,90 @@
+namespace everyday_acceptance
+
+// Compare a plain export, portable preset, direct MCP settings and the same
+// five edits in a running document. Verify the actual saved modal feeds.
+fn ramp_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let dir=std.path.join(root,"ramp")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"SpeedRamp.obj")
+    let base=std.path.join(dir,"ramp-control.3mf")
+    let project=std.path.join(dir,"ramp.3mf")
+    let archive=std.path.join(dir,"ramp.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/SpeedRamp.obj")?)?
+    let control=options("export",input)
+    control.push("-o")
+    control.push(base.clone())
+    outcome.reason="The unmodified ramp differs from the original Build 311 control."
+    if !ready(run(app,move control)?) {return}
+    let original=run(app,["check-project",base.clone(),"--plate","supertack"])?
+    let report=SpeedReview{baseline_sha256:text(original.value,"program_sha256")}
+    if !ready(original) || !exact(original.value) || count(original.value,"moves")!=2881 ||
+        report.baseline_sha256!="0C7130550EDDB83859C927159350339E1742803D28234E7F9A0B7169CF77DC25" {return}
+    let args=options("export",input)
+    for word in ["--process-preset","examples/Ramp-overhangs.esprocess","-o",project.clone()] {args.push(word.clone())}
+    outcome.reason="The portable overhang preset did not produce an editable ramp."
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="Direct MCP speed targets differ from the five targets in the portable preset."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"SpeedRamp.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"enable_overhang_speed":true,"overhang_1_4_speed":22,"overhang_2_4_speed":21,"overhang_3_4_speed":18,"overhang_4_4_speed":13,"overhang_totally_speed":9,"output":"remote.3mf"}}}"#
+    let remote=std.path.join(dir,"remote.3mf")
+    if !plate_tool(app,dir,request)?.is_object() || !std.sys.Fs.exists(remote)? || std.sys.Fs.read(remote)?!=std.sys.Fs.read(project)? {return}
+    let preset=std.sys.Fs.read_text("examples/Ramp-overhangs.esprocess")?
+    let inline_request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"SpeedRamp.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"process_preset":PRESET,"output":"inline.3mf"}}}"#
+    let inline_path=std.path.join(dir,"inline.3mf")
+    outcome.reason="An inline MCP preset and the CLI did not preserve the same editable plate."
+    if !plate_tool(app,dir,inline_request.replace("PRESET",preset.trim()))?.is_object() ||
+        !std.sys.Fs.exists(inline_path)? || std.sys.Fs.read(inline_path)?!=std.sys.Fs.read(project)? {return}
+    report.mcp_identical=true
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The archive did not retain the tuned ramp speeds."
+    let read=run(app,["inspect",archive.clone(),"--handoff","true"])?
+    if !ready(read) || !yes(read.value,"checksum_verified") || outcome.program_sha256==report.baseline_sha256 {return}
+    let speeds=field(field(field(read.value,"x1c_audit"),"motion"),"speeds")
+    if !audit_ranges(archive,speeds,2929,mut report,mut outcome.reason)? {return}
+    let overhang=field(speeds,"overhang")
+    let outer=field(speeds,"outer")
+    if count(overhang,"moves")!=27 || measure(overhang,"low_mm_s")!=9.0 || measure(overhang,"peak_mm_s")!=50.0 ||
+        count(overhang,"low_layer")!=52 || count(overhang,"low_deposit")!=15 || count(overhang,"deposit")!=17 ||
+        measure(outer,"low_mm_s")!=13.0 || count(outer,"low_layer")!=51 || count(outer,"low_deposit")!=11 {return}
+    outcome.reason="The isolated wall on layer 52 must still be reported after changing speed."
+    let review=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let wall=warning(field(field(review.value,"review"),"findings"),"walls")
+    if !ready(review) || !exact(review.value) || count(wall,"layer")!=52 || count(wall,"deposit")!=16 {return}
+    for key in ["outer","overhang"] {
+        let row=field(speeds,key)
+        report.features.push(key.clone())
+        report.moves.push(count(row,"moves"))
+        report.peak_mm_s.push(measure(row,"peak_mm_s"))
+        report.layers.push(count(row,"layer"))
+        report.deposits.push(count(row,"deposit"))
+    }
+    outcome.speed_review=.Some(move report)
+    if native {spawn_native(app,mut outcome,base,"overhang-ramp")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_ramp(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.speed_review.clone() else {return}
+    outcome.reason="The ramp did not accept the five overhang settings as one group."
+    let steps=r#"[{"action":"set","value":"overhang-10=22"},{"action":"set","value":"overhang-25=21"},{"action":"set","value":"overhang-50=18"},{"action":"set","value":"overhang-75=13"},{"action":"set","value":"overhang-full=9"}]"#
+    let group=edit(peer,initial,"atomic",steps)
+    let changed=field(group,"state")
+    if !yes(group,"ok") || count(group,"completed")!=5 || !unchecked(changed) || count(changed,"undo")!=1 || !yes(changed,"dirty") {return}
+    let current=replay_layers(peer,changed,70,mut outcome)
+    if !yes(current,"check_passed") || text(current,"program_sha256")!=outcome.program_sha256 {return}
+    let page=edit(peer,current,"inspect","1")
+    outcome.reason="The native ramp speed ranges did not locate the archived moves."
+    if !yes(page,"ok") || !locate_ranges(peer,mut current,page,mut report) {return}
+    outcome.reason="Undo did not restore the checked ramp."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || text(undo,"input_sha256")!=text(initial,"input_sha256") || !unchecked(undo) || yes(undo,"dirty") {return}
+    let restored=replay_layers(peer,undo,70,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.native_undo_sha256=text(restored,"program_sha256")
+    outcome.speed_review=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

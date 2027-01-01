@@ -1,0 +1,234 @@
+namespace engineering_slicer
+
+test "overhang targets search, limits and resets respect the open plate and hidden detection" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let path="examples/SpeedRamp.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let original=input_identity(s.d)
+        let rows=process_results(s.d.job,"overhang speed")
+        assert rows.len()==6 && find_live("overhang-full").contains("overhang-full")
+        let other=s.d.job.clone()
+        other.detect_overhang_wall=false
+        let incompatible=s.d.job.clone()
+        incompatible.build_plate="textured-pei"
+        for row in rows {
+            assert row.tab==2 && process_hit(other,row.key).is_none() && process_hit(incompatible,row.key).is_none()
+            assert process_hit(s.d.job,row.key,true).is_none() && inspect_live(s,1).contains(std.json.encode(row))
+            if row.key=="overhang-slowdown" {continue}
+            assert row.unit=="mm/s" && row.range.contains("Auto") && number_error(row.key,"0").is_empty()
+            for bad in ["4.999","300.01","-1","bad"] {assert !set_number(mut s.d,row.key,bad)?}
+        }
+        let request=atomic_test_request(s,r#"[{"action":"set","value":"overhang-10=22"},{"action":"set","value":"overhang-25=21"},{"action":"set","value":"overhang-50=18"},{"action":"set","value":"overhang-75=13"},{"action":"set","value":"overhang-full=9"},{"action":"set","value":"overhang-slowdown=off"}]"#)
+        assert live_ok(atomic_reply(mut s,request)) && s.d.undo.len()==1
+        assert !s.d.job.enable_overhang_speed && changed_numbers(s).len()==5 && global_change_count(s)==6
+        assert slope_target(s.d.job,.Wall,3.0)==s.d.job.outer_speed && slope_target(s.d.job,.Overhang,5.0)==s.d.job.bridge_speed
+        assert !desktop_action(mut s,LiveAction{action:"set",value:"overhang-slowdown=on"},true)?
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"overhang-slowdown",revision:s.revision},true)?
+        assert slope_target(s.d.job,.Wall,1.0)==22.0 && slope_target(s.d.job,.Inner,2.5)==19.5
+        assert slope_target(s.d.job,.Wall,3.0)==18.0 && slope_target(s.d.job,.Wall,4.0)==13.0
+        assert slope_target(s.d.job,.Overhang,5.0)==9.0 && slope_target(s.d.job,.Overhang,6.0)==s.d.job.bridge_speed
+        for key in overhang_numbers() {
+            assert desktop_action(mut s,LiveAction{action:"reset-setting",value:key.clone(),revision:s.revision},true)?
+        }
+        assert input_identity(s.d)==original && global_change_count(s)==0
+        assert set_number(mut s.d,"overhang-full","0")?
+        assert slope_target(s.d.job,.Overhang,5.0)==s.d.job.bridge_speed && slope_target(s.d.job,.Wall,1.0)==s.d.job.outer_speed
+    }
+}
+
+test "overhang targets keep independent ownership across mixed shelves and strict portable versions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("overhang-shelf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path="examples/SpeedRamp.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let shelf=RecipeShelf{}
+        assert change_recipes(mut shelf,tmp.path(),d.job,1,false)?
+        let quick=d.job.clone()
+        quick.travel_speed=145.0
+        assert change_recipes(mut shelf,tmp.path(),quick,2,false)?
+        let old=std.sys.Fs.read_text(std.path.join(tmp.path(),"process-presets.json"))?
+        assert old.contains(r#""version":7"#) && !old.contains("overhangs")
+        let j=d.job.clone()
+        j.overhang_3_4_speed=19.5
+        j.enable_overhang_speed=false
+        assert change_recipes(mut shelf,tmp.path(),j,3,false)?
+        j.travel_speed=170.0
+        assert change_recipes(mut shelf,tmp.path(),j,4,false)?
+        let loaded=read_recipes(tmp.path())?
+        assert recipe_version(loaded.entries)==8
+        for i in 0..4u64 {
+            let row=loaded.entries[i]
+            assert row.speeds.is_some()==(i==1 || i==3) && row.overhangs.is_some()==(i>=2)
+            let target=d.job.clone()
+            target.travel_speed=200.0
+            target.overhang_3_4_speed=16.0
+            set_recipe_values(mut target,row)
+            if i==2 {assert target.travel_speed==200.0}
+            if i<2 {assert target.overhang_3_4_speed==16.0 && target.enable_overhang_speed}
+            else {assert target.overhang_3_4_speed==19.5 && !target.enable_overhang_speed}
+            let data=portable_data("Saved",row)
+            let .Some(parsed)=parse_portable(data) else {assert false;return}
+            assert portable_data(parsed.name,parsed.preset)==data
+        }
+        let text=portable_data("Selective",loaded.entries[2])
+        for invalid in [text.replace(r#""version":8"#,r#""version":7"#),
+            text.replace("19.5","4.99"),text.replace("19.5","301"),
+            text.replace(r#""overhang_3_4_speed":19.5,"#,""),
+            text.replace(r#""overhang_3_4_speed":"#,r#""overhang_3_4_speed":18,"overhang_3_4_speed":"#),
+            text.replace(r#""overhang_3_4_speed":"#,r#""mystery":1,"overhang_3_4_speed":"#)] {
+            assert invalid!=text && parse_portable(invalid).is_none()
+        }
+        assert change_recipes(mut shelf,tmp.path(),j,4,true)?
+        assert change_recipes(mut shelf,tmp.path(),j,3,true)?
+        assert std.sys.Fs.read_text(std.path.join(tmp.path(),"process-presets.json"))?==old
+    }
+}
+
+test "overhang targets can restore a default without applying the rest of a preset" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/SpeedRamp.obj"
+        let s=Workbench{page:6,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        let other=s.d.job.clone()
+        other.enable_overhang_speed=false
+        other.overhang_3_4_speed=21.0
+        s.d.job.overhang_1_4_speed=17.0
+        s.d.job.travel_speed=178.0
+        let initial=input_identity(s.d)
+        let r=recipe_current(other,1)
+        assert r.overhangs.is_some() && r.speeds.is_none() && recipe_deltas(s.d.job,r).len()==3
+        stage_preset(mut s,PortableRecipe{name:"Slopes",preset:r.clone()},false)
+        toggle_preset_change(mut s,"overhang-50")
+        toggle_preset_change(mut s,"overhang-slowdown")
+        let .Some(view)=current_preset_review(s) else {assert false;return}
+        assert view.problem.is_empty() && view.keep.len()==2 && view.effective.overhangs.is_some() && view.effective.speeds.is_none()
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"reviewed",revision:s.revision},true)?
+        assert s.d.job.overhang_1_4_speed==0.0 && s.d.job.overhang_3_4_speed==30.0 && s.d.job.enable_overhang_speed
+        assert s.d.job.travel_speed==178.0 && s.d.undo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==initial
+        s.d.job.detect_overhang_wall=false
+        assert !apply_named_recipe(mut s.d,r,"Slopes")?
+    }
+}
+
+test "overhang targets each affect the checked ramp while preserving the original after undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/SpeedRamp.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        let original=input_identity(s.d)
+        let seen=Set.new<str>()
+        for assignment in ["","overhang-10=22","overhang-25=21","overhang-50=18","overhang-75=13","overhang-full=9","overhang-slowdown=off"] {
+            if !assignment.is_empty() {assert desktop_action(mut s,LiveAction{action:"set",value:assignment.clone()},false)?}
+            assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+            assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+            let digest=s.d.project_check.program_sha256.clone()
+            assert digest.len()==64 && seen.insert(digest.clone())
+            let rates=s.d.project_check.command_speeds
+            if assignment=="overhang-full=9" {assert rates.overhang.low_mm_s==9.0 && rates.overhang.peak_mm_s==50.0}
+            if assignment=="overhang-slowdown=off" {assert rates.overhang.low_mm_s==50.0}
+            if !assignment.is_empty() {
+                assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==original
+            }
+        }
+    }
+}
+
+test "overhang targets support native field edits and slowdown clicks in both light layouts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/ledge.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+            capture_process(mut s,"Opened plate")
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1014,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            s.guide.query="overhang 50 speed"
+            let guide=guide_results(s)
+            assert guide.len()==1 && guide[0].dest=="overhang-50" && guide[0].status=="Available"
+            window_command(mut s,LiveAction{action:"process-pick",value:"overhang-50"})
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let prev=0.0f32
+            for key in overhang_numbers() {
+                let .Some(box)=scene.rect_of(panel.child("row-$key").child("value-$key")) else {assert false;return}
+                assert box.y>prev && box.x>0.0 && box.x+box.w<=366.0
+                prev=box.y
+            }
+            assert scene.rect_of(panel.child("overhang-note")).is_some()
+            let field=panel.child("row-overhang-50").child("value-overhang-50")
+            for _ in 0..50u64 {
+                if scene.rect_of(field) is .Some(b) && b.y+b.h<height-120.0 {break}
+                scene.input(mut s,.Wheel{x:32.0,y:520.0,dy:28.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(ready)=scene.rect_of(field) else {assert false;return}
+            assert ready.y>0.0 && ready.y+ready.h<height-30.0
+            scene.input(mut s,.Focus{id:field})
+            scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+            let digits:Vec<u32>=['1','8']
+            for ch in digits {
+                scene.input(mut s,.Key{key:.Char{ch}})
+                assert s.events.len()==1
+                let typed=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,typed)
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            assert s.number_text=="18" && s.d.job.overhang_3_4_speed==30.0 && s.d.undo.is_empty()
+            let .Some(b)=scene.rect_of(panel.child("apply-overhang-50").child("-number-apply-")) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<height-30.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="number-apply"
+            let apply=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,apply)
+            assert s.number_key.is_empty() && s.d.job.overhang_3_4_speed==18.0 && s.d.undo.len()==1
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let toggle=panel.child("row-overhang-slowdown").child("-set-overhang-slowdown=off")
+            let .Some(hit)=scene.rect_of(toggle) else {assert false;return}
+            assert hit.y>0.0 && hit.y+hit.h<height && hit.x+hit.w<=366.0
+            scene.input(mut s,.Down{x:hit.x+5.0,y:hit.y+5.0})
+            scene.input(mut s,.Up{x:hit.x+5.0,y:hit.y+5.0})
+            assert s.events.len()==1 && s.events[0].value=="overhang-slowdown=off"
+            let change=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,change)
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert !s.d.job.enable_overhang_speed && s.d.job.overhang_3_4_speed==18.0 && s.d.undo.len()==2
+            assert scene.rect_of(panel.child("overhang-off")).is_some()
+        }
+    }
+}
+
+test "overhang targets from Studio stay opt in and refuse filament overrides and ambiguous slots" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/SpeedRamp.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack","--orientation","z"])?)?
+        let profile=r#"{"enable_overhang_speed":["0"],"overhang_1_4_speed":"22","overhang_2_4_speed":["21"],"overhang_3_4_speed":"0","overhang_4_4_speed":13,"overhang_totally_speed":"9","override_process_overhang_speed":["0"],"detect_overhang_wall":"1"}"#
+        let settings=studio_project_fields(profile)?
+        assert settings.process.len()==6 && d.job.enable_overhang_speed
+        let candidate=studio_process_candidate(d.job,settings)
+        assert recipe_valid(candidate) && recipe_deltas(d.job,candidate).len()==6
+        let select=selected_recipe(d.job,candidate,["overhang-slowdown","overhang-10","overhang-25","overhang-full"])
+        assert apply_named_recipe(mut d,select,"Studio project")?
+        assert d.job.enable_overhang_speed && d.job.overhang_3_4_speed==0.0 && d.job.overhang_4_4_speed==13.0
+        assert d.job.overhang_1_4_speed==0.0 && d.job.overhang_2_4_speed==50.0 && d.job.overhang_totally_speed==10.0
+        history(mut d,true)?
+        for bad in [r#"{"overhang_3_4_speed":"22","override_process_overhang_speed":["1"],"filament_overhang_3_4_speed":["30"]}"#,
+            r#"{"override_process_overhang_speed":["0","1"],"overhang_4_4_speed":"14"}"#,
+            r#"{"overhang_3_4_speed":"21","detect_overhang_wall":"0"}"#,
+            r#"{"overhang_3_4_speed":["12","19"]}"#,r#"{"overhang_3_4_speed":"20%"}"#] {
+            let invalid=studio_project_fields(bad)?
+            assert invalid.process.len()==1 && !invalid.process[0].problem.is_empty() && invalid.process[0].value.is_empty()
+            assert recipe_deltas(d.job,studio_process_candidate(d.job,invalid)).is_empty()
+        }
+    }
+}

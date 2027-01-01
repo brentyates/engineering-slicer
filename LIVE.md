@@ -822,3 +822,21 @@ At the latest revision use `{"action":"speed-peak","value":"interface"}` or `{"a
 To compare the bed speeds on an open plate, send `{"action":"adhesion","value":"first-speed=29.125,first-fill=55.25"}` and recheck. Use `--initial-speed` and `--first-fill-speed` for CLI export, or `initial_speed` and `first_fill_speed` for offline MCP export.
 
 The five other CLI flags have the same names as the assignments above. MCP uses numbers with underscores, for example `"travel_speed":180`. Read `command_speeds` from check_project or `x1c_audit.motion.speeds` from an inspected archive. A version 7 preset supplies the five values together. Omit individual speed arguments when using it.
+
+### Adjust overhang speeds
+
+On standard X1C SuperTack plates with overhang detection active, search `process_fields` for “overhang speed”. A native [review](#review-a-group-of-edits) can stage the [five-slope ramp](examples/SpeedRamp.obj) settings as one group.
+
+```json
+[
+  {"action":"set","value":"overhang-10=22"},
+  {"action":"set","value":"overhang-25=21"},
+  {"action":"set","value":"overhang-50=18"},
+  {"action":"set","value":"overhang-75=13"},
+  {"action":"set","value":"overhang-full=9"}
+]
+```
+
+Each field accepts 5–300 mm/s or 0 for Auto. For partial overhangs Auto follows the wall target. For full overhangs it follows Bridge. Use `set overhang-slowdown=off` to retain these values without applying the graded slowdown. Restore with `on`. A fresh slice and check lets you locate the extremes with `speed-low overhang` and `speed-peak overhang`. Inspect `outer` and `inner` too, since partially supported sections can remain ordinary wall moves.
+
+Offline CLI flags are `--enable-overhang-speed`, `--overhang-1-4-speed`, `--overhang-2-4-speed`, `--overhang-3-4-speed`, `--overhang-4-4-speed` and `--overhang-totally-speed`. MCP uses underscores and a Boolean switch. Version 8 [presets](examples/Ramp-overhangs.esprocess) carry the switch and all five targets in `overhangs`. Omit those separate arguments when using this group. A null `speeds` leaves the five general speeds untouched.

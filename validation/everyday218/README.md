@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 311 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 312 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v73`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-one fixture cases. With `--headless`, twenty-six additional cases run for a total of 68.
+The runner reports one JSON record with corpus version `everyday218/v74`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-two fixture cases. With `--headless`, twenty-six additional cases run for a total of 69.
 
 | Case | Pass condition |
 |---|---|
+| [Five-slope ramp](overhang_ramp.blood) | Compare a portable preset to direct and inline MCP exports. Locate the archived low and peak feeds in Preview and undo all five changes. |
 | [Scale linked posts](scale_selection.blood) | Compare the editable bytes from a CLI target width and MCP percentage. Match the checked program against individual transforms. Check live Undo and Redo with `--headless`. |
 | [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
 | X1C preflight | The fixed coupon passes, all four required template fields have matching SHA-256 values, and the optional AMS change row agrees with its separate status. |
@@ -875,6 +876,22 @@ The control rotates each post separately and places it at its calculated center.
 
 The runner replaces the temporary preset with [Ledge and rib speeds](../../examples/Ledge-speeds.esprocess) before reopening the saved project. It checks the original program digest, reads back the archive and counts seven top and five bottom layers among 80 layers. With `--headless`, a new editor session must reproduce the same checked program. Read `cases[66].preset_snapshot`. The [library tests](../../library_checks.blood) separately exercise the native file picker in memory, search, per-setting choices, live access and Undo.
 
+### Check overhang speeds on five slopes
+
+[Case 69](overhang_ramp.blood) opens [SpeedRamp.obj](../../examples/SpeedRamp.obj) with Z up. Each inclined section rises 2 mm. The successive runs are 0.42, 1.05, 2.10, 3.15 and 4.60 mm. The unmodified 70-layer plate must match the Build 311 control with 2,881 deposits. Compare the [preset](../../examples/Ramp-overhangs.esprocess) to direct MCP settings and the same inline preset. All three editable exports must match byte for byte.
+
+```sh
+set -e
+app="$PWD/build/engineering-slicer"
+dir="$(mktemp -d)"
+"$app" export examples/SpeedRamp.obj --machine x1c --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true \
+  --process-preset examples/Ramp-overhangs.esprocess -o "$dir/ramp.3mf"
+"$app" check-project "$dir/ramp.3mf" --plate supertack
+```
+
+Inspect `cases[68].speed_review`. The runner independently reads 2,929 deposits from the checked archive including 64 on the bed. Layer 51 move 11 reaches the 13 mm/s outer wall minimum. Layer 52 has an overhang minimum of 9 mm/s at move 15, an isolated wall warning at move 16 and a peak of 50 mm/s at move 17. A change of speed cannot resolve that warning. With `--headless` the native app applies five live edits together, checks the program, locates 20 extrema across ten features and restores the original program with a single undo.
+
 ### Compare first-layer speeds
 
 [Case 68](bed_rates.blood) uses the Z-up [rail](../../examples/bolt-rail.obj) with a 4 mm outer brim and one skirt 3 mm away. Compare two checked exports using the same X1C SuperTack process.
@@ -908,7 +925,7 @@ Read `cases[67].speed_review` for the two file exports, independent archive scan
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 68 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 69 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

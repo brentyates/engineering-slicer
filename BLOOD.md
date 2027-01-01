@@ -1306,3 +1306,28 @@ Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen -k 'proposal r
 Run `benchmark FILE.3mf --plate supertack --runs 9` in 310, 311, 311, 310 order. With other checks running, the mixed plate median changed from 36.62 to 35.85 ms and the paired plate from 150.89 to 149.47 ms. At idle the medians were 31.81 and 31.73 ms for mixed, 141.65 and 141.04 ms for paired. These measure the slicing path. They do not measure editor latency or establish a speed improvement.
 
 The first [live MCP check](validation/everyday218/atomic.blood) used request ID 3 where the isolated client expects 2 after initialization. Correcting that test brought both the release executable and signed development bundle to 68 of 68 headless workflows. The two rails used 10.168 g after the proposed edits. At 27.5 per kg the difference was +0.05068 in the same currency. The agent could read the pending proposal while a rename was refused. The 25 offline validator tests and 31 signed kit checks passed. All 42 saved candidates retained their Build 310 program hashes, including the held wedge. Missing profiles left all 68 cases unavailable. Damaging a scratch copy of the rail failed the three expected CLI cases. No visible walkthrough or physical print was performed.
+
+## Build 312 · Overhang targets in the everyday process
+
+The existing planner interpolates wall speeds using the unsupported fraction of the line width. The new [Speed controls](overhang_settings.blood) edit those inputs in the shared document. They leave the crossing, segmentation and feed calculations in [overhang.blood](overhang.blood). Turning slowdown off keeps the values for later. Version 8 process files track the six settings independently of the five general speed targets from version 7. The tests save a mixed shelf and verify that removing the new entries reproduces the exact version 7 file.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen -k 'overhang targets'` with local X1C resources. Six [tests](overhang_settings_checks.blood) include real field and button input in headless 1120 × 720 and 1440 × 900 pt windows, one-setting changes, reset and selective application. They decline ambiguous Studio filament overrides. The first full run found a collision with “overhang slope” in the support search test. Removing the ambiguous alias preserved that shortcut. The final uncached run passed 1,689 tests in 79.10 s with four workers.
+
+[Case 69](validation/everyday218/README.md#check-overhang-speeds-on-five-slopes) checks a new ramp against the recorded Build 311 program hash. A separate comparison also matched the unmodified editable bytes from both executables. Applying each change separately gives the following results. Speed boundaries and smoothing can split strokes, so the deposit count alone cannot establish whether an edit took effect.
+
+| Change from the control | Deposits | Lowest outer wall speed above layer one (mm/s) | Lowest overhang wall speed (mm/s) |
+|---|---:|---:|---:|
+| Unchanged | 2,881 | 10 | 10 |
+| 10% at 22 mm/s | 2,931 | 10 | 10 |
+| 25% at 21 mm/s | 2,901 | 10 | 10 |
+| 50% at 18 mm/s | 2,890 | 10 | 10 |
+| 75% at 13 mm/s | 2,881 | 13 | 10 |
+| Full at 9 mm/s | 2,881 | 10 | 9 |
+| Slowdown off | 2,740 | 20 | 50 |
+| Five targets together | 2,929 | 13 | 9 |
+
+All eight checked programs had distinct digests. The independent archive check for the combined edit verified the extrema and deposit ordinals for ten features. The native workflow selected all 20 locations and recovered the baseline after undo. Layer 52 retains an isolated wall warning. This is offline evidence only. No physical print or new Studio byte comparison was performed.
+
+Both the development executable and signed copy passed 69 headless workflows. The CLI passed 43 with 26 skipped. All 69 cases were unavailable with missing profiles. A damaged scratch rail failed the expected three cases. The 25 offline validator tests and 31 signed kit checks passed. All 42 saved candidates retained their previous program hashes, including the held wedge.
+
+Run `benchmark FILE.3mf --plate supertack --runs 9` in 311, 312, 312, 311 order. During other tests the mixed median changed from 38.27 to 36.85 ms and paired from 150.55 to 148.32 ms. At idle the mixed median changed from 31.62 to 31.56 ms and paired from 140.46 to 140.84 ms. Differences at idle were below 0.3%. These timings cover slicing only.
