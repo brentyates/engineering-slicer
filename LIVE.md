@@ -82,9 +82,13 @@ Use `import-cancel` with the latest revision and target while the intended job i
 
 Check `studio_choice` after Open. If present, the previous document is still active. The user can browse plate and item numbers in the window. A nonempty `whole_plate_block` explains a known constraint. An empty value still requires the geometry checks. A failed whole-plate conversion leaves the chooser available for another selection. Read status again after the user acts. Accept a new document only after checking its new target and revision.
 
-After **Open whole plate**, inspect `studio_import` for the initial conversion. A positive instance count identifies a receipt. Each placement includes the original root transform, object and instance IDs, one-based mesh number and converted center and size. This receipt describes the import. Use current object state for subsequent changes. Saved and recovered projects omit the receipt.
+After **Open whole plate** or **Open & arrange**, inspect `studio_import` for the initial conversion. A positive instance count identifies a receipt. Each placement includes the original root transform, object and instance IDs, one-based mesh number and converted center and size. This receipt describes the import. Use current object state for subsequent changes. Saved and recovered projects omit the receipt.
 
-For offline inspection use the separate `studio_parts` MCP tool. List the archive, then supply the listed `source_sha256`, `source_plate` and `whole_plate: true` with no `item` or `pose`. Read `plate_import`. A new editable `.3mf` output is optional. This operation leaves the running window alone.
+The chooser leaves rearrangement to the person at the window. When `refit` is true, inspect `layout`, `moved` and `turned`. Compare `original_x_mm` and `original_y_mm` after initial group centering with `center_x_mm` and `center_y_mm` after placement. Each `rotation_deg` is an additional turn about Z. The source matrix is unchanged.
+
+For offline inspection use the separate `studio_parts` MCP tool. List the archive, then supply the listed `source_sha256`, `source_plate` and `whole_plate: true` with no `item` or `pose`. Include `refit: true` only when a different layout is wanted. Read `plate_import`. A new editable `.3mf` output is optional. This operation leaves the running window alone.
+
+Use offline `probe_walls` on a saved fixed-height Classic project with a single spool. Pass a project-relative `model`, a one-based `part` from Objects (required for multiple parts) and `layers` as an increasing comma-separated string of up to 32 layer numbers. Each cut includes up to 32 source contours and an omitted count. The probe measures outer walls. The full review also checks other model deposits. For an uncovered island, `outline.locations[].span_upper_mm` describes its width and `short_mm` describes the gap between model and bead extremes.
 
 ## Follow a background slice
 

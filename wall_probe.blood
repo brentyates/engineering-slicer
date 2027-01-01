@@ -11,7 +11,14 @@ struct ProbeGap {
 }
 
 @derive(std.Json)
+struct ProbeContour {
+    number:u64,vertices:u64,signed_area_mm2:f64,bounds_mm:ProbeBounds
+    span_upper_mm:f64,narrower_than_bead:bool,outside_wall_bounds:bool
+}
+
+@derive(std.Json)
 struct WallProbeLayer {
+    contours:Vec<ProbeContour>=[],omitted_contours:u64=0
     layer:u64, z_mm:f64, cut_z_mm:f64, source_mm:ProbeBounds
     nominal_mm:ProbeBounds, recovered_mm:ProbeBounds, combined_mm:ProbeBounds
     nominal_gap:ProbeGap, gap:ProbeGap, recovered_loops:u64, folded_loops:u64
@@ -20,8 +27,9 @@ struct WallProbeLayer {
 
 @derive(std.Json)
 struct WallProbeReport {
+    part:u64,parts:u64,name:str,center_x_mm:f64,center_y_mm:f64,turns:u64,wall_loops:u64
     plate:str, scheduled_layers:u64, step_mm:f64, elapsed_ms:f64=0.0, layers:Vec<WallProbeLayer>=[]
-    note:str="Requested cuts plus their backing cuts. XY bounds are in plate space before seam and arc fitting. Recovered centerlines cover separate narrow islands only. Zero loops means no bounds. Gaps include bead width, outer walls only. No base repair, terminal trimming, fill, supports, G-code or print approval."
+    note:str="Requested cuts plus their backing cuts. First 32 source contours per layer. Span is an upper bound on minimum projected width. Outside means disjoint from the outer bead bounds. XY bounds are in plate space before seam and arc fitting. Recovered centerlines cover separate narrow islands only. Zero loops means no bounds. Gaps include bead width, outer walls only. No base repair, terminal trimming, fill, supports, G-code or print approval."
 }
 
 fn probe_layers(raw:str) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed} {
@@ -112,22 +120,77 @@ fn probe_bounds(raw:Vec<i64>,base:ProbeBounds=ProbeBounds{}) -> ProbeBounds {
     box
 }
 
+// Any projection of the entire contour bounds the least strip width
+// from above. Testing only a sample of normals can miss thin contours,
+// but cannot classify a wider one as narrower than the extrusion.
+fn probe_span(p:Vec<XY>,box:ProbeBounds) -> f64 {
+    let best=(box.max_x-box.min_x).min(box.max_y-box.min_y)
+    let samples=std.num.min(p.len(),64u64)
+    for sample in 0..samples {
+        let i=sample*p.len()/samples
+        let a=p[i]
+        let b=p[(i+1)%p.len()]
+        let x=b.y-a.y
+        let y=a.x-b.x
+        let len=(x*x+y*y).sqrt()
+        if len<1e-9 {continue}
+        let low=0.0f64
+        let high=0.0f64
+        for c in p {
+            let v=(c.x-a.x)*x+(c.y-a.y)*y
+            low=low.min(v)
+            high=high.max(v)
+            if high-low>=best*len {break}
+        }
+        best=best.min((high-low)/len)
+    }
+    best
+}
+
+fn probe_contours(raw:Vec<i64>,walls:ProbeBounds,width:f64,start:u64=0,limit:u64=32) -> Vec<ProbeContour> {
+    let result=Vec.new<ProbeContour>()
+    let i=start
+    while i<raw.len() && result.len()<limit {
+        let n=raw[i].to_u64()
+        i+=1
+        let points=Vec.with_capacity<XY>(n)
+        let box=ProbeBounds{loops:1,min_x:1e20,min_y:1e20,max_x: -1e20,max_y: -1e20}
+        for _ in 0..n {
+            let p=point(raw,i)
+            points.push(p)
+            box.min_x=box.min_x.min(p.x);box.max_x=box.max_x.max(p.x)
+            box.min_y=box.min_y.min(p.y);box.max_y=box.max_y.max(p.y)
+            i+=2
+        }
+        if n==0 {continue}
+        let half=0.5*width
+        let outside=walls.loops==0 || box.min_x>walls.max_x+half || box.max_x<walls.min_x-half ||
+            box.min_y>walls.max_y+half || box.max_y<walls.min_y-half
+        let span=probe_span(points,box)
+        let area=0.0f64
+        for k in 0..n {area+=bead_area(points[k],points[(k+1)%n])}
+        result.push(ProbeContour{number:result.len()+1,vertices:n,signed_area_mm2:area*0.5,bounds_mm:box,
+            span_upper_mm:span,narrower_than_bead:span+1e-6<width,outside_wall_bounds:outside})
+    }
+    move result
+}
+
 fn probe_gap(g:EdgeGap) -> ProbeGap {
     let side=if !g.checked || g.short_mm==0.0 {""} else {match g.side {0=>"-X",1=>"+X",2=>"-Y",_=>"+Y"}}
     ProbeGap{measured:g.checked,side,short_mm:g.short_mm,source_mm:g.source_mm,bead_mm:g.bead_mm}
 }
 
-fn probe_outer(job:Job,plan:Plan,sections:Vec<Section>,i:u64) -> WallProbeLayer {
+fn probe_outer(job:Job,plan:Plan,sections:Vec<Section>,i:u64,part:u64=0) -> WallProbeLayer {
     let width=if i==0 {job.first_width} else {job.outer_width}
     let inset=0.5*width
     let fine=false
     let trim=0u64
     let check=WallCheck{}
-    let shell=first_shell(job,plan,0,sections,i,false,mut inset,mut fine,mut trim,true,mut check)
+    let shell=first_shell(job,plan,part,sections,i,false,mut inset,mut fine,mut trim,true,mut check)
     let src=sections[i].paths
     let folds=check_wall_folds(job,sections[i],i)
     if folds && !sections[i].combined {check.folded+=remove_folded_walls(mut shell,src,inset,mut check.marks)}
-    let layer=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+    let layer=Layer{part,lines:[],arcs:[],angle:0.0,lost:false}
     perimeter(mut layer.lines,shell,.Wall,mut layer.arcs,0.0)
     let nominal=probe_bounds(shell)
     let before=probe_gap(edge_gap(src,layer,job,i,sections.len()))
@@ -137,35 +200,43 @@ fn probe_outer(job:Job,plan:Plan,sections:Vec<Section>,i:u64) -> WallProbeLayer 
     perimeter(mut layer.lines,tips,.Tip,mut layer.arcs,0.0)
     let recovered=probe_bounds(tips)
     let gap=probe_gap(edge_gap(src,layer,job,i,sections.len()))
-    WallProbeLayer{layer:i+1,z_mm:layer_z(plan,i),cut_z_mm:layer_z(plan,i)-0.5*layer_h(plan,i),
-        source_mm:probe_bounds(src),nominal_mm:nominal,recovered_mm:recovered,combined_mm:probe_bounds(tips,nominal),
+    let combined=probe_bounds(tips,nominal)
+    let source=probe_bounds(src)
+    let contours=probe_contours(src,combined,width)
+    let omitted=source.loops-contours.len()
+    WallProbeLayer{contours:move contours,omitted_contours:omitted,layer:i+1,z_mm:layer_z(plan,i),cut_z_mm:layer_z(plan,i)-0.5*layer_h(plan,i),
+        source_mm:source,nominal_mm:nominal,recovered_mm:recovered,combined_mm:combined,
         nominal_gap:move before,gap:move gap,recovered_loops:recovered.loops,folded_loops:check.folded,
         width_mm:width,recovery_width_mm:if eligible {tip_width(job)} else {0.0},unresolved:check.unresolved,recovered_section:sections[i].recovered}
 }
 
-fn probe_walls_command(o:Options) -> WallProbeReport needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+fn probe_walls_command(o:Options,root:str="") -> WallProbeReport needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
     let timer=std.time.Timer.start()
     for key in o.data.keys_view() {
-        if key!="model" && key!="layers" {reject_input("probe-walls accepts only a saved project and --layers.")?}
+        if key!="model" && key!="layers" && key!="part" {reject_input("probe-walls accepts a saved project, --layers and optional --part.")?}
     }
     let selected=probe_layers(opt(o,"layers",""))?
-    let path=opt(o,"model","")
+    let path=scoped(root,opt(o,"model",""))?
     if !path.ends_with(".3mf") && !path.ends_with(".3MF") {reject_input("Choose an editable Engineering Slicer 3MF.")?}
     let raw=std.sys.Fs.read(path)?
     let job=saved_job(raw,false)?
     if !job.classic_walls || job.nozzle_mm!=0.4 || !job.fixed_layers || job.initial_height!=0.2 ||
         job.experimental || !everyday_height(job.layer) {reject_input("Choose a fixed-height Classic 0.4 mm X1C project.")?}
     let board=checked_board("plate.3mf",raw,false)?
-    if board.items.len()!=1 || board.items[0].filament!=1 {reject_input("Choose a single-part, single-spool project.")?}
+    if board.items.is_empty() || board.items.len()>64 {reject_input("Choose a plate with 1 to 64 objects.")?}
+    for item in board.items {if item.filament!=1 {reject_input("Choose a single-spool project.")?}}
+    if board.items.len()>1 && !o.data.contains("part") {reject_input("Select a one-based part number from Objects with --part N.")?}
+    let n=integer(o,"part",1,1,board.items.len())?
     for mesh in board.assets {validate(mesh)?}
     let plan=arrange(board.assets,board.items,job)?
     if plan.band.blocks>0 || plan.tools.preview_only || plan.first!=0.2 || plan.step!=job.layer || plan.layers>2048 {
         reject_input("The probe needs an ordinary fixed layer grid.")?
     }
-    let p=plan.parts[0]
+    let p=plan.parts[n-1]
     let process=process_for(job,p.item)
     let idx=probe_index(board.assets[p.item.source],p,plan,probe_dependencies(selected))?
-    let report=WallProbeReport{plate:job.build_plate.clone(),scheduled_layers:p.layers,step_mm:plan.step}
+    let report=WallProbeReport{part:n,parts:board.items.len(),name:p.item.name.clone(),center_x_mm:p.center_x,
+        center_y_mm:p.center_y,turns:p.item.turns,wall_loops:process.walls,plate:job.build_plate.clone(),scheduled_layers:p.layers,step_mm:plan.step}
     // first_shell addresses the original layer number. Empty placeholders
     // are not cut or filled, and no neighbor-dependent preparation runs.
     let sections=Vec.filled<Section>(p.layers,Section{index:0,valid:false,paths:[]})
@@ -176,7 +247,7 @@ fn probe_walls_command(o:Options) -> WallProbeReport needs {std.sys.Fs,std.sys.C
         if s.paths.len()>32768 {reject("Section too dense for the wall probe.")?}
         sections[bin.index]=move s
         if next<selected.len() && bin.index+1==selected[next] {
-            report.layers.push(probe_outer(process,plan,sections,bin.index))
+            report.layers.push(probe_outer(process,plan,sections,bin.index,n-1))
             next+=1
         }
     }

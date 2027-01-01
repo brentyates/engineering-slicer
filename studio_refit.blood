@@ -1,0 +1,149 @@
+namespace engineering_slicer
+
+// Try the smallest common XY shift that respects the cutter and nozzle
+// limits before moving any individual item. The model's saved scale, bed
+// face and source links remain unchanged through every fallback.
+fn refit_shift(parts:Vec<Placement>,bed:PackBed) -> Option<XY> {
+    let low=XY{x: -1e20,y: -1e20}
+    let high=XY{x:1e20,y:1e20}
+    let corners=Vec.new<XY>()
+    for p in parts {
+        let r=nest_box(p,p.center_x,p.center_y,0.0)
+        low.x=low.x.max(bed.box.left-r.left)
+        low.y=low.y.max(bed.box.front-r.front)
+        high.x=high.x.min(bed.box.right-r.right)
+        high.y=high.y.min(bed.box.back-r.back)
+        corners.push(XY{x:bed.cut.x-r.left,y:bed.cut.y-r.front})
+    }
+    nearest_nudge(corners,low,high)
+}
+
+fn refit_in_bed(p:Placement,x:f64,y:f64,bed:PackBed) -> bool {
+    let r=nest_box(p,x,y,0.0)
+    r.left>=bed.box.left && r.front>=bed.box.front && r.right<=bed.box.right &&
+        r.back<=bed.box.back && (r.left>=bed.cut.x || r.front>=bed.cut.y)
+}
+
+fn refit_spot(assets:Vec<Mesh>,p:Placement,placed:Vec<Placement>,bed:PackBed,mut budget:NestBudget,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Option<XY> fails {std.Malformed} {
+    let x=p.center_x
+    let y=p.center_y
+    if refit_in_bed(p,x,y,bed) && nest_separate(assets,placed,p,x,y,bed.gap,mut budget) {
+        return .Some(XY{x,y})
+    }
+    // Prefer short shifts. Try the sides of adjacent boxes too, so a
+    // coincident pair can separate by a non-integral width in one move.
+    let offsets=Vec.new<XY>()
+    for distance in [1.0f64,2.0,4.0,8.0,16.0,32.0,64.0] {
+        for dx in [0.0f64,distance, -distance] {
+            for dy in [0.0f64,distance, -distance] {
+                if dx!=0.0 || dy!=0.0 {offsets.push(XY{x:dx,y:dy})}
+            }
+        }
+    }
+    for q in placed {
+        let w=0.5*(p.size.x+q.size.x)+bed.gap
+        let h=0.5*(p.size.y+q.size.y)+bed.gap
+        for s in [1.0f64, -1.0] {
+            offsets.push(XY{x:q.center_x-x+s*w,y:0.0})
+            offsets.push(XY{x:0.0,y:q.center_y-y+s*h})
+        }
+    }
+    offsets.sort_by {a,b=>
+        let u=a.x*a.x+a.y*a.y
+        let v=b.x*b.x+b.y*b.y
+        if u!=v {u.cmp(v)} else if a.y!=b.y {a.y.cmp(b.y)} else {a.x.cmp(b.x)}
+    }
+    for delta in offsets {
+        if budget.candidates==0 {break}
+        budget.candidates-=1
+        let at=XY{x:x+delta.x,y:y+delta.y}
+        if !refit_in_bed(p,at.x,at.y,bed) {continue}
+        check_worker_cancel(signal)?
+        if nest_separate(assets,placed,p,at.x,at.y,bed.gap,mut budget) {return .Some(at)}
+    }
+    .None
+}
+
+fn refit_local(assets:Vec<Mesh>,parts:Vec<Placement>,bed:PackBed,shift:XY,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> PackResult fails {std.Malformed} {
+    let order=Vec.new<PackEntry>()
+    for i in 0..parts.len() {
+        let s=parts[i].size
+        order.push(PackEntry{index:i,w:s.x,h:s.y,key:s.x*s.y})
+    }
+    order.sort_by {a,b=>if a.key==b.key {a.index.cmp(b.index)} else {b.key.cmp(a.key)}}
+    let budget=NestBudget{}
+    let placed=Vec.new<Placement>()
+    let result=PackResult{spots:Vec.filled<PackSpot>(parts.len(),PackSpot{})}
+    for e in order {
+        check_worker_cancel(signal)?
+        let p=parts[e.index].clone()
+        p.center_x+=shift.x
+        p.center_y+=shift.y
+        let trial=refit_spot(assets,p,placed,bed,mut budget,signal)?
+        let .Some(at)=trial else {return PackResult{}}
+        p.center_x=at.x
+        p.center_y=at.y
+        result.spots[e.index]=PackSpot{box:nest_box(p,at.x,at.y,0.0)}
+        placed.push(move p)
+    }
+    move result
+}
+
+fn refit_studio(mut board:Board,job:Job,rows:Vec<StudioPlacement>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    if !footprint_allowed(job) || rows.len()!=board.items.len() {reject("Unsupported Studio layout settings")?}
+    let parts=Vec.new<Placement>()
+    for i in 0..rows.len() {
+        let item=board.items[i]
+        let size=pose_size(board.assets[item.source],1.0)
+        parts.push(Placement{item:item.clone(),axis:0,size,angle:0.0,label_id:i+1,translation:origin3(),
+            center_x:rows[i].original_x_mm,center_y:rows[i].original_y_mm})
+    }
+    let bed=pack_area(job,2.0,0.0)
+    // An untouched in-bounds plate stays put. A layout that needs a shift
+    // gets an extra millimetre for path endpoints where possible. The
+    // generated program still has to pass the independent nozzle audit.
+    let exact=refit_shift(parts,bed)
+    let shift=exact ?? XY{x:0.0,y:0.0}
+    if shift.x!=0.0 || shift.y!=0.0 {
+        for allowance in [1.0f64,0.5,0.01] {
+            let inset=bed
+            inset.box.left+=allowance
+            inset.box.right-=allowance
+            inset.box.front+=allowance
+            inset.box.back-=allowance
+            inset.cut.x+=allowance
+            inset.cut.y+=allowance
+            if refit_shift(parts,inset) is .Some(at) {shift=at;break}
+        }
+    }
+    let result=refit_local(board.assets,parts,bed,shift,signal)?
+    let strategy="centered"
+    if result.spots.is_empty() {
+        for rotate in [false,true] {
+            check_worker_cancel(signal)?
+            result=packed_layout(parts,bed,rotate)
+            if !result.spots.is_empty() {strategy="packed";break}
+            check_worker_cancel(signal)?
+            result=nested_layout(board.assets,parts,bed,rotate)
+            if !result.spots.is_empty() {strategy="nested";break}
+        }
+    } else {
+        if shift.x!=0.0 || shift.y!=0.0 {strategy="shifted"}
+        for i in 0..parts.len() {
+            let r=result.spots[i].box
+            if (0.5*(r.left+r.right)-parts[i].center_x-shift.x).abs()>1e-7 ||
+                (0.5*(r.front+r.back)-parts[i].center_y-shift.y).abs()>1e-7 {strategy="adjusted";break}
+        }
+    }
+    if result.spots.len()!=parts.len() {reject_input("No layout found within X1C margins. Try opening one item.")?}
+    if strategy!="centered" {
+        for i in 0..parts.len() {
+            let spot=result.spots[i]
+            let r=spot.box
+            board.items[i].dx+=0.5*(r.left+r.right)-parts[i].center_x
+            board.items[i].dy+=0.5*(r.front+r.back)-parts[i].center_y
+            board.items[i].turns=spot.turns
+        }
+    }
+    strategy.clone()
+}

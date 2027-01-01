@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 240 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 241 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v15`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seven public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v16`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -20,8 +20,9 @@ The runner reports one JSON record with corpus version `everyday218/v15`. Per-ca
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
+| Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio plate and nested elbow comparisons.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for both Studio plate cases and the nested elbow comparison.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
@@ -42,6 +43,27 @@ digest=$("$app" studio-parts "$out/Studio plates.3mf" | jq -er '.source_sha256')
 
 The fixture command requires a new .3mf path. The automated case checks the CLI and MCP import reports and editable files for equality. It opens the new project through the planner, verifies the X1C 0.4 mm PLA SuperTack setup and both motion limits, then checks the program and packaged archive. This tests the supported geometry conversion. It does not qualify Studio project settings or verify a physical print.
 
+### Refit overlapping posts
+
+The alternate fixture keeps the bridge at (128, 153) mm. The two posts start at (126, 108) and (130, 108) mm after centering. Their 12 mm widths overlap by 8 mm. **Open whole plate** should leave the original document and chooser intact. Choose **Open & arrange** to allow the slicer to move parts or turn them around Z.
+
+```sh
+out=$(mktemp -d)
+app=build/engineering-slicer
+build/everyday-acceptance --refit-fixture "$out/Overlap.3mf"
+digest=$("$app" studio-parts "$out/Overlap.3mf" | jq -er '.source_sha256')
+if "$app" studio-parts "$out/Overlap.3mf" --source-plate 2 --whole-plate true --source-sha256 "$digest" -o "$out/fit.3mf"
+then
+    echo "Unexpected acceptance of overlapping posts"
+    exit 1
+fi
+test ! -e "$out/fit.3mf" || exit 1
+"$app" studio-parts "$out/Overlap.3mf" --source-plate 2 --whole-plate true --refit true --source-sha256 "$digest" -o "$out/fit.3mf"
+"$app" check-project "$out/fit.3mf" --plate supertack
+```
+
+The [runner](studio.blood) also tests a stale source digest with refitting enabled. It independently checks the cuboids' pairwise 2 mm clearance in the reopened project, allowing 0.0001 mm for rounding. The final centers may vary. They must agree with the receipt and the original file must retain its bytes.
+
 ## Reproduce the curved housing
 
 The Blood generator revolves a section of a sensor housing with a flanged base, a cable opening, a tapered shoulder and a raised lip. To try it in the app, use a fresh output directory from the source root.
@@ -56,7 +78,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening nine isolated native windows in sequence with the compiled slicer from Build 240 or later.
+On a logged-in Mac, opt in to opening nine isolated native windows in sequence with the compiled slicer from Build 241 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -185,4 +207,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 17 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, six passing cases and nine skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 18 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and nine skipped windows. Neither failed plan should carry an archive digest.

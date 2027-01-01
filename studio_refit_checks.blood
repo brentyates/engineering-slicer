@@ -1,0 +1,167 @@
+namespace engineering_slicer
+
+// Check the saved layout against the import receipt, independently of the
+// search order. The original positions include the translated child and
+// centering of the *entire* virtual Studio plate before any changes.
+fn refit_fixture_matches(d:Desk,r:StudioPlateReport,wide:bool) -> bool {
+    if !r.refit || r.source_plate!=4 || r.instances!=4 || r.sources!=3 || r.source_slot!=2 ||
+        r.unit_mm!=10.0 || r.placements.len()!=4 || d.plan.parts.len()!=4 || !plate_clearance(d).inside {return false}
+    let parts=d.board.items
+    if d.board.assets.len()!=3 || parts[0].source!=parts[1].source || source_count(d,parts[0].source)!=2 ||
+        parts[2].source==parts[3].source || parts[3].name!="Anchor" {return false}
+    let moved=0u64
+    let turned=0u64
+    let xs=[101.75f64,181.75,79.25,181.75]
+    let ys=[81.75f64,91.75,169.25,151.75]
+    for i in 0..4u64 {
+        let row=r.placements[i]
+        let p=d.plan.parts[i]
+        let original=if !wide && i==1 {0u64} else {i}
+        // The wide case shifts only the last root by +320 mm. Centering
+        // the original bounds therefore subtracts 160 mm from each X.
+        let dx=if !wide {0.0f64} else if i==3 {160.0} else { -160.0}
+        if (row.original_x_mm-xs[original]-dx).abs()>0.0001 || (row.original_y_mm-ys[original]).abs()>0.0001 {return false}
+        if row.source!=p.item.source+1 || row.name!=p.item.name || p.item.filament!=1 || p.item.scale!=1.0 ||
+            row.object_id!=(if i==3 {8u64} else {7u64}) || row.instance_id!=(i+1)%4 || row.matrix.len()!=12 {return false}
+        if (p.center_x-row.center_x_mm).abs()>0.0001 || (p.center_y-row.center_y_mm).abs()>0.0001 {return false}
+        if (row.original_x_mm-p.center_x).abs().max((row.original_y_mm-p.center_y).abs())>0.0001 {moved+=1}
+        if row.rotation_deg!=0.0 {turned+=1}
+        if p.size.z!=(if i==2 {10.0f64} else {5.0}) || (row.size_mm.x-p.size.x).abs()>0.0001 ||
+            (row.size_mm.y-p.size.y).abs()>0.0001 || row.size_mm.z!=p.size.z {return false}
+        for j in 0..i {
+            if !footprints_clear(d.board.assets,p,d.plan.parts[j],p.center_x,p.center_y,1.9999) {return false}
+        }
+    }
+    moved>0 && moved==r.moved && turned==r.turned
+}
+
+test "studio refit is explicit and keeps linked sources, saved centers and original placements through readback" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for issue in ["collision","wide"] {
+            let tmp=std.r#test.TempDir.with_prefix("studio-refit")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let raw=studio_layout_fixture(issue)?
+            let src=std.path.join(tmp.path(),"source.3mf")
+            let dest=std.path.join(tmp.path(),"edited.3mf")
+            std.sys.Fs.write_atomic(src,raw)?
+            let o=arguments(["studio-parts","source.3mf","--source-plate","4","--whole-plate","true",
+                "--source-sha256",hex_digest(std.crypto.sha256(raw)),"--output","edited.3mf"])?
+            let failed:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert failed.is_none() && !std.sys.Fs.exists(dest)?
+            o.data.insert("refit","true")
+            let result=parts_command(o,tmp.path())?
+            assert result.saved && result.selected && result.plate_import.source_sha256==hex_digest(std.crypto.sha256(raw))
+            let bytes=std.sys.Fs.read(dest)?
+            assert result.saved_sha256==hex_digest(std.crypto.sha256(bytes)) && std.sys.Fs.read(src)?==raw
+            let d=workspace_for(dest,arguments(["studio",dest.clone()])?)?
+            assert refit_fixture_matches(d,result.plate_import,issue=="wide")
+            let duplicate:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert duplicate.is_none() && std.sys.Fs.read(dest)?==bytes
+        }
+    }
+}
+
+test "studio refit still refuses stale sources, single items, unsupported geometry and inconsistent bed planes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-refit-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src=std.path.join(tmp.path(),"source.3mf")
+        let dest=std.path.join(tmp.path(),"edited.3mf")
+        std.sys.Fs.write_atomic(src,studio_layout_fixture()?)?
+        let item=arguments(["studio-parts","source.3mf","--source-plate","4","--item","1","--refit","true","--output","edited.3mf"])?
+        let invalid:Option<StudioIndex>=try parts_command(item,tmp.path())
+        assert invalid.is_none() && !std.sys.Fs.exists(dest)?
+        let o=arguments(["studio-parts","source.3mf","--source-plate","4","--whole-plate","true","--refit","true","--output","edited.3mf"])?
+        o.data.insert("source_sha256","stale")
+        let stale:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert stale.is_none() && !std.sys.Fs.exists(dest)?
+        let _=o.data.remove("source_sha256")
+        for issue in ["mixed","paint","seam","modifier","missing","disabled","lifted","steps"] {
+            let raw=studio_layout_fixture(issue)?
+            std.sys.Fs.write_atomic(src,raw)?
+            let refused:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert refused.is_none() && !std.sys.Fs.exists(dest)? && std.sys.Fs.read(src)?==raw
+        }
+    }
+}
+
+test "studio refit retries the reviewed archive after failure and cancellation keeps the original plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-refit-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Original.3mf")
+        let raw=studio_layout_fixture("collision")?
+        for cancel in [true,false] {
+            let s=proposal_test_plate()?
+            let before=input_identity(s.d)
+            let target=live_target(s)
+            std.sys.Fs.write_atomic(path,raw)?
+            assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+            window_command(mut s,LiveAction{action:"studio-plate"})
+            assert !finish_test_trial(mut s) && s.slice_job.phase=="failed"
+            assert input_identity(s.d)==before && live_target(s)==target && live_summary(s).studio_choice.is_some()
+            // The replacement is a valid but different file. Re-reading it
+            // here would silently change the centers the user reviewed.
+            let replacement=studio_layout_fixture("wide")?
+            std.sys.Fs.write_atomic(path,replacement)?
+            assert !queue_import(mut s,[path.clone()],"studio-refit",true)
+            window_command(mut s,LiveAction{action:"studio-refit"})
+            assert importing(s) && s.slice_job.kind=="studio-refit" && live_target(s)==target
+            let worker=poll_slice(mut s,.None)
+            if cancel {assert cancel_slice(mut s,false)}
+            drain_test_import(mut s,move worker)
+            if cancel {
+                assert s.slice_job.phase=="cancelled" && input_identity(s.d)==before && live_target(s)==target
+                assert !s.d.studio_import.refit && s.d.studio_import.instances==0
+            } else {
+                assert s.slice_job.phase=="completed" && live_target(s)!=target && s.page==2
+                assert refit_fixture_matches(s.d,s.d.studio_import,false)
+                assert s.d.studio_import.source_sha256==hex_digest(std.crypto.sha256(raw))
+                assert !live_summary(s).checked_export_available && live_summary(s).studio_choice.is_none()
+                save_window_file(mut s,"save",path)?
+                assert s.notice.contains("original Studio")
+            }
+            assert std.sys.Fs.read(path)?==replacement
+        }
+    }
+}
+
+test "studio refit shifts a large carrier off the cutter and turns a tall footprint only when needed" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let job=studio_geometry_job("carrier.obj")?
+        let rows:Vec<StudioPlacement>=[StudioPlacement{source:1,item:1,object_id:1,instance_id:0,name:"carrier",matrix:[],
+            original_x_mm:128.0,original_y_mm:128.0,center_x_mm:0.0,center_y_mm:0.0,size_mm:origin3()}]
+        for tall in [false,true] {
+            let obj=if tall {nested_elbow_obj().replace("v 40 ","v 80 ").replace(" 40 "," 230 ")} else {nested_elbow_obj().replace("40","219")}
+            let mesh=read_text_mesh(obj,true)?
+            let board=Board{assets:[move mesh],items:[Piece{source:0,name:"carrier",axis:0,keep_center:true,
+                dx:if tall {88.0} else {18.5},dy:if tall {13.0} else {18.5}}]}
+            let before:Option<Plan>=try arrange(board.assets,board.items,job)
+            if tall {assert !inspect_print_area(arrange(board.assets,board.items,job)?,job,false).inside}
+            else {assert before.is_none()}
+            let strategy=refit_studio(mut board,job,rows,signal)?
+            let plan=arrange(board.assets,board.items,job)?
+            assert inspect_print_area(plan,job,false).inside
+            if tall {
+                assert strategy=="packed" && plan.parts[0].size.x==230.0 && board.items[0].turns==1
+            } else {
+                assert strategy=="shifted" && board.items[0].dx>=22.0 && board.items[0].dy>=23.0
+            }
+        }
+    }
+}
+
+test "studio refit preserves the editable bytes of a well spaced linked plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let raw=studio_layout_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        let d=studio_plate(archive,index,4)?
+        let keep=studio_plate(archive,index,4,true)?
+        assert !d.studio_import.refit && keep.studio_import.refit && keep.studio_import.layout=="centered"
+        assert keep.studio_import.moved==0 && keep.studio_import.turned==0
+        assert model_archive(d.board,d.plan,d.job)?==model_archive(keep.board,keep.plan,keep.job)?
+    }
+}

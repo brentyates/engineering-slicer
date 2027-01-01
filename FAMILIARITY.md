@@ -4,13 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 240 coverage
+## Build 241 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate or individual item, one material for whole plates, bounded recovery history | Recent files, switching between multiple editable plates |
+| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate with optional arrangement or individual item, one material for whole plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 241 adds **Open & arrange** beside **Open whole plate** in the light workspace. Try the [overlapping example](validation/everyday218/README.md). The usual button leaves the previous document and the chooser in place. Choose **Open & arrange**. Check **Process → Objects** for three items, two meshes, one move and zero turns. Slice and check the project. For a real plate with a missing first-layer island, choose **Show L1** in the right-hand review list to see the gap and affected part.
 
 Build 240 keeps **Copy + fit** and **Auto arrange** in **Objects**. Open the [large elbow](examples/NestingElbow.obj) with Z up and duplicate it. Two ordinary bounding boxes would span 320 mm. Check that the arms now fit together. Under **Allow 90° turns**, choose **4 mm**. Look for the half turn in the selected part's settings, two distinct gaps in Top view and the nested-parts note above the list. Undo once restores the first placement. Undo again restores one part.
 

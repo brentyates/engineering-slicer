@@ -100,6 +100,8 @@ Use **Open** in the running app. For a Studio archive with multiple plates, choo
 
 **Open whole plate** centers the layout as a group and keeps the relative spacing, orientations and scale. Copies of one root object with matching linear transforms share a mesh. **Process → Objects** shows the source plate, item and mesh counts, unit conversion and filament mapping. Save under a new name. This creates one editable plate.
 
+If parts overlap or sit outside the printable area, try **Open & arrange** in the same chooser. It can shift the group, move individual parts or turn them in 90° steps around Z. It preserves scale, the face on the bed and links between copies. **Objects** shows how many parts moved or turned. If the search fails, you can still open one item or cancel.
+
 The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. It skips Studio process settings and G-code. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
 
 ```sh
@@ -109,6 +111,14 @@ build/engineering-slicer studio-parts assembly.3mf --source-plate 2 --whole-plat
   --source-sha256 "$digest" -o editable.3mf
 build/engineering-slicer check-project editable.3mf --plate supertack
 ```
+
+To allow rearrangement, add `--refit true` to the whole-plate command and choose a fresh output name. Inspect `plate_import.placements` for the before and after centers. For a missing outline, use the object number and layer from Preview to inspect a saved single-spool plate.
+
+```sh
+build/engineering-slicer probe-walls editable.3mf --part 2 --layers 1,2
+```
+
+**Missing first-layer island** means an entire source contour lies beyond the bounds of all model beads for that object on layer one. Preview shows an upper bound on the island’s narrowest width. The distance to the missing edge can be much larger. The probe checks outer walls only. Use **Check project** for the full slice.
 
 The [public example](validation/everyday218/README.md) builds a two-plate fixture. Omit the output option for an inspection without saving.
 
