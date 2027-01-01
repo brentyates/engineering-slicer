@@ -1,0 +1,237 @@
+namespace engineering_slicer
+
+test "preset library stores bounded snapshots rejects unsafe catalogs and protects against stale writers" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("library-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Processes"
+        let .Some(first)=read_portable("examples/Post-shells.esprocess") else {assert false;return}
+        let .Some(second)=read_portable("examples/Ledge-speeds.esprocess") else {assert false;return}
+        assert read_library(dir)?.entries.is_empty()
+        assert save_library(dir,"",[first.clone(),second.clone()])?
+        let current=read_library(dir)?
+        assert current.entries.len()==2 && current.entries[1].preset.speeds.is_some()
+        assert std.sys.Fs.lstat("$dir/library.json")?.mode.to_u32()%512u32==384u32
+        assert !save_library(dir,"",[second.clone()])?
+        assert read_library(dir)?.digest==current.digest
+        let copy=first.clone()
+        copy.name="POST SHELLS"
+        let duplicate:Option<str>=try encode_library([first.clone(),copy.clone()])
+        assert duplicate.is_none()
+        let entries=Vec.new<PortableRecipe>()
+        for i in 1..=64u64 {
+            entries.push(PortableRecipe{name:"Plate $i",preset:first.preset.clone()})
+        }
+        assert save_library(dir,current.digest,entries)?
+        assert read_library(dir)?.entries.len()==64
+        entries.push(move copy)
+        let overflow:Option<str>=try encode_library(entries)
+        assert overflow.is_none()
+        for bad in ["{}",r#"{"version":1,"files":["{}"]}"#,r#"{"version":1,"version":1,"files":[]}"#,r#"{"version":2,"files":[]}"#] {
+            std.sys.Fs.write_atomic("$dir/library.json",bad)?
+            let damaged:Option<LibraryRows>=try read_library(dir)
+            assert damaged.is_none()
+            let refused:Option<bool>=try save_library(dir,"",[])
+            assert refused.is_none()
+            assert std.bytes.eq(std.sys.Fs.read("$dir/library.json")?,bad)
+        }
+        std.sys.Fs.symlink(dir,"$root/alias")?
+        let alias:Option<LibraryRows>=try read_library("$root/alias")
+        assert alias.is_none()
+        std.sys.Fs.remove("$dir/library.json")?
+        std.sys.Fs.symlink("examples/Post-shells.esprocess","$dir/library.json")?
+        let linked:Option<bool>=try save_library(dir,"",[])
+        assert linked.is_none()
+    }
+}
+
+test "preset library imports atomically filters settings and exports stored speeds without changing plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("library-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=proposal_test_plate()?
+        s.page=6
+        s.library_dir="$root/Processes"
+        let before=input_identity(s.d)
+        let rev=s.revision
+        let bad="$root/bad.esprocess"
+        let a="examples/Post-shells.esprocess"
+        let b="examples/Ledge-speeds.esprocess"
+        std.sys.Fs.write_atomic(bad,"{}")?
+        window_command(mut s,LiveAction{action:"library-open"})
+        for group in [[a.clone(),bad.clone()],[b.clone(),b.clone()]] {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([group[0].clone(),group[1].clone()]))
+            window_command(mut s,LiveAction{action:"library-import"})
+            assert s.library.rows.entries.is_empty() && read_library(s.library_dir)?.entries.is_empty()
+        }
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([a.clone(),b.clone()]))
+        window_command(mut s,LiveAction{action:"library-import"})
+        assert s.library.rows.entries.len()==2 && s.library.rows.entries[1].preset.speeds.is_some()
+        window_command(mut s,LiveAction{action:"library-query",value:"GRID speeds 0.20 supports"})
+        assert std.json.encode(library_results(s.library))=="[2]"
+        window_command(mut s,LiveAction{action:"library-compare",value:"1"})
+        assert current_preset_review(s).is_none()
+        let output="$root/Detail.esprocess"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(output.clone()))
+        window_command(mut s,LiveAction{action:"library-export",value:"2"})
+        let .Some(exported)=read_portable(output) else {assert false;return}
+        assert exported.name=="Detail" && std.json.encode(exported.preset)==std.json.encode(s.library.rows.entries[1].preset)
+        assert s.revision==rev && input_identity(s.d)==before && s.d.undo.is_empty()
+        let state=inspect_live(s,1)
+        assert !state.contains(root) && !state.contains("Ledge and rib speeds") && !state.contains("Post shells")
+        window_command(mut s,LiveAction{action:"library-back"})
+        window_command(mut s,LiveAction{action:"library-open"})
+        assert s.library.rows.entries.len()==2 && s.library.query.is_empty()
+    }
+}
+
+test "preset library confirms replacements and removals without clobbering a newer library" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("library-confirm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=proposal_test_plate()?
+        s.page=6
+        s.library_dir="$root/Processes"
+        window_command(mut s,LiveAction{action:"library-open"})
+        for name in ["../bad","Taper","TAPER"] {
+            window_command(mut s,LiveAction{action:"library-name",value:name.clone()})
+            window_command(mut s,LiveAction{action:"library-save"})
+            if name=="../bad" {assert read_library(s.library_dir)?.entries.is_empty()}
+        }
+        assert s.library.prompt.contains("Taper") && read_library(s.library_dir)?.entries[0].name=="Taper"
+        window_command(mut s,LiveAction{action:"library-cancel"})
+        assert s.library.prompt.is_empty() && s.library.pending.is_empty()
+        window_command(mut s,LiveAction{action:"library-save"})
+        window_command(mut s,LiveAction{action:"library-confirm"})
+        let prior=read_library(s.library_dir)?
+        assert prior.entries.len()==1 && prior.entries[0].name=="TAPER"
+        window_command(mut s,LiveAction{action:"library-remove",value:"1"})
+        assert s.library.prompt.starts_with("Remove")
+        let .Some(newer)=read_portable("examples/Post-shells.esprocess") else {assert false;return}
+        assert save_library(s.library_dir,prior.digest,[newer.clone()])?
+        window_command(mut s,LiveAction{action:"library-confirm"})
+        assert s.library.unavailable && read_library(s.library_dir)?.entries[0].name==newer.name
+        window_command(mut s,LiveAction{action:"library-open"})
+        window_command(mut s,LiveAction{action:"library-remove",value:"1"})
+        window_command(mut s,LiveAction{action:"library-confirm"})
+        assert s.library.rows.entries.is_empty() && read_library(s.library_dir)?.entries.is_empty()
+    }
+}
+
+test "preset library compares one private snapshot and allows only the reviewed live apply then undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("library-apply")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="examples/Post.obj"
+        let args=arguments(["studio",path.clone(),"--orientation","y","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?
+        let s=Workbench{page:6,library_dir:"$root/Processes",d:workspace_for(path,args)?}
+        capture_process(mut s,"Opened plate")
+        let before=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"library-open"})
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["examples/Post-shells.esprocess","examples/Ledge-speeds.esprocess"]))
+        window_command(mut s,LiveAction{action:"library-import"})
+        window_command(mut s,LiveAction{action:"library-query",value:"POST"})
+        assert std.json.encode(library_results(s.library))=="[1]"
+        for op in ["library-open","library-compare","library-save","library-confirm","library-remove","library-query","library-import","library-export"] {
+            assert !among(live_actions(),op)
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:"1",revision:s.revision},true)?
+        }
+        let prior=s.revision
+        window_command(mut s,LiveAction{action:"library-compare",value:"1"})
+        let .Some(view)=current_preset_review(s) else {assert false;return}
+        assert view.label=="Library · Post shells" && view.changes.len()==2 && view.problem.is_empty()
+        let visible=inspect_live(s,1)
+        assert !visible.contains(root) && visible.contains("Post shells") && !visible.contains("Ledge and rib speeds")
+        assert !desktop_action(mut s,LiveAction{action:"recipe",value:"reviewed",revision:prior},true)?
+        assert save_library(s.library_dir,s.library.rows.digest,[])?
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"reviewed",revision:s.revision},true)?
+        assert s.d.undo.len()==1 && !s.library.open && s.number_source==view.label && s.dirty
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.checked_export_available && s.d.project_check.program_sha256=="64D349D66899B0A222E7F3B2695DA761E0B4AF7C515B6D7DE3C01E4BB1121556"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+        assert !s.d.project_check.checked_export_available && read_library(s.library_dir)?.entries.is_empty()
+    }
+}
+
+test "preset library headless buttons import compare and selectively apply on compact and wide windows" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let tmp=std.r#test.TempDir.with_prefix("library-scene")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root=std.sys.Fs.resolve(tmp.path())?
+            let s=proposal_test_plate()?
+            s.page=6
+            s.library_dir="$root/Processes"
+            let work=workspace_root().child("work")
+            let library=work.child("process-library")
+            let review=work.child("preset-review")
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1011,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for id in [work.child("settings").child("-library-open-"),
+                    library.child("library-tools").child("-library-import-"),
+                    library.child("item1").child("-library-compare-1"),
+                    review.child("pick-top-thickness").child("-preset-toggle-top-thickness"),
+                    review.child("preset-review-actions").child("-recipe-reviewed")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                if s.library.open && current_preset_review(s).is_none() {
+                    let .Some(search)=scene.rect_of(library.child("library-search").child("filter")) else {assert false;return}
+                    let .Some(name)=scene.rect_of(library.child("library-save-row").child("name")) else {assert false;return}
+                    let .Some(save)=scene.rect_of(library.child("library-save-row").child("-library-save-")) else {assert false;return}
+                    assert search.w>200.0 && search.x+search.w<=366.0 && name.x+name.w<=save.x && name.w>100.0
+                }
+                let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..32u64 {
+                    if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<688.0 {break}
+                    scene.input(mut s,.Wheel{x:initial.x+3.0,y:552.0,dy: -1.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0 && b.y+b.h<695.0
+                scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                if event.action=="library-import" {ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["examples/Post-shells.esprocess"]))}
+                window_command(mut s,event)
+            }
+            assert s.d.job.top_thickness==0.0 && s.d.job.bottom_thickness==0.81
+            assert s.d.undo.len()==1 && s.number_source=="Library · Post shells (custom)" && s.preset_review.is_none()
+        }
+    }
+}
+
+test "preset library prepares a blank plate before first import and restores empty history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("library-blank")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=blank_test_plate()?
+        s.library_dir="$root/Processes"
+        let before=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"page",value:"6"})
+        window_command(mut s,LiveAction{action:"library-open"})
+        assert s.library.open
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["examples/Post-shells.esprocess"]))
+        window_command(mut s,LiveAction{action:"library-import"})
+        window_command(mut s,LiveAction{action:"library-compare",value:"1"})
+        window_command(mut s,LiveAction{action:"recipe",value:"reviewed"})
+        assert empty_plate(s) && s.d.job.top_thickness==1.21 && s.d.job.bottom_thickness==0.81 && !s.dirty
+        let prepared=input_identity(s.d)
+        assert prepared!=before
+        assert queue_import(mut s,[std.path.resolve("examples/Post.obj")?],"add-many",true)
+        assert finish_test_trial(mut s)
+        assert s.dirty && s.d.job.top_thickness==1.21 && s.d.job.bottom_thickness==0.81
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && empty_plate(s) && input_identity(s.d)==prepared
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+    }
+}

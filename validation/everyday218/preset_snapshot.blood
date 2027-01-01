@@ -1,0 +1,70 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct PresetSnapshot {
+    mcp_identical:bool,control_identical:bool,file_replaced:bool,conflict_refused:bool
+    top_layers:u64,bottom_layers:u64,live_verified:bool=false
+}
+
+fn preset_snapshot_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"preset")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"Post.obj")
+    let project=std.path.join(dir,"saved-process.3mf")
+    let manual=std.path.join(dir,"settings.3mf")
+    let remote=std.path.join(dir,"remote.3mf")
+    let archive=std.path.join(dir,"snapshot.gcode.3mf")
+    let preset=std.path.join(dir,"Post-shells.esprocess")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/Post.obj")?)?
+    std.sys.Fs.write_atomic(preset,std.sys.Fs.read("examples/Post-shells.esprocess")?)?
+    let data=std.json.Value.parse(std.text.from_utf8(std.sys.Fs.read(preset)?) ?? "") ?? .Null
+    let args=options("export",input)
+    args[5]="y"
+    args.push("--process-preset")
+    args.push(preset.clone())
+    args.push("-o")
+    args.push(project.clone())
+    let bad=args.clone()
+    bad.push("--top-thickness")
+    bad.push("0.6")
+    outcome.reason="An ambiguous shell thickness and preset must not write a project."
+    let refused=run(app,move bad)?
+    if refused.code==0 || refused.code>=254 || std.sys.Fs.exists(project)? {return}
+    outcome.reason="The portable Post process failed to export."
+    if !ready(run(app,move args)?) {return}
+    let direct=options("export",input)
+    direct[5]="y"
+    for word in ["--top-thickness","1.21","--bottom-thickness","0.81","-o",manual.clone()] {direct.push(word.clone())}
+    outcome.reason="The resolved process changed the editable project compared to explicit settings."
+    if !ready(run(app,move direct)?) || std.sys.Fs.read(manual)?!=std.sys.Fs.read(project)? {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","machine":"x1c","orientation":"y","plate":"supertack","limit_flow":true,"limit_wipes":true,"process_preset":DATA,"output":"remote.3mf"}}}"#
+    outcome.reason="The inline MCP process and CLI file exports must match byte for byte."
+    if !plate_tool(app,dir,request.replace("DATA",data.encode()))?.is_object() || std.sys.Fs.read(remote)?!=std.sys.Fs.read(project)? {return}
+    std.sys.Fs.write_atomic(preset,std.sys.Fs.read("examples/Ledge-speeds.esprocess")?)?
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The saved Post must keep the original 80-layer shell program after the file changes."
+    let actual=post_shells(archive)?
+    if actual.top_layers!=7 || actual.bottom_layers!=5 || actual.layers!=80 ||
+        outcome.program_sha256!="64D349D66899B0A222E7F3B2695DA761E0B4AF7C515B6D7DE3C01E4BB1121556" {return}
+    outcome.preset_snapshot=.Some(PresetSnapshot{mcp_identical:true,control_identical:true,file_replaced:true,
+        conflict_refused:true,top_layers:actual.top_layers,bottom_layers:actual.bottom_layers})
+    if native {
+        outcome.reason="Could not reopen the saved process in the native editor."
+        spawn_native(app,mut outcome,project,"preset-snapshot")?
+    } else {outcome.status="passed";outcome.reason=""}
+}
+
+fn check_native_snapshot(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.preset_snapshot.clone() else {return}
+    outcome.reason="Native replay of the stored settings differs from the portable control."
+    let reviewed=replay_layers(peer,initial,80,mut outcome)
+    if !yes(reviewed,"check_passed") || !yes(reviewed,"checked_export_available") ||
+        text(reviewed,"program_sha256")!=outcome.program_sha256 {return}
+    result.live_verified=true
+    outcome.preset_snapshot=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

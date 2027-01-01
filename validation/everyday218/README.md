@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 308 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 309 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v70`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-nine fixture cases. With `--headless`, twenty-six additional cases run for a total of 66.
+The runner reports one JSON record with corpus version `everyday218/v71`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty fixture cases. With `--headless`, twenty-six additional cases run for a total of 67.
 
 | Case | Pass condition |
 |---|---|
@@ -867,9 +867,15 @@ Read `cases[64].scale_selection` for the control digest, bounds rejection and MC
 
 The control rotates each post separately and places it at its calculated center. This creates separate sources. Keep both program digests in `cases[65].angled_selection`. Require exactly 30 object ID comments to change from 16 to 30 and 20 from 31 to 45. Compare every other byte, including motion and extrusion. With `--headless`, verify one undo step, redo and a checked 30-layer replay against the linked program.
 
+### Replace the source of a saved process
+
+[Case 67](preset_snapshot.blood) exports the Y-up Post with [Post shells](../../examples/Post-shells.esprocess). The CLI file, inline MCP preset and explicit 1.21 mm top and 0.81 mm bottom settings must produce byte-identical editable projects. A conflicting top thickness must fail without writing a file.
+
+The runner replaces the temporary preset with [Ledge and rib speeds](../../examples/Ledge-speeds.esprocess) before reopening the saved project. It checks the original program digest, reads back the archive and counts seven top and five bottom layers among 80 layers. With `--headless`, a new editor session must reproduce the same checked program. Read `cases[66].preset_snapshot`. The [library tests](../../library_checks.blood) separately exercise the native file picker in memory, search, per-setting choices, live access and Undo.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 66 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 67 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

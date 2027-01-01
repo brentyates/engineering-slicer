@@ -1,0 +1,130 @@
+namespace engineering_slicer
+
+struct PresetLibrary {
+    open:bool=false,unavailable:bool=false
+    rows:LibraryRows=LibraryRows{}
+    query:str="",name:str="",note:str=""
+    prompt:str="",pending:Vec<PortableRecipe>=[]
+}
+
+fn library_results(lib:PresetLibrary) -> Vec<u64> {
+    let words=std.text.lower(lib.query.trim()).split(" ")
+    let ids=Vec.new<u64>()
+    for i in 0..lib.rows.entries.len() {
+        let item=lib.rows.entries[i]
+        let r=item.preset
+        let supports=if r.supports {"supports"} else {"off"}
+        let speeds=if r.speeds.is_some() {"speeds"} else {""}
+        let summary=std.text.lower("${item.name} ${recipe_caption(r)} ${fixed2(r.layer_mm)} ${r.pattern} $supports $speeds")
+        let ok=true
+        for word in words {if !word.is_empty() && !summary.contains(word) {ok=false;break}}
+        if ok {ids.push(i+1)}
+    }
+    move ids
+}
+
+fn refresh_library(mut s:Workbench) needs {std.sys.Fs} {
+    let rows:Option<LibraryRows>=try read_library(s.library_dir)
+    let .Some(items)=move rows else {
+        s.library=PresetLibrary{open:true,unavailable:true,note:"Library unreadable. Check file and permissions."}
+        return
+    }
+    s.library=PresetLibrary{open:true,rows:move items}
+}
+
+fn commit_library(mut s:Workbench,entries:Vec<PortableRecipe>) needs {std.sys.Fs} {
+    let saved:Option<bool>=try save_library(s.library_dir,s.library.rows.digest,entries)
+    s.library.prompt=""
+    s.library.pending.clear()
+    if saved is .Some(ok) && ok {
+        refresh_library(mut s)
+        if !s.library.unavailable {s.library.note="Library updated. Plate unchanged."}
+    } else {
+        s.library.unavailable=true
+        s.library.note=if saved.is_none() {"Write failed. Refresh to check the library."}
+            else {"Library busy or changed. Refresh before saving."}
+    }
+}
+
+fn add_to_library(mut s:Workbench,items:Vec<PortableRecipe>) needs {std.sys.Fs} {
+    if items.is_empty() || items.len()>LIBRARY_LIMIT {s.library.note="Choose 1 to 64 presets.";return}
+    let names=Set.new<str>()
+    for item in items {
+        if !valid_object_name(item.name) || !recipe_valid(item.preset) || !names.insert(std.text.lower(item.name)) {
+            s.library.note="Use valid presets with distinct names."
+            return
+        }
+    }
+    let next=items.clone()
+    let conflicts=Vec.new<str>()
+    for row in s.library.rows.entries {
+        if names.contains(std.text.lower(row.name)) {conflicts.push(row.name.clone())}
+        else {next.push(row.clone())}
+    }
+    if next.len()>LIBRARY_LIMIT {s.library.note="Library full. Remove a preset first.";return}
+    if !conflicts.is_empty() {
+        if conflicts.len()>1 {s.library.note="Several names already exist. Import separately.";return}
+        s.library.pending=move next
+        s.library.prompt="Replace “${conflicts[0]}”?"
+        return
+    }
+    commit_library(mut s,next)
+}
+
+fn library_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Fs} fails {std.Malformed,std.sys.IoError,ui.desktop.Error} {
+    if s.page!=6 || current_preset_review(s).is_some() || !s.recipes.pending.is_empty() {return}
+    let op=a.action
+    if op=="library-open" {refresh_library(mut s);return}
+    if !s.library.open {return}
+    if op=="library-back" {s.library=PresetLibrary{};return}
+    if s.library.unavailable {return}
+    s.library.note=""
+    if !s.library.prompt.is_empty() {
+        if op=="library-confirm" {
+            let pending=move s.library.pending
+            s.library.pending=[]
+            commit_library(mut s,pending)
+        } else if op=="library-cancel" {
+            s.library.prompt=""
+            s.library.pending.clear()
+        }
+        return
+    }
+    if op=="library-query" {if a.value.len()<=128 {s.library.query=a.value.clone()};return}
+    if op=="library-name" {if a.value.len()<=256 {s.library.name=a.value.clone()};return}
+    if op=="library-save" && recipe_supported(s.d) {
+        if !valid_object_name(s.library.name) {
+            s.library.note=if s.library.name.is_empty() {"Name the preset first."} else {object_name_error(s.library.name)}
+            return
+        }
+        let item=PortableRecipe{name:s.library.name.clone(),preset:recipe_current(s.d.job,1)}
+        add_to_library(mut s,[move item])
+        return
+    }
+    if op=="library-import" {
+        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some("Import process presets"),allows_multiple:true,
+            allowed_extensions:["esprocess"]})?
+        let .Some(paths)=files else {return}
+        if paths.len()>LIBRARY_LIMIT {s.library.note="Choose up to 64 presets.";return}
+        let items=Vec.new<PortableRecipe>()
+        for path in paths {
+            if !std.text.lower(path).ends_with(".esprocess") {s.library.note="Choose .esprocess files.";return}
+            let .Some(data)=read_portable(path) else {s.library.note="Invalid preset. Nothing imported.";return}
+            items.push(move data)
+        }
+        add_to_library(mut s,items)
+        return
+    }
+    let id=std.num.parse_u64(a.value) ?? 0
+    let visible=false
+    for n in library_results(s.library) {if n==id {visible=true;break}}
+    if !visible {return}
+    let row=s.library.rows.entries[id-1].clone()
+    if op=="library-compare" {stage_preset(mut s,row,false)}
+    else if op=="library-export" {export_process_file(mut s,row.preset,row.name)?}
+    else if op=="library-remove" {
+        s.library.pending=s.library.rows.entries.clone()
+        let _=s.library.pending.remove(id-1) ?? {return}
+        s.library.prompt="Remove “${row.name}”?"
+    }
+}
