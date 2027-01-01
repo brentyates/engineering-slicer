@@ -4,13 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 238 coverage
+## Build 239 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Selected Studio plates, bounded recovery history | Recent files, switching between multiple editable plates |
+| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate or individual item, one material for whole plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 239 keeps the chooser beneath the top bar. Open the [two-plate example](validation/everyday218/README.md) from Prepare. Check the slot conversion, choose **Open whole plate** and look in **Process → Objects** for two posts and a bridge. Select a post to see the linked copies. Slice and inspect the result on the right. The [light window checks](studio_choice_panel_checks.blood) exercise both rows and the import summary at 1120 × 720 and 1440 × 900.
 
 Build 238 keeps **History** in the top bar. The left panel shows the current step, Undo and Redo destinations, the last saved or initial step when retained, and how many meshes the prior and future steps still need. In a Mac window, two linked instances changed from 9 to 12 mm high without a filename change. The panel identified both copies and showed the height change. A history jump restored 9 mm and **Shift-Command-Z** restored both 12 mm parts. A new wall setting at step 3 dropped the later geometry and reduced three retained meshes to one. A separate [hundred-edit run](validation/everyday218/README.md#replace-linked-meshes-and-branch-from-retained-history) exercised both ends of the 48-step history.
 

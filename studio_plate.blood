@@ -1,0 +1,150 @@
+namespace engineering_slicer
+
+// A geometry receipt, never an export approval. Root translations remain
+// available for comparison even after recentering a virtual Studio plate.
+@derive(std.Json)
+struct StudioPlacement {
+    item:u64,object_id:u64,instance_id:u64,source:u64,name:str
+    matrix:Vec<f64>,center_x_mm:f64,center_y_mm:f64,size_mm:V
+}
+
+@derive(std.Json)
+struct StudioPlateReport {
+    source_plate:u64=0,instances:u64=0,sources:u64=0,source_slot:u64=0
+    unit_mm:f64=0.0,offset_mm:V=origin3(),size_mm:V=origin3()
+    placements:Vec<StudioPlacement>=[],source_sha256:str="",note:str=""
+}
+
+fn plate_matrix(node:Instance) -> Vec<f64> needs {std.sys.Stdio} fails {std.Malformed} {
+    if node.matrix.is_empty() {return [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0]}
+    let m=node.matrix
+    if m.len()!=12 {reject("Invalid plate transform")?}
+    for n in m {if !(n.abs()<=1e12) {reject("Invalid plate coordinate")?}}
+    let x=V{x:m[0],y:m[1],z:m[2]}
+    let y=V{x:m[3],y:m[4],z:m[5]}
+    let z=V{x:m[6],y:m[7],z:m[8]}
+    if !(tilt_dot(cross(x,y),z)>0.0) {reject("Mirrored or singular plate transform")?}
+    m.clone()
+}
+
+// Studio instance_id indexes occurrences of one object in the root build.
+// Do not infer plate membership from bounds or from config row order.
+fn plate_transforms(model:Assembly,index:StudioIndex,plate:u64) -> Vec<Vec<f64>> needs {std.sys.Stdio} fails {std.Malformed} {
+    if model.skipped || model.build.len()!=index.items.len() {reject("Expected one printable build item per listed instance")?}
+    let positions=Map.new<str,u64>()
+    let seen=Map.new<str,u64>()
+    for i in 0..model.build.len() {
+        let key=model.build[i].key
+        let n=seen.get(key) ?? 0
+        positions.insert("$key/$n",i)
+        seen.insert(key.clone(),n+1)
+    }
+    let transforms=Vec.new<Vec<f64>>()
+    for row in index.items {
+        let key="3D/3dmodel.model#${row.object_id}/${row.instance_id}"
+        let i=positions.get(key) ?? std.u64.MAX
+        if i>=model.build.len() {reject("Missing Studio plate instance")?}
+        if row.source_plate==plate {transforms.push(plate_matrix(model.build[i])?)}
+    }
+    move transforms
+}
+
+fn plate_link(rows:Vec<StudioPlacement>,object:u64,m:Vec<f64>,fallback:u64) -> u64 {
+    for row in rows {
+        if row.object_id!=object {continue}
+        let same=true
+        for k in 0..9u64 {if row.matrix[k]!=m[k] {same=false;break}}
+        if same {return row.source-1}
+    }
+    fallback
+}
+
+fn studio_plate(archive:zip.Archive,index:StudioIndex,plate:u64) -> Desk needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    studio_plate_control(archive,index,plate,signal)?
+}
+
+fn studio_plate_control(archive:zip.Archive,index:StudioIndex,plate:u64,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Desk needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    check_worker_cancel(signal)?
+    let problem=studio_plate_block(index,plate)
+    if !problem.is_empty() {reject_input(problem)?}
+    let model=assembly_mode_control(archive,true,signal)?
+    let transforms=plate_transforms(model,index,plate)?
+    let board=Board{items:[],assets:[]}
+    let report=StudioPlateReport{source_plate:plate,unit_mm:model.scale,source_sha256:index.source_sha256.clone()}
+    let low=V{x:1e20,y:1e20,z:1e20}
+    let high=V{x: -1e20,y: -1e20,z: -1e20}
+    let highest_floor= -1e20f64
+    let triangles=0u64
+    for row in index.items {
+        if row.source_plate!=plate {continue}
+        check_worker_cancel(signal)?
+        let m=transforms[board.items.len()]
+        let id=plate_link(report.placements,row.object_id,m,board.assets.len())
+        if id==board.assets.len() {
+            // Keep the build translation out of binary32. Relative offsets
+            // are applied to placements in millimetres, never to triangles.
+            board.assets.push(member_mesh_control(model,row,false,signal)?)
+        }
+        let mesh=board.assets[id]
+        triangles+=mesh.faces.len()+mesh.fine.len()
+        if triangles>4000000 {reject("Studio plate exceeds four million triangles")?}
+        let x=m[9]*model.scale
+        let y=m[10]*model.scale
+        let z=m[11]*model.scale
+        let floor=z+mesh.lo.z
+        // Compare the full range so a series of small steps cannot
+        // accumulate into a suspended object when read in descending order.
+        highest_floor=highest_floor.max(floor)
+        low.z=low.z.min(floor)
+        if highest_floor-low.z>0.001 {reject("Studio objects do not share a bed plane")?}
+        low.x=low.x.min(x+mesh.lo.x)
+        low.y=low.y.min(y+mesh.lo.y)
+        high.x=high.x.max(x+mesh.hi.x)
+        high.y=high.y.max(y+mesh.hi.y)
+        high.z=high.z.max(z+mesh.hi.z)
+        let name=if valid_object_name(row.name) {row.name.clone()} else {"Object ${row.object_id}"}
+        board.items.push(Piece{source:id,name:name.clone(),keep_center:true,axis:0,dx:x,dy:y})
+        report.source_slot=row.source_slot
+        report.placements.push(StudioPlacement{item:row.item,object_id:row.object_id,instance_id:row.instance_id,
+            source:id+1,name:move name,matrix:m.clone(),center_x_mm:0.0,center_y_mm:0.0,size_mm:origin3()})
+    }
+    let path="Studio plate $plate"
+    let job=studio_geometry_job(path)?
+    report.offset_mm=V{x:(job.bed-low.x-high.x)*0.5,y:(job.bed-low.y-high.y)*0.5,z: -low.z}
+    report.size_mm=V{x:high.x-low.x,y:high.y-low.y,z:high.z-low.z}
+    for p in mut board.items {
+        p.dx+=report.offset_mm.x
+        p.dy+=report.offset_mm.y
+    }
+    check_worker_cancel(signal)?
+    let plan=arrange(board.assets,board.items,job)?
+    check_worker_cancel(signal)?
+    for i in 0..plan.parts.len() {
+        report.placements[i].center_x_mm=plan.parts[i].center_x
+        report.placements[i].center_y_mm=plan.parts[i].center_y
+        report.placements[i].size_mm=plan.parts[i].size
+    }
+    report.sources=board.assets.len()
+    report.instances=board.items.len()
+    report.note="Geometry only. Component transforms baked into meshes. Plate centered as a group. Studio slot ${report.source_slot} → PLA slot 1. X1C 0.4 mm SuperTack. Original settings and G-code skipped. Check the new plate before export."
+    let status="Plate $plate   ·   ${report.instances} parts   ·   Studio slot ${report.source_slot} → PLA 1"
+    Desk{board:move board,plan:move plan,job:move job,camera:Camera{orbit:true,whole:true},model:move path,machine:"x1c",
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new(),studio_import:move report,status:move status}
+}
+
+@derive(std.Json)
+struct StudioSelection {
+    source_plate:u64,item:u64,plates:u64,instances:u64,source_slot:u64,whole_plate_block:str
+}
+
+fn pending_studio(s:Workbench) -> Option<StudioSelection> {
+    let choice=s.d.choice
+    if choice.bytes.is_empty() || s.member>=choice.index.items.len() {return .None}
+    let item=choice.index.items[s.member]
+    let count=0u64
+    for entry in choice.index.items {if entry.source_plate==item.source_plate {count+=1}}
+    .Some(StudioSelection{source_plate:item.source_plate,item:item.item,plates:choice.index.plates,instances:count,
+        source_slot:item.source_slot,whole_plate_block:studio_plate_block(choice.index,item.source_plate)})
+}

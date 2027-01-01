@@ -78,6 +78,14 @@ Follow the same session and `slice_job.id`. The job records the original target,
 
 Use `import-cancel` with the latest revision and target while the intended job is active. Live MCP can inspect and cancel an import. File selection stays with the local CLI and window. Cancellation is cooperative. An input edit, changing the selected replacement part or pausing an AI job discards the pending result. Export resumes on the original checked plate after cancellation or failure. A successful Add or Replace invalidates the previous check and commits one undo step.
 
+### When a Studio archive needs a choice
+
+Check `studio_choice` after Open. If present, the previous document is still active. The user can browse plate and item numbers in the window. A nonempty `whole_plate_block` explains a known constraint. An empty value still requires the geometry checks. A failed whole-plate conversion leaves the chooser available for another selection. Read status again after the user acts. Accept a new document only after checking its new target and revision.
+
+After **Open whole plate**, inspect `studio_import` for the initial conversion. A positive instance count identifies a receipt. Each placement includes the original root transform, object and instance IDs, one-based mesh number and converted center and size. This receipt describes the import. Use current object state for subsequent changes. Saved and recovered projects omit the receipt.
+
+For offline inspection use the separate `studio_parts` MCP tool. List the archive, then supply the listed `source_sha256`, `source_plate` and `whole_plate: true` with no `item` or `pose`. Read `plate_import`. A new editable `.3mf` output is optional. This operation leaves the running window alone.
+
 ## Follow a background slice
 
 Build 219 adds `desktop_build` and `slice_job` to live status. For interactive use, send `slice-start` with the current revision and target. Poll `live status` and follow the same target and job ID. A job moves from `queued` to `running`. Check `stage`, `elapsed_ms` and `input_sha256`. Orbit and zoom can change the window revision without changing the input. To cancel, verify the active job and pass the current revision and target to `slice-cancel`. Wait for `cancelled` after `cancelling`. An edit can leave the job `superseded`. Pause invalidates work started by an agent. After `failed` or a changed target, inspect the document again. Only `completed` installs the new preview.

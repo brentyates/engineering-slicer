@@ -94,6 +94,24 @@ The native workspace opens in light mode. On supported plates the footer changes
 
 One private file under `~/Library/Application Support/Engineering Slicer/Recovery` holds the plate and up to 48 nearby changes, with shared meshes stored once. The mesh budget is 128 MiB and the metadata limit is 8 MiB. Older history can be shortened. In-progress fields, camera changes and review results are excluded. Scripted jobs, experimental profiles and oversized plates can lack recovery. Save manually if the footer reports a problem. The file clears on a verified, synced project save, a return to the saved step or an explicit discard.
 
+## Open one Studio plate
+
+Use **Open** in the running app. For a Studio archive with multiple plates, choose **Previous plate** or **Next plate**, then **Open whole plate**. The chooser also handles ordinary one-slot projects with several listed items in slot 1. To isolate a component, use the item row and choose **Saved pose** or **Model axes**. Cancel keeps the existing document.
+
+**Open whole plate** centers the layout as a group and keeps the relative spacing, orientations and scale. Copies of one root object with matching linear transforms share a mesh. **Process → Objects** shows the source plate, item and mesh counts, unit conversion and filament mapping. Save under a new name. This creates one editable plate.
+
+The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. It skips Studio process settings and G-code. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
+
+```sh
+build/engineering-slicer studio-parts assembly.3mf
+# Use the plate number and source_sha256 from that listing.
+build/engineering-slicer studio-parts assembly.3mf --source-plate 2 --whole-plate true \
+  --source-sha256 "$digest" -o editable.3mf
+build/engineering-slicer check-project editable.3mf --plate supertack
+```
+
+The [public example](validation/everyday218/README.md) builds a two-plate fixture. Omit the output option for an inspection without saving.
+
 ## Prepare several parts
 
 Select one part in **Prepare**. Use the toolbar above the bed or press **R** for Rotate, **S** for Scale or **F** for Lay on face.

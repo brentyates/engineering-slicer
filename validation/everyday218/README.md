@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 238 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 239 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v13`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v14`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus six public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -18,12 +18,28 @@ The runner reports one JSON record with corpus version `everyday218/v13`. Per-ca
 | Mixed plate | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. The saved program passes exact replay and archive readback. |
 | Curved housing | Reopen the 3,584-triangle housing. Check 320 layers, fitted arcs within 0.012 mm, wall seams and absence of support. Match the estimated arc count to the checked program and archive. |
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
+| Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses only the offline CLI.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio plate comparison.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Reproduce the Studio plate
+
+This synthetic centimeter-based 3MF has a shared post root with a translated child. Its first build instance belongs to plate 5. The other two are rotated 90° around Z and assigned to plate 2 along with a bridge. The top-level translations place the assembly outside the X1C bed. The runner checks that one common translation centers it. The 12 × 20 × 6 mm posts must land at (98, 108) and (158, 108) mm. The 24 × 10 × 4 mm bridge must land at (128, 153) mm. The input digest binds the extraction to the inspected file. The runner first supplies an incorrect digest and checks that no editable project was created.
+
+```sh
+out=$(mktemp -d)
+app=build/engineering-slicer
+build/everyday-acceptance --studio-fixture "$out/Studio plates.3mf"
+digest=$("$app" studio-parts "$out/Studio plates.3mf" | jq -er '.source_sha256')
+"$app" studio-parts "$out/Studio plates.3mf" --source-plate 2 --whole-plate true --source-sha256 "$digest" -o "$out/plate.3mf"
+"$app" check-project "$out/plate.3mf" --plate supertack
+```
+
+The fixture command requires a new .3mf path. The automated case checks the CLI and MCP import reports and editable files for equality. It opens the new project through the planner, verifies the X1C 0.4 mm PLA SuperTack setup and both motion limits, then checks the program and packaged archive. This tests the supported geometry conversion. It does not qualify Studio project settings or verify a physical print.
 
 ## Reproduce the curved housing
 
@@ -39,7 +55,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening nine isolated native windows in sequence with the compiled slicer from Build 238 or later.
+On a logged-in Mac, opt in to opening nine isolated native windows in sequence with the compiled slicer from Build 239 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -168,4 +184,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 15 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and nine skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 16 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, five passing cases and nine skipped windows. Neither failed plan should carry an archive digest.

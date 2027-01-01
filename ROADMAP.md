@@ -33,12 +33,13 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 238
+## Evidence at Build 239
 
 | Demonstrated offline | What is still open |
 |---|---|
 | [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 history transitions, [local recovery](recovery_checks.blood), verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Recovery format migration and sustained responsiveness on large meshes |
 | [Background comparisons](LIVE.md#follow-a-comparison) for three layer grids, process changes and six orientations. A [24-part run](validation/everyday218/heights.blood) kept the selected layer, move, zoom, checked program and review through cancellation and retry. | Background file comparisons and nearby angles, deep cancellation during support and pricing, end-to-end input latency. |
+| [Studio plate choice](studio_choice_panel.blood), linked copies and [geometry receipts](studio_plate.blood). Native, CLI and offline MCP agree on the public assembly. | Broader import reports, Studio settings and modifier support, several editable plates per document |
 | [Retained history](validation/history238/README.md), [linked replacements](validation/everyday218/history.blood), step summaries, recovery from the previous build and automatic release of unreachable geometry | Broader change descriptions, peak memory under pressure, migration to a future checkpoint format |
 | [Background import](LIVE.md#follow-an-import) and [cancellation](import_worker_checks.blood) with checked output preserved through failure, cancel and retry | Sustained input latency, peak memory, startup and repeated close during import |
 | [Opening measurements](bore_review.blood), [part navigation](opening_panel.blood) and [paged findings](LIVE.md#large-opening-reviews). The [24-part runner](validation/everyday218/openings.blood) checked 144 regions at five page offsets. All 74 findings matched a direct exhaustive scan. | Vertical round regions only, bounded at 4,096 probes. Verify printed fit and access for support removal. Track identities across source changes. |
@@ -89,7 +90,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 ## B · From CAD files to an organized project
 
 - [ ] **B1** Show an import report for STL, OBJ and 3MF with units, scale, transforms, object instances, plate membership, materials and unsupported attributes. Confirm destructive flattening. Reject invalid archives without touching the document.
-- [ ] **B2** Read a Studio project with several plates and linked instances. List what was preserved, converted or skipped for modifiers, painted regions, custom settings and unsupported meshes. No silent fallback to defaults.
+- [ ] **B2** Read a Studio project with several plates and linked instances. List what was preserved, converted or skipped for modifiers, painted regions, custom settings and unsupported meshes. No silent fallback to defaults. [Build 239](README.md#open-one-studio-plate) covers geometry for one selected single-material plate. The chooser discloses the reset and Objects reports the initial conversion.
 - [ ] **B3** Save an editable, versioned multi-plate workspace. Add, duplicate, rename, reorder and move between plates. Changing plate B must preserve the geometry, settings and checked identity of A.
 - [ ] **B4** Offer multiselect, named groups, lock, hide, exclude from print and independent copies. Make visibility and participation unambiguous in Preview. Align two selected parts around a locked third part in one undo step.
 - [ ] **B5** Complete numeric and direct manipulation with common pivots, snapping, mirror, drop to bed, independent dimensions with a scale warning, arbitrary rotations and measurement of distances, angles and openings.

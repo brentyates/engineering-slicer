@@ -1,0 +1,225 @@
+namespace engineering_slicer
+
+// The first occurrence of object 7 belongs to a different plate. Three
+// occurrences on plate 4 share a translated child. One of those instances
+// has a different linear transform. Root 8 deliberately uses the same child
+// and pose as the linked pair, but remains independently replaceable.
+fn studio_layout_fixture(issue:str="") -> Vec<u8> fails {zip.Error} {
+    let model=r#"<model unit="centimeter"><resources>
+<object id="1"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/>
+<vertex x="0" y="2" z="0"/><vertex x="0" y="0" z="0.5"/></vertices>
+<triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/>
+<triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/></triangles></mesh></object>
+<object id="7"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 0.5 0.25 0"/></components></object>
+<object id="8"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 0.5 0.25 0"/></components></object>
+</resources><build>
+<item objectid="7" transform="1 0 0 0 1 0 0 0 1 8 12 0"/>
+<item objectid="7" transform="1 0 0 0 1 0 0 0 1 40.0625 51.25 0"/>
+<item objectid="7" transform="1 0 0 0 1 0 0 0 1 48.0625 52.25 0"/>
+<item objectid="7" transform="0 3 0 -1 0 0 0 0 2 40.0625 58.25 0"/>
+<item objectid="8" printable="1" transform="1 0 0 0 1 0 0 0 1 48.0625 58.25 0"/>
+</build></model>"#
+    let config=r#"<config>
+<object id="7"><metadata key="name" value="Shoe"/><metadata key="extruder" value="2"/><part id="1" subtype="normal_part"/></object>
+<object id="8"><metadata key="name" value="Anchor"/><metadata key="extruder" value="2"/><part id="1" subtype="normal_part"/></object>
+<plate><metadata key="plater_id" value="4"/>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="1"/></model_instance>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="2"/></model_instance>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="3"/></model_instance>
+<model_instance><metadata key="object_id" value="8"/><metadata key="instance_id" value="0"/></model_instance></plate>
+<plate><metadata key="plater_id" value="9"/>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#
+    if issue=="collision" {model=model.replace("48.0625 52.25","40.0625 51.25")}
+    if issue=="steps" {
+        model=model.replace("40.0625 51.25 0","40.0625 51.25 0.00016")
+        model=model.replace("48.0625 52.25 0","48.0625 52.25 0.00008")
+    }
+    if issue=="lifted" {model=model.replace("48.0625 58.25 0","48.0625 58.25 1")}
+    if issue=="wide" {model=model.replace("48.0625 58.25 0","80.0625 58.25 0")}
+    if issue=="disabled" {model=model.replace(r#"printable="1""#,r#"printable="0""#)}
+    if issue=="single" {config=config.replace(r#"</plate>
+<plate><metadata key="plater_id" value="9"/>"#,"").replace(r#"key="extruder" value="2""#,r#"key="extruder" value="1""#)}
+    if issue=="seam" {model=model.replace(r#"v1="0""#,r#"v1="0" paint_seam="1""#)}
+    if issue=="paint" {model=model.replace(r#"v1="0""#,r#"v1="0" paint_color="1""#)}
+    if issue=="modifier" {config=config.replace("normal_part","negative_part")}
+    if issue=="missing" {config=config.replace(r#"key="instance_id" value="3""#,r#"key="instance_id" value="5""#)}
+    if issue=="mixed" {config=config.replace(r#"value="Anchor"/><metadata key="extruder" value="2""#,r#"value="Anchor"/><metadata key="extruder" value="1""#)}
+    let archive=zip.Archive.new()
+    archive.put("3D/3dmodel.model",model,.Deflated)?
+    archive.put("Metadata/model_settings.config",config,.Deflated)?
+    archive.to_bytes()
+}
+
+fn check_studio_layout(d:Desk) -> bool {
+    if d.board.items.len()!=4 || mesh_usage(d).active_sources!=3 || d.plan.parts.len()!=4 {return false}
+    // Transformed group bounds in mm are [378.125,495.625] by [515,627.5].
+    // Moving that box as one unit must preserve even the child offset on
+    // the rotated copy, which the root matrix maps from XY to -Y,3X.
+    let x=[101.75f64,181.75,79.25,181.75]
+    let y=[81.75f64,91.75,169.25,151.75]
+    for i in 0..4u64 {
+        let p=d.plan.parts[i]
+        if (p.center_x-x[i]).abs()>0.0001 || (p.center_y-y[i]).abs()>0.0001 {return false}
+        if p.item.source!=d.board.items[i].source || p.item.filament!=1 {return false}
+        if i==2 {
+            if p.size.x!=20.0 || p.size.y!=30.0 || p.size.z!=10.0 {return false}
+        } else if p.size.x!=10.0 || p.size.y!=20.0 || p.size.z!=5.0 {return false}
+    }
+    let parts=d.board.items
+    parts[0].source==parts[1].source && parts[2].source!=parts[3].source &&
+        source_count(d,parts[0].source)==2 && parts[3].name=="Anchor"
+}
+
+test "studio plate groups translated links without merging independent roots or rotated instances" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let raw=studio_layout_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        assert index.plates==2 && index.items.len()==5
+        let d=studio_plate(archive,index,4)?
+        assert d.studio_import.source_plate==4 && d.studio_import.instances==4 && d.studio_import.sources==3
+        assert d.studio_import.unit_mm==10.0 && d.studio_import.source_slot==2 && check_studio_layout(d)
+        assert d.job.build_plate=="supertack" && d.job.limit_flow && d.job.limit_wipes && !d.job.experimental
+        let other=studio_plate(archive,index,9)?
+        assert other.board.items.len()==1 && other.plan.parts[0].center_x==128.0 && other.plan.parts[0].center_y==128.0
+        let absent:Option<Desk>=try studio_plate(archive,index,1)
+        assert absent.is_none()
+
+        let original=input_identity(d)
+        let prior=d.plan.parts.clone()
+        d.active=0
+        import_models(mut d,[std.path.resolve("examples/step.obj")?],"replace-source")?
+        for i in 0..4u64 {
+            let p=d.plan.parts[i]
+            assert (p.center_x-prior[i].center_x).abs()<0.0001 && (p.center_y-prior[i].center_y).abs()<0.0001
+            if i<2 {assert p.size.z==9.0 && source_count(d,p.item.source)==2}
+            else {assert p.item.source==prior[i].item.source && p.size.z==prior[i].size.z}
+        }
+        let revised=input_identity(d)
+        assert revised!=original
+        history(mut d,true)?
+        assert d.board.assets.len()==4 && d.redo.len()==1 && check_studio_layout(d) && input_identity(d)==original
+        let .Some(copy)=recovery_copy(d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==original
+        history(mut restored,false)?
+        assert input_identity(restored)==revised
+    }
+}
+
+test "studio plate CLI binds the selection to the archive and saves an editable linked project" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=studio_layout_fixture()?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"in.3mf"),raw)?
+        let output=std.path.join(tmp.path(),"out.3mf")
+        let o=arguments(["studio-parts","in.3mf","--source-plate","4","--whole-plate","true","--output","out.3mf"])?
+        o.data.insert("source_sha256","stale")
+        let stale:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert stale.is_none() && !std.sys.Fs.exists(output)?
+        o.data.insert("source_sha256",hex_digest(std.crypto.sha256(raw)))
+        o.data.insert("item","1")
+        let conflict:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert conflict.is_none() && !std.sys.Fs.exists(output)?
+        let _=o.data.remove("item")
+        let report=parts_command(o,tmp.path())?
+        assert report.saved && report.selected && report.source_plate==4 && report.plate_import.instances==4
+        assert report.plate_import.sources==3 && report.plate_import.source_slot==2 && report.plate_import.unit_mm==10.0
+        let saved=std.sys.Fs.read(output)?
+        assert report.saved_sha256==hex_digest(std.crypto.sha256(saved))
+        let reopened=workspace_for(output,arguments(["studio",output.clone()])?)?
+        assert check_studio_layout(reopened)
+        let duplicate:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert duplicate.is_none() && std.sys.Fs.read(output)?==saved
+    }
+}
+
+test "studio plate refuses ambiguous unsupported or invalid placement without writing a partial project" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let o=arguments(["studio-parts","in.3mf","--source-plate","4","--whole-plate","true","--output","out.3mf"])?
+        for issue in ["mixed","paint","seam","modifier","missing","disabled","collision","steps","lifted","wide"] {
+            std.sys.Fs.write_atomic(std.path.join(tmp.path(),"in.3mf"),studio_layout_fixture(issue)?)?
+            let refused:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert refused.is_none() && !std.sys.Fs.exists(std.path.join(tmp.path(),"out.3mf"))?
+        }
+    }
+}
+
+test "studio plate worker publishes only the chosen layout from the indexed bytes and preserves old edits on failure" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Virtual plates.3mf")
+        for mode in ["collision","cancel","open"] {
+            let s=proposal_test_plate()?
+            assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Original rail"},false)?
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+            let target=live_target(s)
+            let before=input_identity(s.d)
+            let redo=std.json.encode(s.d.redo)
+            let bytes=studio_layout_fixture(if mode=="collision" {"collision"} else {""})?
+            std.sys.Fs.write_atomic(path,bytes)?
+            assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+            assert s.d.choice.index.items.len()==5 && live_target(s)==target
+            window_command(mut s,LiveAction{action:"next-plate"})
+            assert s.d.choice.index.items[s.member].source_plate==9
+            window_command(mut s,LiveAction{action:"previous-plate"})
+            assert s.d.choice.index.items[s.member].source_plate==4
+            // A file changed on disk after selection must never replace the
+            // archive whose plate and slot count the user actually reviewed.
+            std.sys.Fs.write_atomic(path,"not the reviewed file")?
+            window_command(mut s,LiveAction{action:"studio-plate"})
+            assert importing(s) && live_target(s)==target
+            let worker=poll_slice(mut s,.None)
+            if mode=="cancel" {assert cancel_slice(mut s,false)}
+            drain_test_import(mut s,move worker)
+            if mode=="open" {
+                assert s.slice_job.phase=="completed" && live_target(s)!=target && check_studio_layout(s.d)
+                assert s.d.studio_import.source_plate==4 && s.d.undo.is_empty() && s.d.redo.is_empty()
+                let receipt=inspect_live(s,1)
+                assert receipt.contains(r#""studio_import":{"source_plate":4"#) && !receipt.contains(path)
+                assert !live_summary(s).checked_export_available
+            } else {
+                let expected=if mode=="cancel" {"cancelled"} else {"failed"}
+                assert s.slice_job.phase==expected && live_target(s)==target && input_identity(s.d)==before
+                assert std.json.encode(s.d.redo)==redo && s.d.studio_import.instances==0
+                if mode=="collision" {
+                    assert s.d.choice.index.items.len()==5
+                    window_command(mut s,LiveAction{action:"next-plate"})
+                    window_command(mut s,LiveAction{action:"studio-plate"})
+                    assert finish_test_trial(mut s) && s.d.studio_import.source_plate==9
+                }
+            }
+        }
+    }
+}
+
+test "studio chooser handles one plate with multiple parts and keeps the source after Save As" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-source")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Original.3mf")
+        let other=std.path.join(tmp.path(),"Editable.3mf")
+        let s=proposal_test_plate()?
+        std.sys.Fs.write_atomic(path,studio_layout_fixture("single")?)?
+        assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+        assert s.d.choice.index.plates==1 && s.d.choice.index.items.len()==5
+        window_command(mut s,LiveAction{action:"cancel"})
+        let raw=studio_layout_fixture()?
+        std.sys.Fs.write_atomic(path,raw)?
+        assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+        assert live_summary(s).studio_choice.is_some()
+        window_command(mut s,LiveAction{action:"studio-plate"})
+        assert finish_test_trial(mut s) && s.d.studio_import.source_plate==4
+        save_window_file(mut s,"save",path)?
+        assert std.sys.Fs.read(path)?==raw && s.notice.contains("original Studio")
+        save_window_file(mut s,"save",other)?
+        assert std.sys.Fs.exists(other)?
+        save_window_file(mut s,"save",path)?
+        assert std.sys.Fs.read(path)?==raw && s.notice.contains("original Studio")
+    }
+}
