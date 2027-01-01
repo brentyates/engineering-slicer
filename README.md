@@ -47,7 +47,7 @@ Under **Prepare → Process → Global**, search for a setting such as “perime
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move** switches to a top view for positioning.
 2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths in the background. Orbit or zoom while the footer tracks progress. **Cancel slice** keeps the plate intact. Editing the plate discards the outdated result. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
-4. Use the right slider to choose a layer and the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
+4. Drag the two handles at the far right to choose the first and last visible layers. Each handle shows a layer number and its top Z in mm. Use the bottom slider to step through extrusion moves on the upper layer. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
 5. Run **Check project**. Continue inspecting layers during replay. **Cancel check** keeps your preview. Returning to Prepare discards the pending review. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
 ## Protect your work
@@ -88,7 +88,13 @@ Use **Strength → Compare plate settings** to try wall count, infill or support
 
 Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
-In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
+In Preview, open **Slicing Result → Time by type** to see estimated time spent on preparation, travel, extrusion features and finishing. The estimate covers the entire plate, even when only some paths are visible. Time by type requires an X1C program estimate. Motion times and percentages are rounded for display.
+
+Use **[** and **]** to move the lower handle one layer. Scroll over the lower handle to move it or over the rest of the track to change the upper layer. Moving the lower handle retains the selected extrusion. Changing the upper layer clears it. The handles stop at each other and can be pulled apart again.
+
+Choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
+
+**Raw G-code compatibility warning.** Bambu Studio 02.08.02.61 on macOS quit unexpectedly while opening a verified Engineering Slicer .gcode copy. Use Engineering Slicer Preview for visual inspection. Keep raw copies for offline text comparison. Do not print them.
 
 After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. [Try a small island on a shoulder](validation/island215/README.md).
 

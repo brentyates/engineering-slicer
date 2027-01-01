@@ -1,0 +1,178 @@
+namespace engineering_slicer
+
+// The right-hand rail reserves one handle height at each end. This keeps
+// both grips usable even when the two selected layers coincide. Hit testing
+// and layout share the exact same geometry in native window points.
+const LAYER_GRIP:f32=36.0
+struct LayerTrack {upper:f32,lower:f32,travel:f32,single:bool}
+struct LayerGrab {
+    active:bool=false,lower:bool=false,offset:f32=0.0
+    document:u64=0,step:u64=0,count:u64=0,single:bool=false
+}
+
+// Trackpad deltas are measured in points. Keep the chosen endpoint for
+// the whole scroll burst, even as its handle moves away from the pointer.
+struct LayerWheel {
+    last:u64=0,x:f32=0.0,y:f32=0.0,points:f32=0.0
+    lower:bool=false,shift:bool=false,precise:bool=false
+}
+
+fn wheel_steps(mut w:LayerWheel,time:u64,x:f32,y:f32,dy:f32,precise:bool,shift:bool,lower:bool) -> i64 {
+    if dy==0.0 || !(dy.abs()<=1e6) {return 0}
+    if w.last==0 || time<w.last || time-w.last>300000000 || (w.y-y).abs()>6.0 || (w.x-x).abs()>6.0 ||
+        shift!=w.shift || precise!=w.precise {
+        w=LayerWheel{x,y,precise,shift,lower}
+    }
+    w.last=time
+    if !precise {return if dy<0.0 {1i64} else {-1i64}}
+    w.points-=dy.clamp(-96.0,96.0)
+    let steps=(w.points.abs()/8.0).floor()
+    let signed=if w.points<0.0 {-steps} else {steps}
+    w.points-=signed*8.0
+    signed.to_i64()
+}
+
+fn layer_track(d:Desk,height:f32) -> LayerTrack {
+    let count=d.layers.len()
+    let single=d.range_view.single || count<2
+    let travel=(height-if single {LAYER_GRIP} else {2.0*LAYER_GRIP}).max(1.0)
+    if count<2 {return LayerTrack{upper:0.0,lower:0.0,travel,single}}
+    let high=std.num.min(d.current+1,count)
+    let low=std.num.clamp(d.range_view.floor,1u64,high)
+    let step=travel/(count-1).to_f32()
+    let upper=step*(count-high).to_f32()
+    let lower=step*(count-low).to_f32()+LAYER_GRIP
+    LayerTrack{upper,lower,travel,single}
+}
+
+fn layer_grab(s:Workbench,t:LayerTrack,y:f32) -> LayerGrab {
+    let lower= !t.single && y>=(t.upper+t.lower+LAYER_GRIP)*0.5
+    let start=if lower {t.lower} else {t.upper}
+    let offset=if y>=start && y<=start+LAYER_GRIP {y-start} else {LAYER_GRIP*0.5}
+    LayerGrab{active:true,lower,offset,document:s.document_number,step:s.d.mark.number,
+        count:s.d.layers.len(),single:t.single}
+}
+
+fn layer_scrub_target(grab:LayerGrab,t:LayerTrack,y:f32) -> u64 {
+    let pos=y-grab.offset-if grab.lower {LAYER_GRIP} else {0.0}
+    slider_position(1.0-pos/t.travel,grab.count)
+}
+
+fn enqueue_layer(mut s:Workbench,lower:bool,n:u64) {
+    let op=if lower {"scrub-floor"} else {"scrub"}
+    let last=s.events.len()
+    // Coalesce only consecutive samples of this gesture. Never skip over a
+    // button, wheel or keyboard event waiting in the same host frame.
+    if last>0 && s.events[last-1].action==op {
+        s.events[last-1].value="$n"
+    } else {s.events.push(LiveAction{action:op.clone(),value:"$n"})}
+}
+
+fn layer_slider_input(mut s:Workbench,e:ui.InputEvent) {
+    if e.kind is .Cancel {s.layer_grab=LayerGrab{};return}
+    if !s.d.preview || s.d.layers.is_empty() || !s.confirm.is_empty() || e.rect.h<=0.0 {
+        s.layer_grab=LayerGrab{}
+        return
+    }
+    let track=layer_track(s.d,e.rect.h)
+    match e.kind {
+        .Down{button,..}=>{
+            if button!=.Left {return}
+            s.layer_wheel=LayerWheel{}
+            s.layer_grab=layer_grab(s,track,e.y)
+        }
+        .Wheel{dy,precise,..}=>{
+            if s.layer_grab.active {return}
+            let lower= !track.single && (e.mods.shift || (e.y>=track.lower && e.y<=track.lower+LAYER_GRIP))
+            let step=wheel_steps(mut s.layer_wheel,e.time_ns,e.x,e.y,dy,precise,e.mods.shift,lower)
+            if step==0 {return}
+            let floor= !track.single && s.layer_wheel.lower
+            let op=if floor {if step<0 {"floor-prev"} else {"floor-next"}} else if step<0 {"upper-prev"} else {"upper-next"}
+            s.events.push(LiveAction{action:op.clone(),value:"${step.abs()}"})
+            return
+        }
+        .Move | .Up{..}=>{}
+        _=>{return}
+    }
+    let g=s.layer_grab
+    if !g.active {return}
+    if g.document!=s.document_number || g.step!=s.d.mark.number || g.count!=s.d.layers.len() || g.single!=track.single {
+        s.layer_grab=LayerGrab{}
+        return
+    }
+    let n=layer_scrub_target(g,track,e.y)
+    if e.kind is .Up{..} {s.layer_grab=LayerGrab{}}
+    enqueue_layer(mut s,g.lower,n)
+}
+
+// Scrubbing changes the view revision, never the content clock, approval
+// or undo stack. Moving the floor alone keeps the selected move intact.
+fn scrub_layer(mut s:Workbench,a:LiveAction) {
+    let d=s.d
+    if !d.preview || d.layers.is_empty() || !s.confirm.is_empty() {return}
+    let top=d.current+1
+    let low=std.num.clamp(d.range_view.floor,1u64,top)
+    let n=std.num.parse_u64(a.value) ?? 0
+    let delta=std.num.clamp(n,1u64,12u64)
+    let floor=among(["scrub-floor","floor-prev","floor-next"],a.action)
+    if floor && d.range_view.single {return}
+    let lower=if a.action=="floor-next" {std.num.min(top,low+delta)}
+        else if a.action=="floor-prev" {if low>delta {low-delta} else {1u64}}
+        else if floor {std.num.clamp(n,1u64,top)}
+        else {low}
+    let target=if a.action=="upper-next" {top+delta} else if a.action=="upper-prev" {if top>delta {top-delta} else {1u64}} else {n}
+    let upper=if floor {top} else {std.num.clamp(target,if d.range_view.single {1u64} else {low},d.layers.len())}
+    if upper==top && lower==low {return}
+    let single=d.range_view.single
+    if !set_layer_interval(mut s.d,if single {upper} else {lower},upper) {return}
+    s.d.range_view.single=single
+    let z=mm3dp(layer_z(s.d.plan,upper-1))
+    s.notice=if single {"Layer $upper   /   $z mm"} else {"Layers $lower–$upper   /   Z $z mm"}
+    s.revision+=1
+}
+
+fn draw_layer_grip(mut v:ui.View<WindowAction>,key:str,n:u64,z:f64,lower:bool) {
+    let color=if lower {0xd3eeddu32} else {0x008237}
+    let ink=if lower {0x12532au32} else {0xffffff}
+    let grip=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(color,1.0)),radius:7.0})
+    let number=v.style(ui.Style{color:.Some(ui.Color.from_rgb(ink,1.0)),font:ui.Font{size_pt:13.0}})
+    let height=v.style(ui.Style{color:.Some(ui.Color.from_rgb(ink,1.0)),font:ui.Font{size_pt:10.5}})
+    v.col(key,ui.Box{style:grip,w:.Fixed{pt:62.0},h:.Fixed{pt:LAYER_GRIP},align:.Center,justify:.Center}) {mut v =>
+        v.text("layer","$n",number)
+        v.text("height","${mm3dp(z)} mm",height)
+    }
+}
+
+fn studio_layer_slider(s:Workbench,height:f32,mut v:ui.View<WindowAction>) {
+    let d=s.d
+    if d.layers.is_empty() {return}
+    let high=std.num.min(d.current+1,d.layers.len())
+    let low=std.num.clamp(d.range_view.floor,1u64,high)
+    let span=(height-130.0).max(78.0)
+    let t=layer_track(d,span)
+    let track=surface(mut v,0xbfc8c2)
+    let fill=surface(mut v,0x00a444)
+    if layer_keys_enabled(s) && !t.single {
+        v.key(.Char{ch:'['},ui.Mods{},.Command("floor-prev",""))
+        v.key(.Char{ch:']'},ui.Mods{},.Command("floor-next",""))
+    }
+    v.col("preview-layers",ui.Box{w:.Fixed{pt:72.0},h:.Fixed{pt:height},align:.Center,justify:.Center,gap:6.0}) {mut v =>
+        caption(mut v,"layer-count","${d.layers.len()} layers",11.0,0x46544b)
+        studio_preview_step(mut v,"next","+")
+        v.col("preview-layer-track",ui.Box{w:.Fixed{pt:66.0},h:.Fixed{pt:span},align:.Center}) {mut v =>
+            if t.upper>0.0 {v.rect("above",ui.Box{style:track,w:.Fixed{pt:4.0},h:.Fixed{pt:t.upper}})}
+            draw_layer_grip(mut v,"upper",high,layer_z(d.plan,high-1),false)
+            if !t.single {
+                let between=t.lower-t.upper-LAYER_GRIP
+                if between>0.0 {v.rect("between",ui.Box{style:fill,w:.Fixed{pt:5.0},h:.Fixed{pt:between}})}
+                draw_layer_grip(mut v,"lower",low,layer_z(d.plan,low-1),true)
+            }
+            let below=span-(if t.single {t.upper} else {t.lower})-LAYER_GRIP
+            if below>0.0 {v.rect("below",ui.Box{style:track,w:.Fixed{pt:4.0},h:.Fixed{pt:below}})}
+        }
+        v.on_input(scrub_message)
+        studio_preview_step(mut v,"prev","−")
+        if d.range_view.single {range_button(mut v,"Stack","stack",true)}
+        else {range_button(mut v,"Single","single")}
+    }
+}

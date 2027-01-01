@@ -1,0 +1,81 @@
+namespace engineering_slicer
+
+fn timed_seconds(rows:Vec<FeatureTime>,name:str) -> f64 {
+    for row in rows {if row.feature==name {return row.seconds}}
+    0.0
+}
+
+fn timed_sum(rows:Vec<FeatureTime>) -> f64 {
+    let sum=0.0f64
+    for row in rows {sum+=row.seconds}
+    sum
+}
+
+test "feature time uses the role at enqueue, separates machine motions and reconciles dwell" {
+    let t=predict_tools("T0\nM83\nG1 X5 F600\n; FEATURE: Outer wall\nG1 X15 E1\nG1 X25\nG1 E-1\n; WIPE_START\nG1 X20 E-.1\n; WIPE_END\n; FEATURE: Inner wall\nG2 X30 I5 E1\nG4 P500\nT1\n; FEATURE: support\nG1 X40 E1\n; FEATURE: Unknown\nG1 X50 E1\n; MACHINE_END_GCODE_START\nG1 X60\nG1 X65\n",true)
+    let stats=Stats{}
+    apply_prediction(mut stats,t)
+    let rows=stats.feature_seconds
+    assert rows.len()==11
+    assert timed_seconds(rows,"Preparation")>29.0
+    assert timed_seconds(rows,"Tool change")==ams_change_seconds().to_f64()
+    assert timed_seconds(rows,"Wait")==0.5
+    assert timed_seconds(rows,"Finishing")>1.4
+    assert timed_seconds(rows,"Retract & prime")>0.0
+    assert timed_seconds(rows,"Wipe")>0.45
+    assert timed_seconds(rows,"Inner wall")>1.5
+    for name in ["Outer wall","Travel","support","Other"] {
+        assert (timed_seconds(rows,name)-1.0).abs()<0.03
+    }
+    assert (timed_sum(rows)-t.total).abs()<1e-7
+}
+
+test "feature time survives queue refresh and repricing without double counting" {
+    let code=std.bytes.Bytes.new()
+    code.push_str("G91\nG1 F600\n")
+    for _ in 0..400 {
+        code.push_str("; FEATURE: Sparse infill\nG1 X1 E.01\n; FEATURE: Bridge\nG1 X2 E.02\n")
+    }
+    let t=predict_x1c(code)
+    let stats=Stats{}
+    apply_prediction(mut stats,t)
+    apply_prediction(mut stats,t)
+    assert stats.feature_seconds.len()==2
+    assert (timed_seconds(stats.feature_seconds,"Sparse infill")-40.0).abs()<0.01
+    assert (timed_seconds(stats.feature_seconds,"Bridge")-80.0).abs()<0.01
+    assert (timed_sum(stats.feature_seconds)-t.total).abs()<1e-7
+    let clock=feature_clock()
+    for kind in [Kind.Overhang,Kind.Gap,Kind.Brim,Kind.Skirt,Kind.Tip,Kind.Inner,Kind.Wall,Kind.Skin,
+        Kind.Bridge,Kind.Floating,Kind.Core,Kind.Tie,Kind.Collar,Kind.Local,Kind.Support,Kind.Top] {
+        let name=label(kind)
+        assert feature_slot(clock,std.bytes.of_str(name))!=TIME_OTHER
+    }
+    apply_prediction(mut stats,Schedule{})
+    assert stats.feature_seconds.is_empty()
+}
+
+test "feature time reports the whole plate through live inspection regardless of preview filters" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(model,arguments(["studio",model.clone(),"--orientation","z",
+            "--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert s.d.stats.feature_seconds.is_empty()
+        slice_plate(mut s.d)?
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            enrich_preview(mut s.d)
+            assert timed_seconds(s.d.stats.feature_seconds,"Inner wall")>0.0
+            assert timed_seconds(s.d.stats.feature_seconds,"Outer wall")>0.0
+            assert timed_seconds(s.d.stats.feature_seconds,"Preparation")>260.0
+            assert timed_seconds(s.d.stats.feature_seconds,"Finishing")>0.0
+            assert (timed_sum(s.d.stats.feature_seconds)-s.d.stats.estimated_total_seconds).abs()<1e-6
+        }
+        let encoded=std.json.encode(s.d.stats.feature_seconds)
+        assert inspect_live(s,1).contains("\"feature_seconds\":$encoded")
+        assert layer_view(mut s.d,"single")
+        assert visibility_action(mut s.d,"solo=walls")
+        assert inspect_live(s,1).contains("\"feature_seconds\":$encoded")
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert transform_part(mut s.d,"percent=80")?
+        assert s.d.stats.feature_seconds.is_empty()
+    }
+}

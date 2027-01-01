@@ -10,6 +10,14 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find orientation
 ```
 
+## Inspect a layer interval
+
+After slicing, send `layer-view` with `range=5,10` and the latest target and revision. Status includes `layer_floor`, `layer` and `layer_single`. Both endpoints are positive, one-based integers. A range with equal endpoints keeps both handles available. Only `single` locks them together. Set `deposit` to a move number. Changing just the lower bound retains this marker. A different top layer clears it. During a user drag, read status and wait until the gesture ends before editing. Refresh the revision.
+
+Inspection includes `feature_seconds` for the entire estimated X1C program. Each row has a feature name and unrounded seconds. An empty array means no breakdown is available. Compare with `stats.feature_seconds` from the CLI estimate. These timings do not measure hardware performance.
+
+The offline `viewer_copy` tool verifies a raw machine program against the saved archive. Inspect it as text only. Bambu Studio 02.08.02.61 quit while opening a verified test copy on macOS.
+
 ## Check recovery status
 
 Read `recovery` on the live state. During `pending` or `invalid` the app accepts only status for that window. Its target still belongs to the startup plate. The recovery preview and its decisions stay in the native window. Read status again after a decision. Restoring creates a fresh document target and invalidates prior checks and export permissions.
@@ -120,7 +128,7 @@ A processed request does not imply that project checks passed.
 | clone-near | Add a copy without moving existing parts. The older duplicate action rearranges the entire plate. |
 | layout | All parts. Use center, row, column, align-left, align-right, align-bottom, align-top, align-x, align-y, space-x or space-y. Spacing equalizes edge gaps. |
 | recipe | Apply a saved slot from 1 to 4. Inspect `recipes.entries` first. Preset changes leave object overrides intact. |
-| layer-view | In Preview, use `single`, `stack`, `floor=8`, `z=2.4`, `next=visible` or `prev=bridges`. Supply the revision. Height selects the first layer ending at or above the requested mm. Searches respect visibility and instance isolation. |
+| layer-view | In Preview, use `range=5,10` for an inclusive interval in one revision, or `single`, `stack`, `floor=8`, `z=2.4`, `next=visible` or `prev=bridges`. Supply the revision. Height selects the first layer ending at or above the requested mm. Searches respect visibility and instance isolation. |
 | visibility | In Preview, `object` toggles isolation, `all` resets, `toggle=walls` and `solo=infill` filter groups. Other groups are skin, bridges, support, adhesion and other. Read `visibility_counts` for current-layer moves and hidden markers. |
 | place | In Prepare, set the selected part’s absolute center in plate mm. Supply X,Y as a single string and the current revision. |
 | select, layer, bore | One-based index. Slice before choosing layers. Check the project before inspecting measured bores. |

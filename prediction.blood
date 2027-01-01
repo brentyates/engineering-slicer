@@ -8,14 +8,16 @@ struct TravelVector { x:f32 = 0.0,y:f32 = 0.0,z:f32 = 0.0 }
 @derive(Copy)
 struct SpeedBlock {
     slot:u64, length:f32, accel:f32, cruise:f32, safe:f32
-    entry:f32, junction:f32, full:bool, preparing:bool
+    entry:f32, junction:f32, full:bool, preparing:bool, feature:u64=TIME_OTHER
 }
 struct Schedule {
+    clock:Vec<FeatureTime>=[]
     total:f64 = 0.0, prepare:f32 = 0.0, volume_mm3:f64 = 0.0
     swaps:u64 = 0, elapsed:Vec<f32> = [], positions:Vec<u64> = []
 }
 struct Planner {
-    blocks:Vec<SpeedBlock> = [], wait:f32 = 0.0
+    feature:u64=TIME_OTHER,finishing:bool=false
+    blocks:Vec<SpeedBlock> = [], wait:f32 = 0.0, preparation_wait:f32=0.0
     previous:TravelVector = TravelVector {}, safe:f32 = 0.0, cruise:f32 = 0.0
     point:TravelVector = TravelVector {}, e:f64 = 0.0, feed:f32 = 0.0
     two_slot:bool=false, tool_one:bool=false
@@ -52,6 +54,7 @@ fn segment_seconds(b:SpeedBlock,exit:f32) -> f32 {
 // Firmware barriers account for pending wait time on the first queued move.
 fn flush_moves(mut p:Planner,mut out:Schedule,keep:u64,delay:f32) {
     p.wait += delay
+    if p.preparing {p.preparation_wait=p.wait}
     let n = p.blocks.len()
     if n<2 { return }
     for i in 1..n {
@@ -72,7 +75,18 @@ fn flush_moves(mut p:Planner,mut out:Schedule,keep:u64,delay:f32) {
         let b = p.blocks[i]
         let exit = if i+1<n { p.blocks[i+1].entry } else { b.safe }
         let elapsed = segment_seconds(b,exit)+p.wait
+        if !out.clock.is_empty() {
+            // Preserve every original f32 addition. A barrier may flush
+            // blocks queued before a role or preparation phase changed.
+            let wait=p.wait.to_f64()
+            out.clock[b.feature].seconds+=elapsed.to_f64()-wait
+            if wait>0.0 {
+                out.clock[TIME_PREPARE].seconds+=p.preparation_wait.to_f64()
+                out.clock[TIME_WAIT].seconds+=wait-p.preparation_wait.to_f64()
+            }
+        }
         p.wait = 0.0
+        p.preparation_wait=0.0
         out.total += elapsed.to_f64()
         if b.preparing { out.prepare += elapsed }
         out.elapsed[b.slot] = out.total.to_f32()
@@ -196,7 +210,7 @@ fn add_motion(mut p:Planner,mut out:Schedule,to:TravelVector,e:f64,arc:u64,i:f32
     }
     let limit = attainable(safe,limit_accel,length)
     p.blocks.push(SpeedBlock { slot:out.elapsed.len()-1,length,accel,cruise:speed,safe,
-        entry:junction.min(limit),junction,full:speed<=limit,preparing:p.preparing })
+        entry:junction.min(limit),junction,full:speed<=limit,preparing:p.preparing,feature:motion_slot(p,travel,extruder_only) })
     p.previous = exit_dir
     p.safe = safe
     p.cruise = speed
@@ -264,7 +278,11 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
     if row[k]==59 {
         if std.bytes.eq(row,"; WIPE_START") { p.wiping = true }
         if std.bytes.eq(row,"; WIPE_END") { p.wiping = false }
-        if p.preparing && row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") && out.elapsed.len()>1 { p.preparing = false }
+        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {p.finishing=true}
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            if p.preparing && out.elapsed.len()>1 {p.preparing=false}
+            if !out.clock.is_empty() {p.feature=feature_slot(out.clock,row[11..])}
+        }
         return
     }
     let start = k
@@ -323,6 +341,10 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
         flush_moves(mut p,mut out,0,0.0)
         let delay=if p.loaded {ams_change_seconds().to_f32()} else {ams_initial_seconds().to_f32()}
         out.total+=delay.to_f64()
+        if !out.clock.is_empty() {
+            let slot=if p.preparing {TIME_PREPARE} else {TIME_SWAP}
+            out.clock[slot].seconds+=delay.to_f64()
+        }
         if p.preparing {out.prepare+=delay}
         out.elapsed[out.elapsed.len()-1]=out.total.to_f32()
         if p.loaded {out.swaps+=1}
@@ -343,7 +365,7 @@ fn predict_x1c(src:[u8]) -> Schedule {
 
 fn predict_tools(src:[u8],two:bool) -> Schedule {
     let p = Planner { two_slot:two,blocks:Vec.with_capacity<SpeedBlock>(257) }
-    let out = Schedule { positions:Vec.with_capacity<u64>(src.len()/28),elapsed:Vec.with_capacity<f32>(src.len()/28) }
+    let out = Schedule { clock:feature_clock(),positions:Vec.with_capacity<u64>(src.len()/28),elapsed:Vec.with_capacity<f32>(src.len()/28) }
     out.elapsed.push(0.0)
     let pos = 0u64
     while pos<src.len() {
@@ -356,6 +378,10 @@ fn predict_tools(src:[u8],two:bool) -> Schedule {
 }
 
 fn apply_prediction(mut stats:Stats,t:Schedule) {
+    stats.feature_seconds.clear()
+    for row in t.clock {
+        if row.seconds>0.0 {stats.feature_seconds.push(row.clone())}
+    }
     stats.estimated_total_seconds = t.total
     stats.estimated_prepare_seconds = t.prepare.to_f64()
     stats.estimated_filament_mm = t.volume_mm3/(std.f64.PI*0.875*0.875)

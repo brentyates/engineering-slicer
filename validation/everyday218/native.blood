@@ -15,6 +15,13 @@ struct NativeCheck {
     superseded_job:u64, superseded_ms:u64
     completed_job:u64, completed_ms:u64
     input_sha256:str, program_sha256:str, walls:u64, cli_sha256:str="", replay_zoom_ms:f64
+    preview:NativePreview
+}
+
+@derive(std.Json)
+struct NativePreview {
+    first_layer:u64, last_layer:u64, deposits:u64, selected_move:u64, part:u64, feature:str
+    content_revision:u64, final_revision:u64
 }
 
 @derive(std.Json)
@@ -87,6 +94,55 @@ fn empty_file_receipt(peer:NativePeer,v:std.json.Value) -> bool needs {std.sys.U
     let receipt=field(reply,"file_check")
     yes(reply,"ok") && receipt.is_object() && text(receipt,"status").is_empty() &&
         text(receipt,"program_sha256").is_empty() && text(receipt,"archive_sha256").is_empty()
+}
+
+// Preview navigation advances the window revision, never the checked input.
+fn same_review(base:std.json.Value,v:std.json.Value,rev:u64,layer:u64,marker:u64) -> bool {
+    yes(v,"ok") && text(v,"target")==text(base,"target") && count(v,"revision")==rev &&
+        text(v,"mode")=="preview" && count(v,"layer")==layer && field(v,"deposit").as_u64()==.Some(marker) &&
+        count(v,"content_revision")==count(base,"content_revision") && count(v,"undo")==count(base,"undo") &&
+        field(v,"redo").as_u64()==field(base,"redo").as_u64() && field(v,"dirty").as_bool()==field(base,"dirty").as_bool() &&
+        text(v,"input_sha256")==text(base,"input_sha256") && text(v,"program_sha256")==text(base,"program_sha256") &&
+        text(job(v),"phase")=="completed" && count(job(v),"id")==count(job(base),"id") &&
+        yes(v,"check_passed") && yes(v,"checked_export_available")
+}
+
+fn inspect_range(peer:NativePeer,v:std.json.Value,floor:u64) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let reply=edit(peer,v,"inspect","1")
+    let range=field(reply,"range_view")
+    if !yes(reply,"ok") || text(reply,"target")!=text(v,"target") || count(reply,"revision")!=count(v,"revision") ||
+        count(range,"floor")!=floor || field(range,"single").as_bool()!=.Some(false) ||
+        !same_review(v,field(reply,"state"),count(v,"revision"),count(v,"layer"),count(v,"deposit")) {return .Null}
+    move reply
+}
+
+fn checked_preview(peer:NativePeer,base:std.json.Value,mut outcome:Case) -> Option<NativePreview> needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let rev=count(base,"revision")
+    outcome.reason="The checked preview did not accept layers 5 through 10 in one revision."
+    let ranged=edit(peer,base,"layer-view","range=5,10")
+    if !same_review(base,ranged,rev+1,10,0) || count(ranged,"deposits")<2 {return .None}
+    outcome.reason="Move navigation changed the reviewed plate or selected the wrong extrusion."
+    let selected=edit(peer,ranged,"deposit","2")
+    if !same_review(base,selected,rev+2,10,2) {return .None}
+    let back=edit(peer,selected,"deposit-prev")
+    if !same_review(base,back,rev+3,10,1) {return .None}
+    let forward=edit(peer,back,"deposit-next")
+    if !same_review(base,forward,rev+4,10,2) {return .None}
+    outcome.reason="Inspection did not confirm the selected layer range and move."
+    let info=inspect_range(peer,forward,5)
+    let detail=field(info,"deposit_detail")
+    let part=count(detail,"part")
+    let feature=text(detail,"feature")
+    if count(detail,"number")!=2 || part==0 || part>count(base,"parts") || feature.is_empty() {return .None}
+    outcome.reason="Moving the lower boundary lost the move or changed the review."
+    let lower=edit(peer,forward,"layer-view","range=6,10")
+    if !same_review(base,lower,rev+5,10,2) || !yes(inspect_range(peer,lower,6),"ok") {return .None}
+    outcome.reason="Moving the upper boundary did not clear the move while retaining the review."
+    let upper=edit(peer,lower,"layer-view","range=6,11")
+    if !same_review(base,upper,rev+6,11,0) || !yes(inspect_range(peer,upper,6),"ok") {return .None}
+    .Some(NativePreview{first_layer:count(field(info,"range_view"),"floor"),last_layer:count(forward,"layer"),
+        deposits:count(forward,"deposits"),selected_move:count(detail,"number"),part,feature:move feature,
+        content_revision:count(upper,"content_revision"),final_revision:count(upper,"revision")})
 }
 
 fn check_native(peer:NativePeer,preview:std.json.Value,mut outcome:Case) -> Option<NativeCheck> needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
@@ -171,10 +227,11 @@ fn check_native(peer:NativePeer,preview:std.json.Value,mut outcome:Case) -> Opti
     outcome.reason="Project check created a file receipt without saving an archive."
     if !empty_file_receipt(peer,completed) {return .None}
     outcome.program_sha256=hash.clone()
+    let .Some(navigation)=checked_preview(peer,completed,mut outcome) else {return .None}
     .Some(NativeCheck{cancelled_job:first,cancelled_ms:count(job(cancelled),"elapsed_ms"),
         superseded_job:second_id,superseded_ms:count(job(superseded),"elapsed_ms"),
         completed_job:last,completed_ms:count(job(completed),"elapsed_ms"),
-        input_sha256:move updated,program_sha256:move hash,walls,replay_zoom_ms:latency})
+        input_sha256:move updated,program_sha256:move hash,walls,replay_zoom_ms:latency,preview:move navigation})
 }
 
 fn spawn_native(app:str,mut outcome:Case) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {

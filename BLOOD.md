@@ -253,3 +253,15 @@ On the Mac with the pinned compiler and four workers, the uncached native run wi
 5. Repeat the interruption and use Inspect history, Discard and Delete recovery copy. The native prompt showed both edits and removed the checkpoint only after confirmation.
 
 The worker encodes and verifies one copy at a time. The UI thread still copies referenced meshes and loads recovery at startup. Save and close can wait on a writer. Large-plate latency and peak memory remain unmeasured. The first schema checks version compatibility and refuses unknown versions. No older released schema exists for a migration test. This workflow provides offline evidence only.
+
+## Build 226 Preview controls and timing
+
+Use the pinned toolchain and four workers. The uncached native suite passed 1,011 of 1,011 in 34.51 seconds with local fixtures. The five [public acceptance cases](validation/everyday218/README.md) passed. The 24-part run selected layers 5–10, inspected move 2 of 2,593 on layer 10, and identified support on part 24. Moving the floor retained the marker. Changing the top cleared it. The CLI and desktop programs both matched `4D045C07DBFF9C42E1245E32F1C123B6ED205D84ABDC41A47896F1A5B600AB67`.
+
+For a separate Mac run, open the editable upright bolt rail on SuperTack with both motion limits enabled. Slice, check, choose iso, then use live MCP to select `range=8,33` and move 15. Open **Time by type**. Drag the floor to layer 16 in a 1440 × 900 window. Resize to 1120 × 720 and press `]`. The floor moved to 17 and the deposit stayed at 15. Drag the top below the floor. The two handles met at 17, selection cleared and both handles remained usable. Drag the floor back to 5. All steps retained the checked program, input identity, zero undo count and the isolated-wall warning on layer 21. The G-code SHA-256 in Builds 225 and 226 was `81AA0EABC6522B5E3EC359C36A44681638087FD10E1C0704109C0E34AF59991F`.
+
+All 13 estimate rows matched the CLI and summed to 1,168.4593927918468 seconds across these views. The planner keeps the feature on each queued move and accumulates durations after lookahead. This avoids a second parse and preserves the existing motion total. Physical motion and heating times remain unmeasured. Pointer and key events were synthesized against the Mac window. Trackpad deltas have automated coverage only.
+
+### External viewer limitation
+
+The isolated Bambu Studio 02.08.02.61 Mac app exited unexpectedly during raw G-code import of that rail. The raw file digest matched the checked archive. Studio displayed Preview with its own two-rail control behind the first-run wizard, then also exited abnormally on shutdown in a different operation. These observations establish no cause. The app, CLI and MCP now warn about raw G-code compatibility. The verified program remains unchanged and the supported review path is native Preview. No physical print was attempted.

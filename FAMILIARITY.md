@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 225 coverage
+## Build 226 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -22,7 +22,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds | Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
-| Preview | Vertical layer and horizontal move selection, color modes, filters and estimates | Single-layer and layer-floor controls | Two draggable range handles and a per-feature time breakdown |
+| Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Direct number entry for a layer and physical trackpad comparison |
 | Upper right | Slice, check, cancel, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -47,6 +47,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 The [native scene test](studio_workspace_checks.blood) checks navigation, process categories, object access and slider input at several widths. A [compact layout test](printer_setup_checks.blood) opens the printer and filament controls and selects a bed and display color. The [numeric field test](number_editor_checks.blood) types a search, opens Wall loops, applies a value and resets it through Changed. The [public acceptance runner](validation/everyday218/README.md) verifies the review program and intervening edits. Neither proves a human found the controls naturally.
 
-In a 1200 × 800 isolated Bambu Studio 02.08.02.61 window, Prepare showed the printer, filaments and process stack at left, placement tools over the bed, Slice plate at top right and the orientation control at bottom left. The first-run wizard was open. This was a visual layout check of the underlying Prepare window only. Engineering Slicer moved its cube to the lower left after this check. A [native input test](selection_checks.blood) clicks the cube, exercises multi-selection and arrow movement, and verifies text entry still works. Direct comparison of Preview, keyboard and device gestures is still open.
+In a 1200 × 800 isolated Bambu Studio 02.08.02.61 window, Prepare showed the printer, filaments and process stack at left, placement tools over the bed, Slice plate at top right and the orientation control at bottom left. The first-run wizard was open. This was a visual layout check of the underlying Prepare window only. Engineering Slicer moved its cube to the lower left after this check. A [native input test](selection_checks.blood) clicks the cube, exercises multi-selection and arrow movement, and verifies text entry still works. The later Preview check below covers control placement. A human walkthrough and a physical mouse and trackpad comparison remain open.
+
+In the same Studio version, a two-rail Studio file showed Preview with the vertical slider at the far right, the move slider below the plate and a single-layer control at the bottom right. The setup wizard obscured the center. Build 226 moved the vertical slider outside Slicing Result. In 1120 × 720 and 1440 × 900 native windows, both endpoints stayed reachable and [the checked plate retained its program](BLOOD.md#build-226-preview-controls-and-timing). The [native drag tests](layer_slider_checks.blood) also exercise a 2560-point workspace. Studio compatibility with raw G-code from Engineering Slicer remains unresolved.
 
 For each walkthrough, keep the reference version, fixture, display size, input device, first unexpected action, affected control, correction and repeat result. Keep personal screenshots and projects private. Treat any lost edit, incorrect scope, accidental action or misleading export state as a blocker. Fix repeated search or relearning in the ordinary path before treating this gate as passed. Ask the user to evaluate a runnable milestone before making deliberate changes to the layout. The user walkthrough is still open.
