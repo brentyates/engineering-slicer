@@ -286,6 +286,7 @@ A processed request does not imply that project checks passed.
 | place-selection | Enter the anchor center in plate millimeters, for example `78.25,72.75`. Move all selected parts by the same distance. |
 | nudge | Use `x+`, `x-`, `y+` or `y-` for 1 mm in plate coordinates. Add `fine-` for 0.1 mm, such as `fine-x+`. |
 | iso, top, bottom, front, rear, side-left, side-right | Standard camera views in Prepare and Preview. The old left and right actions orbit by a step. |
+| fit-selection | Keep the viewing angle and frame the selected parts in Prepare or the active part in Preview. No value. Finish Move or a pending edit first. The returned `camera_frame.center` and `camera_frame.span` describe the framing box in plate mm. The camera stays centered on this box during orbit. Use `bed` to reset it. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | tip | Focus a skipped plane in Preview. Use the first ID in `tips.parts` or 0 to hide it. |

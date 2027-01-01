@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 296 coverage
+## Build 297 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -20,6 +20,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and custom mirror planes |
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
+| [Bed navigation](README.md#navigate-the-bed) | Fit selection with ⇧Z, right or middle drag to pan, pointer zoom, ⇧V to reverse zoom on this Mac | Fit selection centers a fixed box. Repeat after editing the selection. | Compare hardware gestures with Studio |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 35 numbers and eleven choices | Changed compares with the opened plate or last applied settings | Region overrides and full process profiles |
 | Process → Global → Presets | Save a named file, open it or compare a slot, choose individual changes, apply and undo | [18 standard settings](validation/presets287/README.md) plus five optional speeds. Find saved files in the Mac chooser. | In-app preset library search and inheritance |
@@ -62,6 +63,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
+| Frame and inspect a selection | ⌘-click two parts and choose Fit selection or ⇧Z. Orbit, zoom over a corner, pan, then choose Plate. | Try the same wheel and trackpad in Preview. Toggle ⇧V and check both directions. Verify the layer and selected move stay in place. |
 | Open and inspect a plate | New, Open or Recent above Prepare. Paste a Finder selection with ⇧⌘V. | Finder double-click and drop, camera shortcut comparison and dragging parts between plates |
 | Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |

@@ -104,6 +104,12 @@ Object overrides appear separately below the global changes. Select an object to
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
 
+### Navigate the bed
+
+**Fit selection (⇧Z)** keeps the current angle and centers the selected objects. In Prepare, ⌘-click to include more objects, then click **Fit selection** above the bed or right-click the selection. Drag to orbit around the center of the framed group. In Preview, ⇧Z frames the active part while keeping the layer and selected move. Finish Move or a pending edit first. Use **Plate** for the whole bed or **Fit part** for a top view that follows one part.
+
+**Pan and zoom.** Right-drag, middle-drag or Shift-drag to pan. Scroll over a feature to zoom around the pointer. To reverse wheel and trackpad zoom, press **⇧V** or right-click empty space in Prepare and choose **Reverse zoom direction**. The preference stays on this Mac and leaves the layer sliders and the **+** and **−** buttons alone.
+
 **Change the view.** Click a face or arrow on the lower-left cube in either workspace. The house resets the camera. Keys **0–6** choose the default, top, bottom, front, rear, left and right views in order. Orbit can pass under the bed to inspect the underside. The cube hides when Move handles need that space.
 
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move** switches to a top view for positioning.

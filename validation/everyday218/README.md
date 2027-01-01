@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 295 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 297 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v61`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--headless`, twenty-six additional cases run for a total of 62.
+The runner reports one JSON record with corpus version `everyday218/v62`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--headless`, twenty-six additional cases run for a total of 62.
 
 | Case | Pass condition |
 |---|---|
@@ -86,6 +86,8 @@ Both preparations selected Y up in Build 284. In Preview fit the part on layer 2
 Read `cases[58].wall_sequence`. The runner packages and reopens both checked archives and counts positive XY moves on layer 20. It classifies sparse infill lines with at least 9 mm displacement on either axis to exclude short connectors. The 18 long diagonal lines became 15 horizontal and 3 vertical. The proposed program must match headless MCP. With `--headless`, it must also match the edited window and `native_undo_sha256` must equal `baseline_sha256`. These checks measure toolpaths. Fit and strength after printing remain untested.
 
 ## Pick a wall and step through seams
+
+In Build 297, `cases[57].path_picking.framed_deposit` checks that fitting the active object preserves the selected move, angle, layer, single-layer mode and reviewed program. The [headless navigation tests](../../navigation_checks.blood) cover the toolbar and keyboard, pointer anchoring on the displayed model and the local zoom preference.
 
 The [native path case](path_picking.blood) uses the mixed plate at 0.20 mm. Inspect `cases[57].path_picking`. With Post fitted in Single on layer 100, read the anchor of inner wall move 2. Restore the whole layer and pick that point. Expect the same deposit details and two seams at moves 1 and 5. Step forward, then back. With only supports visible, both the pick and next seam must fail without advancing the revision.
 
@@ -303,7 +305,7 @@ The [print selection case](print_selection.blood) uses two linked posts and a br
 
 Read `cases[43].print_selection`. The checked program must differ from the full plate and match a separate project with Locator removed. Compare both checked archives byte for byte on six entries under `Metadata/` covering G-code, object bounds, slice information, model settings and both preview images. Re-enable Locator with `on:2` and reproduce the original checked program.
 
-With `--headless`, inspect `cases[43].native_print_selection`. Refuse stale selection order and exclusion of the last printable objects, then undo and reopen the CLI project. Preview must show only rows 1 and 3 as printable, with positive model volumes. All three rows must stay visible, with no model, adhesion or support volume on row 2. Re-enable Locator and check that a fresh review restores the full program.
+With `--headless`, inspect `cases[43].native_print_selection`. Frame the two selected posts in order 2, 1. The box must span 72 × 20 × 6 mm about (128, 108, 3) mm, excluding the bridge. Returning to the plate must keep both objects selected. Refuse stale selection order and exclusion of the last printable objects, then undo and reopen the CLI project. Preview must show only rows 1 and 3 as printable, with positive model volumes. All three rows must stay visible, with no model, adhesion or support volume on row 2. Re-enable Locator and check that a fresh review restores the full program.
 
 ## Recall a named selection
 

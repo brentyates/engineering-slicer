@@ -1,0 +1,174 @@
+namespace engineering_slicer
+
+fn framed_corners(d:Desk,ids:Vec<u64>) -> bool {
+    let view=camera_projection(d)
+    let .Some(frame)=d.camera.frame else {return false}
+    let at=screen(view,frame.center)
+    if (at.x-720.0).abs()>0.001 || (at.y-540.0).abs()>0.001 {return false}
+    for n in ids {
+        let p=d.plan.parts[n-1]
+        for x in [-0.5f64,0.5f64] {
+            for y in [-0.5f64,0.5f64] {
+                for z in [0.0f64,p.size.z] {
+                    let q=screen(view,V{x:p.center_x+x*p.size.x,y:p.center_y+y*p.size.y,z})
+                    if q.x<159.99 || q.x>1280.01 || q.y<139.99 || q.y>940.01 {return false}
+                }
+            }
+        }
+    }
+    true
+}
+
+test "navigation frames the ordered selection at the current angle without changing history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"select-parts",value:"3,1"},false)?
+        let before=input_identity(s.d)
+        s.d.camera=Camera{whole:true,orbit:true,pan_x:110.0,pan_y: -35.0,yaw:0.37,tilt:0.67,zoom:1.8}
+        let request=LiveAction{action:"fit-selection",target:live_target(s),revision:s.revision}
+        assert desktop_action(mut s,request,true)?
+        assert s.d.camera.yaw==0.37 && s.d.camera.tilt==0.67 && s.d.camera.zoom==1.0
+        assert multi(s) && s.d.active==2 && s.group==[3u64,1u64] && framed_corners(s.d,s.group)
+        assert live_summary(s).camera_frame.is_some() && s.revision==request.revision+1
+        assert !desktop_action(mut s,request,true)?
+        for delta in ["50,10,0","220,-270,0","90,-500,0","10,700,0"] {
+            gesture(mut s.d.camera,LiveAction{action:"orbit",value:delta.clone()})
+            assert framed_corners(s.d,s.group)
+        }
+        assert desktop_action(mut s,LiveAction{action:"bed"},false)?
+        assert s.d.camera.whole && s.d.camera.frame.is_none() && multi(s)
+        assert input_identity(s.d)==before && s.d.undo.is_empty() && !s.dirty
+        assert live_tools().contains("fit-selection") && among(live_actions(),"fit-selection")
+    }
+}
+
+test "navigation fits an off-center object and preserves the clicked point through wheel reversal" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=mirror_test_plate()?
+        s.d.active=2
+        assert desktop_action(mut s,LiveAction{action:"fit-selection"},false)?
+        assert framed_corners(s.d,[3u64])
+        let p=s.d.plan.parts[2].clone()
+        let a=screen(camera_projection(s.d),V{x:p.center_x,y:p.center_y,z:p.size.z})
+        let x=(a.x*0.5).to_f32()
+        let y=(a.y*0.5).to_f32()
+        for precise in [false,true] {
+            let delta=if precise {0.125f32} else {1.0f32}
+            for reverse in [false,true] {
+                s.reverse_zoom=reverse
+                context_test_input(mut s,.Wheel{dx:0.0,dy: -delta,precise},x,y)
+                assert s.events.len()==1 && s.events[0].action=="zoom"
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                let b=screen(camera_projection(s.d),V{x:p.center_x,y:p.center_y,z:p.size.z})
+                assert (b.x-a.x).abs()<0.001 && (b.y-a.y).abs()<0.001
+                if !reverse {assert s.d.camera.zoom>1.0}
+            }
+            assert (s.d.camera.zoom-1.0).abs()<1e-10 && s.d.camera.pan_y.abs()<1e-8
+        }
+        context_test_input(mut s,.Wheel{dx:42.0,dy:0.0,precise:true},x,y)
+        assert s.events.is_empty()
+    }
+}
+
+test "navigation buttons and wheel share one zoom range and reversible pan" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        s.d.camera=Camera{orbit:true,zoom:8.0,pan_x:81.0,pan_y: -34.0}
+        assert desktop_action(mut s,LiveAction{action:"zin"},false)?
+        assert s.d.camera.zoom>8.0 && (s.d.camera.pan_x/s.d.camera.zoom-81.0/8.0).abs()<1e-9
+        assert desktop_action(mut s,LiveAction{action:"zout"},false)?
+        assert (s.d.camera.zoom-8.0).abs()<1e-10 && (s.d.camera.pan_y+34.0).abs()<1e-9
+        for i in 0..8u64 {assert desktop_action(mut s,LiveAction{action:"zin"},false)?}
+        assert s.d.camera.zoom==16.0
+        let pan=s.d.camera.pan_x
+        gesture(mut s.d.camera,LiveAction{action:"zoom",value:"381.25,395.5,-90"})
+        assert s.d.camera.zoom==16.0 && s.d.camera.pan_x==pan
+    }
+}
+
+test "navigation preference from the empty bed menu survives reopening and cannot be set by live commands" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("navigation")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=proposal_test_plate()?
+        s.navigation_dir=std.path.join(tmp.path(),"Navigation")
+        let before=input_identity(s.d)
+        assert !read_zoom_direction(s.navigation_dir)?
+        window_command(mut s,LiveAction{action:"open-context",value:"0,601,245",revision:s.revision})
+        let i=context_row(s.context,"reverse-zoom")
+        assert i>0
+        window_command(mut s,LiveAction{action:"context-pick",value:"$i"})
+        assert s.reverse_zoom && read_zoom_direction(s.navigation_dir)?
+        let request=LiveAction{action:"reverse-zoom",target:live_target(s),revision:s.revision}
+        assert !desktop_action(mut s,request,true)? && s.reverse_zoom
+        window_command(mut s,LiveAction{action:"reverse-zoom"})
+        assert !s.reverse_zoom && !read_zoom_direction(s.navigation_dir)?
+        s.navigation_dir=""
+        window_command(mut s,LiveAction{action:"reverse-zoom"})
+        assert s.reverse_zoom && s.notice.contains("session only")
+        assert before==input_identity(s.d) && s.d.undo.is_empty() && !s.dirty
+    }
+}
+
+test "navigation toolbar, shortcuts and wheel target the displayed model in compact and wide layouts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32,1920.0f32] {
+            let s=mirror_test_plate()?
+            assert desktop_action(mut s,LiveAction{action:"select-parts",value:"2,1"},false)?
+            let scene=ui.Scene.open<WindowAction>(942,width,720.0)
+            defer scene.close()
+            let shell=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("stage")
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(button)=scene.rect_of(root.child("bed-tools").child("-fit-selection-")) else {assert false;return}
+            assert button.x>366.0 && button.x+button.w<width && button.y<220.0
+            scene.input(mut s,.Down{x:button.x+7.0,y:button.y+7.0})
+            scene.input(mut s,.Up{x:button.x+7.0,y:button.y+7.0})
+            assert s.events.len()==1 && s.events[0].action=="fit-selection"
+            let fit=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,fit)
+            assert framed_corners(s.d,s.group)
+            scene.invalidate()
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(model)=scene.rect_of(root.child("bed-frame").child("viewport").child("model")) else {assert false;return}
+            let x=model.x+model.w*0.75
+            let y=model.y+model.h*0.375
+            scene.input(mut s,.Wheel{x,y,dy: -1.0})
+            assert s.events.len()==1 && s.events[0].action=="zoom"
+            let zoom=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,zoom)
+            let c=s.d.camera.clone()
+            assert c.zoom>1.0 && (c.pan_x-360.0*(1.0-c.zoom)).abs()<0.01 && (c.pan_y+135.0*(1.0-c.zoom)).abs()<0.01
+            scene.input(mut s,.Key{key:.Char{ch:'z'},mods:ui.Mods{shift:true}})
+            scene.input(mut s,.Key{key:.Char{ch:'v'},mods:ui.Mods{shift:true}})
+            assert s.events.len()==2 && s.events[0].action=="fit-selection" && s.events[1].action=="reverse-zoom"
+        }
+    }
+}
+
+test "navigation refuses stale or busy framing and keeps preview layer and cursor" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        s.place_mode=true
+        assert !desktop_action(mut s,LiveAction{action:"fit-selection"},false)?
+        s.place_mode=false
+        s.connected=false
+        assert !desktop_action(mut s,LiveAction{action:"fit-selection",revision:s.revision,target:live_target(s)},true)?
+        s.connected=true
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"13"},false)?
+        assert desktop_action(mut s,LiveAction{action:"deposit",value:"2"},false)?
+        let before=live_summary(s)
+        assert !desktop_action(mut s,LiveAction{action:"fit-selection",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"fit-selection",revision:s.revision,target:live_target(s)},true)?
+        let after=live_summary(s)
+        assert after.layer==13 && after.deposit==2 && after.input_sha256==before.input_sha256
+        assert after.camera_frame.is_some() && after.revision==before.revision+1 && after.content_revision==before.content_revision
+        assert after.undo==before.undo && after.dirty==before.dirty
+    }
+}
