@@ -64,6 +64,8 @@ Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. P
 
 In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
 
+After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. [Try a small island on a shoulder](validation/island215/README.md).
+
 **Peak speed** and **Peak flow** mark the first matching maximum among visible object deposits on this layer. The legend shows planned rates after cooling. Acceleration, package adjustments and actual machine motion can differ.
 
 ## Use an agent

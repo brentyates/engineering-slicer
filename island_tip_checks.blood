@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+fn island_test_box(x:i64,y:i64,w:i64,h:i64) -> Vec<i64> {
+    [4,x,y,x+w,y,x+w,y+h,x,y+h]
+}
+
+fn island_test_source(extra:Vec<i64>) -> Vec<i64> {
+    let source=island_test_box(112000,112000,10000,10000)
+    for v in extra {source.push(v)}
+    move source
+}
+
+test "reduced Classic insets recover two small islands without duplicating an existing centerline" {
+    provide {std.sys.Host} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        let first=island_test_box(126000,126000,400,600)
+        let second=island_test_box(134000,134000,600,400)
+        let source=island_test_source(first)
+        for v in second {source.push(v)}
+        let shell=offset(source,-0.5*d.job.outer_width)
+        assert island_bounds(shell).len()==1
+        let recovered=island_tips(source,shell,d.job)
+        let boxes=island_bounds(recovered)
+        assert boxes.len()==2
+        let inset=micron(tip_width(d.job)*0.5)
+        assert boxes[0].left==126000+inset && boxes[0].right==126400-inset
+        assert boxes[1].bottom==134000+inset && boxes[1].top==134400-inset
+        assert inset_clear(recovered,index_edges(edges(source)),tip_width(d.job)*0.5-0.0015)
+        let empty=island_test_source([])
+        assert backed_island_tips(source,shell,d.job,empty).is_empty()
+        let base=island_test_source(island_test_box(125500,125500,1600,1800))
+        let one=backed_island_tips(source,shell,d.job,base)
+        assert island_bounds(one).len()==1 && ring_bounds(one,0).left==boxes[0].left
+        let partial=shell.clone()
+        for i in boxes[0].first..boxes[0].stop {partial.push(recovered[i])}
+        let remaining=island_tips(source,partial,d.job)
+        assert island_bounds(remaining).len()==1 && ring_bounds(remaining,0).left==boxes[1].left
+        for i in boxes[1].first..boxes[1].stop {partial.push(recovered[i])}
+        assert island_tips(source,partial,d.job).is_empty()
+        assert island_tips(first,shell,d.job).is_empty() && island_tips(source,[],d.job).is_empty()
+    }
+}
+
+test "reduced island recovery rejects cavities, touching shells, collapsed and overfilled loops" {
+    provide {std.sys.Host} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        let shell=offset(island_test_source([]),-0.5*d.job.outer_width)
+        let extra=island_test_box(126000,126000,400,600)
+        let candidate=island_test_source(extra)
+        let hole:Vec<i64>=[4,126000,126000,126000,126600,126400,126600,126400,126000]
+        assert skin_area_mm2(hole)<0.0 && island_tips(island_test_source(hole),shell,d.job).is_empty()
+        let nested=candidate.clone()
+        for v in [4i64,126100,126200,126100,126400,126300,126400,126300,126200] {nested.push(v)}
+        assert island_tips(nested,shell,d.job).is_empty()
+        let touching=shell.clone()
+        for v in island_test_box(126400,126100,500,400) {touching.push(v)}
+        assert island_tips(candidate,touching,d.job).is_empty()
+        let neighbor=candidate.clone()
+        for v in island_test_box(126400,126100,400,600) {neighbor.push(v)}
+        assert island_tips(neighbor,shell,d.job).is_empty()
+        // Both axis spans exceed a bead, but the diagonal strip is too narrow.
+        let slant:Vec<i64>=[4,126000,126000,126600,126600,126500,126700,125900,126100]
+        assert island_tips(island_test_source(slant),shell,d.job).is_empty()
+        // Even if an existing regular perimeter is absent, don't replace
+        // one that fits nominal width with a reduced-width tip.
+        assert island_tips(island_test_source(island_test_box(126000,126000,600,600)),shell,d.job).is_empty()
+        // Area alone admits this strip. Its nearly coincident long sides
+        // would deposit more material than the entire source section.
+        // The 2 mm variant passes the perimeter cap, testing the
+        // volume guard independently of the 17 mm length regression.
+        for height in [2000i64,17000] {
+            let strip=island_test_source(island_test_box(126000,126000,400,height))
+            assert island_tips(strip,shell,d.job).is_empty()
+        }
+    }
+}
+
+test "production layer keeps the main wall and emits a closed tip within the island volume" {
+    provide {std.sys.Host} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        let extra=island_test_box(126000,126000,400,600)
+        let pedestal=island_test_box(125400,125400,1600,1800)
+        let stack=Vec.new<Section>()
+        let at=10u64
+        for i in 0..d.plan.layers {
+            let paths=if i<at {island_test_source(pedestal)} else if i==at {island_test_source(extra)} else {island_test_source([])}
+            stack.push(Section{index:i,valid:true,paths:move paths})
+        }
+        let layer=generate(d.job,d.plan,0,stack,[],at)
+        assert !layer.lost && !layer.wall_check.unresolved
+        let h=layer_h(d.plan,at)
+        let count=0u64
+        let walls=0u64
+        let volume=0.0f64
+        let first=XY{x:0.0,y:0.0}
+        let prior=first
+        for line in layer.lines {
+            if line.kind==.Wall {walls+=1;assert line.a.x<122.0 && line.b.x<122.0}
+            if line.kind!=.Tip {continue}
+            if count==0 {first=line.a} else {assert dist(prior,line.a)<1e-8}
+            prior=line.b
+            assert !line.dry && line.arc==0 && line.a.x>126.0 && line.a.x<126.4
+            assert line.a.y>126.0 && line.a.y<126.6
+            let rate=wall_rate(d.job,line,at,h,d.plan.layers,layer.solid_width)
+            volume+=dist(line.a,line.b)*rate.area
+            count+=1
+        }
+        assert count==4 && walls>0 && dist(prior,first)<1e-8
+        assert volume>0.0 && volume<=skin_area_mm2(extra)*h
+        for k in 0..4u64 {
+            let job=d.job.clone()
+            match k {
+                0=>job.experimental=true
+                1=>job.classic_walls=false
+                2=>job.nozzle_mm=0.6
+                _=>d.plan.tools.preview_only=true
+            }
+            let disabled=generate(job,d.plan,0,stack,[],at)
+            for line in disabled.lines {assert line.kind!=.Tip}
+        }
+    }
+}

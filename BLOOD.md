@@ -2,6 +2,22 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 215 development batch
+
+The [shoulder exercise](validation/island215/README.md) compares an isolated wall failure with three identical Studio references. Separate agents checked the underlying mesh, reviewed the smaller bead for overfill and exercised the native endpoint marker. A review found that a long 0.40 mm sliver could pass a source area cap but take two almost coincident passes. The new recovery also bounds path length and deposited volume and requires clearance on the preceding section. The existing whole-layer terminal fallback is unchanged.
+
+For quick iterations, `probe-walls` indexes only selected midplanes and the sections immediately below them. The table uses the same three saved poses as Build 214. Each requested layer was already known from a full estimate. In each of five trials the probe and full estimate reported the same extreme shortfall at this layer. The probe cannot find the worst layer without prior information. It only checks the outer wall. The full estimate includes the rest of the slice and can also see other deposits.
+
+| Pose | Layer | Shortfall mm | Full estimate ms | Probe ms | Ratio |
+|---|---:|---:|---:|---:|---:|
+| A | 402 | 14.872 | 2807.511 | 51.734 | 54.3× |
+| B | 119 | 138.468 | 741.597 | 51.188 | 14.5× |
+| C | 814 | 55.121 | 2861.024 | 51.937 | 55.1× |
+
+For each saved plate, set `BLOOD_THREADS=4`, warm up both commands once, then alternate `probe-walls PROJECT.3mf --layers N` and `estimate PROJECT.3mf --plate supertack` five times on the same release build. Time each process from the shell including startup and JSON redirected to disk. The table uses independent medians from the run after native tests finished. The combined ratio of the three sums is 41.4×. This measures one development operation. Build times, diagnosis, code review and end-to-end throughput are separate. The first uncached native suite ran 908 tests in 47.34 s while other tasks were active.
+
+The missing island on B was one layer earlier, at Z 23.6 mm. The largest wall span difference against Studio fell from 138.078 mm at layer 118 to 0.475 mm at layer 300. The still smaller section on layer 119 fits neither width. Both programs skip it. On C the distant island at layer 814 is only 0.234 mm deep. Both programs stop their rightmost model wall at X 134.085 mm. Studio has support farther out. The warnings remain visible. A and C retained their prior program digests. All three still differ from Studio at the byte level. A and B remain held for missing top sections. No physical print was run.
+
 ## Build 214 development batch
 
 The [wedge](validation/tip214/WEDGE.md) exposes the gap between a scheduled layer and actual extrusion. Three parallel tasks covered fill recovery, native tip inspection and the independent deposition scanner. Integration added a 36-angle geometry screen, staged replay, headless planning and the shared document actions. The final run on the M4 Max using the Build 210 command and fixtures passed 898 of 898 tests in 33.882 s. The standalone scanner passed three additional tests.

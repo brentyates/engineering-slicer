@@ -9,22 +9,29 @@ struct WallMeasure {
 }
 struct WallStation {
     top:i64, bottom:i64, measure:WallMeasure
-    lo:XY, hi:XY
+    lo:XY, hi:XY, at_min:XY, at_max:XY
 }
 
 fn wall_station(row:WallGap,plane:WallPlane) -> WallStation {
     let r=row.with_support
-    let lo=XY{x:256.0,y:256.0}
-    let hi=XY{x:0.0,y:0.0}
+    // Keep the transverse coordinate of a real wall endpoint at each
+    // extreme. A bounding box corner may be far outside the part.
+    let lo=if plane.trace.marks.is_empty() {XY{x:0.0,y:0.0}} else {plane.trace.marks[0].a}
+    let hi=lo
+    let at_min=XY{x:lo.y,y:lo.x}
+    let at_max=at_min
     for m in plane.trace.marks {
-        lo.x=lo.x.min(m.a.x).min(m.b.x)
-        lo.y=lo.y.min(m.a.y).min(m.b.y)
-        hi.x=hi.x.max(m.a.x).max(m.b.x)
-        hi.y=hi.y.max(m.a.y).max(m.b.y)
+        for k in 0..2u64 {
+            let p=if k==0 {m.a} else {m.b}
+            if p.x<lo.x {lo.x=p.x;at_min.x=p.y}
+            if p.y<lo.y {lo.y=p.y;at_min.y=p.x}
+            if p.x>hi.x {hi.x=p.x;at_max.x=p.y}
+            if p.y>hi.y {hi.y=p.y;at_max.y=p.x}
+        }
     }
     let measure=WallMeasure{layer:r.layer,length_mm:r.length_mm,isolated_mm:row.contact.total.isolated_mm,
         longest_mm:row.contact.longest.length_mm,without_model_mm:row.model_only.miss_mm,without_either_mm:r.miss_mm}
-    WallStation{top:micron(r.z_mm),bottom:micron(r.z_mm-plane.height),measure,lo,hi}
+    WallStation{top:micron(r.z_mm),bottom:micron(r.z_mm-plane.height),measure,lo,hi,at_min,at_max}
 }
 
 @derive(std.Json)
@@ -43,6 +50,7 @@ struct WallComparison {
     candidate:WallSource=WallSource{}, reference:WallSource=WallSource{}
     more:u64=0, less:u64=0, new_warnings:u64=0, cleared:u64=0
     delta_mm:f64=0.0, max_extent_change_mm:f64=0.0
+    extent_gap_mm:f64=0.0, extent_side:str="", extent_farther:str="", extent_point:Option<XY>=.None
     extent_warning:bool=false, extent_z_mm:f64=0.0, extent_layer:u64=0, extent_reference_layer:u64=0
     first_mismatch:u64=0, largest_increase_layer:u64=0, largest_increase_mm:f64=0.0
     warnings:Vec<WallDifference> = []
@@ -69,6 +77,22 @@ fn wall_source(code:[u8],mut scan:BranchScan) -> WallSource needs {std.sys.Stdio
     WallSource{program_sha256:hex_digest(std.crypto.sha256(code)),layers:e.layers,top_mm:e.top_z,
         planes:a.walls.planes,length_mm:a.walls.length_mm,isolated_mm:a.walls.contact_totals.isolated_mm,
         longest_mm:a.walls.worst_isolated.longest.length_mm}
+}
+
+// Rank by overall span, then identify the side contributing most on
+// that axis. Convert printer Y to plate Y only at the display boundary.
+fn extent_target(mut out:WallComparison,a:WallStation,b:WallStation,x_axis:bool) {
+    let low=if x_axis {b.lo.x-a.lo.x} else {b.lo.y-a.lo.y}
+    let high=if x_axis {a.hi.x-b.hi.x} else {a.hi.y-b.hi.y}
+    let plus=high.abs()>low.abs()
+    let delta=if plus {high} else {low}
+    let w=if delta>0.0 {a} else {b}
+    let edge=if plus {w.hi} else {w.lo}
+    let across=if plus {w.at_max} else {w.at_min}
+    out.extent_gap_mm=delta.abs()
+    out.extent_farther=if delta>0.0 {"candidate"} else {"reference"}
+    out.extent_side=if x_axis {if plus {"+X"} else {"-X"}} else if plus {"+Y"} else {"-Y"}
+    out.extent_point=if x_axis {.Some(XY{x:edge.x,y:across.x+2.0})} else {.Some(XY{x:across.y,y:edge.y+2.0})}
 }
 
 // Compare every wall interval before publishing any delta. A layer index
@@ -103,6 +127,7 @@ fn pair_wall_planes(mut out:WallComparison,a:[WallStation],b:[WallStation]) {
             out.extent_z_mm=a[i].top.to_f64()*0.001
             out.extent_layer=x.layer
             out.extent_reference_layer=y.layer
+            extent_target(mut out,a[i],b[i],width.abs()>=depth.abs())
         }
         let diff=x.isolated_mm-y.isolated_mm
         if diff>0.000001 {out.more+=1}

@@ -38,7 +38,7 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | compare-file | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
 | compare-walls | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
-| wall-extent, wall-increase | Jump to the largest span change or increase in isolated wall length when the corresponding target exists and placement checks pass. |
+| wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
 | difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
 | deposit | One-based extrusion move in this preview layer. Use the current revision. |
@@ -85,6 +85,8 @@ Read `objects[].process` in `slicer_inspect` for the effective wall count, infil
 For a placement, inspect `objects` to verify the part number and current `center_x_mm` and `center_y_mm`. If `placement_pending` is true the user has a drag or coordinate entry in progress. Reads still describe the last committed position. Wait for the user to finish. In Prepare, after selecting the target and obtaining a fresh revision, run `build/engineering-slicer live place 86.25,92.75 REVISION` or send `{"action":"place","value":"86.25,92.75","revision":3}` to `slicer_live` with the actual revision. Read the resulting position with `slicer_inspect`. The fields `dx` and `dy` in status are offsets. A successful move uses one undo step and invalidates the previous slice. Check again after arranging, changing geometry or adding objects because these can shift the automatic layout.
 
 After **Compare wall contact**, read `wall_reference`. The two layer numbers can differ when support adds layers. Check `aligned` and `placement_warning` before interpreting lengths. Use `reference_visible` and `reference_segments` to confirm what the current layer shows. The overlay omits the bed plane and is unavailable above 500,000 reference wall segments. A pose warning disables the overlay and comparison jumps. A matching envelope cannot prove model identity. File selection stays outside live MCP.
+
+After a wall comparison, inspect `wall_reference.extent_layer` and `extent_reference_layer`. These layers cover the same Z interval. `max_extent_change_mm` compares total X or Y span. `extent_gap_mm` compares the two extrema on the more displaced side of that axis. `extent_side`, `extent_farther` and `extent_point` identify the outermost centerline endpoint in plate XY. The opposite path can be at a different transverse position. The view command `wall-extent` also enables the file overlay when available. A matching span can hide a missing internal feature.
 
 Use `outline-layer` for the worst missing edge or first finding. Check `outline_focus` and `outline_total` after navigating. A skipped loop marker identifies a vertex of the loop. A missing edge reports a projected extent along one axis. These controls change only the view. A new slice can change the numbering.
 

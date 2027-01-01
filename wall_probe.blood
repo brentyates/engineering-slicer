@@ -1,0 +1,186 @@
+namespace engineering_slicer
+
+@derive(Copy,std.Json)
+struct ProbeBounds {
+    loops:u64=0, min_x:f64=0.0,max_x:f64=0.0,min_y:f64=0.0,max_y:f64=0.0
+}
+
+@derive(std.Json)
+struct ProbeGap {
+    measured:bool=false, side:str="", short_mm:f64=0.0, source_mm:f64=0.0, bead_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct WallProbeLayer {
+    layer:u64, z_mm:f64, cut_z_mm:f64, source_mm:ProbeBounds
+    nominal_mm:ProbeBounds, recovered_mm:ProbeBounds, combined_mm:ProbeBounds
+    nominal_gap:ProbeGap, gap:ProbeGap, recovered_loops:u64, folded_loops:u64
+    width_mm:f64, recovery_width_mm:f64, unresolved:bool, recovered_section:bool
+}
+
+@derive(std.Json)
+struct WallProbeReport {
+    plate:str, scheduled_layers:u64, step_mm:f64, elapsed_ms:f64=0.0, layers:Vec<WallProbeLayer>=[]
+    note:str="Requested cuts plus their backing cuts. XY bounds are in plate space before seam and arc fitting. Recovered centerlines cover separate narrow islands only. Zero loops means no bounds. Gaps include bead width, outer walls only. No base repair, terminal trimming, fill, supports, G-code or print approval."
+}
+
+fn probe_layers(raw:str) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>160 || raw.starts_with(",") || raw.ends_with(",") || raw.contains(",,") {
+        reject_input("Provide up to 32 layer numbers with --layers 1,2,20.")?
+    }
+    let out=Vec.new<u64>()
+    let previous=0u64
+    for word in raw.split(",") {
+        let n=std.num.parse_u64(word) ?? 0
+        if n<=previous || word!="$n" || out.len()>=32 {reject_input("Use 1 to 32 positive layer numbers in increasing order.")?}
+        out.push(n)
+        previous=n
+    }
+    move out
+}
+
+fn probe_dependencies(selected:Vec<u64>) -> Vec<u64> {
+    let bins=Vec.new<u64>()
+    let previous=0u64
+    for n in selected {
+        if n>previous+1 {bins.push(n-1)}
+        bins.push(n)
+        previous=n
+    }
+    move bins
+}
+
+// The ordinary index spans all midplanes. Restrict its bins to the
+// requested cuts but keep original face order and positive-shell IDs.
+// Use placed Z, including a non-Z up axis, before testing membership.
+fn probe_index(m:Mesh,p:Placement,plan:Plan,selected:Vec<u64>) -> Index needs {std.sys.Stdio} fails {std.Malformed} {
+    let idx=Index{faces:[],bins:[]}
+    for n in selected {
+        if n<1 || n>p.layers {reject_input("Layer $n is outside the saved part's scheduled grid.")?}
+        let i=n-1
+        idx.bins.push(Bin{index:i,z:layer_z(plan,i)-0.5*layer_h(plan,i),faces:[]})
+    }
+    let first=idx.bins[0].z
+    let last=idx.bins[idx.bins.len()-1].z
+    let shell=0u64
+    let count=0u64
+    for j in 0..m.faces.len() {
+        if shell<m.shell_ends.len() && j==m.shell_ends[shell] {shell+=1}
+        let f=m.faces[j]
+        let a=rotate(f.a,p.axis).z*p.item.scale+p.translation.z
+        let b=rotate(f.b,p.axis).z*p.item.scale+p.translation.z
+        let c=rotate(f.c,p.axis).z*p.item.scale+p.translation.z
+        let lo=a.min(b).min(c)
+        let hi=a.max(b).max(c)
+        if hi<=first || lo>last || hi<=lo {continue}
+        let begin=first_midplane(idx.bins,lo)
+        if begin==idx.bins.len() || idx.bins[begin].z>=hi {continue}
+        let stop=first_midplane(idx.bins,hi)
+        count+=stop-begin
+        if count>1000000 {reject_input("Choose fewer layers for this dense project.")?}
+        for k in begin..stop {idx.bins[k].faces.push(idx.faces.len().to_u32())}
+        if !m.shell_ends.is_empty() {idx.solids.push(shell.to_u32())}
+        idx.faces.push(Tri{a:locate(f.a,p),b:locate(f.b,p),c:locate(f.c,p)})
+    }
+    if closed_source(m) {
+        for f in m.fine {
+            let t=Tri{a:locate(f.a,p),b:locate(f.b,p),c:locate(f.c,p)}
+            if t.a.z.min(t.b.z).min(t.c.z)<=last && t.a.z.max(t.b.z).max(t.c.z)>first {idx.fine.push(t)}
+        }
+    }
+    move idx
+}
+
+fn probe_bounds(raw:Vec<i64>,base:ProbeBounds=ProbeBounds{}) -> ProbeBounds {
+    let box=base
+    let i=0u64
+    while i<raw.len() {
+        let end=i+1+2*raw[i].to_u64()
+        i+=1
+        if box.loops==0 {
+            let p=point(raw,i)
+            box.min_x=p.x;box.max_x=p.x;box.min_y=p.y;box.max_y=p.y
+        }
+        box.loops+=1
+        while i<end {
+            let p=point(raw,i)
+            box.min_x=box.min_x.min(p.x);box.max_x=box.max_x.max(p.x)
+            box.min_y=box.min_y.min(p.y);box.max_y=box.max_y.max(p.y)
+            i+=2
+        }
+    }
+    box
+}
+
+fn probe_gap(g:EdgeGap) -> ProbeGap {
+    let side=if !g.checked || g.short_mm==0.0 {""} else {match g.side {0=>"-X",1=>"+X",2=>"-Y",_=>"+Y"}}
+    ProbeGap{measured:g.checked,side,short_mm:g.short_mm,source_mm:g.source_mm,bead_mm:g.bead_mm}
+}
+
+fn probe_outer(job:Job,plan:Plan,sections:Vec<Section>,i:u64) -> WallProbeLayer {
+    let width=if i==0 {job.first_width} else {job.outer_width}
+    let inset=0.5*width
+    let fine=false
+    let trim=0u64
+    let check=WallCheck{}
+    let shell=first_shell(job,plan,0,sections,i,false,mut inset,mut fine,mut trim,true,mut check)
+    let src=sections[i].paths
+    let folds=check_wall_folds(job,sections[i],i)
+    if folds && !sections[i].combined {check.folded+=remove_folded_walls(mut shell,src,inset,mut check.marks)}
+    let layer=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+    perimeter(mut layer.lines,shell,.Wall,mut layer.arcs,0.0)
+    let nominal=probe_bounds(shell)
+    let before=probe_gap(edge_gap(src,layer,job,i,sections.len()))
+    let eligible=folds && classic_tip(job) && !check.unresolved && layer_h(plan,i)<=0.2 &&
+        i>0 && sections[i-1].valid && !sections[i-1].paths.is_empty()
+    let tips=if eligible {backed_island_tips(src,shell,job,sections[i-1].paths)} else {[]}
+    perimeter(mut layer.lines,tips,.Tip,mut layer.arcs,0.0)
+    let recovered=probe_bounds(tips)
+    let gap=probe_gap(edge_gap(src,layer,job,i,sections.len()))
+    WallProbeLayer{layer:i+1,z_mm:layer_z(plan,i),cut_z_mm:layer_z(plan,i)-0.5*layer_h(plan,i),
+        source_mm:probe_bounds(src),nominal_mm:nominal,recovered_mm:recovered,combined_mm:probe_bounds(tips,nominal),
+        nominal_gap:move before,gap:move gap,recovered_loops:recovered.loops,folded_loops:check.folded,
+        width_mm:width,recovery_width_mm:if eligible {tip_width(job)} else {0.0},unresolved:check.unresolved,recovered_section:sections[i].recovered}
+}
+
+fn probe_walls_command(o:Options) -> WallProbeReport needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let timer=std.time.Timer.start()
+    for key in o.data.keys_view() {
+        if key!="model" && key!="layers" {reject_input("probe-walls accepts only a saved project and --layers.")?}
+    }
+    let selected=probe_layers(opt(o,"layers",""))?
+    let path=opt(o,"model","")
+    if !path.ends_with(".3mf") && !path.ends_with(".3MF") {reject_input("Choose an editable Engineering Slicer 3MF.")?}
+    let raw=std.sys.Fs.read(path)?
+    let job=saved_job(raw,false)?
+    if !job.classic_walls || job.nozzle_mm!=0.4 || !job.fixed_layers || job.initial_height!=0.2 ||
+        job.experimental || !everyday_height(job.layer) {reject_input("Choose a fixed-height Classic 0.4 mm X1C project.")?}
+    let board=checked_board("plate.3mf",raw,false)?
+    if board.items.len()!=1 || board.items[0].filament!=1 {reject_input("Choose a single-part, single-spool project.")?}
+    for mesh in board.assets {validate(mesh)?}
+    let plan=arrange(board.assets,board.items,job)?
+    if plan.band.blocks>0 || plan.tools.preview_only || plan.first!=0.2 || plan.step!=job.layer || plan.layers>2048 {
+        reject_input("The probe needs an ordinary fixed layer grid.")?
+    }
+    let p=plan.parts[0]
+    let process=process_for(job,p.item)
+    let idx=probe_index(board.assets[p.item.source],p,plan,probe_dependencies(selected))?
+    let report=WallProbeReport{plate:job.build_plate.clone(),scheduled_layers:p.layers,step_mm:plan.step}
+    // first_shell addresses the original layer number. Empty placeholders
+    // are not cut or filled, and no neighbor-dependent preparation runs.
+    let sections=Vec.filled<Section>(p.layers,Section{index:0,valid:false,paths:[]})
+    let next=0u64
+    for bin in idx.bins {
+        let s=indexed_section(idx,bin)
+        if !s.valid || s.paths.is_empty() {reject("Open, ambiguous or empty cut at layer ${bin.index+1}.")?}
+        if s.paths.len()>32768 {reject("Section too dense for the wall probe.")?}
+        sections[bin.index]=move s
+        if next<selected.len() && bin.index+1==selected[next] {
+            report.layers.push(probe_outer(process,plan,sections,bin.index))
+            next+=1
+        }
+    }
+    if next!=selected.len() {reject("Missing requested wall probe cut.")?}
+    report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move report
+}
