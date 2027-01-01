@@ -1,0 +1,129 @@
+namespace engineering_slicer
+
+// Exercise the compiled app in a private home. Use the child PID, not
+// just the socket name, since a terminated app leaves a stale socket.
+struct InterruptedPeer {socket:str,pid:u32}
+
+fn interrupt_request(peer:InterruptedPeer,a:LiveAction) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let fd=std.sys.Unix.connect(peer.socket)?
+    defer std.sys.Net.close_quiet(move fd)
+    if std.sys.Unix.peer(fd)?.pid()!=.Some(peer.pid.to_i32()) {fail std.Malformed{at:0}}
+    std.sys.Net.send(fd,"${std.json.encode(a)}\n")?
+    live_read(fd,524288,5000)?
+}
+
+fn interrupt_state(peer:InterruptedPeer) -> LiveState needs {std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.Malformed} {
+    let timer=std.time.Timer.start()
+    while timer.elapsed_ms()<10000 {
+        let response=interrupt_request(peer,LiveAction{action:"status"}) ?? ""
+        let state:Option<LiveState>=try std.json.decode<LiveState>(response)
+        if move state is .Some(v) {
+            if !v.headless || !v.ok || v.desktop_build!=DESKTOP_BUILD {fail std.Malformed{at:1}}
+            return move v
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail std.Malformed{at:2}
+}
+
+fn interrupt_edit(peer:InterruptedPeer,v:LiveState,op:str,value:str="") -> LiveState
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let request=LiveAction{action:"v2/$op",value:value.clone(),revision:v.revision,target:v.target.clone()}
+    std.json.decode<LiveState>(interrupt_request(peer,request)?)?
+}
+
+fn interrupt_session(app:str,home:str,project:str,profiles:str,relaunch:bool) -> LiveState
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let cmd=std.sys.command(app)
+    cmd.args=if relaunch {["headless-studio"]} else {["headless-studio",project.clone()]}
+    cmd.env=.Some(["HOME=$home","ENGINEERING_SLICER_TEST_HOME=$home","BLOOD_THREADS=2","ENGINEERING_SLICER_X1C_PROFILES=$profiles"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions{stdin:.Null,stdout:.Null,stderr:.Null,own_group:false,reset_sigpipe:false})?
+    // Only our own child. There is no close request or graceful save.
+    defer std.sys.IoChild.abort(move child)
+    let peer=InterruptedPeer{socket:"$home/Library/Caches/engineering-slicer-$DESKTOP_BUILD.sock",pid:std.sys.IoChild.pid(child)}
+    let initial=interrupt_state(peer)?
+    if relaunch {
+        if initial.recovery!="pending" || initial.parts!=0 {fail std.Malformed{at:3}}
+        for op in ["inspect","history-detail","recover-restore","recover-delete","slice-start"] {
+            let reply=interrupt_request(peer,LiveAction{action:"v2/$op",value:"1",target:initial.target.clone(),revision:initial.revision})?
+            if live_ok(reply) || !reply.contains("Resolve recovery") {fail std.Malformed{at:4}}
+        }
+        return interrupt_state(peer)?
+    }
+    if initial.plate_number!=2 || initial.plates.len()!=2 || initial.dirty {fail std.Malformed{at:5}}
+    let a=interrupt_edit(peer,initial,"set","walls=4")?
+    let b=interrupt_edit(peer,a,"set","walls=5")?
+    let c=interrupt_edit(peer,b,"undo")?
+    if c.input_sha256!=a.input_sha256 || c.walls!=4 || c.undo!=1 || c.redo!=1 || !c.dirty {fail std.Malformed{at:6}}
+    let clock=std.time.Timer.start()
+    let ready=interrupt_state(peer)?
+    while ready.recovery=="saving" && clock.elapsed_ms()<10000 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        ready=interrupt_state(peer)?
+    }
+    if ready.recovery!="protected" || ready.input_sha256!=c.input_sha256 || ready.revision!=c.revision {fail std.Malformed{at:7}}
+    let queued=interrupt_edit(peer,ready,"slice-start")?
+    let running=interrupt_state(peer)?
+    while running.slice_job.phase=="running" && running.slice_job.stage=="Preparing" && clock.elapsed_ms()<12000 {
+        running=interrupt_state(peer)?
+    }
+    if running.slice_job.id!=queued.slice_job.id || running.slice_job.stage=="Preparing" {fail std.Malformed{at:9}}
+    if running.slice_job.phase!="running" || running.input_sha256!=ready.input_sha256 {fail std.Malformed{at:8}}
+    move running
+}
+
+test "recovery preview reopens a checkpoint after interrupting a real headless slice and replays both plates" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let .Some(app)=std.sys.Env.var("ENGINEERING_SLICER_TEST_EXECUTABLE") else {return}
+        let .Some(profiles)=std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES") else {return}
+        let timer=std.time.Timer.start()
+        let tmp=std.r#test.TempDir.new_in("/tmp","es-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.create_dir("$home/Library")?
+        std.sys.Fs.create_dir("$home/Library/Caches")?
+        let dir="$home/Library/Application Support/Engineering Slicer/Recovery"
+        let file="$home/Équerre initiale.esplates"
+        let original=encode_plates(recovery_pair(8)?)?
+        std.sys.Fs.write_atomic(file,original)?
+        let started=interrupt_session(app,home,file,profiles,false)?
+        let disk=read_recovery(dir)?
+        assert plates_header(disk)
+        let prompt=interrupt_session(app,home,file,profiles,true)?
+        assert prompt.recovery=="pending" && prompt.session_id!=started.session_id && read_recovery(dir)?==disk
+
+        // Keep restoration local to the native UI. No live action can
+        // accept a recovery copy, even in a headless child.
+        let r=blank_test_plate()?
+        start_recovery(mut r,dir)
+        assert recovery_prompt(r) && r.recovery.preview_plate==1
+        window_command(mut r,LiveAction{action:"recover-plate",value:"1"})
+        window_command(mut r,LiveAction{action:"recover-restore"})
+        assert current_plate(r)==2 && r.dirty && r.project_path.is_empty() && plate_count(r)==2
+        assert input_identity(r.d)==started.input_sha256 && r.d.undo.len()==1 && r.d.redo.len()==1
+        assert r.d.layers.is_empty() && !r.d.project_check.checked_export_available && !r.d.project_check.passed
+        assert move_fixture(mut r,"redo")? && r.d.job.walls==5
+        assert move_fixture(mut r,"undo")? && input_identity(r.d)==started.input_sha256
+        let fresh="$home/Restored.esplates"
+        save_window_file(mut r,"save",fresh)?
+        assert !r.dirty && std.sys.Fs.read(file)?==original
+        close_recovery(poll_recovery(mut r,.None))
+        assert read_recovery(dir)?.is_empty()
+        let (opened,_)=open_plates_file(fresh)?
+        assert opened.active==1 && opened.names[0]=="Rails été" && opened.desks[1].redo.len()==1
+        let .Some(t)=retained_detail(opened.desks[0],1) else {assert false;return}
+        assert t.fields.len()==7 && step_value(t,2,"name")=="Drive rail & guide"
+        let check=workspace_command(arguments(["check-workspace",fresh.clone()])?,"")?
+        let control=workspace_command(arguments(["check-workspace",file.clone()])?,"")?
+        assert check.passed && control.passed && check.checked==2 && check.plates[0].exact && check.plates[1].exact
+        assert check.plates[0].program_sha256==control.plates[0].program_sha256
+        assert check.plates[1].program_sha256!=control.plates[1].program_sha256
+        let fresh_post=workspace_for("examples/Post.obj",arguments(["studio","examples/Post.obj","--machine","x1c","--plate","supertack",
+            "--orientation","z","--copies","8","--walls","4","--limit-flow","true","--limit-wipes","true"])?)?
+        let standalone="$home/Control.3mf"
+        std.sys.Fs.write_atomic(standalone,model_archive(fresh_post.board,fresh_post.plan,fresh_post.job)?)?
+        let independent=project_command(arguments(["check-project",standalone.clone(),"--plate","supertack"])?, "")?
+        assert independent.passed && exact_review(independent) && independent.program_sha256==check.plates[1].program_sha256
+        std.sys.Stdio.eprintln("Recovered after ${started.slice_job.phase} ${started.slice_job.stage} at step ${started.content_revision} · ${disk.len()} bytes · ${timer.elapsed_ms()} ms · ${check.plates[0].program_sha256} · ${check.plates[1].program_sha256}")
+    }
+}

@@ -849,6 +849,21 @@ Read `cases[62].copies`. The five-part archive must replay exactly. Deleting the
 
 [Case 64](nested_clone.blood) starts with a single 160 mm Z-up elbow at (128, 128) mm. The second copy must fit at (162, 162) mm. The 32 mm arms leave a 2 mm gap. Compare the editable bytes from `clone-near`, `clone-selection` and a separate MCP export, then reopen and check the packaged program. In `--headless`, inspect the linked source count and one projected pair. Undo and redo must restore the original and copied input hashes. Check the live 15-layer program against the CLI digest. Read `cases[63].nested_clone` for the result. Live checks stay false and the pair count stays zero in a CLI-only run.
 
+### Interrupt a slice and inspect recovery
+
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 64 cases. From the source root with local X1C profiles configured, build the current executable first.
+
+```sh
+blood build --release --frozen -o build/engineering-slicer
+ENGINEERING_SLICER_TEST_EXECUTABLE="$PWD/build/engineering-slicer" \
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=4 blood test --engine native --frozen \
+  --show-output --timeout 360 -k 'recovery preview'
+```
+
+Require the line beginning `Recovered after running` in the output. Without both the test executable and `ENGINEERING_SLICER_X1C_PROFILES`, the process check returns early. The [UI checks](../../recovery_preview_checks.blood) use memory-backed windows at two sizes.
+
+The test makes an isolated home and starts an app process there. The two-plate workspace has linked rails with a seven-field group and eight posts. The test changes the posts to four walls, then five, undoes once and waits for recovery protection. It aborts only its own process after the worker reports a running stage. A second headless process in the same home must find the intact copy and refuse remote inspection, restore, delete and slicing. The test reopens that same checkpoint in the native test scene to exercise the local decision. Redo must recover five walls, Undo must return to four. Saving to a new workspace must preserve the original bytes. Compare the rail program with the original and the post program with a separate four-wall editable project.
+
 ### Check failure reporting
 
 Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 64 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-six passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.
