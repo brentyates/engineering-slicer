@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 316 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 317 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v78`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-four fixture cases. With `--headless`, twenty-seven additional cases run for a total of 72.
+The runner reports one JSON record with corpus version `everyday218/v79`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-five fixture cases. With `--headless`, twenty-seven additional cases run for a total of 73.
 
 | Case | Pass condition |
 |---|---|
+| [Three fixed infill patterns](lattice.blood) | Verify angles and crossings on the recessed rail, compare MCP and CLI projects, repeat the edits in a private scene and undo to Grid. |
 | [Five-slope ramp](overhang_ramp.blood) | Compare a portable preset to direct and inline MCP exports. Locate the archived low and peak feeds in Preview and undo all five changes. |
 | [Scale linked posts](scale_selection.blood) | Compare the editable bytes from a CLI target width and MCP percentage. Match the checked program against individual transforms. Check live Undo and Redo with `--headless`. |
 | [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
@@ -945,9 +946,21 @@ The MCP and CLI editable files must match byte for byte. With `--headless`, repe
 
 Check the isolated inner wall warning on layer 21, deposit 1, before the second range. Require a clear review afterward. Compare CLI and MCP editable files byte for byte. With `--headless`, refuse a deliberately overlapping pair, apply the valid pair as one group, slice, check the program hash, select layers 21–40 and verify both sorted range records. Undo must restore the clean source input and original program. Read `cases[71].modifiers`.
 
+### Compare three fixed infill patterns
+
+[Case 73](lattice.blood) opens [bolt-rail.obj](../../examples/bolt-rail.obj) with Z up, a 0.4 mm nozzle, SuperTack PLA, 0.20 mm layers, both speed limits, 0° infill direction and 25% density. Inspect `cases[72].lattice`. Each CLI archive must pass exact readback. The MCP exports must equal the editable CLI files byte for byte. With `--headless`, each edit must reproduce the checked program and undo to the original Grid input. The last replay verifies the Grid program too.
+
+| Pattern | Sparse moves on each of L10 and L11 | Total sparse moves | Directions |
+|---|---:|---:|---|
+| Aligned Rectilinear | 32 | 862 | 0° |
+| Triangles | 48 | 1,338 | 0°, 60°, 120° |
+| Tri-hexagon | 46 | 1,304 | 0°, 60°, 120° |
+
+The reader tests both endpoints of each positive sparse extrusion against the expected spacing from the rail center in machine coordinates. On Tri-hexagon only, the 120° lines sit half a pitch away from the triangular nodes. A separate [test](../../lattice_checks.blood) rotates the patterns to −23.5° and checks every sparse segment against all three recessed holes, allowing for the strand radius. Layer 21 still has an isolated wall in each program.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 72 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 73 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -978,4 +991,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 64 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-six passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 73 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 42 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.

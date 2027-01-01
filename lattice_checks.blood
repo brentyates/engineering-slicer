@@ -1,0 +1,130 @@
+namespace engineering_slicer
+
+test "fixed lattice angle and phase stay registered when the section changes" {
+    let center=XY{x:2.413,y: -3.941}
+    let spacing=1.7f64
+    for pattern in ["triangles","tri-hexagon","aligned-rectilinear"] {
+        let families=if pattern=="aligned-rectilinear" {1u64} else {3u64}
+        let pitch=families.to_f64()*spacing
+        for angle in [-360.0f64,-33.5,0.0,45.0,90.0,360.0] {
+            for x in [80000i64,63000] {
+                let core:Vec<i64>=[4,-80000,-80000,x,-80000,x,80000,-80000,80000]
+                let lines=Vec.new<Stroke>()
+                lattice_core(mut lines,core,pattern,angle,spacing,center)
+                let total=0.0f64
+                let counts:Vec<u64>=[0,0,0]
+                for line in lines {
+                    assert line.kind==.Core
+                    total+=dist(line.a,line.b)
+                    let matches=0u64
+                    for j in 0..families {
+                        let (s,c)=std.f64.sin_cos((angle+60.0*j.to_f64())*std.f64.PI/180.0)
+                        let y=project(line.a,c,s).y
+                        if (y-project(line.b,c,s).y).abs()>1e-6 {continue}
+                        let phase=(y-project(center,c,s).y)/pitch
+                        let target=if j==2 && pattern=="tri-hexagon" {0.5f64} else {0.0}
+                        assert ((phase-phase.round()).abs()-target).abs()<1e-7
+                        matches+=1
+                        counts[j]+=1
+                    }
+                    assert matches==1
+                }
+                for j in 0..families {assert counts[j]>=25}
+                let area=160.0*(80.0+x.to_f64()*0.001)
+                assert (total*spacing/area-1.0).abs()<0.025
+            }
+        }
+    }
+}
+
+test "fixed lattice saved strokes stay clear of all three recessed bolt holes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        for pattern in ["triangles","tri-hexagon","aligned-rectilinear"] {
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+                "--direction","-23.5","--density","0.25","--pattern",pattern.clone(),"--limit-flow","true","--limit-wipes","true"])?)?
+            slice_plate(mut d)?
+            let part=d.plan.parts[0]
+            let code=checked_plate(preview_archive(d,replay_fixture())?)?
+            let layers=rail_sparse_motion(std.text.from_utf8_slice(code.view_of())?)
+            assert layers.len()==40 && layers[9].len()>10 && layers[29].len()>10
+            for i in 0..layers.len() {
+                let radius=(if i<20 {4.2f64} else {2.2})+d.job.sparse_width*0.5
+                for line in layers[i] {
+                    for offset in [-18.0f64,0.0,18.0] {
+                        let p=XY{x:part.center_x+offset,y:part.center_y}
+                        assert segment_distance_sq(p,line.a,line.b)>=radius*radius
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fixed lattice full density falls back to alternating rectilinear and zero skips sparse moves" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        for density in ["0","1"] {
+            let control=Vec.new<u8>()
+            for pattern in ["rectilinear","triangles","tri-hexagon","aligned-rectilinear"] {
+                let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+                    "--pattern",pattern.clone(),"--density",density.clone(),"--limit-flow","true","--limit-wipes","true"])?)?
+                slice_plate(mut d)?
+                let code=checked_plate(preview_archive(d,replay_fixture())?)?
+                if pattern=="rectilinear" {
+                    let layers=rail_sparse_motion(std.text.from_utf8_slice(code.view_of())?)
+                    assert layers[9].is_empty()==(density=="0")
+                    control=move code
+                } else {assert code==control}
+            }
+        }
+    }
+}
+
+test "fixed lattice picker has reachable native choices, reset, profile and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/Post.obj"
+        let scene=ui.Scene.open<WindowAction>(879,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let panel=workspace_root().child("work").child("settings")
+        let sh=ui.Window.headless(.Light)
+        for name in ["triangles","tri-hexagon","aligned-rectilinear"] {
+            let s=Workbench{process_tab:1,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+            capture_process(mut s,"Opened plate")
+            window_command(mut s,LiveAction{action:"pattern-menu"})
+            assert s.pattern_open && find_live(name).contains("pattern=grid")
+            let row=if name=="aligned-rectilinear" {"patterns-7"} else {"patterns-5"}
+            let id=panel.child(row).child("-set-pattern=$name")
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(initial)=scene.rect_of(id) else {assert false;return}
+            for _ in 0..60u64 {
+                if scene.rect_of(id) is .Some(b) && b.y+b.h<685.0 {break}
+                scene.input(mut s,.Wheel{x:initial.x+4.0,y:520.0,dy:28.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(b)=scene.rect_of(id) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<690.0
+            scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+            scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+            assert s.events.len()==1
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            assert !s.pattern_open && s.d.job.pattern==name && s.d.undo.len()==1
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(menu)=scene.rect_of(panel.child("row-pattern").child("-pattern-menu-")) else {assert false;return}
+            assert menu.x+menu.w<=366.0 && changed_choices(s)[0].can_reset
+            let r=recipe_current(s.d.job,1)
+            let .Some(decoded)=parse_portable(portable_data(name,r)) else {assert false;return}
+            assert decoded.preset.pattern==name
+            let imported=studio_process_field("sparse_infill_pattern","pattern",std.json.encode(if name=="aligned-rectilinear" {"alignedrectilinear"} else {name.clone()}))
+            assert imported.value==name && imported.problem.is_empty()
+            assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"pattern",revision:s.revision},true)?
+            assert s.d.job.pattern=="grid"
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)? && s.d.job.pattern==name
+        }
+    }
+}

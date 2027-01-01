@@ -1,0 +1,128 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct LatticeSample {
+    pattern:str,program_sha256:str,archive_sha256:str
+    sparse_moves:u64=0,at_0:u64=0,at_60:u64=0,at_120:u64=0
+    layer_10:u64=0,layer_11:u64=0,mcp_identical:bool=false,live_checked:bool=false
+}
+
+@derive(std.Json)
+struct LatticeRun {
+    control_sha256:str="",undo_sha256:str="",samples:Vec<LatticeSample>=[]
+}
+
+// Independent readback of the 0 degree, 25% rail. Machine center is
+// (128,126). Use both endpoints so a wrong angle or travel fails too.
+fn lattice_match(p:SavedPosition,family:u64,pattern:str) -> bool {
+    let dx=p.x-128.0
+    let dy=p.y-126.0
+    let pitch=(0.45-0.20*(1.0-std.f64.PI/4.0))*4.0
+    let projection=if family==0 {dy} else { -0.8660254037844386*dx+(if family==1 {0.5} else {-0.5})*dy }
+    let rows=projection/(if pattern=="aligned-rectilinear" {pitch} else {3.0*pitch})
+    let gap=(rows-rows.round()).abs()
+    let phase=if family==2 && pattern=="tri-hexagon" {0.5f64} else {0.0}
+    (gap-phase).abs()<0.001
+}
+
+fn lattice_read(path:str,mut row:LatticeSample) -> bool needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let f=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(f.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let p=SavedPosition{}
+    let layer=0u64
+    let sparse=false
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {layer+=1;sparse=false;continue}
+        if layer==0 {continue}
+        if line=="; MACHINE_END_GCODE_START" {break}
+        if line.starts_with("; FEATURE: ") {sparse=line.trim()=="; FEATURE: Sparse infill";continue}
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let q=p
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {q.x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {q.y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if sparse && e>0.0 && (p.x!=q.x || p.y!=q.y) {
+            if !line.starts_with("G1 ") || layer==1 || layer>=40 {return false}
+            let dy=q.y-p.y
+            let dx=q.x-p.x
+            let j=if dy.abs()<0.002 {0u64} else if dy*dx>0.0 {1u64} else {2u64}
+            if j>0 && (dy.abs()-3.0f64.sqrt()*dx.abs()).abs()>0.004 {return false}
+            if !lattice_match(p,j,row.pattern) || !lattice_match(q,j,row.pattern) {return false}
+            if j==0 {row.at_0+=1} else if j==1 {row.at_60+=1} else {row.at_120+=1}
+            row.sparse_moves+=1
+            if layer==10 {row.layer_10+=1}
+            if layer==11 {row.layer_11+=1}
+        }
+        p=q
+    }
+    if layer!=40 || row.layer_10!=row.layer_11 || row.at_0==0 {return false}
+    if row.pattern=="aligned-rectilinear" {return row.layer_10==32 && row.at_0==862 && row.sparse_moves==862}
+    if row.at_60==0 || row.at_120==0 {return false}
+    if row.pattern=="triangles" {return row.layer_10==48 && row.sparse_moves==1338}
+    row.pattern=="tri-hexagon" && row.layer_10==46 && row.sparse_moves==1304
+}
+
+fn lattice_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"lattice")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"rail.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+    let result=LatticeRun{}
+    for name in ["grid","triangles","tri-hexagon","aligned-rectilinear"] {
+        let project=std.path.join(dir,"$name.3mf")
+        let archive=std.path.join(dir,"$name.gcode.3mf")
+        let args=options("export",input)
+        for v in ["--direction","0","--density","0.25","--pattern",name.clone(),"-o",project.clone()] {args.push(v.clone())}
+        outcome.reason="Could not export the $name rail."
+        if !ready(run(app,move args)?) {return}
+        let c=Case{name:name.clone()}
+        checked(app,project,archive,mut c)?
+        if c.status!="passed" {outcome.reason=c.reason.clone();return}
+        if name=="grid" {result.control_sha256=c.program_sha256.clone();continue}
+        outcome.reason="The saved $name rail failed its sparse direction, phase or layer checks."
+        let row=LatticeSample{pattern:name.clone(),program_sha256:c.program_sha256.clone(),archive_sha256:c.archive_sha256.clone()}
+        if row.program_sha256==result.control_sha256 || !lattice_read(archive,mut row)? {return}
+        outcome.reason="The $name MCP and CLI projects differ."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"rail.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"direction":0,"density":0.25,"pattern":"NAME","output":"mcp-NAME.3mf"}}}"#.replace("NAME",name)
+        if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"mcp-$name.3mf"))? {return}
+        row.mcp_identical=true
+        result.samples.push(move row)
+        outcome.program_sha256=c.program_sha256.clone()
+        outcome.archive_sha256=c.archive_sha256.clone()
+        outcome.replay=c.replay.clone()
+    }
+    outcome.lattice=.Some(move result)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"grid.3mf"),"lattice")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_lattice(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.lattice.clone() else {return}
+    let current=initial.clone()
+    for i in 0..report.samples.len() {
+        let key=report.samples[i].pattern.clone()
+        outcome.reason="Could not apply $key in the isolated rail document."
+        let changed=edit(peer,current,"set","pattern=$key")
+        if !yes(changed,"ok") || text(changed,"pattern")!=key || count(changed,"undo")!=1 {return}
+        let checked=replay_40_layers(peer,changed,mut outcome)
+        outcome.reason="The $key program or undo differed from the saved controls."
+        if text(checked,"program_sha256")!=report.samples[i].program_sha256 {return}
+        let undone=edit(peer,checked,"undo")
+        if !yes(undone,"ok") || yes(undone,"dirty") || text(undone,"input_sha256")!=text(initial,"input_sha256") ||
+            text(undone,"pattern")!="grid" {return}
+        report.samples[i].live_checked=true
+        current=move undone
+    }
+    let restored=replay_40_layers(peer,current,mut outcome)
+    report.undo_sha256=text(restored,"program_sha256")
+    if report.undo_sha256!=report.control_sha256 {return}
+    outcome.lattice=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

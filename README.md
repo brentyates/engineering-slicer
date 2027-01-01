@@ -624,7 +624,11 @@ On the standard single-spool X1C plate, try 1.21 mm above and 0.81 mm below. The
 
 ### Choose a sparse infill pattern
 
-Go to **Strength → Infill → Sparse infill pattern** and choose **Grid**, **Cubic**, **Zig-zag**, **Rectilinear** or **Gyroid**. Search for a pattern name to jump to this control. Grid remains the default. Set the density and direction below Strength, slice, choose **Single** in Preview and step between two middle layers. On the [rail](examples/bolt-rail.obj) try layers 10 and 11 and look around the three openings. The blue paths should change with height.
+Go to **Strength → Infill → Sparse infill pattern** and choose **Grid**, **Cubic**, **Zig-zag**, **Rectilinear**, **Gyroid**, **Aligned Rectilinear**, **Triangles** or **Tri-hexagon**. Search for a pattern name to jump to this control. Grid remains the default. Set the density and direction below Strength, slice, choose **Single** in Preview and step between two middle layers. On the [rail](examples/bolt-rail.obj) try layers 10 and 11 and look around the three openings. Compare the blue sparse paths at the same XY location on both layers.
+
+**Aligned Rectilinear** keeps parallel lines at the selected angle across ordinary sparse layers. **Triangles** adds passes at +60° and +120°. All three passes meet at the same crossings. **Tri-hexagon** shifts the third pass half a pitch so only two lines cross at each node. Check for material buildup where lines cross. With a fixed density, the lines stay registered to the center of each part as its outline changes.
+
+Try 25% infill at 0° on the rail. On layers 10 and 11 the aligned pattern has 32 sparse moves per layer, Triangles has 48 and Tri-hexagon has 46. The [archive check](validation/everyday218/README.md#compare-three-fixed-infill-patterns) measures every sparse move. Small pockets can differ from the target density. At 0% these patterns omit sparse paths. At 100% they use ordinary alternating rectilinear fill.
 
 Gyroid follows a continuous surface through the part. Direction rotates the surface in the XY plane. Density sets a target averaged over a full repeat. A small pocket can contain more or less material. At 0% there are no sparse lines. At 100% Gyroid uses alternating straight lines. Check close curves at high density for overlap. Gyroid uses short straight segments by default.
 

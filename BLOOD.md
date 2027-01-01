@@ -1375,3 +1375,20 @@ Run `blood test --engine native --frozen -k 'wall opening'` with the Studio prof
 With Z up, 0.4 mm X1C SuperTack PLA and both speed limits enabled, compare [one rail](examples/bolt-rail.obj) to the same rail with `3.8-4:infill=100`. In each checked archive the longest isolated span was 17.548 mm on layer 21, move 5. The minimum openings were 8.388 mm below and 4.393 mm above. Repeat on [Post](README.md#reinforce-a-height-range) with the four-loop range. Its 4.290 mm span had no step attribution and cleared with dense backing.
 
 Run `benchmark FILE.3mf --plate supertack --runs 9` in 315, 316, 316, 315 order. At idle, mixed-plate medians were 31.91 and 31.89 ms and paired-plate medians were 140.28 and 140.50 ms, 18 samples per version. These measure slicing, excluding the interactive overlay. All 42 compared program hashes matched, including the held wedge. The wall summary gains a nullable field.
+
+## Build 317 · Fixed sparse infill patterns
+
+[The lattice generator](lattice.blood) projects one part center into each family of scan lines. Rotating the coordinate frame once per family lets the existing polygon clipper reuse its edge bins, hole handling and travel ordering. With three families the row spacing triples to preserve the requested average line length per unit area. Tri-hexagon offsets the third family by half a pitch. The [focused tests](lattice_checks.blood) bound line length error on two large rectangles to 2.5%, exercise signed rotation, compare 0% and 100% programs to rectilinear and measure the swept sparse width against every rail opening. Small clipped regions are outside that density bound.
+
+Use the [case 73 settings](validation/everyday218/README.md#compare-three-fixed-infill-patterns) to export each project, then run `benchmark FILE.3mf --plate supertack --runs 15`. Each program and archive matched on all 15 repetitions.
+
+| Pattern | Median slice, ms | Deposits | Estimated PLA, g | Estimated time, s |
+|---|---:|---:|---:|---:|
+| Grid | 13.11 | 4,780 | 5.076 | 1,248 |
+| Triangles | 13.27 | 4,854 | 4.831 | 1,253 |
+| Tri-hexagon | 13.16 | 4,820 | 4.808 | 1,243 |
+| Aligned Rectilinear | 12.57 | 4,378 | 5.015 | 1,180 |
+
+Run the same benchmark with nine repetitions per batch in 316, 317, 317, 316 order on unchanged mixed and paired plates. Idle medians were 32.06 and 31.96 ms for the mixed plate and 140.64 and 140.72 ms for the pair. The comparison set retained all 42 program hashes. These timings do not establish a speedup. Strength, material buildup at crossings and printer execution remain untested.
+
+The first full run exposed a search collision between “angle” and “triangles”. Matching word prefixes for pattern terms restored the unique direction result. All 1,716 native tests passed after the correction, plus 25 offline validator tests and 31 kit checks. Both builds passed all 73 headless workflows. The four-pattern case took 1,408 ms in development and 1,507 ms with the signed bundle, including CLI and MCP export, archive readback, isolated live edits, replay and undo. The checks ran without a visible app.

@@ -818,13 +818,15 @@ Advanced experimental studies remain available through the headless tools. The w
 
 ## Change the infill pattern
 
-Read the current target, revision, `pattern`, `infill_patterns` and `infill_pattern_note` from the window. Use `set` with `pattern=gyroid` for a specific choice. The other ordinary values are `grid`, `cubic`, `zig-zag` and `rectilinear`. The older increase and decrease controls still cycle the original choices. Explicit selection is independent of that cycle. The agent cannot choose the two research patterns on an ordinary plate.
+Read the current target, revision, `pattern`, `infill_patterns` and `infill_pattern_note` from the window. Use `set` with `pattern=gyroid` for a specific choice. The other ordinary values are `grid`, `cubic`, `zig-zag`, `rectilinear`, `aligned-rectilinear`, `triangles` and `tri-hexagon`. The older increase and decrease controls still cycle the original choices. Explicit selection is independent of that cycle. The agent cannot choose the two research patterns on an ordinary plate.
 
 ```json
 {"action":"set","value":"pattern=gyroid"}
 ```
 
 Bind this edit to the current target and revision. Inspect again before slicing. In Preview use `layer-view` with `single`, then `layer` with `10` or `11` on the Z-up rail. Use `undo` to restore the prior process. Slice again before comparing. A saved approval belongs to one program and must be checked again.
+
+To compare the three [fixed patterns](validation/everyday218/README.md#compare-three-fixed-infill-patterns), set `infill=25` and `infill-direction=0` on the Z-up rail and choose a pattern with `pattern=tri-hexagon`, for example. The equivalent CLI options are `--density 0.25 --direction 0 --pattern tri-hexagon`. The offline MCP fields are `"density":0.25,"direction":0,"pattern":"tri-hexagon"`. For each live change, use the current target and revision. Recheck before comparing programs. Inspect the isolated wall on layer 21 separately from infill.
 
 Offline MCP plan and export take `"pattern":"gyroid"`. [The test](gyroid_workflow_checks.blood) compares the complete editable file with the CLI export and reads the checked archived program. The [native review](gyroid_preview_checks.blood) compares the rendered previews as well as the machine bytes.
 

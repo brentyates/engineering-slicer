@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 316 coverage
+## Build 317 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -41,7 +41,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | [Objects → Add height range](README.md#reinforce-a-height-range) | Right-click or open Objects. Set Z limits, wall loops and sparse infill, edit, remove and show the range in Preview. | Fixed layers and one spool. Reinforce below opens a separate editable range when that layer is available. | Freeform modifier volumes, range settings for speeds and support |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Freehand seam strokes |
 | [Quality → Seam → Seam painting](README.md#paint-a-seam-on-one-part) | Click Prefer, Avoid or Erase on the selected part. Orbit, Undo and inspect starts in Preview. | Connected flat sides, existing exterior wall vertices, single-spool X1C SuperTack | Freehand strokes, hole targeting and Studio brush import |
-| Strength → Infill | Choose Grid, Cubic, Zig-zag, Rectilinear or Gyroid by name. Search, compare, reset and save the pattern. | [Gyroid](validation/gyroid288/README.md) defaults to straight chords. Density may vary across small regions. | Explicit overlap and additional fill families |
+| Strength → Infill | Choose Grid, Cubic, Zig-zag, Rectilinear, Gyroid or [three fixed patterns](README.md#choose-a-sparse-infill-pattern) by name. Search, compare, reset and save the pattern. | [Gyroid](validation/gyroid288/README.md) defaults to straight chords. Density may vary across small regions. | Explicit overlap and additional fill families |
 | Quality → Advanced | [Detect thin tips](README.md#check-a-missing-tip-without-rotating-the-part) below wall order. Search, Changed, Reset and Undo. | One final cut with supported convex strips. Show selects the first stroke and the layer below. | General variable width walls and physical tip evidence |
 | Quality → Precision | Fit arcs, Gyroid arcs and arc tolerance. Search for Gyroid arcs or choose Gyroid to reveal it. | [Preview](validation/gyroid289/README.md) shows the move savings and jumps to the largest fit error. | Confirm the interaction with a mouse on the Mac and inspect printed infill. |
 | Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
