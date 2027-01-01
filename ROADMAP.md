@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 305
+## Evidence at Build 306
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Local X1C checks](x1c_resources_checks.blood) identify four required templates and the optional AMS change routine. The native panel, CLI and MCP share the loader. A missing profile stops a fully cached batch. | E2 still needs a command and motion comparison between reviewed profile revisions before accepting an upgrade. |
 | [Group scale](validation/everyday218/scale_selection.blood) compares a target X span, a percentage and separate transforms of linked posts. Includes checked archive readback and single-step Undo. | User walkthrough with grips, group rotation by arbitrary angles and independent group dimensions |
 | [Box selection](box_selection_checks.blood) in Prepare uses projected faces, skips hidden objects, preserves order on extension and yields to a newer live revision. | Compare real pointer gestures and lag on large meshes at compact and wide window sizes. |
 | [Recovery preview](README.md#review-a-recovery-copy) shows each plate and retained changes before restoring. [Process interruption test](recovery_interruption_checks.blood) verifies a fresh session, the local-only decision, undo and redo, and two checked programs after restoring a copy. | [Build 302](recovery_staging_checks.blood) interrupts a real four-plate checkpoint replacement, checks the fallback and exercises Review recovery after deferral. A schema migration, sustained memory pressure and physical power loss remain open. |

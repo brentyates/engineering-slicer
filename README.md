@@ -28,7 +28,11 @@ export ENGINEERING_SLICER_X1C_PROFILES="/Applications/BambuStudio.app/Contents/R
 build/engineering-slicer preflight
 ```
 
-If preflight rejects a profile, leave the digest checks enabled. The [Mac build guide](START.md) includes bundling and an offline two-part exercise.
+In **Prepare → Printer → Check local setup**, look for the last coupon result and five template rows. The four required rows cover Start, Layer change, Timelapse and End. A change in any of them blocks checked X1C output, including approval of an entirely cached batch. Existing previews stay available. The AMS change row applies to the two-PLA comparison and can fail independently.
+
+The panel shows the first eight SHA-256 digits. For the full hashes, file names and setting keys, read `resources.templates` in the `preflight` JSON. These fingerprints cover normalized template text before expansion. JSON formatting, carriage returns and stripped audio rows are excluded. A match establishes compatibility for those templates only. Check the actual plate separately.
+
+If a required row is missing or changed, point the app at the matching Bambu Studio 02.09.02.65 machine directory and check again. Each JSON file must be a regular file up to 2 MiB with at most 4,096 unique top-level keys and no duplicates. File symlinks are refused. Leave the digest checks enabled. The [Mac build guide](START.md) includes bundling and an offline two-part exercise.
 
 ## Find familiar controls
 

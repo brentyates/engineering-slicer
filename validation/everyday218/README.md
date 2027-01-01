@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 305 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 306 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,13 +10,13 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v67`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
+The runner reports one JSON record with corpus version `everyday218/v68`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
 
 | Case | Pass condition |
 |---|---|
 | [Scale linked posts](scale_selection.blood) | Compare the editable bytes from a CLI target width and MCP percentage. Match the checked program against individual transforms. Check live Undo and Redo with `--headless`. |
 | [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
-| X1C preflight | The app's own preflight succeeds with the installed templates. |
+| X1C preflight | The fixed coupon passes, all four required template fields have matching SHA-256 values, and the optional AMS change row agrees with its separate status. |
 | Rail | Compare four cut poses, check the 3.8 mm and 4.2 mm split and isolated-wall improvement, then save and independently read back the selected program. |
 | [Tapered wedge](thin_tips.blood) | The unmodified wedge stays held at 39 layers. The opt-in version must reach layer 40 with one verified line, match the MCP project and pass archive readback. Native Undo restores the hold. |
 | [Mixed plate](usage.blood) | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. Replay and read back the checked archive. Compare per-object time and material between CLI and MCP. |

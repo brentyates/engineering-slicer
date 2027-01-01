@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+// Keep local text out of every serializable record. Each digest covers the
+// normalized input to the existing expander, independent of JSON formatting.
+@derive(std.Json)
+struct X1cResource {
+    role:str,file:str,field:str,required:bool,status:str,expected_sha256:str,observed_sha256:str=""
+}
+@derive(std.Json)
+struct X1cResources {
+    studio:str="02.09.02.65",single_spool:bool=false,ams_change:bool=false,templates:Vec<X1cResource>=[]
+}
+
+struct TemplateFile {
+    name:str,status:str="",values:Map<str,str>=Map.new<str,str>()
+}
+struct LocalTemplates {report:X1cResources=X1cResources{},scripts:MachineScripts=MachineScripts{}}
+
+fn parse_template_file(mut file:TemplateFile,data:str) fails {std.json.Bad,std.Malformed} {
+    let text=data.trim()
+    let json=std.json.Cursor.new(text)
+    if !text.starts_with("{") || json.raw()?.len()!=text.len() {fail std.Malformed{at:0}}
+    let keys=Set.new<str>()
+    loop {
+        let .Some(entry)=json.next_field()? else {break}
+        let key=entry.key_str()?
+        if !keys.insert(key.clone()) || keys.len()>4096 {fail std.Malformed{at:0}}
+        if among(["time_lapse_gcode","machine_start_gcode","machine_end_gcode","layer_change_gcode","change_filament_gcode"],key) {
+            file.values.insert(key,entry.value.as_str() ?? "")
+        }
+    }
+}
+
+fn local_template(folder:str,name:str) -> TemplateFile needs {std.sys.Fs} {
+    let file=TemplateFile{name:name.clone()}
+    if !std.path.is_abs(folder) {file.status="no folder";return move file}
+    let path=std.path.join(folder,name)
+    let info=save_destination(path) catch {_=>{file.status="unreadable";return move file}}
+    let .Some(stat)=info else {file.status="missing";return move file}
+    if !(stat.kind is .File) {file.status="not a regular file";return move file}
+    if stat.len>2097152 {file.status="over 2 MiB";return move file}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(path,2097152) catch {_=>{file.status="unreadable";return move file}}
+    let text=std.text.from_utf8_slice(raw.view_of()) ?? ""
+    parse_template_file(mut file,text) catch {_=>{file.status="invalid JSON"}}
+    move file
+}
+
+fn check_template(mut report:X1cResources,file:TemplateFile,key:str,role:str,expected:str,required:bool) -> str {
+    let row=X1cResource{field:key.clone(),file:file.name.clone(),role:role.clone(),required,
+        expected_sha256:expected.clone(),status:file.status.clone()}
+    let code=""
+    if row.status.is_empty() {
+        code=normalized_script(file.values.get(key) ?? "")
+        if code.is_empty() {row.status="invalid field"}
+        else {
+            row.observed_sha256=hex_digest(std.crypto.sha256(code))
+            row.status=if row.observed_sha256==expected {"verified"} else {"changed"}
+        }
+    }
+    let passed=row.status=="verified"
+    if required {report.single_spool=report.single_spool && passed} else {report.ams_change=passed}
+    report.templates.push(move row)
+    if passed {move code} else {""}
+}
+
+fn load_templates(folder:str,include_change:bool) -> LocalTemplates needs {std.sys.Fs} {
+    let local=LocalTemplates{}
+    local.report.single_spool=true
+    let common=local_template(folder,"fdm_bbl_3dp_001_common.json")
+    let prefix="Bambu Lab X1 Carbon 0.4 nozzle template"
+    local.scripts.start=check_template(mut local.report,local_template(folder,"$prefix machine_start_gcode.json"),
+        "machine_start_gcode","Start","85A74DE5C23214ACF765013B7EA3E64EAE6786B99C65E2A8C9BE69531A117690",true)
+    local.scripts.change=check_template(mut local.report,local_template(folder,"$prefix layer_change_gcode.json"),
+        "layer_change_gcode","Layer change","137DF44EDC98F7192367EF747FA45B94E38F29286791277B8ECCF64DC5AF227E",true)
+    let template=check_template(mut local.report,common,"time_lapse_gcode","Timelapse",
+        "5E1AD5B4D0EEB8519AFC49817D64D6D54E8E3F7B3A53877EFFF1AD87CC35AA7D",true)
+    if !template.is_empty() {
+        let head=template.split("{elsif")[0].replace("{if timelapse_type == 0}","")
+        local.scripts.timelapse="${head}\nM623\n\n"
+    }
+    local.scripts.end=check_template(mut local.report,local_template(folder,"$prefix machine_end_gcode.json"),
+        "machine_end_gcode","End","EAB0391BBA1AC5649EB089E99EE7904DEE33EF4263CA0926310EBDC4DFC1B668",true)
+    // The two-PLA comparison needs the common change routine. The nozzle
+    // override has different commands and variables.
+    if include_change {
+        local.scripts.filament=check_template(mut local.report,common,"change_filament_gcode","AMS change",change_digest(),false)
+    }
+    move local
+}
+
+fn template_problem(report:X1cResources,dual:bool) -> str {
+    for row in report.templates {
+        if (dual || row.required) && row.status!="verified" {
+            return "X1C ${row.role} · ${row.status}. Check Studio ${report.studio} resources."
+        }
+    }
+    ""
+}

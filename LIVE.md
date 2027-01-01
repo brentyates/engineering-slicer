@@ -42,6 +42,12 @@ Inspection includes `feature_seconds` for the entire estimated X1C program. Each
 
 The offline `viewer_copy` tool verifies a raw machine program against the saved archive. Inspect it as text only. Bambu Studio 02.08.02.61 quit while opening a verified test copy on macOS.
 
+## Check local templates
+
+Use the live `preflight` action with the current target and revision. Inspect page 1 and read `last_preflight` on the active plate. A null value means there is no retained check. Run the action again after changing the Studio installation. The standalone CLI and MCP `preflight` run a fresh check in their own environment.
+
+Read `passed` for the whole coupon, `resources.single_spool` for the four required templates and `resources.ams_change` for the optional common filament change routine. In `resources.templates`, each entry identifies its role, file basename, field, required flag, status and expected and observed SHA-256. The observed digest stays empty without usable text. A changed digest blocks the corresponding template. Neither a match nor a coupon pass authorizes a print.
+
 ## Inspect a project check
 
 After the check completes, read `review_status`, `review_count` and `review_focus` in status. The current review can be `unchecked`, `blocked`, `unknown`, `warning` or `clear`. Use `checked_export_available` for the offline export decision. Never infer permission to export from the status or the absence of warnings.

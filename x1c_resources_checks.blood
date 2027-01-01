@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+test "local templates distinguish absent folders missing files changed fields and malformed JSON" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("resource-report")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let absent=load_templates("relative",true)
+        assert !absent.report.single_spool && absent.report.templates.len()==5
+        for row in absent.report.templates {assert row.status=="no folder"}
+        let rows=absent.report.templates
+        std.sys.Fs.write_atomic("$root/${rows[0].file}",std.bytes.of_str(r#"{"machine_start_gcode":"private marker"}"#))?
+        std.sys.Fs.write_atomic("$root/${rows[1].file}",std.bytes.of_str(r#"{"layer_change_gcode":false}"#))?
+        std.sys.Fs.write_atomic("$root/${rows[2].file}",std.bytes.of_str("{"))?
+        let local=load_templates(root,true)
+        let report=local.report
+        let list=report.templates
+        assert !report.single_spool && !report.ams_change && local.scripts.start.is_empty()
+        assert list[0].status=="changed" && list[0].observed_sha256==hex_digest(std.crypto.sha256("private marker"))
+        assert list[1].status=="invalid field" && list[2].status=="invalid JSON"
+        assert list[3].status=="missing" && list[4].status=="invalid JSON"
+        assert template_problem(report,false).contains("Start")
+        let text=std.json.encode(report)
+        assert !text.contains(root) && !text.contains("private marker")
+    }
+}
+
+test "local templates refuse trailing data duplicate keys links and oversized files" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("resource-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/test.json"
+        for data in [r#"{"x":4,"x":4}"#,"{}{}","[]","null"] {
+            std.sys.Fs.write_atomic(path,std.bytes.of_str(data))?
+            assert local_template(root,"test.json").status=="invalid JSON"
+        }
+        std.sys.Fs.symlink(path,"$root/link.json")?
+        assert local_template(root,"link.json").status=="not a regular file"
+        let big="12345678"
+        for _ in 0..19 {big="$big$big"}
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(big))?
+        assert local_template(root,"test.json").status=="over 2 MiB"
+    }
+}
+
+test "local templates normalize line endings and keep optional AMS separate" {
+    let report=X1cResources{single_spool:true}
+    let file=TemplateFile{name:"sample.json"}
+    parse_template_file(mut file,r#"{"time_lapse_gcode":"  example\r\nline  ","change_filament_gcode":"different"}"#)?
+    let digest=hex_digest(std.crypto.sha256("example\nline"))
+    assert check_template(mut report,file,"time_lapse_gcode","Timelapse",digest,true)=="example\nline"
+    assert check_template(mut report,file,"change_filament_gcode","AMS change",change_digest(),false).is_empty()
+    assert report.single_spool && !report.ams_change
+    assert template_problem(report,false).is_empty() && template_problem(report,true).contains("AMS change")
+}
+
+test "local templates preflight and MCP agree on all five roles without machine text" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let req=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"preflight","arguments":{}}}"#
+        let result=std.json.Value.parse(rpc(req,"."))?.get("result")?
+        let check=preflight()
+        let report=result.get("structuredContent")?.get("resources")?
+        assert result.get("isError")?.as_bool()==.Some(!check.passed)
+        assert report.get("templates")?.len()==5
+        for i in 0..5u64 {
+            let row=report.get("templates")?.at(i)?
+            let entry=check.resources.templates[i]
+            assert row.get("status")?.as_str()==.Some(entry.status.clone())
+            assert row.get("field")?.as_str()==.Some(entry.field.clone())
+            assert entry.required==(i<4) && entry.expected_sha256.len()==64
+            if entry.status=="verified" {assert entry.observed_sha256==entry.expected_sha256}
+        }
+        if check.resources.single_spool {assert check.passed && check.gcode_sha256==check.expected_sha256}
+        else {assert !check.passed && check.stage=="profiles"}
+    }
+}
+
+test "local templates native setup button shows the last check in live inspection" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let input=input_identity(s.d)
+        let shell=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(1008,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let panel=workspace_root().child("work").child("settings")
+        for id in [panel.child("model").child("-setup-view-printer"),panel.child("setup-actions").child("-preflight-")] {
+            scene.invalidate()
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(r)=scene.rect_of(id) else {assert false;return}
+            assert r.w>12.0 && r.x+r.w<366.0 && r.y+r.h<690.0
+            scene.input(mut s,.Down{x:r.x+6.0,y:r.y+6.0})
+            scene.input(mut s,.Up{x:r.x+6.0,y:r.y+6.0})
+            assert s.events.len()==1
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+        }
+        scene.invalidate()
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        assert scene.rect_of(panel.child("coupon-result")).is_some()
+        let result=std.json.Value.parse(inspect_live(s,1))?.get("last_preflight")?
+        assert result.get("resources")?.get("templates")?.len()==5
+        for row in s.d.setup.resources.templates {
+            let .Some(rect)=scene.rect_of(panel.child("template-${row.field}")) else {assert false;return}
+            assert rect.x+rect.w<=366.0 && rect.h>0.0
+        }
+        assert input_identity(s.d)==input && s.d.undo.is_empty()
+    }
+}
+
+test "local templates stop cached batch approval after profile loss and keep previous previews" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        if preview_scripts(s.d).is_none() {return}
+        assert duplicate_plate(mut s)?
+        assert queue_all_plates(mut s,false) && finish_test_trial(mut s)
+        let first=s.d.project_check.program_sha256.clone()
+        let second=s.plates.parked[0].d.project_check.program_sha256.clone()
+        assert queue_all_plates(mut s,false) && s.slice_job.reused==2
+        publish_cached_batch(mut s,"")
+        assert s.slice_job.phase=="failed" && s.notice.contains("Previous previews kept")
+        assert s.plate_run.tickets.is_empty() && s.d.preview && s.plates.parked[0].d.preview
+        assert s.d.project_check.program_sha256==first && s.plates.parked[0].d.project_check.program_sha256==second
+    }
+}
