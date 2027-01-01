@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 243 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 244 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v17`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v18`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -78,13 +78,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening ten isolated native windows in sequence with the compiled slicer from Build 243 or later.
+On a logged-in Mac, opt in to opening eleven isolated native windows in sequence with the compiled slicer from Build 244 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all ten scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all eleven scenarios as skipped. No native scenario writes a printer archive.
 
 ### Replace linked meshes and branch from retained history
 
@@ -182,6 +182,14 @@ The runner opens the editable ledge from the archive audit and checks the progra
 
 Next it changes the wall count. This must remove approval, findings and focus. A request from the previous revision must fail. The runner slices the new input and tries to focus the old support finding again using the current revision. This must fail without changing the unchecked preview. See `review` on the `native ledge review queue` case.
 
+### Compare the ledge against a file
+
+The [reference case](reference.blood) uses a second ledge window and the checked archive from the CLI audit. It selects the audited overhang move at layer 161. **Compare G-code** must match every program byte. **Compare wall contact** must return the same measurements for both files, with an aligned overlay on the selected layer.
+
+Next the runner submits a raw comparison fixture with a deliberately different first move and a long tail of comments. It cancels the job before publication and checks both earlier reports. A retry must find the first mismatch at byte 1, layer 1, move 1. A missing file must leave this result intact. The original camera, selected move, review focus, history and checked program must survive each comparison. Export is temporarily withheld during work and restored when the worker stops. **Show move** must then select the differing deposit.
+
+The runner supplies absolute paths through the local live protocol and checks that the filenames, private feature label and raw instruction stay out of the replies. See `reference` on **native reference comparison and retry** for job IDs, timings and selected deposits.
+
 ### Interrupt the 24-copy rail
 
 The runner launches a 24-copy rail plate. It orbits during the first slice and cancels it, changes wall count during the second, verifies rejection of an edit from the old revision, and checks that zooming during the third slice survives installation of the edited preview. The report includes terminal job IDs, worker elapsed times and input digests.
@@ -213,4 +221,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 19 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and ten skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 20 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and eleven skipped windows. Neither failed plan should carry an archive digest.

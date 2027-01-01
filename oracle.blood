@@ -41,9 +41,17 @@ fn next_command(src: [u8],mut c: CursorLine) -> bool {
 struct LayerSpan { begin:u64,end:u64 }
 
 fn layer_spans(data:[u8]) -> Vec<LayerSpan> {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    layer_spans_control(data,signal) ?? []
+}
+
+fn layer_spans_control(data:[u8],signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Vec<LayerSpan> fails {std.Malformed} {
     let ranges = Vec.new<LayerSpan>()
+    let check_at=0u64
     let pos = 0u64
     while pos<data.len() {
+        if pos>=check_at {check_worker_cancel(signal)?;check_at=pos+65536}
         let stop = std.num.min(data.len(),std.bytes.find(data,pos,data.len(),"\n"))
         let end = if stop>pos && data[stop-1]==13 { stop-1 } else { stop }
         if std.bytes.eq(data[pos..end],"; CHANGE_LAYER") {
@@ -71,14 +79,23 @@ fn same_layer_commands(a:[u8],b:[u8]) -> bool {
 }
 
 fn check_plate(name: str,expected: [u8],actual: [u8]) -> PlateCheck {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    check_plate_control(name,expected,actual,signal) ?? PlateCheck{path:name.clone(),status:"cancelled"}
+}
+
+fn check_plate_control(name:str,expected:[u8],actual:[u8],signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> PlateCheck fails {std.Malformed} {
+    check_worker_cancel(signal)?
     let result = PlateCheck { path:name.clone(),reference_bytes:expected.len(),actual_bytes:actual.len(),
         reference_sha256:hex_digest(std.crypto.sha256(expected)),actual_sha256:hex_digest(std.crypto.sha256(actual)) }
+    check_worker_cancel(signal)?
     let same = std.bytes.eq(expected,actual)
-    let left_layers = layer_spans(expected)
-    let right_layers = layer_spans(actual)
+    let left_layers = layer_spans_control(expected,signal)?
+    let right_layers = layer_spans_control(actual,signal)?
     result.reference_layers = left_layers.len()
     result.actual_layers = right_layers.len()
     for i in 0..std.num.min(result.reference_layers,result.actual_layers) {
+        check_worker_cancel(signal)?
         let a = left_layers[i]
         let b = right_layers[i]
         let x = expected[a.begin..a.end]
@@ -90,6 +107,7 @@ fn check_plate(name: str,expected: [u8],actual: [u8]) -> PlateCheck {
         }
     }
     for i in std.num.min(result.reference_layers,result.actual_layers)..std.num.max(result.reference_layers,result.actual_layers) {
+        check_worker_cancel(signal)?
         if result.first_extrusion_difference.layer!=0 { break }
         let a = if i<left_layers.len() { left_layers[i] } else { LayerSpan { begin:0,end:0 } }
         let b = if i<right_layers.len() { right_layers[i] } else { LayerSpan { begin:0,end:0 } }
@@ -100,6 +118,7 @@ fn check_plate(name: str,expected: [u8],actual: [u8]) -> PlateCheck {
         let column = 1u64
         let i = 0u64
         while i<expected.len() && i<actual.len() && expected[i]==actual[i] {
+            if i%65536==0 {check_worker_cancel(signal)?}
             if expected[i]==10 { line += 1; column = 1 } else { column += 1 }
             i += 1
         }
@@ -110,6 +129,7 @@ fn check_plate(name: str,expected: [u8],actual: [u8]) -> PlateCheck {
     let a = CursorLine {}
     let b = CursorLine {}
     loop {
+        if (result.reference_commands+result.actual_commands)%2048<2 {check_worker_cancel(signal)?}
         let left = next_command(expected,mut a)
         let right = if same { left } else { next_command(actual,mut b) }
         if !left && !right { break }
@@ -141,6 +161,13 @@ fn plate_zip_options() -> zip.Options {
 }
 
 fn parse_programs(path: str,move bytes: Vec<u8>) -> Programs needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    parse_programs_control(path,move bytes,signal)?
+}
+
+fn parse_programs_control(path:str,move bytes:Vec<u8>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Programs needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    check_worker_cancel(signal)?
     let files = Programs { data: Map.new<str,Vec<u8>>() }
     if path.ends_with(".gcode") || path.ends_with(".GCODE") {
         files.names.push("Metadata/plate_1.gcode")
@@ -148,6 +175,7 @@ fn parse_programs(path: str,move bytes: Vec<u8>) -> Programs needs { std.sys.Std
     } else if path.ends_with(".3mf") || path.ends_with(".3MF") {
         let archive = zip.Archive.from_bytes_with(bytes,plate_zip_options())?
         for entry in archive.entries() {
+            check_worker_cancel(signal)?
             let name = entry.path
             if !name.ends_with(".gcode") && !name.ends_with(".GCODE") { continue }
             if files.data.contains(name) { reject("Duplicate plate program")? }
@@ -166,19 +194,27 @@ fn parse_programs(path: str,move bytes: Vec<u8>) -> Programs needs { std.sys.Std
 }
 
 fn verify_programs(expected: Programs,actual: Programs) -> Verdict {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    verify_programs_control(expected,actual,signal) ?? Verdict{exact:false,plates:[]}
+}
+
+fn verify_programs_control(expected:Programs,actual:Programs,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Verdict fails {std.Malformed} {
     let result = Verdict { exact: !expected.names.is_empty(),plates:[] }
     for name in expected.names {
+        check_worker_cancel(signal)?
         let .Some(a) = expected.data.get_view(name) else { result.exact = false; continue }
         let .Some(b) = actual.data.get_view(name) else {
             result.plates.push(PlateCheck { path:name.clone(),status:"missing",reference_bytes:a.len(),reference_sha256:hex_digest(std.crypto.sha256(a.view_of())) })
             result.exact = false
             continue
         }
-        let r = check_plate(name,a.view_of(),b.view_of())
+        let r = check_plate_control(name,a.view_of(),b.view_of(),signal)?
         if !r.exact { result.exact = false }
         result.plates.push(move r)
     }
     for name in actual.names {
+        check_worker_cancel(signal)?
         if expected.data.contains(name) { continue }
         if actual.data.get_view(name) is .Some(b) {
             result.plates.push(PlateCheck { path:name.clone(),status:"unexpected",actual_bytes:b.len(),actual_sha256:hex_digest(std.crypto.sha256(b.view_of())) })

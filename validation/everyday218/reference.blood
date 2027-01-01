@@ -1,0 +1,114 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeReference {
+    input_sha256:str,exact_job:u64,exact_ms:u64,wall_job:u64,wall_ms:u64,wall_planes:u64,reference_segments:u64
+    cancelled_job:u64,cancelled_ms:u64,completed_job:u64,completed_ms:u64,failed_job:u64
+    preserved_layer:u64,preserved_deposit:u64,first_byte:u64,mismatch_layer:u64,mismatch_deposit:u64
+}
+
+// The file chooser belongs to the local user. Neither the path nor the
+// arbitrary labels and executable text inside the file belong in live state.
+fn private_reference(v:std.json.Value) -> bool {
+    let raw=v.encode()
+    !raw.contains("ledge.gcode.3mf") && !raw.contains("private-control") && !raw.contains("unlisted-feature") && !raw.contains("G1 X0 Y2")
+}
+
+fn kept_reference(base:std.json.Value,v:std.json.Value) -> bool {
+    if !same_checked_plate(base,v,count(v,"revision"),count(base,"layer"),count(base,"deposit"),!busy_job(v)) ||
+        !private_reference(v) {return false}
+    for key in ["layer_floor","selected","review_count","review_focus","review_status","zoom","yaw","tilt","pan_x","pan_y"] {
+        if field(base,key).encode()!=field(v,key).encode() {return false}
+    }
+    true
+}
+
+fn begin_reference(peer:NativePeer,base:std.json.Value,kind:str,path:str) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let sent=edit(peer,base,"$kind-start",path)
+    let j=job(sent)
+    if !busy_job(sent) || !kept_reference(base,sent) || count(j,"id")<=count(job(base),"id") ||
+        text(j,"kind")!=kind || !text(j,"value").is_empty() || text(j,"target")!=text(base,"target") ||
+        text(j,"input_sha256")!=text(base,"input_sha256") || count(j,"content_revision")!=count(base,"content_revision") {return .Null}
+    move sent
+}
+
+fn end_reference(peer:NativePeer,base:std.json.Value,start:std.json.Value,phase:str="completed") -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let id=count(job(start),"id")
+    if id==0 {return .Null}
+    let done=wait_job(peer,text(base,"target"),id)
+    if text(job(done),"phase")!=phase || text(job(done),"kind")!=text(job(start),"kind") || !kept_reference(base,done) {return .Null}
+    let page=edit(peer,done,"inspect","1")
+    if !yes(page,"ok") || !private_reference(page) || !kept_reference(base,field(page,"state")) ||
+        count(page,"revision")!=count(done,"revision") || !empty_file_receipt(peer,done) {return .Null}
+    move page
+}
+
+fn check_native_reference(dir:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The ledge did not reproduce the checked archive before comparison."
+    let checked=replay_layers(peer,initial,180,mut outcome)
+    if !yes(checked,"checked_export_available") || text(checked,"program_sha256")!=outcome.program_sha256 {return}
+    let .Some(audit)=outcome.audit else {return}
+    let base=edit(peer,checked,"review-focus","walls")
+    if !same_review(checked,base,count(checked,"revision")+1,161,audit.worst_wall_deposit) || text(base,"review_focus")!="walls" {return}
+
+    outcome.reason="The sliced ledge reference did not match the checked preview byte for byte."
+    let archive=std.path.join(std.path.parent(project) ?? "","ledge.gcode.3mf")
+    let same=end_reference(peer,base,begin_reference(peer,base,"compare-file",archive))
+    if text(field(same,"comparison"),"status")!="exact" {return}
+    let exact_state=field(same,"state")
+
+    outcome.reason="Comparing wall contact did not retain the exact verdict and aligned reference overlay."
+    let aligned=end_reference(peer,exact_state,begin_reference(peer,exact_state,"compare-walls",archive))
+    let walls=field(aligned,"wall_reference")
+    let candidate=field(walls,"candidate")
+    if text(aligned,"reference_pair")!="same" || !yes(walls,"aligned") || !yes(walls,"exact") || !yes(aligned,"overlay_available") || count(aligned,"reference_segments")==0 ||
+        count(candidate,"planes")==0 || text(candidate,"program_sha256")!=outcome.program_sha256 ||
+        candidate.encode()!=field(walls,"reference").encode() || field(aligned,"comparison").encode()!=field(same,"comparison").encode() {return}
+    let prior=field(aligned,"state")
+
+    // The raw file deliberately differs at byte one and at the first deposit.
+    // A long comment tail gives the worker real scanning work during cancellation.
+    outcome.reason="Could not create the raw reference."
+    let path=std.path.join(dir,"private-control.gcode")
+    let raw=std.bytes.Bytes.new()
+    raw.push_str("G90\n; CHANGE_LAYER\n; FEATURE: unlisted-feature\nG1 X0 Y2 E.03456\n")
+    for _ in 0..131072u64 {raw.push_str("; unlisted-feature 01234567890123456789012345678901234567890123\n")}
+    std.sys.Fs.write_atomic(path,raw)?
+
+    outcome.reason="Cancelling a file comparison changed the checked preview or either reference result."
+    let started=begin_reference(peer,prior,"compare-file",path)
+    if !yes(started,"ok") {return}
+    let cancel=edit(peer,started,"compare-cancel")
+    if !yes(cancel,"ok") || count(job(cancel),"id")!=count(job(started),"id") || !private_reference(cancel) {return}
+    let stopped=end_reference(peer,prior,started,"cancelled")
+    if field(stopped,"comparison").encode()!=field(same,"comparison").encode() ||
+        field(stopped,"wall_reference").encode()!=walls.encode() {return}
+    let cancelled=field(stopped,"state")
+
+    outcome.reason="The raw reference retry did not locate the first differing deposit."
+    let retry=end_reference(peer,cancelled,begin_reference(peer,cancelled,"compare-file",path))
+    let r=field(retry,"comparison")
+    if text(retry,"reference_pair")!="different" || text(r,"status")!="different" || count(r,"first_byte")!=1 || count(r,"layer")!=1 || count(r,"deposit")!=1 ||
+        !yes(r,"can_mark") || !yes(r,"can_focus") || text(field(r,"reference"),"e")!=".03456" ||
+        field(retry,"wall_reference").encode()!=walls.encode() {return}
+    let done=field(retry,"state")
+
+    outcome.reason="A missing file erased a completed comparison or changed approval."
+    let missing=std.path.join(dir,"private-control-missing.gcode")
+    let failed=end_reference(peer,done,begin_reference(peer,done,"compare-file",missing),"failed")
+    if field(failed,"comparison").encode()!=r.encode() || field(failed,"wall_reference").encode()!=walls.encode() {return}
+    let retained=field(failed,"state")
+    outcome.reason="Show move did not select the differing extrusion on the checked preview."
+    let jump=edit(peer,retained,"difference-layer")
+    if !same_checked_plate(base,jump,count(retained,"revision")+1,1,1) || !private_reference(jump) {return}
+    outcome.reference=.Some(NativeReference{input_sha256:text(base,"input_sha256"),
+        exact_job:count(job(exact_state),"id"),exact_ms:count(job(exact_state),"elapsed_ms"),
+        wall_job:count(job(prior),"id"),wall_ms:count(job(prior),"elapsed_ms"),wall_planes:count(candidate,"planes"),
+        reference_segments:count(aligned,"reference_segments"),cancelled_job:count(job(cancelled),"id"),cancelled_ms:count(job(cancelled),"elapsed_ms"),
+        completed_job:count(job(done),"id"),completed_ms:count(job(done),"elapsed_ms"),failed_job:count(job(retained),"id"),
+        preserved_layer:count(retained,"layer"),preserved_deposit:count(retained,"deposit"),
+        first_byte:count(r,"first_byte"),mismatch_layer:count(jump,"layer"),mismatch_deposit:count(jump,"deposit")})
+    outcome.status="passed"
+    outcome.reason=""
+}

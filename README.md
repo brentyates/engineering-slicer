@@ -178,7 +178,9 @@ Choose **Only part** and **Solo** to isolate a feature, then **Show all** to res
 
 **Raw G-code compatibility warning.** Bambu Studio 02.08.02.61 on macOS quit unexpectedly while opening a verified Engineering Slicer .gcode copy. Use Engineering Slicer Preview for visual inspection. Keep raw copies for offline text comparison. Do not print them.
 
-After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. [Try a small island on a shoulder](validation/island215/README.md).
+In Preview, choose **Review & Compare → Compare G-code** to compare a raw program or a sliced 3MF byte for byte. The window stays available for zoom and layer changes. **Cancel comparison** stops the job and keeps your previous report. A mismatch can take you to the first differing extrusion. The project check still determines export eligibility.
+
+After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. If the G-code and wall reports refer to different programs, Slicing Result flags the difference and the old overlay switches off. You can show it again with **Overlay file walls**. [Try a small island on a shoulder](validation/island215/README.md).
 
 **Peak speed** and **Peak flow** mark the first matching maximum among visible object deposits on this layer. The legend shows planned rates after cooling. Acceleration, package adjustments and actual machine motion can differ.
 

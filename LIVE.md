@@ -134,8 +134,8 @@ A processed request does not imply that project checks passed.
 | open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
-| compare-file | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
-| compare-walls | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
+| compare-file, compare-file-start | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
+| compare-walls, compare-walls-start | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
@@ -214,6 +214,10 @@ After **Compare wall contact**, read `wall_reference`. The two layer numbers can
 After a wall comparison, inspect `wall_reference.extent_layer` and `extent_reference_layer`. These layers cover the same Z interval. `max_extent_change_mm` compares total X or Y span. `extent_gap_mm` compares the two extrema on the more displaced side of that axis. `extent_side`, `extent_farther` and `extent_point` identify the outermost centerline endpoint in plate XY. The opposite path can be at a different transverse position. The view command `wall-extent` also enables the file overlay when available. A matching span can hide a missing internal feature.
 
 Use `outline-layer` for the worst missing edge or first finding. Check `outline_focus` and `outline_total` after navigating. A skipped loop marker identifies a vertex of the loop. A missing edge reports a projected extent along one axis. These controls change only the view. A new slice can change the numbering.
+
+Local file comparisons use the same job slot as [other comparisons](#follow-a-comparison). The local CLI waits for `compare-file` or `compare-walls`. Append `-start` to return as soon as the job queues. The window loads and compares the reference on a worker. Read the matching job ID, `stage`, `elapsed_ms` and `phase`. File paths stay out of `slice_job.value` and both file selection commands stay outside live MCP. Use `compare-cancel` with the current revision and target. A failed or cancelled attempt preserves the last completed report.
+
+Read `comparison.reference_sha256` for a single reference program. When both reports exist, `reference_pair` is `same`, `different` or `unknown` according to the reference programs. An empty string means at least one report is absent. An uncertain or different reference hides any active wall overlay. Inspect `reference_visible` and `overlay_available` before using `reference-walls` to change visibility. An exact match against one reference cannot certify a different program.
 
 After **Compare G-code** or `live compare-file`, inspect `comparison` using `live inspect` or `slicer_inspect`. An empty status means there is no comparison for this preview. Check `status` for byte equality (`exact`) before looking at layer and deposit. Decimal strings preserve small extrusion differences. Missing axis words stay blank. The locator uses positive XY extrusion moves in marked relative-extrusion layers. It can miss changes in unmarked programs. No file path, arbitrary feature comment or G-code line is sent to MCP. A slice-changing edit clears the result. Switching tabs without editing preserves it.
 

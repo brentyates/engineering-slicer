@@ -1,0 +1,76 @@
+namespace engineering_slicer
+
+// The worker receives a private path. Neither the progress channel nor
+// the status text carries local filenames or archive member names.
+fn reference_stage(n:u64) -> str {
+    match n {
+        1=>"Reading reference"
+        2=>"Checking file"
+        3=>"Packaging preview"
+        4=>"Comparing G-code"
+        5=>"Locating difference"
+        6=>"Preview walls"
+        7=>"Reference walls"
+        8=>"Matching wall layers"
+        _=>"Preparing"
+    }
+}
+
+fn reference_checkpoint(signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,stage:u64) fails {std.Malformed} {
+    post_slice_progress(signal,stage)
+    check_worker_cancel(signal)?
+}
+
+fn read_reference(mut d:Desk,kind:str,path:str,scripts:MachineScripts,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> bool needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,zip.Error,std.sys.IoError} {
+    if !can_compare_reference(d,kind) {return false}
+    reference_checkpoint(signal,1)?
+    let file=Upload{name:std.path.file_name(path) ?? "",bytes:std.sys.Fs.read(path)?}
+    reference_checkpoint(signal,2)?
+    if kind=="compare-walls" {
+        let report=compare_wall_upload(mut d,move file,scripts,signal)?
+        d.status=report.message.clone()
+        d.project_check.wall_reference=.Some(move report)
+    } else {
+        d.status=compare_upload(mut d,move file,scripts,signal)?
+    }
+    check_worker_cancel(signal)?
+    true
+}
+
+fn worker_reference(mut d:Desk,kind:str,path:str,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if cancel.is_cancelled() {return false}
+    let .Some(profile)=scripts else {return false}
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+    defer close_slice_progress(move signal)
+    let ok=read_reference(mut d,kind,path,profile,signal) ?? false
+    ok && !cancel.is_cancelled()
+}
+
+test "cancellable reference scans preserve the byte oracle and stop before contact or matching" {
+    provide {std.sys.Host} {
+        let active:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(0u64))
+        defer close_slice_progress(move active)
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        let angle:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(25*ANGLE_STAGE_STRIDE))
+        defer close_slice_progress(move angle)
+        post_slice_progress(angle,1040)
+        if angle is .Some(c) {assert c.with(|p| p.load(.Acquire))==25*ANGLE_STAGE_STRIDE+1040}
+        let code=wall_fixture("10",false)
+        for file in [code.clone(),code.replace("G1 X20 E1","G1 X19 E1"),code.replace("\n","\r\n"),"$code; end"] {
+            let r=check_plate_control("fixture",code,file,active)?
+            assert std.json.encode(r)==std.json.encode(check_plate("fixture",code,file))
+            assert r.exact==(code==file)
+        }
+        let blocked:Option<PlateCheck>=try check_plate_control("fixture",code,code,stop)
+        assert blocked.is_none()
+        let a=BranchScan{}
+        let b=BranchScan{}
+        let walls:Option<WallComparison>=try measure_wall_pair_control(code,code,mut a,mut b,stop)
+        assert walls.is_none() && a.stations.is_empty() && b.stations.is_empty()
+        if stop is .Some(c) {assert c.with(|p| p.load(.Acquire))==SLICE_CANCELLED_AT}
+        let result=measure_wall_pair_control(code,code,mut a,mut b,active)?
+        assert result.aligned && result.exact
+        if active is .Some(c) {assert reference_stage(c.with(|p| p.load(.Acquire)))=="Matching wall layers"}
+    }
+}

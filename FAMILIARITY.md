@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 243 coverage
+## Build 244 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -24,6 +24,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
 | Slicing Result → Openings | Browse by part, inspect the smallest diameter and its layer, compare model-only clearance, fit the plate again | Vertical round regions with wall evidence | Actual fit, support removal and arbitrary hole axes |
 | History and AI review | Step list with actor, before and after values and retained mesh counts, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | One representative change per step. Groups cover single-spool plate edits | Revise individual steps during review |
 | Upper right | Slice, check, cancel a slice, comparison or check, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
@@ -48,6 +49,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 244 keeps file comparisons under **Review & Compare** in the right sidebar. Open a checked single-spool preview. Compare its sliced 3MF, then choose **Compare wall contact** with the same reference. Zoom and cancel from the top right. Retry and choose **Overlay file walls**. Purple indicates the reference, with **Hide** beside its key. Repeat the G-code comparison using another program. Confirm the overlay disappears and **Different references** appears above the review findings. [Native regression](validation/everyday218/reference.blood)
 
 Build 243 adds **Check all** beside **Keep current angle** in the left sidebar. Start with a missing-tip warning in **Slicing Result**. Choose **Wider angles**, then **Check all**. The sidebar shows the part, current row, progress and who started the work. Zoom while it runs and use **Cancel comparison** at the top right. Retry and look for **Apply** only on available rows. The original plate stays visible until you choose one. The [mixed-plate test](validation/everyday218/angles.blood) holds export for the short part at layer 39 even with toolpaths on all 400 plate layers.
 

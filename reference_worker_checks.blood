@@ -1,0 +1,190 @@
+namespace engineering_slicer
+
+test "background reference actions keep file selection local and reject stale or competing requests" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        let tmp=std.r#test.TempDir.with_prefix("reference")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"private-reference.gcode")
+        for op in ["compare-file","compare-file-start","compare-walls","compare-walls-start"] {
+            assert !among(live_actions(),op)
+            let step=LiveAction{action:op.clone(),value:path.clone(),revision:s.revision}
+            let request=std.json.Value.parse(std.json.encode(step))?
+            let bad:Option<LiveAction>=try parse_live_step(request,s.revision)
+            assert bad.is_none() && !desktop_action(mut s,step,true)?
+        }
+        slice_for_review(mut s.d)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-walls-start",value:path.clone(),revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-file-start",value:"relative.gcode",revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-file-start",value:path.clone()},true)?
+        let request=LiveAction{action:"compare-file-start",value:path.clone(),revision:s.revision}
+        assert desktop_action(mut s,LiveAction{action:"zin"},false)?
+        assert !desktop_action(mut s,request,true)?
+        request.revision=s.revision
+        assert desktop_action(mut s,request,true)?
+        assert s.slice_job.kind=="compare-file" && s.slice_job.phase=="queued" && s.slice_job.ai
+        assert s.slice_job.value.is_empty() && s.slice_job.candidates==1 && s.slice_job.target==live_target(s)
+        assert s.slice_job.input_sha256==input_identity(s.d) && !inspect_live(s,1).contains("private-reference")
+        for op in ["slice-start","check-start","check-cancel","slice-cancel","compare-heights-start"] {
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),revision:s.revision},true)?
+        }
+        assert !desktop_action(mut s,LiveAction{action:"compare-file",value:path.clone(),revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-cancel",revision:request.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"compare-cancel",revision:s.revision},true)?
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="cancelled" && s.reference_path.is_empty()
+        assert !inspect_live(s,1).contains("private-reference") && !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "background reference results arriving after cancellation, Pause or a target change cannot replace a prior mismatch" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("reference")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"private-reference.gcode")
+        let s=proposal_test_plate()?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert live_summary(s).checked_export_available
+        let program=s.d.project_check.program_sha256.clone()
+        let spool=s.d.spool.clone()
+        std.sys.Fs.write_atomic(path,"; CHANGE_LAYER\n; FEATURE: SecretLabel\nG1 X0 Y2 E.03456\n")?
+        assert desktop_action(mut s,LiveAction{action:"compare-file",value:path.clone()},false)?
+        assert finish_test_trial(mut s) && reference_review(s.d).status=="different"
+        let mismatch=std.json.encode(reference_review(s.d))
+        let bytes=checked_plate(preview_archive(s.d,x1c_scripts()?)?)?
+        std.sys.Fs.write_atomic(path,bytes)?
+        for reason in ["cancel","pause","document","complete"] {
+            assert desktop_action(mut s,LiveAction{action:"compare-file-start",value:path.clone(),revision:s.revision},true)?
+            let id=s.slice_job.id
+            assert !live_summary(s).checked_export_available
+            let .Some(worker)=poll_slice(mut s,.None) else {assert false;return}
+            assert s.slice_job.phase=="running" && s.reference_path.is_empty() && !s.slice_job.stage.is_empty()
+            assert !inspect_live(s,1).contains("private-reference")
+            // Simulate input after the worker finished but before the next window poll.
+            let WorkerReply{result,digest,problem}=reap_slice(move worker)
+            let .Some(copy)=move result else {assert false;return}
+            assert copy.verification=="exact" && std.json.encode(reference_review(s.d))==mismatch
+            assert desktop_action(mut s,LiveAction{action:"layer",value:"5"},false)?
+            assert desktop_action(mut s,LiveAction{action:"deposit",value:"2"},false)?
+            assert desktop_action(mut s,LiveAction{action:"zin"},false)?
+            let zoom=s.d.camera.zoom
+            if reason=="cancel" {assert desktop_action(mut s,LiveAction{action:"compare-cancel"},false)?}
+            if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            if reason=="document" {s.document_number+=1}
+            complete_slice(mut s,id,.Some(move copy),digest,problem)
+            assert !slice_active(s) && s.d.current==4 && s.d.cursor.number==2 && s.d.camera.zoom==zoom
+            assert live_summary(s).checked_export_available && s.d.project_check.program_sha256==program
+            assert !s.dirty && s.d.undo.is_empty() && std.bytes.eq(s.d.spool.view_of(),spool.view_of())
+            assert !inspect_live(s,1).contains("private-reference") && !inspect_live(s,1).contains("SecretLabel")
+            if reason=="complete" {
+                assert s.slice_job.phase=="completed" && s.slice_job.candidate==1
+                assert reference_review(s.d).status=="exact" && s.d.comparison_move.number==0
+            } else {
+                assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else {"superseded"})
+                assert std.json.encode(reference_review(s.d))==mismatch
+                if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            }
+        }
+    }
+}
+
+test "background reference comparisons keep the checked program and visible wall overlay through failed retries" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("reference")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"private-walls.gcode.3mf")
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-motion-limits"},true)?
+        let program=s.d.project_check.program_sha256.clone()
+        let before=input_identity(s.d)
+        let edits=s.d.undo.len()
+        let bytes=checked_download(s.d,program,"supertack")?
+        std.sys.Fs.write_atomic(path,bytes)?
+        assert desktop_action(mut s,LiveAction{action:"compare-file-start",value:path.clone(),revision:s.revision},true)?
+        assert finish_test_trial(mut s) && reference_review(s.d).status=="exact"
+        assert desktop_action(mut s,LiveAction{action:"compare-walls-start",value:path.clone(),revision:s.revision},true)?
+        assert s.slice_job.kind=="compare-walls" && s.slice_job.value.is_empty() && s.slice_job.phase=="queued"
+        assert !inspect_live(s,1).contains("private-walls") && !overlay_available(s.d)
+        let worker=poll_slice(mut s,.None)
+        assert worker.is_some() && s.slice_job.phase=="running"
+        assert (desktop_action(mut s,LiveAction{action:"layer",value:"2"},false) ?? false)
+        drain_test_import(mut s,move worker)
+        assert s.slice_job.phase=="completed" && s.slice_job.candidate==1 && s.d.current==1
+        assert overlay_available(s.d) && !s.d.show_reference && !s.d.wall_overlay[1].marks.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"reference-walls"},true)?
+        let .Some(report)=s.d.project_check.wall_reference else {assert false;return}
+        assert report.exact && report.aligned && report.reference.program_sha256==program
+        let prior=std.json.encode(report)
+        let count=s.d.wall_overlay[1].marks.len()
+        std.sys.Fs.write_atomic(path,"private-invalid-archive")?
+        for op in ["compare-file","compare-walls"] {
+            assert desktop_action(mut s,LiveAction{action:op.clone(),value:path.clone()},false)?
+            assert !finish_test_trial(mut s) && s.slice_job.phase=="failed" && s.reference_path.is_empty()
+            assert s.d.show_reference && overlay_available(s.d) && s.d.wall_overlay[1].marks.len()==count
+            let .Some(current)=s.d.project_check.wall_reference else {assert false;return}
+            assert std.json.encode(current)==prior && reference_review(s.d).status=="exact"
+            let view=inspect_live(s,1)
+            assert !view.contains("private-walls") && !view.contains("private-invalid-archive")
+            assert live_summary(s).checked_export_available && input_identity(s.d)==before && s.d.undo.len()==edits
+        }
+        assert checked_download(s.d,program,"supertack")?==bytes
+        assert reference_pair(s.d)=="same" && reference_review(s.d).reference_sha256==program
+        let raw=std.path.join(tmp.path(),"private-reference.gcode")
+        std.sys.Fs.write_atomic(raw,"; CHANGE_LAYER\nG1 X0 Y2 E.03456\n")?
+        assert desktop_action(mut s,LiveAction{action:"compare-file",value:raw.clone()},false)?
+        assert finish_test_trial(mut s) && reference_pair(s.d)=="different"
+        assert !s.d.show_reference && overlay_available(s.d) && !s.d.camera.wall_extent && live_summary(s).checked_export_available
+        assert desktop_action(mut s,LiveAction{action:"reference-walls"},false)? && s.d.show_reference
+        std.sys.Fs.write_atomic(raw,checked_plate(bytes.clone())?)?
+        assert desktop_action(mut s,LiveAction{action:"compare-file",value:raw.clone()},false)?
+        assert finish_test_trial(mut s) && reference_pair(s.d)=="same" && s.d.show_reference
+        std.sys.Fs.write_atomic(path,bytes)?
+        assert desktop_action(mut s,LiveAction{action:"compare-walls",value:path.clone()},false)?
+        let id=s.slice_job.id
+        let .Some(late)=poll_slice(mut s,.None) else {assert false;return}
+        let WorkerReply{result,digest,problem}=reap_slice(move late)
+        assert result.is_some()
+        s.d.project_check.program_sha256="changed"
+        complete_slice(mut s,id,move result,digest,problem)
+        assert s.slice_job.phase=="superseded" && !overlay_available(s.d)
+        assert s.d.project_check.program_sha256=="changed" && s.d.undo.len()==edits
+    }
+}
+
+test "background reference progress and cancel remain accessible at compact and wide window sizes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let s=proposal_test_plate()?
+            slice_for_review(mut s.d)?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(848,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=ui.Id.root().child("root")
+            let panel=root.child("work").child("settings").child("comparison")
+            for kind in ["compare-file","compare-walls"] {
+                let label=reference_stage(if kind=="compare-file" {5u64} else {8u64})
+                assert label!=reference_stage(0)
+                s.slice_job=SliceJob{kind:kind.clone(),phase:"running",candidates:1,candidate:1,stage:move label}
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(stage)=scene.rect_of(panel.child("stage")) else {assert false;return}
+                assert stage.x>=9.0 && stage.x+stage.w<=357.0 && stage.y+stage.h<height
+                let .Some(cancel)=scene.rect_of(root.child("navigation").child("nav-compare-cancel-")) else {assert false;return}
+                assert cancel.x>width-220.0 && cancel.x+cancel.w<=width
+                scene.input(mut s,.Down{x:cancel.x+4.0,y:cancel.y+4.0})
+                scene.input(mut s,.Up{x:cancel.x+4.0,y:cancel.y+4.0})
+                assert s.events.len()==1 && s.events[0].action=="compare-cancel"
+                let action=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,action)
+                assert s.slice_job.phase=="cancelling" && s.d.preview && !s.dirty
+            }
+        }
+    }
+}
