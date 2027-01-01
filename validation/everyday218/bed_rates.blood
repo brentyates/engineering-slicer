@@ -1,0 +1,78 @@
+namespace everyday_acceptance
+
+fn bed_rate_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"bed-rates")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"bolt-rail.obj")
+    let base=std.path.join(dir,"skirt-control.3mf")
+    let project=std.path.join(dir,"skirt-feeds.3mf")
+    let archive=std.path.join(dir,"skirt-feeds.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+    let args=options("export",input)
+    for word in ["--brim-type","outer_only","--brim-width","4","--skirts","1","--skirt-distance","3"] {args.push(word.clone())}
+    let control=args.clone()
+    control.push("-o")
+    control.push(base.clone())
+    outcome.reason="Could not prepare a skirted rail at the default speeds."
+    if !ready(run(app,move control)?) {return}
+    let checked_base=run(app,["check-project",base.clone(),"--plate","supertack"])?
+    if !ready(checked_base) || !exact(checked_base.value) {return}
+    let report=SpeedReview{baseline_sha256:text(checked_base.value,"program_sha256")}
+    for word in ["--initial-speed","29.125","--first-fill-speed","55.25","-o",project.clone()] {args.push(word.clone())}
+    outcome.reason="First-layer speed overrides did not produce an editable project."
+    if !ready(run(app,move args)?) {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"bolt-rail.obj","machine":"x1c","orientation":"z","plate":"supertack","brim_type":"outer_only","brim_width":4,"skirts":1,"skirt_distance":3,"initial_speed":29.125,"first_fill_speed":55.25,"limit_flow":true,"limit_wipes":true,"output":"remote.3mf"}}}"#
+    outcome.reason="MCP and CLI disagree on the first-layer settings."
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(std.path.join(dir,"remote.3mf"))?!=std.sys.Fs.read(project)? {return}
+    report.mcp_identical=true
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The saved program must include 604 first-layer deposits and both configured speeds."
+    let read=run(app,["inspect",archive.clone(),"--handoff","true"])?
+    if !ready(read) || !yes(read.value,"checksum_verified") || outcome.program_sha256==report.baseline_sha256 {return}
+    let speeds=field(field(field(read.value,"x1c_audit"),"motion"),"speeds")
+    if !audit_ranges(archive,speeds,4672,mut report,mut outcome.reason)? || report.first_moves!=604 {return}
+    report.features=["first_skirt","first_brim","first_walls","first_fill"]
+    let sizes=[4u64,304,20,276]
+    let positions=[1u64,5,309,329]
+    for i in 0..report.features.len() {
+        let key=report.features[i]
+        let target=if i==3 {55.25f64} else {29.125}
+        let item=field(speeds,key)
+        let previous=field(field(checked_base.value,"command_speeds"),key)
+        if count(previous,"moves")!=sizes[i] || measure(previous,"peak_mm_s")!=if i==3 {105.0f64} else {50.0f64} {return}
+        if count(item,"moves")!=sizes[i] || count(item,"layer")!=1 || count(item,"deposit")!=positions[i] ||
+            measure(item,"peak_mm_s")!=target || measure(item,"low_mm_s")!=target {return}
+        report.moves.push(sizes[i])
+        report.layers.push(1)
+        report.deposits.push(positions[i])
+        report.peak_mm_s.push(target)
+    }
+    outcome.speed_review=.Some(move report)
+    if native {spawn_native(app,mut outcome,base,"bed-rates")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_bed_rates(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.speed_review.clone() else {return}
+    outcome.reason="The two first-layer fields should commit as one adhesion edit."
+    let changed=edit(peer,initial,"adhesion","first-speed=29.125,first-fill=55.25")
+    if !yes(changed,"ok") || !unchecked(changed) || count(changed,"undo")!=1 || !yes(changed,"dirty") {return}
+    let current=replay_layers(peer,changed,40,mut outcome)
+    if !yes(current,"check_passed") || text(current,"program_sha256")!=outcome.program_sha256 {return}
+    let page=edit(peer,current,"inspect","1")
+    outcome.reason="A native move selection differs from independent archive replay."
+    if !yes(page,"ok") || !locate_ranges(peer,mut current,page,mut report) {return}
+    outcome.reason="Undo did not recover the original checked rail."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || text(undo,"input_sha256")!=text(initial,"input_sha256") || !unchecked(undo) || yes(undo,"dirty") {return}
+    let restored=replay_layers(peer,undo,40,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.native_undo_sha256=text(restored,"program_sha256")
+    outcome.speed_review=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

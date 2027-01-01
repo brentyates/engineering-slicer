@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 309 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 310 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v71`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty fixture cases. With `--headless`, twenty-six additional cases run for a total of 67.
+The runner reports one JSON record with corpus version `everyday218/v72`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-one fixture cases. With `--headless`, twenty-six additional cases run for a total of 68.
 
 | Case | Pass condition |
 |---|---|
@@ -831,7 +831,7 @@ jq -e 'select(.passed and .exact and .replay_checked) | .command_speeds' "$dir/c
 "$app" benchmark "$@" --process-preset examples/Ledge-speeds.esprocess --runs 7
 ```
 
-Choose **Preview → Speed** and find **G-code speeds**. Each row selects the first occurrence of its peak. Compare the numbers below with the command report. All feed rates are in mm/s.
+Choose **Preview → Speed** and find **G-code speeds**. The Low and Peak buttons select the first occurrence of each extreme. Compare the numbers below with the command report. All feed rates are in mm/s.
 
 | Feature | Control peak | Adjusted peak | Adjusted moves | Layer | Deposit |
 |---|---:|---:|---:|---:|---:|
@@ -841,7 +841,7 @@ Choose **Preview → Speed** and find **G-code speeds**. Each row selects the fi
 | Support interface | 159.12 | 28 | 93 | 158 | 5 |
 | Travel | 500 | 180 | 4,528 | 1 | After 4 |
 
-The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is removed. Print rows skip the first layer, whose speeds are set separately. The travel row includes known XY moves without extrusion from layer one. Pure Z lifts, wipes and primes do not enter that row. The [sequence check](../../x1c_sequence.blood) also verifies lift and inherited transfer feed limits. Check `cases[60].speed_review` for the native selection and undo evidence. Support gaps on layer 2 and an isolated wall on layer 161 remain warnings. This is an offline comparison only.
+The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is removed. The separate first-layer rows account for 123 deposits on the adjusted plate. Support and gap fill both reach 50 mm/s on the bed. Later overhang walls range from 10 to 50 mm/s, while all twelve floating shell moves use 50 mm/s. The lowest outer wall rate is 29.533 mm/s on layer 160, deposit 5. The [independent reader](feed_ranges.blood) checks all 10,565 deposits across 15 rows. It reads the stored G-code directly, including a feed with an adjacent comment on layer 175. The headless scene visits both extremes of each row. The travel row includes known XY moves without extrusion from layer one. Pure Z lifts, wipes and primes do not enter that row. The [sequence check](../../x1c_sequence.blood) also verifies lift and inherited transfer feed limits. Check `cases[60].speed_review` for the native selection and undo evidence. Support gaps on layer 2 and an isolated wall on layer 161 remain warnings. This is an offline comparison only.
 
 ### Clone and delete a linked selection
 
@@ -873,9 +873,40 @@ The control rotates each post separately and places it at its calculated center.
 
 The runner replaces the temporary preset with [Ledge and rib speeds](../../examples/Ledge-speeds.esprocess) before reopening the saved project. It checks the original program digest, reads back the archive and counts seven top and five bottom layers among 80 layers. With `--headless`, a new editor session must reproduce the same checked program. Read `cases[66].preset_snapshot`. The [library tests](../../library_checks.blood) separately exercise the native file picker in memory, search, per-setting choices, live access and Undo.
 
+### Compare first-layer speeds
+
+[Case 68](bed_rates.blood) uses the Z-up [rail](../../examples/bolt-rail.obj) with a 4 mm outer brim and one skirt 3 mm away. Compare two checked exports using the same X1C SuperTack process.
+
+```sh
+set -e
+app="$PWD/build/engineering-slicer"
+dir="$(mktemp -d)"
+set -- examples/bolt-rail.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true --brim-type outer_only --brim-width 4 \
+  --skirts 1 --skirt-distance 3
+"$app" export "$@" -o "$dir/control.3mf"
+"$app" export "$@" --initial-speed 29.125 --first-fill-speed 55.25 -o "$dir/adjusted.3mf"
+for name in control adjusted
+do
+  "$app" check-project "$dir/$name.3mf" --plate supertack |
+    jq -e 'select(.passed and .exact) | .command_speeds | with_entries(select(.key | startswith("first_")))'
+done
+```
+
+In **Preview → Speed → G-code speeds**, select the low and peak feeds on the adjusted plate. Both buttons should select the first matching move when all rates in a row are equal.
+
+| First layer | Moves | First deposit | Control mm/s | Adjusted mm/s |
+|---|---:|---:|---:|---:|
+| Skirt | 4 | 1 | 50 | 29.125 |
+| Brim | 304 | 5 | 50 | 29.125 |
+| Walls | 20 | 309 | 50 | 29.125 |
+| Fill | 276 | 329 | 105 | 55.25 |
+
+Read `cases[67].speed_review` for the two file exports, independent archive scan and live selections. The four rows sum to 604 deposits. The scan also checks all later extrusion rows for a total of 4,672 deposits. After Undo and a fresh check, the control program digest must return. Hardware speed and first-layer adhesion remain unmeasured.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 67 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 68 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

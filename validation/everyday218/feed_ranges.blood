@@ -1,0 +1,119 @@
+namespace everyday_acceptance
+
+// Independent pass over the archived model. Keep the modal F and role
+// across layer boundaries, but restart the deposit ordinal each time.
+@derive(Copy,std.Json)
+struct FeedSpan {
+    moves:u64=0,low_mm_s:f64=0.0,peak_mm_s:f64=0.0
+    low_layer:u64=0,low_deposit:u64=0,layer:u64=0,deposit:u64=0
+}
+
+fn print_key(feature:str,first:bool) -> str {
+    if first {
+        return match feature {
+            "Inner wall" | "Outer wall" | "Overhang wall"=>"first_walls"
+            "Bottom surface" | "Sparse infill" | "Internal solid infill"=>"first_fill"
+            "support" | "Support interface"=>"first_support"
+            "Brim"=>"first_brim"
+            "Skirt"=>"first_skirt"
+            "Gap infill"=>"first_gap"
+            _=>"first_other"
+        }
+    }
+    match feature {
+        "Inner wall"=>"inner"
+        "Outer wall"=>"outer"
+        "Overhang wall"=>"overhang"
+        "Floating vertical shell"=>"floating"
+        "Internal solid infill"=>"solid"
+        "Top surface"=>"top"
+        "Sparse infill"=>"sparse"
+        "Bridge"=>"bridge"
+        "Gap infill"=>"gap"
+        "support"=>"support"
+        "Support interface"=>"interface"
+        _=>"other"
+    }
+}
+
+fn archived_feeds(path:str) -> Map<str,FeedSpan> needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let zipfile=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let program=std.text.from_utf8(zipfile.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let rows=Map.new<str,FeedSpan>()
+    let layer=0u64
+    let index=0u64
+    let role=""
+    let rate=0.0f64
+    for line in program.lines() {
+        if line=="; MACHINE_END_GCODE_START" {break}
+        if line=="; CHANGE_LAYER" {layer+=1;index=0;continue}
+        if layer==0 {continue}
+        if line.starts_with("; FEATURE: ") {role=line[11..].trim().clone();continue}
+        if !line.starts_with("G1 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") && !line.starts_with("G0 ") {continue}
+        let amount=0.0f64
+        let planar=false
+        // Studio-style cooling markers can touch the feed word directly.
+        let body=line.split(";")
+        for word in body[0].split(" ") {
+            if word.starts_with("X") || word.starts_with("Y") {planar=true}
+            if word.starts_with("F") {rate=(std.num.parse_f64(word[1..]) ?? 0.0)/60.0}
+            if word.starts_with("E") {amount=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if !planar || amount<=0.0 {continue}
+        if rate<=0.0 || role.is_empty() {return Map.new<str,FeedSpan>()}
+        index+=1
+        let key=print_key(role,layer==1)
+        let item=rows.get(key) ?? FeedSpan{}
+        if item.moves==0 || rate<item.low_mm_s {item.low_mm_s=rate;item.low_layer=layer;item.low_deposit=index}
+        if rate>item.peak_mm_s {item.peak_mm_s=rate;item.layer=layer;item.deposit=index}
+        item.moves+=1
+        rows.insert(key.clone(),item)
+    }
+    move rows
+}
+
+fn matching_span(s:FeedSpan,row:std.json.Value) -> bool {
+    count(row,"moves")==s.moves && count(row,"low_layer")==s.low_layer && count(row,"low_deposit")==s.low_deposit &&
+        count(row,"layer")==s.layer && count(row,"deposit")==s.deposit &&
+        (measure(row,"low_mm_s")-s.low_mm_s).abs()<0.00003 && (measure(row,"peak_mm_s")-s.peak_mm_s).abs()<0.00003
+}
+
+fn audit_ranges(archive:str,speeds:std.json.Value,expected:u64,mut report:SpeedReview,mut reason:str) -> bool
+    needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let rows=archived_feeds(archive)?
+    let names=["first_walls","first_fill","first_support","first_gap","first_skirt","first_brim","first_other",
+        "outer","inner","sparse","solid","top","bridge","gap","support","interface","overhang","floating","other"]
+    for key in names {
+        let span=rows.get(key) ?? FeedSpan{}
+        let row=field(speeds,key)
+        if !row.is_object() || !matching_span(span,row) {
+            reason="Archive $key measured ${std.json.encode(span)} but the slicer reported ${row.encode()}."
+            return false
+        }
+        if span.moves==0 {continue}
+        report.print_moves+=span.moves
+        if key.starts_with("first_") {report.first_moves+=span.moves}
+        report.range_keys.push(key.clone())
+        report.ranges.push(span)
+    }
+    if report.print_moves!=expected {reason="The archive has ${report.print_moves} classified moves. Expected $expected."}
+    report.print_moves==expected
+}
+
+fn locate_ranges(peer:NativePeer,mut current:std.json.Value,page:std.json.Value,mut report:SpeedReview) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    for i in 0..report.range_keys.len() {
+        let key=report.range_keys[i]
+        let span=report.ranges[i]
+        if !matching_span(span,field(field(page,"command_speeds"),key)) {return false}
+        for op in ["speed-low","speed-peak"] {
+            let layer=if op=="speed-low" {span.low_layer} else {span.layer}
+            let index=if op=="speed-low" {span.low_deposit} else {span.deposit}
+            let point=edit(peer,current,op,key)
+            if !same_checked_plate(current,point,count(current,"revision")+1,layer,index) {return false}
+            report.range_selections+=1
+            current=move point
+        }
+    }
+    true
+}

@@ -1,0 +1,175 @@
+namespace engineering_slicer
+
+test "feed ranges classify bed roles once and keep the earliest equal feed" {
+    let s=CommandSpeeds{}
+    let n=0u64
+    for feature in ["Outer wall","Inner wall","Overhang wall","Bottom surface","Internal solid infill","Sparse infill",
+        "support","Support interface","Skirt","Brim","Gap infill","Unknown"] {
+        n+=1
+        let label="; FEATURE: $feature"
+        note_feature_speed(mut s,speed_feature(std.bytes.of_str(label)),1,n,1800.0f32)
+    }
+    assert s.first_walls.moves==3 && s.first_fill.moves==3 && s.first_support.moves==2 && s.first_other.moves==1
+    assert s.first_brim.moves==1 && s.first_skirt.moves==1 && s.first_gap.moves==1
+    assert s.first_walls.deposit==1 && s.first_walls.low_deposit==1 && s.first_fill.low_deposit==4
+    assert s.first_support.low_mm_s==30.0 && s.first_support.peak_mm_s==30.0 && s.support.moves==0
+    note_feature_speed(mut s,8,2,4,3300.0f32)
+    note_feature_speed(mut s,8,3,7,2100.0f32)
+    note_feature_speed(mut s,8,4,9,2100.0f32)
+    assert s.support.moves==3 && s.support.layer==2 && s.support.peak_mm_s==55.0
+    assert s.support.low_layer==3 && s.support.low_deposit==7 && s.support.low_mm_s==35.0
+    assert s.first_support.deposit==7 && s.first_support.layer==1
+}
+
+test "feed ranges reconcile every deposit and locate lows and peaks on a checked ledge with supports" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--add","examples/thin-rib.obj","--process-preset","examples/Ledge-speeds.esprocess",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let rates=s.d.project_check.command_speeds
+        let hash=s.d.project_check.program_sha256.clone()
+        assert hash=="EAEEF0998F18FF458E9B13458EA5EA15B14CF3B6ECFB87179B19B20264639ABC"
+        assert rates.overhang.moves==6 && rates.floating.moves==12 && rates.other.moves==0
+        assert rates.first_walls.moves==12 && rates.first_fill.moves==88 && rates.first_support.moves==22 && rates.first_gap.moves==1
+        assert rates.first_support.peak_mm_s==50.0 && rates.support.peak_mm_s==75.0
+        assert rates.first_gap.low_mm_s==50.0 && rates.gap.low_mm_s==32.0
+        assert rates.first_fill.peak_mm_s==105.0 && rates.first_fill.deposit==31
+        assert rates.outer.low_layer==160 && rates.outer.low_deposit==5 && (rates.outer.low_mm_s-29.53333333).abs()<0.000001
+        assert rates.outer.layer==2 && rates.outer.deposit==1 && rates.outer.peak_mm_s==65.0
+        let sum=0u64
+        let total=0u64
+        let frozen=LiveAction{action:"speed-low",value:"outer",revision:s.revision}
+        s.connected=false
+        assert !desktop_action(mut s,frozen,true)?
+        s.connected=true
+        assert !desktop_action(mut s,LiveAction{action:"speed-low",value:"outer"},true)?
+        for key in speed_names() {
+            let rate=speed_sample(rates,key)
+            if key.starts_with("first_") {sum+=rate.moves}
+            if key!="travel" {total+=rate.moves}
+            for op in ["speed-low","speed-peak"] {
+                let a=parse_live_step(std.json.Value.parse("{\"action\":\"$op\",\"value\":\"$key\"}")?,s.revision)?
+                let ok=desktop_action(mut s,a,true)?
+                assert ok==(rate.moves>0)
+                if !ok {continue}
+                let layer=if op=="speed-low" {rate.low_layer} else {rate.layer}
+                let index=if op=="speed-low" {rate.low_deposit} else {rate.deposit}
+                assert s.d.current+1==layer && s.d.cursor.number==index && s.d.range_view.single && s.d.shading=="speed"
+                assert s.d.project_check.checked_export_available && s.d.project_check.program_sha256==hash
+                assert s.d.undo.is_empty()
+            }
+        }
+        assert sum==s.d.layers[0].deposits && sum==123 && total==s.d.project_check.moves
+        assert !desktop_action(mut s,frozen,true)?
+    }
+}
+
+test "feed ranges separate fractional brim skirt and fill feeds and restore the actual bed program" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--brim-type","outer_only","--brim-width","4","--skirts","1","--skirt-distance","3",
+            "--initial-speed","29.125","--first-fill-speed","55.25","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let rates=s.d.project_check.command_speeds
+        assert rates.first_skirt.moves==4 && rates.first_brim.moves==304 && rates.first_walls.moves==20 && rates.first_fill.moves==276
+        assert s.d.layers[0].deposits==604
+        let code=checked_plate(preview_archive(s.d,x1c_scripts()?)?)?
+        let spans=layer_spans(code.view_of())
+        let cursor=DepositCursor{}
+        let layer=deposit_layer(code.view_of()[spans[0].begin..spans[0].end],mut cursor,1)?
+        assert layer.brim.len()==rates.first_brim.moves && layer.model.len()==300
+        for key in ["first_skirt","first_brim","first_walls","first_fill"] {
+            let sample=speed_sample(rates,key)
+            let target=if key=="first_fill" {55.25f64} else {29.125}
+            assert sample.low_mm_s==target && sample.peak_mm_s==target && speed_target(s.d.job,key)==target
+            assert show_speed_peak(mut s.d,key,true) && s.d.cursor.number==sample.low_deposit
+            assert show_speed_peak(mut s.d,key) && s.d.cursor.number==sample.deposit
+            assert s.d.camera.whole && s.d.current==0
+        }
+        let last=s.d.cursor.number
+        assert !show_speed_peak(mut s.d,"first_support",true) && s.d.cursor.number==last
+        for i in 0..layer.feeds.len() {assert layer.feeds[i]==if i<24 {1747.5f32} else {3315.0f32}}
+    }
+}
+
+test "feed ranges in light preview select first layer and later moves with native buttons" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--brim-type","outer_only","--brim-width","4","--skirts","1","--skirt-distance","3","--initial-speed","29.125",
+            "--first-fill-speed","55.25","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"speed"},false)?
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1012,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("slicing-result").child("command-speeds")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            for key in ["first_walls","first_fill","first_brim","first_skirt","outer","travel"] {
+                let row=root.child("speed-$key")
+                let low=row.child("-speed-low-$key")
+                let peak=row.child("-speed-peak-$key")
+                let .Some(a)=scene.rect_of(low) else {assert false;return}
+                let .Some(b)=scene.rect_of(peak) else {assert false;return}
+                assert a.x>=width-380.0 && a.x+a.w<=b.x && b.x+b.w<=width
+            }
+            let key=if width<1200.0 {"first_brim"} else {"outer"}
+            let op=if width<1200.0 {"speed-peak"} else {"speed-low"}
+            let id=root.child("speed-$key").child("-$op-$key")
+            let .Some(initial)=scene.rect_of(id) else {assert false;return}
+            for _ in 0..160u64 {
+                if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<height-55.0 {break}
+                scene.input(mut s,.Wheel{x:initial.x+4.0,y:height-170.0,dy:28.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(button)=scene.rect_of(id) else {assert false;return}
+            assert button.y>=60.0 && button.y+button.h<height-40.0
+            scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+            scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+            assert s.events.len()==1 && s.events[0].action==op && s.events[0].value==key
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+            assert s.d.current==if width<1200.0 {0u64} else {23u64}
+            assert s.d.cursor.number==if width<1200.0 {5u64} else {3u64}
+            assert s.d.range_view.single && s.d.project_check.checked_export_available
+        }
+    }
+}
+
+test "feed ranges advertise numeric first layer inputs and reject ambiguous entries in offline tools" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve("examples")?
+        let listed=rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,root)
+        let message=std.json.Value.parse(listed)?
+        let tools=((message.get("result") ?? .Null).get("tools") ?? .Null)
+        let found=false
+        for i in 0..tools.len() {
+            let tool=tools.at(i) ?? .Null
+            if (tool.get("name") ?? .Null).as_str()!=.Some("export") {continue}
+            let props=(tool.get("inputSchema") ?? .Null).get("properties") ?? .Null
+            for field in ["initial_speed","first_fill_speed","skirts","skirt_distance"] {
+                let spec=props.get(field) ?? .Null
+                let kind=if field=="skirts" {"integer"} else {"number"}
+                assert (spec.get("type") ?? .Null).as_str()==.Some(kind)
+                let req=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"bolt-rail.obj","FIELD":"2"}}}"#
+                let reply=rpc(req.replace("FIELD",field),root)
+                assert reply.contains("Expected a number for $field")
+            }
+            found=true
+        }
+        assert found
+    }
+}

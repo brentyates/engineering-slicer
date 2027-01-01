@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 309 coverage
+## Build 310 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -43,7 +43,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Quality → Precision | Fit arcs, Gyroid arcs and arc tolerance. Search for Gyroid arcs or choose Gyroid to reveal it. | [Preview](validation/gyroid289/README.md) shows the move savings and jumps to the largest fit error. | Confirm the interaction with a mouse on the Mac and inspect printed infill. |
 | Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First layer, outer and inner walls, sparse and solid infill, top, bridge, gap, support, interface and travel. Cooling and motion limits below. | Standard X1C SuperTack. Support fields explain Auto and when a target is inactive. | Acceleration and overhang speed editing |
-| Preview → Speed | [G-code speeds](validation/everyday218/README.md#inspect-commanded-speeds) shows target and peak by feature. Select a rate to move the layer and move sliders. | Measured from the model commands. Travel selects an event. | First-layer feed comparison and hardware timing |
+| Preview → Speed | [G-code speeds](validation/everyday218/README.md#inspect-commanded-speeds) groups first-layer and later feeds separately. Select Low or Peak to move both sliders. | Measured from the model commands. Travel selects an event. | Hardware timing and acceleration comparison |
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Speed and adhesion presets |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
