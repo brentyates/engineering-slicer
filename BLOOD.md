@@ -983,3 +983,11 @@ Reproduce the [mixed plate checks](validation/everyday218/README.md#follow-the-n
 The existing cursor clipping test removed a later object's paths. Indexing the full trace against that shorter view triggered a native bounds trap. The filter now marks the missing tail hidden. The original test passes unchanged. The [raster checks](event_draw_checks.blood) distinguish the real wipe departure from a straight connector and test projection of a rising arc. Hardware paths remain unobserved.
 
 With four workers, the incremental frozen build took 4.691 s. All 1,474 uncached native tests passed in 69.39 s and all 57 everyday cases passed in 68.02 s, including the new case in 1.197 s. All 25 offline tests and 31 kit checks passed. Across 42 comparisons with Build 281, program digests stayed the same and the wedge remained held. Studio comparisons remain separate.
+
+## Build 283 Preview picking
+
+The [picker](preview_pick.blood) projects the active layer through the rendering camera. It shares the renderer’s chord count and helical interpolation. Reusing the original cursor addresses avoids a pick buffer and a second toolpath representation. The cost of a click scales with visible segments and trace filtering on that layer. [Seam navigation](seam_cursor.blood) walks the layer once with two candidate cursors. Neither operation changes the sliced program.
+
+Run the [mixed plate exercise](validation/everyday218/README.md#pick-a-wall-and-step-through-seams). The 400-layer native case located move 2 again at canvas coordinates (424.0824, 540), visited seams at 5 and 1, then verified two refusals with hidden walls. The 500-layer window also picked a G3 lift with a 0.40 mm rise. The light-window tests cover cancellation, a changed revision, pan, orbit and Shift-arrow selection. Input was synthesized. Dense-layer click latency and human pointing accuracy remain unmeasured.
+
+With Blood 0.0.28, four workers and local X1C profiles, a frozen incremental release build took 3.827 s. The uncached native suite passed 1,481 tests in 85.69 s. All 58 everyday cases passed in 69.82 s, including path picking in 0.746 s. These runs overlapped. All 25 offline tests and 31 temporary Mac bundle checks passed. The 42 program digests matched Build 282, including the wedge that still failed checks. No physical print was attempted.

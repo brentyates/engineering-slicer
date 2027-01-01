@@ -221,6 +221,8 @@ A processed request does not imply that project checks passed.
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
 | difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
 | event | One-based non-deposit command on the current layer. Selects the event and enables Travel and Retract. |
+| pick-path | Send `x,y` on the 1440 × 1080 Preview canvas. Pick a visible current-layer move, seam ring or traced event. |
+| seam-prev, seam-next | Select a filtered seam start in print order, showing the seam overlay. No value. |
 | event-prev, event-next | Step between visible events, skipping filtered paths. From the complete layer, start at the last or first event respectively. |
 | event-clear | Show the complete layer and keep the enabled overlays. |
 | deposit | One-based extrusion move in this preview layer. Use the current revision. |
@@ -424,6 +426,14 @@ Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_l
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Include `--measure-paths true` or MCP `measure_paths: true` to obtain current contact. The geometric screen leaves candidate contacts null. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 
 Headless `compare_opening` accepts a relative editable `model`, an integer `opening`, a `rotation` such as `x,90` and optional `expect_sha256` from the original `check_project` program. It uses the saved settings, reevaluates a single X or Y rotation up to 90° and writes no files. Read `measured`, `trial.openings`, `trial.available`, `trial.message` and `trial.program_sha256`. Use the [CLI example](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) to compare the same trial.
+
+## Pick a visible path
+
+Inspect the current target and revision. In single-spool Preview, `anchor` gives the projected midpoint of the selected path or event, or null if unavailable. Its origin is the top left of the canvas. Decimal coordinates must satisfy 0 ≤ x < 1440 and 0 ≤ y < 1080. Use `pick-path` with a value like `720,540`. Inspect again to read `deposit_detail` or `motion_events.event`. An anchor is a location. On overlapping lines, seam rings and stationary markers have priority. Use a numbered jump to guarantee identity.
+
+Picking follows the visible portion of the active layer. To check a midpoint again, send `full-layer`, then use the new revision and the same point if the camera, filters and layer are unchanged. A miss leaves the revision and cursor intact. Use the actual desktop viewport bounds to map a pointer, excluding the panels and sliders.
+
+The inspection's `seams.total` counts starts on the whole layer under the current object and feature filters. `selected` is the one-based visible seam index or zero. `previous` and `next` are original extrusion numbers, with zero at a boundary. From the whole layer they point to the last and first starts. A successful jump sets `state.seams` to true and leaves the document and undo stack unchanged.
 
 ## Follow motion commands
 

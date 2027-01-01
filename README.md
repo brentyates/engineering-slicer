@@ -408,6 +408,14 @@ Use **Strength → Compare plate settings** to try wall count, infill or support
 
 Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
+### Pick a path in Preview
+
+Click a line on the active layer to inspect its move. The bottom slider stops there and the caption identifies the part, feature, command, length and endpoint. Press **←** or **→** to step. Click **All** to restore later moves before picking one of them. Drag to orbit, right-drag to pan and scroll to zoom. When lines overlap, use **Single**, zoom in or hide the other features.
+
+Turn on **Seam** in **Slicing Result** and click a ring to select the extrusion that starts there. The arrows beneath **Seam** and **Shift ←** / **Shift →** walk the seam starts in print order. From **All**, step forward to the first or backward to the last. The search includes later moves beyond the slider, respects object and feature filters and stops at each end.
+
+With **Travel** or **Retract** visible you can click traced X1C motion too. If commands share a position, use **E** for a specific event. The lower stack, estimated travel, first-layer coverage diagram and multicolor planning view have no selectable move numbers. See the [mixed plate exercise](validation/everyday218/README.md#pick-a-wall-and-step-through-seams).
+
 ### Inspect travel and retraction
 
 Slice a single-spool X1C project with the local machine profiles available. In **Preview**, choose **Events** beside the bottom move slider. Drag the slider, use the wheel over it or press the left and right arrows. Press **E** to enter an event number. **M** still goes to an extrusion. **All** displays the complete layer. Changing layers leaves event selection. Event numbers follow the emitted program and keep their original positions when paths are hidden.

@@ -33,11 +33,12 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 282
+## Evidence at Build 283
 
 | Demonstrated offline | What is still open |
 |---|---|
-| [Travel and retraction](validation/everyday218/README.md#follow-the-nozzle-between-extrusions) use the emitted X1C commands in Preview and an independent read of the saved program. The slider, arrow keys and typed event entry keep the extrusion numbers intact. | Single-spool only. Startup and shutdown paths are outside the layer trace. Direct 3D picking remains open. |
+| [Active layer picking](validation/everyday218/README.md#pick-a-wall-and-step-through-seams) shares the same selection across the mouse, bottom slider, keyboard and live commands. Seam navigation can reach later starts beyond the slider. | Coincident paths need filters or a numbered jump. Compare with human mouse and trackpad use on dense parts. |
+| [Travel and retraction](validation/everyday218/README.md#follow-the-nozzle-between-extrusions) use the emitted X1C commands in Preview and an independent read of the saved program. The slider, arrow keys and typed event entry keep the extrusion numbers intact. | Single-spool only. Startup and shutdown paths are outside the layer trace. |
 | [Cooling inspection](README.md#inspect-cooling-and-minimum-layer-time) shows commanded fan levels, the largest slowdown and layers below the time target. Raising the speed floor to 37.5 mm/s put 445 of 500 layers below 8 s. Undo restored the original program. | Actual cooling, RPM and print quality remain unmeasured. |
 | [Preview color modes](validation/everyday218/README.md#compare-preview-colors-and-layer-times) use object swatches, line width, layer height and layer time. Click a time bar to inspect its longest layer. | Time is estimated. Physical timing remains open. |
 | [Support painting](validation/everyday218/README.md#keep-a-bore-clear) blocks the bore ceiling or enforces only the ledge on one instance. Both produce identical checked programs. | Flat face fill. Verify bridges and removal on hardware. Studio paint import and freehand brushes remain open. |

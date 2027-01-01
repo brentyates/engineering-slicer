@@ -1,0 +1,136 @@
+namespace engineering_slicer
+
+// Work in the same full-resolution canvas as the view cube. Lower shells,
+// the contact-plan substitute and estimated transfers have no pick IDs.
+fn on_preview_canvas(p:XY) -> bool {
+    p.x>=0.0 && p.x<1440.0 && p.y>=0.0 && p.y<1080.0
+}
+
+fn pickable_plane(d:Desk) -> bool {
+    d.preview && !d.plan.tools.preview_only && d.current<d.layers.len() && coverage_part(d)==0
+}
+
+fn stroke_distance_sq(p:XY,cam:Viewport,line:Stroke,arcs:Vec<Bend>) -> f64 {
+    let last=screen_point(cam,line.a.x,line.a.y)
+    let best=1e30f64
+    if line.arc!=0 {
+        let bend=arcs[line.arc.to_u64()-1]
+        let n=view_bend_steps(cam,bend,2.0)
+        for k in 1..n {
+            let q=arc_point(line.a,bend,k.to_f64()/n.to_f64())
+            let next=screen_point(cam,q.x,q.y)
+            best=best.min(segment_distance_sq(p,last,next))
+            last=next
+        }
+    }
+    best.min(segment_distance_sq(p,last,screen_point(cam,line.b.x,line.b.y)))
+}
+
+fn event_distance_sq(p:XY,cam:Viewport,e:ProgramEvent) -> f64 {
+    let end=event_endpoint(cam,e.b)
+    if e.kind==2 || e.kind==4 {return bead_dist2(p,end)}
+    let last=event_endpoint(cam,e.a)
+    let best=1e30f64
+    if event_bend(cam,e) is .Some(bend) {
+        for k in 1..bend.segments {
+            let next=event_arc_sample(cam,e,bend,k.to_f64()/bend.segments.to_f64())
+            best=best.min(segment_distance_sq(p,last,next))
+            last=next
+        }
+    }
+    best.min(segment_distance_sq(p,last,end))
+}
+
+// Prefer seam rings and stationary signs within their painted disks. Away
+// from markers use the closest centerline. A tie goes to the last drawn
+// path, so a wipe along a wall can be selected with Retract enabled.
+fn preview_pick(d:Desk,x:f64,y:f64) -> PreviewCursor {
+    let p=XY{x,y}
+    if !on_preview_canvas(p) || !pickable_plane(d) {return PreviewCursor{}}
+    let cam=active_plane_camera(d,camera_projection(d))
+    let diameter=cam.scale*(if d.camera.contact {1.0f64} else {0.87f64})
+    let objects=d.layers[d.current].objects.view_of()
+    let number=0u64
+    let best=1e30f64
+    let hit=PreviewCursor{}
+    let seam=PreviewCursor{}
+    let ring=36.0f64
+    for k in 0..objects.len() {
+        let obj=objects[k]
+        let shown=visible_instance(d,obj.part)
+        let end=visible_lines(d.cursor,k,obj)
+        for j in 0..end {
+            let line=obj.lines[j]
+            if line.dry {continue}
+            number+=1
+            if !shown || !path_enabled(d.visibility,line.kind) {continue}
+            let cursor=PreviewCursor{number,object_index:k,line_index:j}
+            if line.seam && d.show_seams {
+                let gap=bead_dist2(p,screen_point(cam,line.a.x,line.a.y))
+                if gap<=ring {seam=cursor;ring=gap}
+            }
+            let gap=stroke_distance_sq(p,cam,line,obj.arcs)
+            if gap>best {continue}
+            if gap>49.0 {
+                let bead=stroke_width(d.job,line.kind,d.current,d.plan.parts[obj.part].layers,path_width(line,obj.solid_width))
+                let radius=bead*diameter*0.5
+                if gap>radius*radius {continue}
+            }
+            hit=cursor
+            best=gap
+        }
+    }
+    if seam.number!=0 {return seam}
+    if !trace_ready(d) || (!d.show_travel && !d.show_retract) {return hit}
+    let world=event_camera(d,cam)
+    let mask=event_mask(d)
+    let marker=PreviewCursor{}
+    let sign=6.5f64*6.5
+    for i in 0..mask.len() {
+        if !mask[i] {continue}
+        let e=d.planes[d.current].events[i]
+        if !e.known {continue}
+        let gap=event_distance_sq(p,world,e)
+        if (e.kind==2 || e.kind==4) && gap<=sign {
+            marker=PreviewCursor{event:i+1}
+            sign=gap
+        }
+        if gap<=49.0 && gap<=best {
+            hit=PreviewCursor{event:i+1}
+            best=gap
+        }
+    }
+    if marker.event!=0 {return marker}
+    hit
+}
+
+// Report the projected parametric midpoint, even for a full turn. Do not
+// clamp an offscreen position to a different path on the canvas edge.
+fn pick_anchor(d:Desk) -> Option<XY> {
+    let c=d.cursor
+    if (c.number==0 && c.event==0) || !pickable_plane(d) {return .None}
+    let cam=active_plane_camera(d,camera_projection(d))
+    let p=XY{x:0.0,y:0.0}
+    if c.event!=0 {
+        if selected_event(d)==0 {return .None}
+        let e=d.planes[d.current].events[c.event-1]
+        if !e.known {return .None}
+        let world=event_camera(d,cam)
+        let b=event_endpoint(world,e.b)
+        if e.kind==2 || e.kind==4 {p=b}
+        else if event_bend(world,e) is .Some(bend) {p=event_arc_sample(world,e,bend,0.5)}
+        else {
+            let a=event_endpoint(world,e.a)
+            p=XY{x:0.5*(a.x+b.x),y:0.5*(a.y+b.y)}
+        }
+    } else {
+        if c.number>deposit_count(d) || !visible_cursor(d) {return .None}
+        let obj=d.layers[d.current].objects[c.object_index]
+        let line=obj.lines[c.line_index]
+        let mid=if line.arc==0 {XY{x:0.5*(line.a.x+line.b.x),y:0.5*(line.a.y+line.b.y)}}
+            else {arc_point(line.a,obj.arcs[line.arc.to_u64()-1],0.5)}
+        p=screen_point(cam,mid.x,mid.y)
+    }
+    if !on_preview_canvas(p) {return .None}
+    .Some(p)
+}
