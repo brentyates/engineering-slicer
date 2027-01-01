@@ -1,0 +1,148 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct CoolingPreviewRun {
+    layers:u64=0, archive_fans_identical:bool=false
+    first_part_pwm:u64=0,first_aux_pwm:u64=0,part_pwm:u64=0,aux_pwm:u64=0
+    layer:u64=0,cooling_limit_mm_s:f64=0.0,slowed_moves:u64=0
+    infill_slowed_moves:u64=0,slowdown_move:u64=0
+    before_cooling_mm_s:f64=0.0,speed_mm_s:f64=0.0,slowdown_percent:f64=0.0
+    below_target_layers:u64=0,shortest_layer:u64=0,shortest_seconds:f64=0.0
+    floor_sha256:str="",undo_sha256:str=""
+    empty_selection_rejected:bool=false,initial_revision:u64=0,final_revision:u64=0
+}
+
+// The first actual model layer overrides the startup fans. The second
+// sets both channels and they hold through the final deposit on layer 400.
+fn verify_plate_fans(rows:std.json.Value,mut report:CoolingPreviewRun) -> bool {
+    if !rows.is_array() || rows.len()!=400 {return false}
+    report.layers=rows.len()
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        let part=field(row,"part_pwm").as_u64() ?? 256
+        let aux=field(row,"aux_pwm").as_u64() ?? 256
+        if !yes(row,"known") {return false}
+        if i==0 {
+            if part!=0 || aux!=0 {return false}
+            report.first_part_pwm=part
+            report.first_aux_pwm=aux
+        } else {
+            if part!=255 || aux!=178 {return false}
+            report.part_pwm=part
+            report.aux_pwm=aux
+        }
+    }
+    true
+}
+
+fn check_native_cooling(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let base=replay_layers(peer,initial,400,mut outcome)
+    if !yes(base,"ok") {return}
+    outcome.reason="The checked native plate must match the CLI program and the saved archive."
+    let file=std.path.join(std.path.parent(project) ?? "","mixed.gcode.3mf")
+    let inspected=run(app,["inspect",file,"--x1c-audit","true"])?
+    let saved=field(inspected.value,"x1c_audit")
+    if !ready(inspected) || !yes(saved,"checked") || text(saved,"program_sha256")!=outcome.program_sha256 ||
+        text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"checked_export_available") {return}
+    outcome.reason="Part and auxiliary fan commands must match the native page, CLI and archive on all layers."
+    let report=CoolingPreviewRun{initial_revision:count(base,"revision")}
+    let cli=run(app,["estimate",project.clone(),"--plate","supertack"])?
+    let fans=field(field(cli.value,"stats"),"layer_fans")
+    let page=edit(peer,base,"inspect","1")
+    if !ready(cli) || !yes(page,"ok") || !verify_plate_fans(fans,mut report) ||
+        fans.encode()!=field(saved,"layer_fans").encode() || fans.encode()!=field(page,"layer_fans").encode() {return}
+    report.archive_fans_identical=true
+    let rev=report.initial_revision
+    let current=base.clone()
+    let actions=["layer","fan-speed","layer","aux-fan","layer","slowdown"]
+    let values=["1","","2","","100",""]
+    let layers=[1u64,1,2,2,100,100]
+    for i in 0..actions.len() {
+        let op=actions[i]
+        outcome.reason="Preview lost the checked input, undo history or selected color mode after $op."
+        let next=edit(peer,current,op,values[i])
+        rev+=1
+        if !same_review(base,next,rev,layers[i],0) || (op!="layer" && text(next,"shading")!=op) {return}
+        current=move next
+    }
+    // The 0.20 mm mixed plate runs all 8 walls and 13 infill deposits
+    // at F1667 on layer 100. The first infill retains original move 9.
+    outcome.reason="Cooling must limit all 21 Post deposits on layer 100 to F1667."
+    let full=edit(peer,current,"inspect","1")
+    let metrics=field(full,"path_metrics")
+    report.layer=count(current,"layer")
+    report.cooling_limit_mm_s=measure(metrics,"cooling_limit_mm_s")
+    report.slowed_moves=count(metrics,"slowed_moves")
+    if !yes(full,"ok") || report.slowed_moves!=21 || count(metrics,"deposits")!=21 ||
+        (report.cooling_limit_mm_s*60.0-1667.0).abs()>1e-5 {return}
+    outcome.reason="The highest cooling reduction in isolated infill should point to original move 9."
+    let infill=edit(peer,current,"visibility","solo=infill")
+    if !same_review(base,infill,rev+1,100,0) {return}
+    let isolated=edit(peer,infill,"inspect","1")
+    let filtered=field(isolated,"path_metrics")
+    report.infill_slowed_moves=count(filtered,"slowed_moves")
+    report.slowdown_move=count(filtered,"slowdown_move")
+    if !yes(isolated,"ok") || report.infill_slowed_moves!=13 || count(filtered,"deposits")!=13 || report.slowdown_move!=9 {return}
+    let peak=edit(peer,infill,"peak-move","slowdown")
+    if !same_review(base,peak,rev+2,100,9) || text(peak,"shading")!="slowdown" {return}
+    outcome.reason="Selected slowdown should reconcile with the before and after speeds of the first Post infill."
+    let detail=edit(peer,peak,"inspect","1")
+    let readings=field(detail,"path_metrics")
+    let selected=field(readings,"selected")
+    report.before_cooling_mm_s=measure(selected,"before_cooling_mm_s")
+    report.speed_mm_s=measure(selected,"speed_mm_s")
+    report.slowdown_percent=measure(selected,"slowdown_percent")
+    if !yes(detail,"ok") || count(field(detail,"deposit_detail"),"part")!=2 ||
+        count(readings,"selected_move")!=9 || count(field(detail,"visibility_counts"),"shown")!=1 ||
+        report.before_cooling_mm_s<=report.speed_mm_s || (report.speed_mm_s-report.cooling_limit_mm_s).abs()>1e-6 ||
+        (report.slowdown_percent-measure(filtered,"max_slowdown_percent")).abs()>1e-6 ||
+        (report.slowdown_percent-100.0*(1.0-report.speed_mm_s/report.before_cooling_mm_s)).abs()>1e-6 {return}
+    outcome.reason="With only support visible the peak request must fail without moving the cursor or revision."
+    let empty=edit(peer,peak,"visibility","solo=support")
+    if !same_review(base,empty,rev+3,100,9) {return}
+    let rejected=edit(peer,empty,"peak-move","slowdown")
+    let final_state=status(peer)
+    if field(rejected,"ok").as_bool()!=.Some(false) || !same_review(base,final_state,rev+3,100,9) {return}
+    report.empty_selection_rejected=true
+    outcome.reason="Raising the minimum print speed must invalidate the old check and expose the time shortfall."
+    let all=edit(peer,final_state,"visibility","all")
+    let changed=process_edit(peer,all,"set","minimum-speed=37.5",1)
+    if !yes(changed,"ok") {return}
+    let raised=replay_layers(peer,changed,400,mut outcome)
+    report.floor_sha256=text(raised,"program_sha256")
+    if !yes(raised,"ok") || report.floor_sha256.len()!=64 || report.floor_sha256==outcome.program_sha256 {return}
+    let point=edit(peer,raised,"layer","100")
+    let floor_page=edit(peer,point,"inspect","1")
+    let floor_metrics=field(floor_page,"path_metrics")
+    report.shortest_layer=count(floor_metrics,"shortest_layer")
+    report.shortest_seconds=measure(floor_metrics,"shortest_seconds")
+    report.below_target_layers=count(floor_metrics,"below_target_layers")
+    let times=field(floor_page,"layer_seconds")
+    if times.len()!=400 || measure(floor_page,"minimum_speed_mm_s")!=37.5 ||
+        measure(floor_page,"cooling_seconds")!=8.0 || measure(floor_metrics,"cooling_limit_mm_s")!=37.5 ||
+        measure(floor_metrics,"layer_seconds")>=8.0 || report.below_target_layers==0 ||
+        field(floor_page,"layer_fans").encode()!=fans.encode() {return}
+    let below=0u64
+    let shortest=1e9f64
+    let layer=0u64
+    for i in 0..times.len() {
+        let t=(times.at(i) ?? .Null).as_f64() ?? 0.0
+        if t<=0.0 {return}
+        if t<8.0 {below+=1}
+        if t<shortest {shortest=t;layer=i+1}
+    }
+    if report.shortest_layer!=layer || report.below_target_layers!=below || (shortest-report.shortest_seconds).abs()>1e-6 {return}
+    outcome.reason="Undo must restore the original checked program and remove the cooling target shortfall."
+    let undo=edit(peer,point,"undo")
+    if !yes(undo,"ok") || yes(undo,"dirty") || count(undo,"undo")!=0 {return}
+    let restored=replay_layers(peer,undo,400,mut outcome)
+    let again=edit(peer,restored,"inspect","1")
+    report.undo_sha256=text(restored,"program_sha256")
+    if report.undo_sha256!=outcome.program_sha256 || measure(again,"minimum_speed_mm_s")!=20.0 ||
+        field(field(again,"path_metrics"),"below_target_layers").as_u64()!=.Some(0) {return}
+    report.final_revision=count(restored,"revision")
+    outcome.cooling_preview=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

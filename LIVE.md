@@ -191,8 +191,10 @@ A processed request does not imply that project checks passed.
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
 | line-width, layer-height, layer-time, object-color | Choose a Preview color scheme. Requires the current target and revision. Time needs a complete X1C estimate. |
+| fan-speed, aux-fan | Color by commanded part or auxiliary fan PWM during extrusion. Requires single-spool X1C timing. |
+| slowdown | Color visible paths by the percentage of planned speed lost to layer cooling on a single-spool X1C plate. |
 | slowest-layer | Switch to Layer time and show the first layer with the highest estimated duration. Clears the move cursor and keeps the visibility filters. |
-| peak-move | In Preview, choose `speed`, `flow`, `narrowest` or `widest`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
+| peak-move | In Preview, choose `speed`, `flow`, `narrowest`, `widest` or `slowdown`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
@@ -423,6 +425,12 @@ Headless `compare_opening` accepts a relative editable `model`, an integer `open
 ## Compare Preview metrics
 
 Send `line-width` in Preview. On the current inspection page, `path_metrics.width_min_mm` and `width_max_mm` describe the filtered layer. Use `narrowest_move` and `widest_move` only when nonzero. The values are one-based in the unfiltered sequence. After `peak-move` with value `widest`, compare `path_metrics.selected.width_mm` with `deposit_detail.width_mm`. An empty filter leaves the move cursor untouched. The prime tower has no seekable move number. `height_mm` is thickness, independent of `layer_z_mm` or the position of the bottom slider.
+
+For a cooling review, read `cooling_seconds` and `minimum_speed_mm_s`. Use `set` with `cooling-seconds=8` or `minimum-speed=20` to adjust the global process, then slice and check again. Each change requires the current target and revision. Zero seconds disables slowdown. The time target and floor leave the fan commands alone.
+
+In `slowdown`, `path_metrics.slowed_moves`, `max_slowdown_percent` and `slowdown_move` respect object and feature filters. A zero `cooling_limit_mm_s` means there is no layer cap. With no visible slowed deposit, `peak-move` with value `slowdown` fails without moving the cursor. Otherwise compare `selected.before_cooling_mm_s` with `selected.speed_mm_s`. For a timed job, `below_target_layers`, `shortest_seconds` and the one-based `shortest_layer` cover the entire plate. Use `layer` with that number to seek. Ignore zero or missing times.
+
+Read `layer_fans` in live inspection, `stats.layer_fans` in the estimate or `x1c_audit.layer_fans` in an audited X1C archive. Each row represents one layer in print order. When `known` is true, multiply `part_pwm` or `aux_pwm` by 100/255 for percent. Ignore both numbers when false. Unsupported estimates have no fan series. A live client should allow up to 512 KiB for an inspection reply.
 
 For a timed Preview, `layer_seconds[0]` is layer 1. Add the array to `non_layer_seconds` to recover `estimated_seconds`. The layer clock includes approach motion and waits within layer boundaries. The feature clock groups the same duration by activity. Do not add the two clocks together. The preparation category can include approach inside the first layer.
 

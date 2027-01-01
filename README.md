@@ -408,6 +408,18 @@ Use **Strength → Compare plate settings** to try wall count, infill or support
 
 Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
+### Inspect cooling and minimum layer time
+
+On a single-spool X1C plate, open **Speed → Cooling**. **Minimum layer time** sets the slowdown target in seconds (0–600). Zero disables this slowdown. **Min print speed** sets the floor for the slowdown calculation (0.1–500 mm/s). A higher floor can keep a layer below the time target. Existing slower paths keep their lower speeds. The slicer adds no cooling pause. Search for “cooling” to find either setting. Changes invalidate the old slice, support Undo and persist in the editable 3MF. CLI options are `--cooling-seconds` and `--minimum-speed`.
+
+After slicing, use **Preview → Slicing Result → Color scheme**.
+
+* **Fan speed** and **Aux fan** show the commanded part and auxiliary fan levels during extrusion. The legend shows percent and the raw PWM value from 0 to 255. The layer buttons jump to the nearest different setting in that channel. Gray indicates a mixed or unknown command. These views require an X1C estimate and cannot measure fan RPM or airflow.
+* **Slowdown** colors each extrusion by the percentage of planned speed lost to layer cooling. The cap appears in mm/s. Filter by object or feature, then choose **Largest drop** to select the first visible move with the largest reduction. The two speeds are planned rates before and after cooling. They exclude acceleration and later package adjustments.
+* With timing available, compare the estimate for this layer with the target. **At speed floor** indicates that the cap has reached the configured minimum. When layers fall short, **Shortest** jumps to the shortest timed layer. Estimates and the count below target cover all parts even when the view is filtered.
+
+On the [mixed plate](validation/everyday218/README.md#compare-cooling-on-the-post), try raising the speed floor to 37.5 mm/s. Slice and check again, inspect the shortfall and undo the edit. Both fan commands stay unchanged. Actual print quality and cooling need hardware tests.
+
 ### Read the Preview colors
 
 In **Preview → Slicing Result → Color scheme**, choose **Width**, **Height**, **Layer time** or **Object** alongside Line Type, Speed, Flow and Filament. The upper slider chooses the measured layer. In an angled view, lower layers show a sample of earlier paths for context. Use **Single** to remove that context.

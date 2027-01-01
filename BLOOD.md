@@ -950,3 +950,19 @@ The X1C motion predictor carries the layer number on queued motion blocks so tha
 On the [three-object plate](validation/everyday218/README.md#compare-preview-colors-and-layer-times), 400 layers at 0.20 mm totaled 4,869.562 s plus 460.510 s outside layers. The feature breakdown agreed within 0.00001 s. The 500-layer variant with a 0.20 mm first layer and 0.16 mm thereafter totaled 6,175.852 s including 460.512 s outside layers. Every layer estimate matched the independent archive read. Clicking the second chart bar in the 500-layer view selected layer 46 at 156.47 s. The longest layer was layer 1 at 375.72 s. The chart uses up to 16 spans and jumps to the maximum in each. No physical test resolved the isolated wall warning.
 
 With four workers the incremental frozen release took 18.854 s. All 1,458 uncached tests, 55 everyday cases, 25 offline tests and 31 kit checks passed. The native Preview case took 0.682 s including process launch and temporary file I/O. All 42 comparisons with Build 279 retained their program digests and the wedge remained held. These comparisons are separate from the Studio reference suite.
+
+## Build 281 Cooling and fan commands
+
+The [X1C fan reader](fan_program.blood) shares the prediction pass. M106 and M107 update the commanded PWM. Only a positive extrusion along a path outside a wipe samples the pair. Startup, primes and final fan shutdown cannot substitute for deposited moves. Conditional commands invalidate the affected channel until an explicit reset. The table keeps one pair and a validity flag per layer, including for archive inspection. All 400 and 500 rows on the [mixed plates](validation/everyday218/README.md#compare-cooling-on-the-post) matched the live app, CLI and inspected archives. The live reply limit increased to 512 KiB to fit long jobs.
+
+Use the linked mixed plate export at 0.16 mm. Repeat with the flags below. For each variant check the project, package the checked digest and read back the X1C archive. On layer 100 follow modal F through the fifth depositing XY move. The three variants keep the same fan commands. These estimates include other objects and machine time.
+
+| CLI settings | Saved F in mm/min | Layer 100 in s | Whole job in s | Layers below target |
+|---|---:|---:|---:|---:|
+| `--cooling-seconds 8 --minimum-speed 20` | 1661 | 8.243 | 6175.852 | 0 |
+| `--cooling-seconds 8 --minimum-speed 37.5` | 2250 | 6.214 | 5284.230 | 445 |
+| `--cooling-seconds 0 --minimum-speed 20` | 11668.2 | 1.962 | 3379.648 | Disabled |
+
+The planned slowdown uses the integer feed before final formatting. In the disabled case the planner reads 11668 mm/min and the writer retains the fractional nominal feed. Both display as 194.47 mm/s. The shortest timed layer at the higher floor was 432. The cooling calculation budgets path time and the separate motion estimator includes acceleration and waits. Neither measures temperature, fan RPM, part strength or surface quality. No printer test has resolved the layer 26 warning.
+
+With four workers the incremental frozen release took 5.630 s. The uncached native suite passed 1,465 tests in 80.05 s while other checks ran. All 56 everyday cases passed in 67.29 s including the cooling case in 1.134 s. The 25 offline tests and 31 bundled kit checks passed. Across 42 paired projects program digests matched Build 280, including the held wedge. Studio byte comparisons remain separate.

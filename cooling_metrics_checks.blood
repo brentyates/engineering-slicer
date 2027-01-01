@@ -1,0 +1,102 @@
+namespace engineering_slicer
+
+test "cooling peaks ignore dry moves and locked rates and preserve visible part ordinals" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?
+        assert !peak_move(mut d,"slowdown")
+        slice_plate(mut d)?
+        d.current=0
+        d.job.roof_path="bridge"
+        let a=XY{x:120.0,y:120.0}
+        let b=XY{x:121.0,y:120.0}
+        d.layers[0].objects[0].lines=[
+            Stroke{kind:.Wall,a,b,speed:25.0,dry:true},
+            Stroke{kind:.Wall,a,b,speed:25.0,fixed_speed:true},
+            Stroke{kind:.Floating,a,b,speed:25.0},
+            Stroke{kind:.Wall,a,b,speed:5.0},
+            Stroke{kind:.Wall,a,b,speed:20.0},
+            Stroke{kind:.Wall,a,b,speed:20.0}
+        ]
+        d.layers[0].objects[1].lines=[
+            Stroke{kind:.Wall,a,b,speed:10.0},
+            Stroke{kind:.Core,a,b,speed:2.0}
+        ]
+        d.layers[0].deposits=7
+        d.layers[0].cooling_feed=300
+        let m=path_metrics(d)
+        assert m.deposits==7 && m.slowed_moves==3 && m.cooling_limit_mm_s==5.0
+        assert m.slowdown_move==4 && m.max_slowdown_percent==75.0
+        assert peak_move(mut d,"slowdown") && d.cursor.number==4 && d.shading=="slowdown"
+        let r=path_metrics(d).selected
+        assert r.before_cooling_mm_s==20.0 && r.speed_mm_s==5.0 && r.slowdown_percent==75.0
+        d.active=d.layers[0].objects[1].part
+        assert visibility_action(mut d,"object") && visibility_action(mut d,"solo=walls")
+        let part=path_metrics(d)
+        assert part.deposits==1 && part.slowed_moves==1 && part.max_slowdown_percent==50.0
+        assert part.slowdown_move==6 && peak_move(mut d,"slowdown") && visible_cursor(d)
+        assert visibility_action(mut d,"solo=infill")
+        let clear=path_metrics(d)
+        assert clear.deposits==1 && clear.slowed_moves==0 && clear.slowdown_move==0 && clear.max_slowdown_percent==0.0
+        assert !peak_move(mut d,"slowdown") && d.cursor.number==6
+        assert visibility_action(mut d,"all")
+        d.layers[1].cooling_feed=0
+        let obj=d.layers[0].objects[1]
+        let other=cooling_reading(d,1,obj,obj.lines[0])
+        assert other.before_cooling_mm_s==10.0 && other.speed_mm_s==10.0 && other.slowdown_percent==0.0
+        d.plan.tools.preview_only=true
+        assert path_metrics(d).slowdown_move==0 && !peak_move(mut d,"slowdown")
+    }
+}
+
+// Compare modal F from the same post layer emitted with and without the
+// cooling cap. The body-only writer keeps the exact integer planning feeds.
+fn cooling_test_feeds(d:Desk) -> Vec<u64> {
+    let body=std.bytes.Bytes.new()
+    let stats=Stats{}
+    let pos=XY{x:0.0,y:0.0}
+    emit(mut body,mut stats,mut pos,d.layers[d.current],d.current,d.job,d.plan,MachineScripts{})
+    let feeds=Vec.new<u64>()
+    let feed=0u64
+    let at=0u64
+    while at<body.len() {
+        let end=std.num.min(body.len(),std.bytes.find(body.view_of(),at,body.len(),"\n"))
+        let row=body.view_of()[at..end]
+        at=end+1
+        if row.len()<4 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_f {feed=w.f.to_f64().to_u64()}
+        if w.has_x && w.has_y && w.e>0.0 {feeds.push(feed)}
+    }
+    feeds
+}
+
+test "post slowdown measurements agree with emitted capped and uncapped feeds" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        d.current=d.layers.len()/2
+        let m=path_metrics(d)
+        let after=cooling_test_feeds(d)
+        assert after.len()==m.deposits && m.slowed_moves>0 && m.cooling_limit_mm_s>0.0
+        assert peak_move(mut d,"slowdown") && d.cursor.number==m.slowdown_move
+        let r=path_metrics(d).selected
+        d.layers[d.current].cooling_feed=0
+        let before=cooling_test_feeds(d)
+        assert before.len()==after.len() && !peak_move(mut d,"slowdown")
+        assert path_metrics(d).cooling_limit_mm_s==0.0
+        let count=0u64
+        let largest=0.0f64
+        let number=0u64
+        for i in 0..after.len() {
+            assert after[i]>0 && after[i]<=before[i]
+            if after[i]==before[i] {continue}
+            count+=1
+            let percent=100.0*(1.0-after[i].to_f64()/before[i].to_f64())
+            if percent>largest {largest=percent;number=i+1}
+        }
+        assert count==m.slowed_moves && number==m.slowdown_move && (largest-m.max_slowdown_percent).abs()<1e-6
+        assert r.before_cooling_mm_s==before[number-1].to_f64()/60.0 && r.speed_mm_s==after[number-1].to_f64()/60.0
+    }
+}

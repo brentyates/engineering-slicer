@@ -3,7 +3,10 @@ namespace engineering_slicer
 // Nominal path rates after layer cooling. These are the preview colors,
 // independent of acceleration, firmware behavior and package adjustments.
 @derive(Copy,std.Json)
-struct PathReading { width_mm:f64=0.0, speed_mm_s:f64=0.0, flow_mm3_s:f64=0.0 }
+struct PathReading {
+    width_mm:f64=0.0, speed_mm_s:f64=0.0, flow_mm3_s:f64=0.0
+    before_cooling_mm_s:f64=0.0, slowdown_percent:f64=0.0
+}
 
 @derive(Copy,std.Json)
 struct PathMetrics {
@@ -15,12 +18,21 @@ struct PathMetrics {
     speed_min_mm_s:f64=0.0, speed_max_mm_s:f64=0.0, speed_move:u64=0
     flow_min_mm3_s:f64=0.0, flow_max_mm3_s:f64=0.0, flow_move:u64=0
     speed_limit_mm_s:f64=0.0, flow_limit_mm3_s:f64=0.0
+    below_target_layers:u64=0,shortest_layer:u64=0,shortest_seconds:f64=0.0
+    cooling_limit_mm_s:f64=0.0, slowed_moves:u64=0, slowdown_move:u64=0, max_slowdown_percent:f64=0.0
     selected_move:u64=0, selected:PathReading=PathReading{}
 }
 
 fn path_reading(d:Desk,obj:Layer,line:Stroke) -> PathReading {
-    let rate=wall_rate(d.job,line,d.current,layer_h(d.plan,d.current),d.plan.parts[obj.part].layers,obj.solid_width)
-    let cap=d.layers[d.current].cooling_feed
+    cooling_reading(d,d.current,obj,line)
+}
+
+// Use the same integer feed comparison as emit_transfer. Prior flow and
+// feature limits already apply to rate.feed. Compare only the cooling step.
+// Stack colors must read each plane's own cap, height and first-layer rules.
+fn cooling_reading(d:Desk,i:u64,obj:Layer,line:Stroke) -> PathReading {
+    let rate=wall_rate(d.job,line,i,layer_h(d.plan,i),d.plan.parts[obj.part].layers,obj.solid_width)
+    let cap=d.layers[i].cooling_feed
     let feed=if cap==0 || line.fixed_speed || locked_roof(line,d.job) {rate.feed} else {std.num.min(rate.feed,cap)}
     let speed=feed.to_f64()/60.0
     let area=rate.area
@@ -28,8 +40,10 @@ fn path_reading(d:Desk,obj:Layer,line:Stroke) -> PathReading {
         let factor=line.pin_diameter/0.40
         area*=factor*factor
     }
-    let width=stroke_width(d.job,line.kind,d.current,d.plan.parts[obj.part].layers,path_width(line,obj.solid_width))
-    PathReading{width_mm:width,speed_mm_s:speed,flow_mm3_s:area*speed}
+    let width=stroke_width(d.job,line.kind,i,d.plan.parts[obj.part].layers,path_width(line,obj.solid_width))
+    let slowdown=if feed<rate.feed {100.0*(rate.feed-feed).to_f64()/rate.feed.to_f64()} else {0.0}
+    PathReading{width_mm:width,speed_mm_s:speed,flow_mm3_s:area*speed,
+        before_cooling_mm_s:rate.feed.to_f64()/60.0,slowdown_percent:slowdown}
 }
 
 // Filter the whole plane, independent of the scrubber. Keep the scale
@@ -38,6 +52,7 @@ fn path_metrics(d:Desk) -> PathMetrics {
     let m=PathMetrics{}
     if !d.preview || d.current>=d.layers.len() {return m}
     m.height_mm=layer_h(d.plan,d.current)
+    m.cooling_limit_mm_s=d.layers[d.current].cooling_feed.to_f64()/60.0
     m.plate_height_min_mm=d.plan.first
     m.plate_height_max_mm=d.plan.first
     m.plate_width_min_mm=d.stats.width_min_mm
@@ -48,6 +63,16 @@ fn path_metrics(d:Desk) -> PathMetrics {
         let h=layer_h(d.plan,i)
         m.plate_height_min_mm=m.plate_height_min_mm.min(h)
         m.plate_height_max_mm=m.plate_height_max_mm.max(h)
+        // Compare the full layer clock with the user's target. The planner
+        // sets a speed floor and does not insert an extra dwell to reach it.
+        if m.timed && d.stats.layer_seconds[i]>0.0 {
+            let seconds=d.stats.layer_seconds[i]
+            if seconds<d.job.cooling_seconds {m.below_target_layers+=1}
+            if m.shortest_layer==0 || seconds<m.shortest_seconds {
+                m.shortest_layer=i+1
+                m.shortest_seconds=seconds
+            }
+        }
         if m.timed && d.stats.layer_seconds[i]>m.slowest_seconds {
             m.slowest_layer=i+1
             m.slowest_seconds=d.stats.layer_seconds[i]
@@ -72,6 +97,13 @@ fn path_metrics(d:Desk) -> PathMetrics {
             m.speed_limit_mm_s=m.speed_limit_mm_s.max(r.speed_mm_s)
             if n==d.cursor.number {m.selected_move=n;m.selected=r}
             if !included || !path_enabled(d.visibility,line.kind) {continue}
+            if r.slowdown_percent>0.0 {
+                m.slowed_moves+=1
+                if r.slowdown_percent>m.max_slowdown_percent {
+                    m.max_slowdown_percent=r.slowdown_percent
+                    m.slowdown_move=n
+                }
+            }
             if m.deposits==0 || r.speed_mm_s<m.speed_min_mm_s {m.speed_min_mm_s=r.speed_mm_s}
             if m.deposits==0 || r.flow_mm3_s<m.flow_min_mm3_s {m.flow_min_mm3_s=r.flow_mm3_s}
             if m.deposits==0 || r.speed_mm_s>m.speed_max_mm_s {
@@ -87,16 +119,17 @@ fn path_metrics(d:Desk) -> PathMetrics {
             m.deposits+=1
         }
     }
-    if d.plan.tools.preview_only {m.speed_move=0;m.flow_move=0;m.widest_move=0;m.narrowest_move=0}
+    if d.plan.tools.preview_only {m.speed_move=0;m.flow_move=0;m.widest_move=0;m.narrowest_move=0;m.slowdown_move=0}
     m
 }
 
 fn peak_move(mut d:Desk,value:str) -> bool {
-    if !among(["speed","flow","widest","narrowest"],value) || deposit_count(d)==0 {return false}
+    if !among(["speed","flow","widest","narrowest","slowdown"],value) || deposit_count(d)==0 {return false}
     let m=path_metrics(d)
     let n=match value {
         "speed"=>m.speed_move
         "flow"=>m.flow_move
+        "slowdown"=>m.slowdown_move
         "widest"=>m.widest_move
         _=>m.narrowest_move
     }
