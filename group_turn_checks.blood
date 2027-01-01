@@ -1,0 +1,144 @@
+namespace engineering_slicer
+
+test "group turn validates the pivot, signed degree value and ordered members" {
+    let pair=parse_group_turn("-90,anchor,2,1",3)?
+    assert pair.len()==2 && pair[0]==2 && pair[1]==1
+    let all=parse_group_turn("180,plate,all",64)?
+    assert all.len()==64 && all[0]==1 && all[63]==64
+    let list="-90,anchor,1"
+    for i in 2..=64u64 {list="$list,$i"}
+    assert list.len()==193 && parse_group_turn(list,64)?.len()==64
+    for value in ["","-90","90,center","90,center,1","90,center,,1,2","90,center,2,2","90,center,0,2",
+        "90,center,1,3","90,center,2,01","90,center,all,1","90,center,1,2,","-90,,2,1","90,part,all",
+        "0,plate,all","45,anchor,all","270,center,all","+90,center,all","90.0,plate,all","-180,anchor,all"] {
+        let parsed:Option<Vec<u64>>=try parse_group_turn(value,2)
+        assert parsed.is_none()
+    }
+    let single:Option<Vec<u64>>=try parse_group_turn("90,center,all",1)
+    assert single.is_none()
+}
+
+test "group turn preserves all linked source vertices, peers, names and overrides through undo and reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--orientation","z","--copies","3"])?)?}
+        assert move_center(mut s.d,2,XY{x:204.0,y:203.0})?
+        assert move_center(mut s.d,0,XY{x:86.0,y:86.0})?
+        assert move_center(mut s.d,1,XY{x:151.0,y:149.0})?
+        s.d.active=0
+        assert rename_object(mut s.d,"Service rail")?
+        assert set_object_process(mut s.d,"walls=5,infill=32.5")?
+        assert transform_part(mut s.d,"percent=80,rotate=270")?
+        let initial=input_identity(s.d)
+        let parts=s.d.plan.parts.clone()
+        let members=parse_group("2,1",3)?
+        let pivot=group_turn_pivot(s.d,members,"center")
+        assert (pivot.x-(86.0-7.2+151.0+27.0)*0.5).abs()<1e-7
+        assert (pivot.y-(86.0-21.6+149.0+9.0)*0.5).abs()<1e-7
+        let step=s.d.undo.len()
+        let (state,plan)=plan_group_turn(s.d,"90,center,2,1")?
+        assert state.active==1 && input_identity(s.d)==initial && s.d.undo.len()==step
+        assert turn_parts(mut s.d,"90,center,2,1")?
+        assert s.d.active==1 && s.d.undo.len()==step+1 && s.d.board.assets.len()==1
+        assert std.json.encode(state.items)==std.json.encode(s.d.board.items)
+        assert std.json.encode(plan.parts)==std.json.encode(s.d.plan.parts)
+        let item=s.d.board.items[0]
+        assert item.name=="Service rail" && item.walls==5 && item.density==0.325 && item.scale==0.8
+        assert item.turns==0 && s.d.board.items[1].turns==1 && s.d.board.items[2].turns==0
+        for i in 0..3u64 {
+            let before=parts[i]
+            let after=s.d.plan.parts[i]
+            assert before.axis==after.axis && before.item.source==after.item.source
+            for tri in s.d.board.assets[0].faces {
+                for point in [tri.a,tri.b,tri.c] {
+                    let a=locate(point,before)
+                    let b=locate(point,after)
+                    assert a.z==b.z
+                    if i==2 {
+                        assert a.x==b.x && a.y==b.y
+                    } else {
+                        assert (b.x-(pivot.x-(a.y-pivot.y))).abs()<1e-7
+                        assert (b.y-(pivot.y+(a.x-pivot.x))).abs()<1e-7
+                    }
+                }
+            }
+        }
+        let turned=input_identity(s.d)
+        history(mut s.d,true)?
+        assert input_identity(s.d)==initial && s.d.active==0 && s.d.undo.len()==step
+        history(mut s.d,false)?
+        assert input_identity(s.d)==turned && s.d.active==1
+        let tmp=std.r#test.TempDir.with_prefix("group-turn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"turned.3mf")
+        save_window_file(mut s,"save",path)?
+        load_file(mut s,path,false,false)?
+        assert s.d.board.assets.len()==1 && s.d.board.items[0].name=="Service rail"
+        assert s.d.board.items[0].walls==5 && s.d.board.items[0].density==0.325
+        assert turn_parts(mut s.d,"-90,center,2,1")?
+        for i in 0..3u64 {
+            let p=s.d.plan.parts[i]
+            assert p.item.turns==parts[i].item.turns && p.axis==parts[i].axis
+            assert (p.center_x-parts[i].center_x).abs().max((p.center_y-parts[i].center_y).abs())<1e-7
+        }
+    }
+}
+
+test "group turn uses the ordered anchor or bed and leaves the plate intact on collision or exclusion" {
+    provide {std.sys.Host} {
+        let f="examples/bolt-rail.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--orientation","z","--copies","3"])?)?
+        assert move_center(mut d,2,XY{x:40.0,y:170.0})?
+        assert move_center(mut d,0,XY{x:80.0,y:90.0})?
+        assert move_center(mut d,1,XY{x:160.0,y:130.0})?
+        let original=input_identity(d)
+        let serial=d.serial
+        let step=d.undo.len()
+        assert turn_failure(d,"90,anchor,1,2")=="Parts 2 and 3 would be too close."
+        assert turn_failure(d,"180,anchor,1,2")=="Part 2 would leave the printable area."
+        // Part 2 would land on part 3, below the bed, or past the left edge.
+        for op in ["90,anchor,1,2","-90,anchor,1,2","180,anchor,1,2","90,center,2,2","90,plate,4,3"] {
+            assert !turn_parts(mut d,op)?
+            assert d.serial==serial && d.undo.len()==step && d.redo.is_empty() && input_identity(d)==original
+        }
+        assert turn_parts(mut d,"-90,anchor,2,1")?
+        assert d.active==1 && d.plan.parts[1].center_x==160.0 && d.plan.parts[1].center_y==130.0
+        assert d.plan.parts[0].center_x==120.0 && d.plan.parts[0].center_y==210.0
+        assert d.plan.parts[2].center_x==40.0 && d.plan.parts[2].center_y==170.0
+        history(mut d,true)?
+        assert !turn_parts(mut d,"90,anchor,1,2")? && d.redo.len()==1
+        assert turn_parts(mut d,"180,plate,all")?
+        assert d.active==0 && d.redo.is_empty()
+        assert d.plan.parts[0].center_x==176.0 && d.plan.parts[0].center_y==166.0
+        assert d.plan.parts[1].center_x==96.0 && d.plan.parts[1].center_y==126.0
+        assert d.plan.parts[2].center_x==216.0 && d.plan.parts[2].center_y==86.0
+        assert move_center(mut d,2,XY{x:220.0,y:225.0})?
+        let before=input_identity(d)
+        // Part 3 would clear the bed but enter the cutter exclusion.
+        assert !turn_parts(mut d,"180,plate,all")?
+        assert before==input_identity(d)
+        d.preview=true
+        assert !turn_parts(mut d,"180,center,1,2")?
+        assert d.preview && before==input_identity(d)
+    }
+}
+
+test "group turn keeps nested Studio instances at a two millimeter projected gap through a full revolution" {
+    provide {std.sys.Host} {
+        let d=nested_elbow_desk(122.0)?
+        let original=input_identity(d)
+        for index in 0..4u64 {
+            assert turn_parts(mut d,"90,center,all")?
+            let a=d.plan.parts[0]
+            let b=d.plan.parts[1]
+            assert a.item.keep_center && b.item.keep_center && d.board.assets.len()==1
+            assert too_close(d.job,a,b,a.center_x,a.center_y)
+            assert footprints_clear(d.board.assets,a,b,a.center_x,a.center_y,2.0)
+            assert !footprints_clear(d.board.assets,a,b,a.center_x,a.center_y,2.01)
+            if index==0 {
+                assert a.center_x==117.0 && b.center_x==107.0 && a.center_y==117.0 && b.center_y==117.0
+            }
+        }
+        assert input_identity(d)==original && d.undo.len()==4
+    }
+}

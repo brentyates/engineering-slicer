@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 244 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 245 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v18`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v19`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus nine fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -21,8 +21,9 @@ The runner reports one JSON record with corpus version `everyday218/v18`. Per-ca
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
 | Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
+| Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for both Studio plate cases and the nested elbow comparison.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the two Studio imports, linked group turn and nested elbow comparison.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
@@ -42,6 +43,22 @@ digest=$("$app" studio-parts "$out/Studio plates.3mf" | jq -er '.source_sha256')
 ```
 
 The fixture command requires a new .3mf path. The automated case checks the CLI and MCP import reports and editable files for equality. It opens the new project through the planner, verifies the X1C 0.4 mm PLA SuperTack setup and both motion limits, then checks the program and packaged archive. This tests the supported geometry conversion. It does not qualify Studio project settings or verify a physical print.
+
+### Turn two linked posts together
+
+Start with the editable plate from [Reproduce the Studio plate](#reproduce-the-studio-plate). Rename the second post **Locator** and give it three wall loops and 25% sparse infill.
+
+```sh
+setup='[{"action":"select","value":"2"},{"action":"rename-object","value":"Locator"},{"action":"object-process","value":"walls=3,infill=25"}]'
+"$app" export "$out/plate.3mf" --plate-actions "$setup" -o "$out/turn-start.3mf"
+steps='[{"action":"turn-parts","value":"90,center,2,1"}]'
+"$app" export "$out/turn-start.3mf" --plate-actions "$steps" -o "$out/turned.3mf"
+"$app" check-project "$out/turned.3mf" --plate supertack
+```
+
+The [turn check](turns.blood) first tries `90,plate,2,1`. That places Locator at (148, 158) mm, overlapping the bridge. The CLI must leave no file and the native window must preserve the selection and undo history. The successful turn uses the shared center at (128, 108) mm. The two posts rotate to (128, 78) and (128, 138) mm. Each footprint becomes 20 × 12 mm and the bridge stays at (128, 153) mm. The control uses two individual absolute transforms to produce the same program.
+
+In the native window, select posts 2 and 1 in order. Turn the selection and check all 30 layers. Undo once to restore the original input. Open the turned CLI project and check it again. The runner compares the live edit, reopened input, reviewed program and CLI verdict. See `turn` for the CLI check and `native_turn` for both sets of digests.
 
 ### Refit overlapping posts
 
@@ -78,13 +95,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening eleven isolated native windows in sequence with the compiled slicer from Build 244 or later.
+On a logged-in Mac, opt in to opening twelve isolated native windows in sequence with the compiled slicer from Build 245 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all eleven scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all twelve scenarios as skipped. No native scenario writes a printer archive.
 
 ### Replace linked meshes and branch from retained history
 
@@ -221,4 +238,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 20 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and eleven skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 22 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eight passing cases and twelve skipped windows. Neither failed plan should carry an archive digest.

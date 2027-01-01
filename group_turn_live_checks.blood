@@ -1,0 +1,101 @@
+namespace engineering_slicer
+
+test "group turn commands bound membership and expose preview only on the live interface" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let live=live_tools()
+        let offline=tools_list()
+        let _=std.json.Value.parse(live)?
+        let _=std.json.Value.parse(offline)?
+        assert live.contains(r#""turn-parts""#) && live.contains(r#""preview-turn-parts""#)
+        assert offline.contains(r#""turn-parts""#) && !offline.contains(r#""preview-turn-parts""#)
+        let choices=find_live("turn-parts")
+        assert choices.contains("90,center,2,1") && choices.contains("preview-turn-parts")
+        let members=Vec.new<str>()
+        for i in 1..=64u64 {members.push("$i")}
+        let longest="-90,anchor,${std.text.join(members,",")}"
+        assert longest.len()==193
+        for op in ["turn-parts","preview-turn-parts"] {
+            let a=LiveAction{action:op.clone(),value:longest.clone()}
+            let valid=std.json.Value.parse(std.json.encode(a))?
+            assert parse_live_step(valid,7)?.value==longest
+            let stale:Option<LiveAction>=try parse_live_step(valid,0)
+            assert stale.is_none()
+            for value in ["", "90,anchor,1", "90,anchor,0,1", "180,center,1,1", "45,plate,all",
+                          "90,plate,1,65", "90,object,all", "90,center,1,2,", "$longest,1"] {
+                a.value=value.clone()
+                let invalid:Option<LiveAction>=try parse_live_step(std.json.Value.parse(std.json.encode(a))?,7)
+                assert invalid.is_none()
+            }
+        }
+        let preview=std.json.Value.parse(r#"{"action":"preview-turn-parts","value":"90,center,2,1"}"#)?
+        let bad:Option<LiveAction>=try atomic_step(preview,1)
+        assert bad.is_none()
+        let s=proposal_test_plate()?
+        let wrong=atomic_test_request(s,"[${preview.encode()}]")
+        assert !live_ok(atomic_reply(mut s,wrong)) && s.d.undo.is_empty()
+    }
+}
+
+test "group turn commands agree across headless MCP, ordered plate edits and a guarded live turn" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let s=proposal_test_plate()?
+        let steps=r#"[{"action":"turn-parts","value":"90,center,2,1"}]"#
+        let args=std.json.Value.parse(steps)?
+        let a=parse_live_step(args.at(0)?,s.revision)?
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let expected=arrange(board.assets,board.items,job)?
+        let before=input_identity(s.d)
+        assert !desktop_action(mut s,LiveAction{action:a.action.clone(),value:a.value.clone()},true)?
+        assert desktop_action(mut s,a,true)?
+        assert s.d.active==1 && std.json.encode(selected_parts(s))=="[2,1]"
+        assert std.json.encode(s.d.plan.parts)==std.json.encode(expected.parts)
+        assert s.dirty && s.d.undo.len()==1 && !desktop_action(mut s,a,true)?
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert input_identity(s.d)==before && !s.dirty
+        let req=r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","machine":"x1c","orientation":"z","plate":"supertack","copies":2,"plate_actions":[{"action":"turn-parts","value":"90,center,2,1"}]}}}"#
+        let result=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let parts=result.get("structuredContent")?.get("plan")?.get("parts")?
+        assert parts.len()==2
+        for i in 0..2u64 {
+            let p=parts.at(i)?
+            assert p.get("item")?.get("turns")?.as_u64()==.Some(1)
+            assert std.num.parse_f64(p.get("center_x")?.encode())?==expected.parts[i].center_x
+            assert std.num.parse_f64(p.get("center_y")?.encode())?==expected.parts[i].center_y
+        }
+        assert rpc(req.replace("turn-parts","preview-turn-parts"),root).contains(r#""isError":true"#)
+        assert rpc(req.replace("90,center,2,1","90,center,3,1"),root).contains(r#""isError":true"#)
+    }
+}
+
+test "group turn commands stage whole proposals and roll back later failures as one edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let before=std.json.encode(snapshot(s.d))
+        let steps=r#"[{"action":"turn-parts","value":"90,center,2,1"},{"action":"rename-object","value":"Cross rail"}]"#
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let expected=arrange(board.assets,board.items,job)?
+        let bytes=model_archive(board,expected,job)?
+        let invalid=atomic_test_request(s,steps.replace(r#"{"action":"rename-object","value":"Cross rail"}"#,r#"{"action":"turn-parts","value":"90,plate,1,3"}"#))
+        let failed=std.json.Value.parse(atomic_reply(mut s,invalid))?
+        assert failed.get("failed_step")?.as_u64()==.Some(2)
+        assert std.json.encode(snapshot(s.d))==before && s.d.undo.is_empty() && !s.dirty
+        let proposal=LiveAction{action:"propose-group",target:live_target(s),revision:s.revision,
+            value:"{\"label\":\"Rotate rails\",\"steps\":$steps}"}
+        assert live_ok(atomic_reply(mut s,proposal)) && s.pending_group.is_some()
+        assert std.json.encode(snapshot(s.d))==before && s.d.undo.is_empty()
+        let .Some(g)=s.pending_group else {assert false;return}
+        assert g.labels.len()==2 && g.labels[0].contains("90°") && g.labels[0].contains("2,1")
+        assert g.state.active==1 && g.state.items[1].name=="Cross rail"
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.pending_group.is_none() && s.d.undo.len()==1 && s.d.mark.edits.len()==2
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==bytes
+        assert !live_ok(atomic_reply(mut s,proposal))
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert std.json.encode(snapshot(s.d))==before
+        let now=atomic_test_request(s,steps)
+        assert live_ok(atomic_reply(mut s,now)) && s.d.undo.len()==1
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==bytes
+    }
+}

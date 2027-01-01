@@ -1,0 +1,148 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct TurnCheck {
+    pivot_x_mm:f64=128.0,pivot_y_mm:f64=108.0,rotation_deg:u64=90
+    ordered_parts:Vec<u64>=[2,1],linked_posts:u64=2
+    second_walls:u64=3,second_infill_percent:f64=25.0
+    bridge_x_mm:f64=128.0,bridge_y_mm:f64=153.0
+    collision_rejected:bool,transform_program_sha256:str,mcp_identical:bool
+}
+
+@derive(std.Json)
+struct NativeTurn {
+    initial_input_sha256:str,edited_input_sha256:str,restored_input_sha256:str,reopened_input_sha256:str
+    edited_program_sha256:str,reopened_program_sha256:str,undo_steps:u64
+    selected_parts:Vec<u64>,collision_rejected:bool
+}
+
+// These centers follow directly from rotating the Studio fixture by 90°
+// about (128,108). The bridge never belongs to the selection.
+fn turn_geometry(rows:std.json.Value,live:bool,turned:bool) -> bool {
+    if rows.len()!=3 {return false}
+    for i in 0..3u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        let size=field(row,if live {"size_mm"} else {"size"})
+        let bridge=i==2
+        let width=if bridge {24.0f64} else if turned {20.0} else {12.0}
+        let depth=if bridge {10.0f64} else if turned {12.0} else {20.0}
+        let x=if bridge || turned {128.0f64} else if i==0 {98.0} else {158.0}
+        let y=if bridge {153.0f64} else if !turned {108.0} else if i==0 {78.0} else {138.0}
+        let name=if bridge {"Bridge"} else if i==1 {"Locator"} else {"Spacer post"}
+        if text(item,"name")!=name || count(item,"filament")!=1 || measure(item,"scale")!=1.0 ||
+            field(item,"turns").as_u64()!=.Some(if bridge || !turned {0u64} else {1u64}) ||
+            measure(size,"x")!=width || measure(size,"y")!=depth || measure(size,"z")!=(if bridge {4.0} else {6.0}) ||
+            (measure(row,if live {"center_x_mm"} else {"center_x"})-x).abs()>0.0001 ||
+            (measure(row,if live {"center_y_mm"} else {"center_y"})-y).abs()>0.0001 {return false}
+        if live {
+            let process=field(row,"process")
+            if count(row,"number")!=i+1 || text(row,"up")!="z" ||
+                count(row,"source_instances")!=(if bridge {1u64} else {2u64}) ||
+                field(process,"custom_walls").as_bool()!=.Some(i==1) || field(process,"custom_infill").as_bool()!=.Some(i==1) ||
+                count(process,"walls")!=(if i==1 {3u64} else {2u64}) ||
+                measure(process,"infill_percent")!=(if i==1 {25.0} else {15.0}) {return false}
+        } else if field(item,"source").as_u64()!=.Some(if bridge {1u64} else {0u64}) ||
+            field(item,"walls").as_u64()!=.Some(if i==1 {3u64} else {0u64}) ||
+            field(item,"density").as_f64()!=.Some(if i==1 {0.25} else {-1.0}) {return false}
+    }
+    true
+}
+
+fn turn_export(app:str,project:str,steps:str,dest:str) -> Reply needs {std.sys.Process} fails {std.sys.IoError} {
+    run(app,["export",project.clone(),"--plate-actions",steps.clone(),"-o",dest.clone()])?
+}
+
+fn turn_case(app:str,root:str,mut outcome:Case) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let input=std.path.join(dir,"plate.3mf")
+    let start=std.path.join(dir,"turn-start.3mf")
+    let project=std.path.join(dir,"turned.3mf")
+    let separate=std.path.join(dir,"individual.3mf")
+    outcome.reason="Could not prepare the two linked posts and their independent bridge."
+    let setup=r#"[{"action":"select","value":"2"},{"action":"rename-object","value":"Locator"},{"action":"object-process","value":"walls=3,infill=25"}]"#
+    if !ready(turn_export(app,input,setup,start)?) {return}
+    let before=run(app,["plan",start.clone()])?
+    if !ready(before) || !turn_geometry(field(field(before.value,"plan"),"parts"),false,false) {return}
+    let steps=r#"[{"action":"turn-parts","value":"90,center,2,1"}]"#
+    outcome.reason="A turn about the bed center collided with the bridge but was accepted or left a file."
+    let bad=turn_export(app,start,steps.replace("center","plate"),project)?
+    if bad.code==0 || bad.code>=254 || std.sys.Fs.exists(project)? {return}
+    outcome.reason="CLI failed to turn the two linked posts around the selection center."
+    if !ready(turn_export(app,start,steps,project)?) {return}
+    outcome.reason="MCP and CLI produced different editable group turns."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"turn-start.3mf","plate_actions":STEPS,"output":"turned-mcp.3mf"}}}"#.replace("STEPS",steps)
+    let mcp=plate_tool(app,dir,request)?
+    if !mcp.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"turned-mcp.3mf"))? {return}
+    outcome.reason="Reopening the turned assembly lost a center, source link, label or override."
+    let after=run(app,["plan",project.clone()])?
+    if !ready(after) || !turn_geometry(field(field(after.value,"plan"),"parts"),false,true) {return}
+    outcome.reason="Individual absolute transforms did not reproduce the expected post positions."
+    let manual=r#"[{"action":"transform","value":"rotate=90,x=128,y=78"},{"action":"select","value":"2"},{"action":"transform","value":"rotate=90,x=128,y=138"}]"#
+    if !ready(turn_export(app,start,manual,separate)?) {return}
+    let control=run(app,["check-project",separate,"--plate","supertack"])?
+    if !ready(control) || !exact(control.value) || count(control.value,"layers")!=30 {return}
+    checked(app,project,std.path.join(dir,"turned.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    if outcome.program_sha256!=text(control.value,"program_sha256") {
+        outcome.status="failed"
+        outcome.reason="The group turn and equivalent absolute transforms produced different checked programs."
+        return
+    }
+    outcome.turn=.Some(TurnCheck{collision_rejected:true,transform_program_sha256:text(control.value,"program_sha256"),mcp_identical:true})
+}
+
+fn check_native_turn(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let path=std.path.join(std.path.parent(project) ?? "","turned.3mf")
+    outcome.reason="The checked CLI turn could not be reproduced."
+    let cli=run(app,["check-project",path.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 {return}
+
+    outcome.reason="The window did not select Locator and the other linked post in order."
+    let selected=edit(peer,initial,"select-parts","2,1")
+    if !yes(selected,"ok") || field(selected,"selected_parts").encode()!="[2,1]" || count(selected,"selected")!=2 ||
+        text(selected,"input_sha256")!=text(initial,"input_sha256") || count(selected,"revision")!=count(initial,"revision")+1 ||
+        field(selected,"undo").as_u64()!=.Some(0) || field(selected,"dirty").as_bool()!=.Some(false) {return}
+    let before=edit(peer,selected,"inspect","1")
+    if !turn_geometry(field(before,"objects"),true,false) {return}
+
+    outcome.reason="The rejected plate-center turn changed the document, selection or history."
+    let bad=edit(peer,selected,"turn-parts","90,plate,2,1")
+    if field(bad,"ok").as_bool()!=.Some(false) {return}
+    let again=edit(peer,selected,"inspect","1")
+    if !yes(again,"ok") || field(again,"objects").encode()!=field(before,"objects").encode() {return}
+    for key in ["target","revision","content_revision","input_sha256","selected","selected_parts","undo","redo","dirty"] {
+        if field(field(again,"state"),key).encode()!=field(selected,key).encode() {return}
+    }
+
+    outcome.reason="The two posts did not turn together in one undo step."
+    let moved=process_edit(peer,selected,"turn-parts","90,center,2,1",0)
+    if !yes(moved,"ok") || field(moved,"selected_parts").encode()!="[2,1]" || count(moved,"selected")!=2 ||
+        count(moved,"undo")!=1 || !turn_geometry(field(edit(peer,moved,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="The native group turn produced a different reviewed program."
+    let checked=replay_layers(peer,moved,30,mut outcome)
+    if !yes(inspect_cli_match(peer,checked,cli.value),"ok") {return}
+
+    outcome.reason="Undo did not restore the original checked assembly input."
+    let restored=edit(peer,checked,"undo")
+    if !yes(restored,"ok") || !unchecked(restored) || text(restored,"mode")!="prepare" ||
+        text(restored,"input_sha256")!=text(initial,"input_sha256") || text(restored,"target")!=text(initial,"target") ||
+        field(restored,"dirty").as_bool()!=.Some(false) || field(restored,"undo").as_u64()!=.Some(0) || count(restored,"redo")!=1 ||
+        !turn_geometry(field(edit(peer,restored,"inspect","1"),"objects"),true,false) {return}
+
+    outcome.reason="Reopening the CLI assembly failed to restore the turned input in a fresh document."
+    let opened=wait_open(peer,start_open(peer,restored,"open",path))
+    if !yes(opened,"ok") || !unchecked(opened) || text(opened,"target")==text(initial,"target") ||
+        text(opened,"input_sha256")!=text(moved,"input_sha256") || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || !turn_geometry(field(edit(peer,opened,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="The reopened assembly did not reproduce the live group turn and CLI check."
+    let reopened=replay_layers(peer,opened,30,mut outcome)
+    if !yes(inspect_cli_match(peer,reopened,cli.value),"ok") {return}
+    outcome.native_turn=.Some(NativeTurn{initial_input_sha256:text(initial,"input_sha256"),edited_input_sha256:text(moved,"input_sha256"),
+        restored_input_sha256:text(restored,"input_sha256"),reopened_input_sha256:text(opened,"input_sha256"),
+        edited_program_sha256:text(checked,"program_sha256"),reopened_program_sha256:text(reopened,"program_sha256"),
+        undo_steps:count(moved,"undo"),selected_parts:[2,1],collision_rejected:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

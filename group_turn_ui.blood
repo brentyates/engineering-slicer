@@ -1,0 +1,173 @@
+namespace engineering_slicer
+
+// The draft only holds placements. Keep selection and editable mesh data
+// untouched until Apply, including when another actor chose the members.
+fn turning_parts(s:Workbench) -> bool {s.turn.pending && !s.turn.members.is_empty()}
+
+fn can_turn_selection(s:Workbench) -> bool {
+    multi(s) && !document_draft(s) && !slice_active(s) && !cut_preview_visible(s.d) &&
+        s.d.machine=="x1c" && single_plate_parts(s.d.plan.parts) && pack_available(s.d)
+}
+
+fn turn_request(t:TurnDraft) -> str {
+    let value="${t.degrees},${t.pivot}"
+    for n in t.members {value="$value,$n"}
+    move value
+}
+
+fn preview_group_size(parts:Vec<Placement>,members:Vec<u64>) -> V {
+    let low=XY{x:1e9,y:1e9}
+    let high=XY{x: -1e9,y: -1e9}
+    let height=0.0f64
+    for n in members {
+        let p=parts[n-1]
+        low.x=low.x.min(p.center_x-0.5*p.size.x)
+        low.y=low.y.min(p.center_y-0.5*p.size.y)
+        high.x=high.x.max(p.center_x+0.5*p.size.x)
+        high.y=high.y.max(p.center_y+0.5*p.size.y)
+        height=height.max(p.size.z)
+    }
+    V{x:high.x-low.x,y:high.y-low.y,z:height}
+}
+
+fn turn_draft_size(s:Workbench) -> V {
+    if s.turn.placed.is_empty() {preview_group_size(s.d.plan.parts,s.turn.members)}
+    else {preview_group_size(s.turn.placed,s.turn.members)}
+}
+
+fn selection_ring(s:Workbench) -> RotationRing {
+    let p=s.d.plan.parts[s.turn.members[0]-1].clone()
+    let at=group_turn_pivot(s.d,s.turn.members,s.turn.pivot)
+    p.center_x=at.x
+    p.center_y=at.y
+    p.size=preview_group_size(s.d.plan.parts,s.turn.members)
+    p.size.z=0.0
+    rotation_ring(camera_projection(s.d),p,"z")
+}
+
+fn selection_grab(s:Workbench,x:f64,y:f64) -> Option<RotationGrab> {
+    let ring=selection_ring(s)
+    let q=XY{x,y}
+    if x<0.0 || x>=1440.0 || y<0.0 || y>=1080.0 || rim_distance_sq(q,ring)>14.0*14.0 {return .None}
+    .Some(RotationGrab{axis:"z",ring,start:ring_coordinates(ring,x,y)})
+}
+
+fn snapped_turn(degrees:f64) -> str {
+    let a=degrees-(degrees/360.0).trunc()*360.0
+    let q=(a/90.0).round().to_i64()
+    if q==1 || q== -3 {"90"} else if q== -1 || q==3 {"-90"}
+    else if q==2 || q== -2 {"180"} else {"0"}
+}
+
+fn refresh_group_turn(mut s:Workbench) needs {std.sys.Stdio} {
+    s.turn.placed.clear()
+    s.turn.problem=""
+    if s.turn.degrees!="0" {
+        let trial:Option<(Revision,Plan)>=try plan_group_turn(s.d,turn_request(s.turn))
+        if move trial is .Some(pair) {
+            let (_,plan)=move pair
+            s.turn.placed=move plan.parts
+        } else {s.turn.problem=turn_failure(s.d,turn_request(s.turn))}
+    }
+    s.notice=turn_warning(s)
+    if s.turn.degrees=="0" {s.notice="Drag the blue ring or choose a quarter turn."}
+    else if s.notice.is_empty() {s.notice="Preview only   ·   Return applies one edit   ·   Esc cancels"}
+    s.revision+=1
+}
+
+fn begin_group_turn(mut s:Workbench,proposal:str) -> bool needs {std.sys.Stdio} {
+    if s.d.preview || document_draft(s) || slice_active(s) || cut_preview_visible(s.d) ||
+        s.d.machine!="x1c" || !single_plate_parts(s.d.plan.parts) || !pack_available(s.d) {return false}
+    let members=if proposal.is_empty() {selected_parts(s)} else {parse_group_turn(proposal,s.d.board.items.len()) ?? []}
+    if members.len()<2 {return false}
+    open_handles(mut s,true)
+    s.turn.members=move members
+    s.turn.pivot="center"
+    s.turn.target=live_target(s)
+    s.turn.step=s.d.mark.number
+    s.proposed= !proposal.is_empty()
+    if s.proposed {
+        let fields=proposal.split(",")
+        s.turn.degrees=fields[0].clone()
+        s.turn.pivot=fields[1].clone()
+    }
+    refresh_group_turn(mut s)
+    true
+}
+
+fn group_turn_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if op=="turn-pivot" && among(["center","anchor","plate"],a.value) {
+        s.turn.pivot=a.value.clone()
+        refresh_group_turn(mut s)
+        return
+    }
+    if op=="rotation-input" && among(["0","90","-90","180"],a.value) {
+        s.turn.degrees=a.value.clone()
+        refresh_group_turn(mut s)
+        return
+    }
+    if op=="apply-rotation" {
+        let why=turn_warning(s)
+        if !why.is_empty() {s.notice=why.clone();return}
+        if s.turn.target!=live_target(s) || s.turn.step!=s.d.mark.number {
+            s.notice="The plate changed. Cancel and select the parts again."
+            return
+        }
+        let value=turn_request(s.turn)
+        let draft=move s.turn
+        s.turn=TurnDraft{}
+        if !(desktop_action(mut s,LiveAction{action:"turn-parts",value},false) ?? false) {
+            s.turn=move draft
+            s.notice="Turn rejected. Check the plate and clearance."
+            return
+        }
+        s.proposed=false
+        return
+    }
+    s.notice="Apply or cancel the rotation first."
+}
+
+fn group_turn_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let t=s.turn
+    let n=t.members[0]
+    let at=group_turn_pivot(s.d,t.members,t.pivot)
+    heading(mut v,"group-rotate","ROTATE   /   ${t.members.len()} OBJECTS")
+    caption(mut v,"turn-info","Turn together around the Z axis.",14.0)
+    v.row("group-angles",ui.Box{gap:6.0}) {mut v =>
+        for value in ["0","-90","90","180"] {
+            let text=if value=="0" {"Original"} else if value=="90" {"+90°"} else {"$value°"}
+            action_button(mut v,"rotation-input",text,t.degrees==value,value)
+        }
+    }
+    heading(mut v,"pivot-title","PIVOT")
+    v.row("pivots",ui.Box{gap:6.0}) {mut v =>
+        action_button(mut v,"turn-pivot","Selection center",t.pivot=="center","center")
+        action_button(mut v,"turn-pivot","Object #$n",t.pivot=="anchor","anchor")
+        action_button(mut v,"turn-pivot","Plate center",t.pivot=="plate","plate")
+    }
+    caption(mut v,"pivot-xy","X ${mm3dp(at.x)}    Y ${mm3dp(at.y)} mm",13.0,0x505d62)
+    separator(mut v,"turn-divide")
+    let size=turn_draft_size(s)
+    if t.degrees!="0" && t.placed.is_empty() {
+        caption(mut v,"turn-blocked","Turn blocked   ·   Original shown",14.0,0xb22e17)
+        caption(mut v,"turn-reason",t.problem,12.5)
+    } else {
+        heading(mut v,"size","SELECTION   /   X × Y × Z")
+        caption(mut v,"mm","${mm3dp(size.x)} × ${mm3dp(size.y)} × ${mm3dp(size.z)} mm",15.0)
+        caption(mut v,"links","Linked copies and individual settings stay intact.",12.0,0x505d62)
+    }
+    v.row("turn-options",ui.Box{gap:8.0}) {mut v =>
+        if !t.placed.is_empty() {action_button(mut v,"apply-rotation","Apply rotation",true)}
+        action_button(mut v,"cancel-rotation","Cancel")
+    }
+    heading(mut v,"centers","OBJECT CENTERS   /   X, Y IN MM")
+    for id in t.members {
+        let p=if t.placed.is_empty() {s.d.plan.parts[id-1]} else {t.placed[id-1]}
+        v.row("object-$id",ui.Box{align:.Center,gap:4.0}) {mut v =>
+            caption(mut v,"object","#$id   ${ellipsis(p.item.name,20)}",12.5)
+            v.spacer("space",.Fill,.Hug)
+            caption(mut v,"xy","${mm3dp(p.center_x)}, ${mm3dp(p.center_y)}",12.5)
+        }
+    }
+}

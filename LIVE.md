@@ -157,6 +157,8 @@ A processed request does not imply that project checks passed.
 | reset-object-name | Restore the selected instance's source label when `objects[].source_label` is nonempty. No value. Requires Prepare and the current revision and target. |
 | rename-object | Set one selected copy's name in Prepare. Send the current revision and target. Use 1–96 UTF-8 bytes on one line without path separators, control characters or surrounding spaces. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
+| turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
+| preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
 | move-mode | `on` opens top-down Move with visible X/Y handles. `off` finishes Move. |
 | place-selection | Enter the anchor center in plate millimeters, for example `78.25,72.75`. Move all selected parts by the same distance. |
@@ -311,6 +313,14 @@ With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respecti
 Read `selected_parts`, `selected` (anchor), `moving_parts` and the object centers before editing. Numbers are one-based. Use a fresh target and revision for each step. A single `place-selection` or `nudge` creates one undo step. The camera, Move tool and part selection change the window revision without changing the project. The selection is temporary. Recheck it after slicing, history changes, or edits to the plate. Select one part with `select` before editing its individual settings.
 
 On three stacked copies of the example rail, try `select-parts` with `1,2`, turn `move-mode` on and use `place-selection` with `78.25,72.75`. A second move to `128,128` would put part 2 on part 3. Inspect the rejection and confirm unchanged centers before continuing. A rejected batch leaves earlier successful edits intact.
+
+## Turn several objects together
+
+In Prepare, read the current target, revision and object list. The action takes a signed turn (`90`, `-90` or `180`), a pivot and ordered one-based object numbers, or `all`. Positive turns are counterclockwise looking down at the bed. The explicit list defines the operation regardless of earlier selection. `center` uses the midpoint of the combined XY bounds. `anchor` rotates about the first listed object's center. `plate` uses the bed center. All objects share a single rotation. Unselected objects keep their poses.
+
+To let the user review it first, send `{"action":"preview-turn-parts","value":"90,center,2,1"}` as the last step in a live batch. Read `state.handle_preview` for the requested members and pivot in `value`, the selection dimensions, proposal flag and any placement warning. When blocked, the window shows the original geometry. The user can change the pivot or drag the Z ring, then apply or cancel. Inspect again after that decision.
+
+Use `turn-parts` for a direct edit. A successful live turn selects the listed objects with the first as anchor and adds one undo step. It also works in CLI and headless MCP `plate_actions` and in named group proposals. In scripted plate operations and atomic groups, a later single-object action applies to that first member. The [linked-post example](validation/everyday218/README.md#turn-two-linked-posts-together) includes a collision and an independent check using two absolute transforms.
 
 ## Inspect the printer and material
 

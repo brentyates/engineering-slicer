@@ -135,7 +135,9 @@ Check the shape on the bed and the dimensions on the left. **Apply** or Return c
 
 For **Lay on face**, select a part and press **F**. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
 
-Rotate and Lay on face keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
+Single-object Rotate and Lay on face keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
+
+To turn several objects together on a single-spool X1C plate, ⌘-click them in Prepare or use the checkboxes under **Objects**. Press **R** or choose **Rotate** above the bed. Choose **Selection center**, the first selected object, or **Plate center** as the pivot. Drag the blue ring or choose −90°, +90° or 180°. The list on the left shows the proposed centers. A blocked turn shows the original plate and keeps Apply unavailable. Return commits one edit, Escape cancels, and Undo restores the prior positions. This operation keeps linked meshes, relative positions and individual settings. [Try two linked posts](validation/everyday218/README.md#turn-two-linked-posts-together).
 
 In Prepare, select a part and choose **Cut**. Enter the height above the bed and choose **Lower**, **Upper** or **Both**. Red marks material to remove. With both pieces kept, green marks the lower piece and blue marks the upper. The lower stays in place and the upper moves to a free spot on the plate.
 
