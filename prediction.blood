@@ -8,14 +8,18 @@ struct TravelVector { x:f32 = 0.0,y:f32 = 0.0,z:f32 = 0.0 }
 @derive(Copy)
 struct SpeedBlock {
     slot:u64, length:f32, accel:f32, cruise:f32, safe:f32
-    entry:f32, junction:f32, full:bool, preparing:bool, feature:u64=TIME_OTHER
+    entry:f32, junction:f32, full:bool, preparing:bool, feature:u64=TIME_OTHER, layer:u64=0
 }
 struct Schedule {
+    progress:bool=true
     clock:Vec<FeatureTime>=[]
+    layer_seconds:Vec<f64>=[]
     total:f64 = 0.0, prepare:f32 = 0.0, volume_mm3:f64 = 0.0
     swaps:u64 = 0, elapsed:Vec<f32> = [], positions:Vec<u64> = []
 }
+struct LayerDelay {layer:u64,seconds:f64}
 struct Planner {
+    layer:u64=0, layer_waits:Vec<LayerDelay>=[]
     feature:u64=TIME_OTHER,finishing:bool=false
     blocks:Vec<SpeedBlock> = [], wait:f32 = 0.0, preparation_wait:f32=0.0
     previous:TravelVector = TravelVector {}, safe:f32 = 0.0, cruise:f32 = 0.0
@@ -53,7 +57,14 @@ fn segment_seconds(b:SpeedBlock,exit:f32) -> f32 {
 // Keep the same 64-block lookahead at a queue refresh as the X1C profile.
 // Firmware barriers account for pending wait time on the first queued move.
 fn flush_moves(mut p:Planner,mut out:Schedule,keep:u64,delay:f32) {
+    let prior=p.wait
     p.wait += delay
+    // A barrier can price an earlier layer's queued motion, or it can
+    // remain pending across several markers. Charge each f32 increment
+    // where the command occurred, only when the estimator consumes it.
+    if p.layer>0 && p.wait>prior {
+        p.layer_waits.push(LayerDelay{layer:p.layer,seconds:p.wait.to_f64()-prior.to_f64()})
+    }
     if p.preparing {p.preparation_wait=p.wait}
     let n = p.blocks.len()
     if n<2 { return }
@@ -80,7 +91,10 @@ fn flush_moves(mut p:Planner,mut out:Schedule,keep:u64,delay:f32) {
             // blocks queued before a role or preparation phase changed.
             let wait=p.wait.to_f64()
             out.clock[b.feature].seconds+=elapsed.to_f64()-wait
+            if b.layer>0 {out.layer_seconds[b.layer-1]+=elapsed.to_f64()-wait}
             if wait>0.0 {
+                for w in p.layer_waits {out.layer_seconds[w.layer-1]+=w.seconds}
+                p.layer_waits.clear()
                 out.clock[TIME_PREPARE].seconds+=p.preparation_wait.to_f64()
                 out.clock[TIME_WAIT].seconds+=wait-p.preparation_wait.to_f64()
             }
@@ -210,7 +224,7 @@ fn add_motion(mut p:Planner,mut out:Schedule,to:TravelVector,e:f64,arc:u64,i:f32
     }
     let limit = attainable(safe,limit_accel,length)
     p.blocks.push(SpeedBlock { slot:out.elapsed.len()-1,length,accel,cruise:speed,safe,
-        entry:junction.min(limit),junction,full:speed<=limit,preparing:p.preparing,feature:motion_slot(p,travel,extruder_only) })
+        entry:junction.min(limit),junction,full:speed<=limit,preparing:p.preparing,feature:motion_slot(p,travel,extruder_only),layer:p.layer })
     p.previous = exit_dir
     p.safe = safe
     p.cruise = speed
@@ -278,7 +292,14 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
     if row[k]==59 {
         if std.bytes.eq(row,"; WIPE_START") { p.wiping = true }
         if std.bytes.eq(row,"; WIPE_END") { p.wiping = false }
-        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {p.finishing=true}
+        // Follow the tagged program, inclusive of each layer's approach,
+        // without forcing a planner flush at a layer boundary. Layer zero
+        // is reserved for the machine prologue and epilogue.
+        if !out.clock.is_empty() && !p.finishing && std.bytes.eq(row,"; CHANGE_LAYER") {
+            out.layer_seconds.push(0.0)
+            p.layer=out.layer_seconds.len()
+        }
+        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {p.finishing=true;p.layer=0}
         if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
             if p.preparing && out.elapsed.len()>1 {p.preparing=false}
             if !out.clock.is_empty() {p.feature=feature_slot(out.clock,row[11..])}
@@ -308,8 +329,10 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
         }
         // Studio's analysis numbers G0 and home moves as well. Its export
         // cursor advances only on G1-G3 and starts at zero before the move.
-        if move_id>=1 && move_id<=3 { out.positions.push(offset) }
-        out.elapsed.push(0.0)
+        if out.progress && move_id>=1 && move_id<=3 { out.positions.push(offset) }
+        // Readback needs the same first-motion boundary but no per-move
+        // progress table. Reuse slot 1 after the first command.
+        if out.progress || out.elapsed.len()==1 {out.elapsed.push(0.0)}
         add_motion(mut p,mut out,target,e,if move_id==2 || move_id==3 { move_id } else { 0 },w.i,w.j)
     } else if std.bytes.eq(cmd,"M204") {
         let w = motion_words(row[k..])
@@ -344,6 +367,7 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
         if !out.clock.is_empty() {
             let slot=if p.preparing {TIME_PREPARE} else {TIME_SWAP}
             out.clock[slot].seconds+=delay.to_f64()
+            if p.layer>0 {out.layer_seconds[p.layer-1]+=delay.to_f64()}
         }
         if p.preparing {out.prepare+=delay}
         out.elapsed[out.elapsed.len()-1]=out.total.to_f32()
@@ -363,9 +387,10 @@ fn predict_x1c(src:[u8]) -> Schedule {
     predict_tools(src,false)
 }
 
-fn predict_tools(src:[u8],two:bool) -> Schedule {
+fn predict_tools(src:[u8],two:bool,progress:bool=true) -> Schedule {
     let p = Planner { two_slot:two,blocks:Vec.with_capacity<SpeedBlock>(257) }
-    let out = Schedule { clock:feature_clock(),positions:Vec.with_capacity<u64>(src.len()/28),elapsed:Vec.with_capacity<f32>(src.len()/28) }
+    let capacity=if progress {src.len()/28} else {2u64}
+    let out = Schedule {progress,clock:feature_clock(),positions:Vec.with_capacity<u64>(capacity),elapsed:Vec.with_capacity<f32>(capacity)}
     out.elapsed.push(0.0)
     let pos = 0u64
     while pos<src.len() {
@@ -383,6 +408,12 @@ fn apply_prediction(mut stats:Stats,t:Schedule) {
         if row.seconds>0.0 {stats.feature_seconds.push(row.clone())}
     }
     stats.estimated_total_seconds = t.total
+    stats.layer_seconds=t.layer_seconds.clone()
+    let layers=0.0f64
+    for seconds in t.layer_seconds {layers+=seconds}
+    // The legacy preparation field runs to the first feature, which
+    // includes some of layer one's approach. Keep that field unchanged.
+    stats.non_layer_seconds=(t.total-layers).max(0.0)
     stats.estimated_prepare_seconds = t.prepare.to_f64()
     stats.estimated_filament_mm = t.volume_mm3/(std.f64.PI*0.875*0.875)
     stats.estimated_grams_pla = t.volume_mm3*0.00124

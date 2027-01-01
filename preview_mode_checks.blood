@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+test "preview color commands keep the selected layer, filters, object, move and replay bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?}
+        for name in ["line-width","layer-height","object-color","layer-time","slowest-layer"] {
+            assert among(live_actions(),name) && live_tools().contains(name)
+            let no_value=LiveAction{action:name.clone()}
+            let raw=std.json.Value.parse(std.json.encode(no_value))?
+            let invalid:Option<LiveAction>=try parse_live_step(raw,0)
+            assert invalid.is_none()
+            assert !desktop_action(mut s,parse_live_step(raw,1)?,true)?
+            let extra=LiveAction{action:name.clone(),value:"1"}
+            let invalid_arg:Option<LiveAction>=try parse_live_step(std.json.Value.parse(std.json.encode(extra))?,1)
+            assert invalid_arg.is_none()
+        }
+        slice_plate(mut s.d)?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"visibility",value:"object"},false)?
+        assert desktop_action(mut s,LiveAction{action:"layer-view",value:"single"},false)?
+        let z=s.d.current
+        assert z>0 && s.d.range_view.single && s.d.visibility.object
+        let a=Stats{}
+        let before=preview_body(s.d,MachineScripts{},mut a)?
+        for mode in ["widest","narrowest"] {
+            let step=LiveAction{action:"peak-move",value:mode.clone()}
+            let request=parse_live_step(std.json.Value.parse(std.json.encode(step))?,s.revision)?
+            assert desktop_action(mut s,request,true)?
+            let .Some(info)=deposit_info(s.d) else {assert false;return}
+            assert info.part==2 && visible_cursor(s.d) && s.d.shading=="line-width"
+        }
+        let selected=s.d.cursor.number
+        let invalid:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"peak-move","value":"width"}"#)?,s.revision)
+        assert invalid.is_none()
+        for name in ["object-color","layer-height","line-width"] {
+            let request=LiveAction{action:name.clone(),revision:s.revision}
+            s.connected=false
+            assert !desktop_action(mut s,request,true)?
+            s.connected=true
+            s.layer_grab.active=true
+            assert !desktop_action(mut s,request,true)?
+            s.layer_grab.active=false
+            assert !desktop_action(mut s,LiveAction{action:name.clone()},true)?
+            assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+            assert s.d.shading==name && s.d.current==z && s.d.cursor.number==selected
+            assert s.d.active==1 && s.d.visibility.object && s.d.range_view.single && s.d.range_view.floor==z+1
+            assert live_summary(s).shading==name
+        }
+        let rev=s.revision
+        assert !desktop_action(mut s,LiveAction{action:"layer-time",revision:rev},true)?
+        assert !desktop_action(mut s,LiveAction{action:"slowest-layer",revision:rev},true)?
+        assert s.revision==rev && s.d.current==z && s.d.shading=="line-width" && s.d.cursor.number==selected
+        assert !s.dirty && s.d.undo.is_empty() && s.d.redo.is_empty()
+        let b=Stats{}
+        let after=preview_body(s.d,MachineScripts{},mut b)?
+        assert std.bytes.eq(before.view_of(),after.view_of())
+    }
+}
+
+test "live layer times follow the whole plate and a fresh slice cannot inherit a stale time mode" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_plate(mut s.d)?
+        assert !layer_clock_ready(s.d)
+        let cold=std.json.Value.parse(inspect_live(s,1))?
+        assert cold.get("layer_seconds")?.len()==0 && cold.get("non_layer_seconds")?.as_f64()==.Some(0.0)
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        enrich_preview(mut s.d)
+        assert layer_clock_ready(s.d)
+        let times=s.d.stats.layer_seconds.clone()
+        let longest=0u64
+        let sum=s.d.stats.non_layer_seconds
+        for i in 0..times.len() {
+            if times[i]>times[longest] {longest=i}
+            sum+=times[i]
+        }
+        assert times.len()==s.d.layers.len() && (sum-s.d.stats.estimated_total_seconds).abs()<1e-5
+        let other=if longest==0 {1u64} else {0u64}
+        s.d.current=other
+        assert seek_deposit(mut s.d,1)
+        let command=parse_live_step(std.json.Value.parse(r#"{"action":"layer-time"}"#)?,s.revision)?
+        assert desktop_action(mut s,command,true)? && s.d.current==other && s.d.cursor.number==1
+        assert s.d.shading=="layer-time" && layer_view(mut s.d,"single")
+        assert visibility_action(mut s.d,"solo=walls")
+        let data=inspect_live(s,1)
+        assert data.contains("\"layer_seconds\":${std.json.encode(times)}")
+        assert data.contains("\"non_layer_seconds\":${std.json.encode(s.d.stats.non_layer_seconds)}")
+        let slow=parse_live_step(std.json.Value.parse(r#"{"action":"slowest-layer"}"#)?,s.revision)?
+        assert desktop_action(mut s,slow,true)? && !desktop_action(mut s,slow,true)?
+        assert s.d.current==longest && s.d.cursor.number==0 && s.d.shading=="layer-time"
+        assert !s.dirty && s.d.undo.is_empty() && s.d.redo.is_empty()
+        let worker=slice_snapshot(s.d)
+        slice_plate(mut worker)?
+        install_slice(mut s.d,move worker)
+        assert !layer_clock_ready(s.d) && s.d.shading=="type"
+    }
+}

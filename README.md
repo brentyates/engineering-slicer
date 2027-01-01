@@ -408,6 +408,17 @@ Use **Strength → Compare plate settings** to try wall count, infill or support
 
 Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
+### Read the Preview colors
+
+In **Preview → Slicing Result → Color scheme**, choose **Width**, **Height**, **Layer time** or **Object** alongside Line Type, Speed, Flow and Filament. The upper slider chooses the measured layer. In an angled view, lower layers show a sample of earlier paths for context. Use **Single** to remove that context.
+
+* **Width** uses planned extrusion widths in mm, including the wider first layer. Its colors use the same scale across the plate. The range beside **Narrowest** and **Widest** covers the entire selected layer after object and feature filtering. Each button jumps to the first matching move in the original order, even if the move slider currently stops earlier.
+* **Height** shows the thickness of each layer in mm. The slider shows cumulative Z. For example, layer 2 on the 0.16 mm preset is 0.16 mm thick at Z 0.36 mm after the 0.20 mm first layer.
+* **Layer time** requires an X1C estimate. The bars follow print order from left to right. Each shows the longest layer in its group. Click a bar to inspect that layer or **Longest** for the slowest layer on the plate. Bar height is proportional to time above a small minimum. Colors use a square-root scale to separate short layers. Times include the entire layer even when paths are hidden. **Outside layers** accounts for machine commands before the first layer and after the last. The times come from the motion estimator.
+* **Object** gives each instance a swatch. Click a row, then **Only part** to isolate it. **Show all** restores every path group. Numbers match the object list, including gaps for excluded rows.
+
+[Reproduce the three-object comparison](validation/everyday218/README.md#compare-preview-colors-and-layer-times) with a rail, post and coupon.
+
 In Preview, open **Slicing Result → Time by type** to see estimated time spent on preparation, travel, extrusion features and finishing. The estimate covers the entire plate, even when only some paths are visible. Time by type requires an X1C program estimate. Motion times and percentages are rounded for display.
 
 Use **[** and **]** to move the lower handle one layer. Scroll over the lower handle to move it or over the rest of the track to change the upper layer. Moving the lower handle retains the selected extrusion. Changing the upper layer clears it. The handles stop at each other and can be pulled apart again.

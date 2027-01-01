@@ -1,0 +1,71 @@
+namespace engineering_slicer
+
+test "layer time follows the marker through lookahead including approach and pending waits" {
+    // The first wait flushes preamble motion and the next flushes L2
+    // motion. Each belongs to the phase in which the wait was issued.
+    let code="G91\nG1 F600\nG1 X5\n; CHANGE_LAYER\nG1 X10\n; FEATURE: Outer wall\n; CHANGE_LAYER\nG4 P750\nG1 X30 E1\n; MACHINE_END_GCODE_START\nG1 X10\nG4 P250\n"
+    let t=predict_x1c(code)
+    let prior=predict_x1c(code.replace("; CHANGE_LAYER\n",""))
+    assert t.total==prior.total && t.prepare==prior.prepare && t.elapsed==prior.elapsed
+    assert t.layer_seconds.len()==2
+    assert (t.layer_seconds[0]-1.0).abs()<0.01
+    assert (t.layer_seconds[1]-3.75).abs()<0.01
+    let stats=Stats{}
+    apply_prediction(mut stats,t)
+    assert (stats.non_layer_seconds-1.75).abs()<0.01
+    assert stats.layer_seconds==t.layer_seconds
+    assert (stats.layer_seconds[0]+stats.layer_seconds[1]+stats.non_layer_seconds-t.total).abs()<1e-7
+    apply_prediction(mut stats,prior)
+    assert stats.layer_seconds.is_empty() && stats.non_layer_seconds==prior.total
+}
+
+test "layer time separates deferred dwells from motion and tool changes" {
+    // One queued block cannot consume the first dwell. Both waits are
+    // charged on a later flush while retaining separate layer ownership.
+    let t=predict_tools("T0\nG91\nG1 F600\n; CHANGE_LAYER\n; FEATURE: Outer wall\nG1 X10 E1\nG4 P250\n; CHANGE_LAYER\nM400 P125\nG1 X10\nT1\n; MACHINE_END_GCODE_START\n",true)
+    assert t.layer_seconds.len()==2 && t.swaps==1
+    assert (t.layer_seconds[0]-1.25).abs()<0.01
+    assert (t.layer_seconds[1]-1.125-ams_change_seconds().to_f64()).abs()<0.01
+    let stats=Stats{}
+    apply_prediction(mut stats,t)
+    assert (stats.non_layer_seconds-ams_initial_seconds().to_f64()).abs()<1e-6
+    let empty=predict_x1c("; CHANGE_LAYER\nG4 P500\n; MACHINE_END_GCODE_START\n")
+    assert empty.layer_seconds.len()==1 && empty.layer_seconds[0]==0.0 && empty.total==0.0
+}
+
+test "layer time preserves continuous motion through repeated queue refreshes" {
+    let src=std.bytes.Bytes.new()
+    src.push_str("G91\nG1 F600\n")
+    for i in 1..5u64 {
+        src.push_str("; CHANGE_LAYER\n; FEATURE: Inner wall\n")
+        let count=i*100
+        for _ in 0..count {src.push_str("G1 X1 E.01\n")}
+    }
+    let t=predict_x1c(src)
+    assert t.layer_seconds.len()==4 && t.elapsed.len()==1002
+    for i in 0..4u64 {assert (t.layer_seconds[i]-(i+1).to_f64()*10.0).abs()<0.01}
+    assert (t.total-100.0).abs()<0.01
+}
+
+test "layer time matches an estimated X1C plate in Native Preview and CLI" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let args=arguments(["estimate",path.clone(),"--plate","supertack","--machine","x1c","--orientation","z",
+            "--limit-flow","true","--limit-wipes","true"])?
+        let report=execute("estimate",args,"")?
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?
+        slice_plate(mut d)?
+        enrich_preview(mut d)
+        assert d.stats.layer_seconds.len()==d.layers.len() && d.layers.len()>1
+        assert d.stats.layer_seconds==report.stats.layer_seconds
+        assert d.stats.non_layer_seconds==report.stats.non_layer_seconds && d.stats.non_layer_seconds>260.0
+        let total=d.stats.non_layer_seconds
+        for seconds in d.stats.layer_seconds {assert seconds>0.0;total+=seconds}
+        assert (total-d.stats.estimated_total_seconds).abs()<1e-6
+        assert (total-timed_sum(d.stats.feature_seconds)).abs()<1e-6
+        assert visibility_action(mut d,"solo=walls") && layer_view(mut d,"single")
+        assert d.stats.layer_seconds==report.stats.layer_seconds
+    }
+}

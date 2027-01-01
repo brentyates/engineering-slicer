@@ -1,0 +1,128 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct PreviewMetricsRun {
+    layers:u64=0,layer_total_seconds:f64=0.0,non_layer_seconds:f64=0.0,feature_total_seconds:f64=0.0
+    archive_timing_identical:bool=false
+    slowest_layer:u64=0,slowest_seconds:f64=0.0
+    height_mm:f64=0.0,width_min_mm:f64=0.0,width_max_mm:f64=0.0
+    wall_moves:u64=0,narrowest_move:u64=0,widest_move:u64=0
+    initial_revision:u64=0,final_revision:u64=0
+}
+
+// Derive the expected layer from the per-layer series, independent of
+// navigation. The sum includes the startup and finishing time exactly once.
+fn preview_clock_matches(stats:std.json.Value,page:std.json.Value,mut report:PreviewMetricsRun) -> bool {
+    let cli=field(stats,"layer_seconds")
+    let native=field(page,"layer_seconds")
+    let features=field(stats,"feature_seconds")
+    if cli.len()!=400 || native.len()!=cli.len() || features.len()==0 {return false}
+    report.layers=cli.len()
+    report.non_layer_seconds=measure(stats,"non_layer_seconds")
+    if report.non_layer_seconds<=0.0 || (report.non_layer_seconds-measure(page,"non_layer_seconds")).abs()>1e-6 {return false}
+    let shortest=1e9f64
+    for i in 0..cli.len() {
+        let seconds=(cli.at(i) ?? .Null).as_f64() ?? -1.0
+        let actual=(native.at(i) ?? .Null).as_f64() ?? -1.0
+        if seconds<=0.0 || (seconds-actual).abs()>1e-6 {return false}
+        report.layer_total_seconds+=seconds
+        shortest=shortest.min(seconds)
+        if seconds>report.slowest_seconds {
+            report.slowest_layer=i+1
+            report.slowest_seconds=seconds
+        }
+    }
+    for i in 0..features.len() {
+        let seconds=measure(features.at(i) ?? .Null,"seconds")
+        if seconds<0.0 {return false}
+        report.feature_total_seconds+=seconds
+    }
+    let total=report.layer_total_seconds+report.non_layer_seconds
+    report.slowest_seconds>shortest && (total-report.feature_total_seconds).abs()<1e-5 &&
+        (total-measure(stats,"estimated_total_seconds")).abs()<1e-5 &&
+        (total-measure(page,"estimated_seconds")).abs()<1e-5
+}
+
+fn check_native_preview_metrics(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let base=replay_layers(peer,initial,400,mut outcome)
+    if !yes(base,"ok") {return}
+    outcome.reason="The checked mixed plate must match its CLI program before changing color modes."
+    let cli=run(app,["estimate",project.clone(),"--plate","supertack"])?
+    let page=edit(peer,base,"inspect","1")
+    if !ready(cli) || !yes(page,"ok") || text(base,"program_sha256")!=outcome.program_sha256 ||
+        field(base,"dirty").as_bool()!=.Some(false) || !yes(base,"checked_export_available") {return}
+    outcome.reason="Preview layer times must match the CLI and reconcile with the feature and full program clocks."
+    let report=PreviewMetricsRun{initial_revision:count(base,"revision")}
+    if !preview_clock_matches(field(cli.value,"stats"),page,mut report) {return}
+    outcome.reason="Every layer must have the same time in the independently reopened checked 3MF."
+    let file=std.path.join(std.path.parent(project) ?? "","mixed.gcode.3mf")
+    let inspected=run(app,["inspect",file,"--x1c-audit","true"])?
+    let saved=field(inspected.value,"x1c_audit")
+    if !ready(inspected) || text(saved,"program_sha256")!=text(base,"program_sha256") ||
+       std.json.encode(field(saved,"layer_seconds"))!=std.json.encode(field(page,"layer_seconds")) ||
+       (measure(saved,"non_layer_seconds")-report.non_layer_seconds).abs()>1e-6 ||
+       (measure(saved,"estimated_total_seconds")-report.feature_total_seconds).abs()>1e-5 {return}
+    report.archive_timing_identical=true
+    let rev=report.initial_revision
+    outcome.reason="The second layer must support object, height and line width shading without losing its check."
+    let current=edit(peer,base,"layer-view","range=1,2")
+    rev+=1
+    if !same_review(base,current,rev,2,0) {return}
+    for mode in ["object-color","layer-height","line-width"] {
+        let next=edit(peer,current,mode)
+        rev+=1
+        if !same_review(base,next,rev,2,0) || text(next,"shading")!=mode {return}
+        current=move next
+    }
+    outcome.reason="The wall filter should show both 0.42 and 0.45 mm paths on a 0.20 mm layer."
+    let walls=edit(peer,current,"visibility","solo=walls")
+    rev+=1
+    if !same_review(base,walls,rev,2,0) {return}
+    let wall_page=edit(peer,walls,"inspect","1")
+    let metrics=field(wall_page,"path_metrics")
+    report.width_min_mm=measure(metrics,"width_min_mm")
+    report.width_max_mm=measure(metrics,"width_max_mm")
+    report.height_mm=measure(metrics,"height_mm")
+    report.wall_moves=count(metrics,"deposits")
+    report.narrowest_move=count(metrics,"narrowest_move")
+    report.widest_move=count(metrics,"widest_move")
+    if !yes(wall_page,"ok") || report.wall_moves==0 || report.wall_moves>=count(walls,"deposits") ||
+        report.wall_moves!=count(field(wall_page,"visibility_counts"),"shown") ||
+        (report.width_min_mm-0.42).abs()>1e-5 || (report.width_max_mm-0.45).abs()>1e-5 ||
+        (report.height_mm-0.20).abs()>1e-5 || report.narrowest_move==report.widest_move {return}
+    current=move walls
+    for mode in ["narrowest","widest"] {
+        let expected=if mode=="widest" {report.width_max_mm} else {report.width_min_mm}
+        let ordinal=if mode=="widest" {report.widest_move} else {report.narrowest_move}
+        outcome.reason="The selected $mode wall must retain its unfiltered ordinal and measured width."
+        let selected=edit(peer,current,"peak-move",mode)
+        rev+=1
+        if ordinal==0 || !same_review(base,selected,rev,2,ordinal) || text(selected,"shading")!="line-width" {return}
+        let details=edit(peer,selected,"inspect","1")
+        let deposit=field(details,"deposit_detail")
+        let readings=field(details,"path_metrics")
+        if !yes(details,"ok") || count(deposit,"number")!=ordinal || count(readings,"selected_move")!=ordinal ||
+            count(readings,"deposits")!=report.wall_moves || yes(field(details,"visibility_counts"),"cursor_hidden") ||
+            (measure(deposit,"width_mm")-expected).abs()>1e-5 ||
+            (measure(field(readings,"selected"),"width_mm")-expected).abs()>1e-5 {return}
+        current=move selected
+    }
+    outcome.reason="Layer time must select the longest layer without changing the program or history."
+    let all=edit(peer,current,"visibility","all")
+    let full=edit(peer,all,"full-layer")
+    let timed=edit(peer,full,"layer-time")
+    if !same_review(base,all,rev+1,2,report.widest_move) || !same_review(base,full,rev+2,2,0) ||
+        !same_review(base,timed,rev+3,2,0) || text(timed,"shading")!="layer-time" {return}
+    let slow=edit(peer,timed,"slowest-layer")
+    if !same_review(base,slow,rev+4,report.slowest_layer,0) || text(slow,"shading")!="layer-time" {return}
+    report.final_revision=count(slow,"revision")
+    let at_peak=edit(peer,slow,"inspect","1")
+    let result=field(at_peak,"path_metrics")
+    if !yes(at_peak,"ok") || !yes(result,"timed") || count(result,"slowest_layer")!=report.slowest_layer ||
+        (measure(result,"layer_seconds")-report.slowest_seconds).abs()>1e-6 ||
+        (measure(result,"slowest_seconds")-report.slowest_seconds).abs()>1e-6 {return}
+    outcome.preview_metrics=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

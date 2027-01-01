@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 279 coverage
+## Build 280 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -35,6 +35,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
+| Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Cooling map and exact travel event inspection |
 | Slicing Result | Review holds, unknowns and warnings including support starts, recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and seven finding IDs with Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
 | Slicing Result → Coverage | Compare source and planned beads by part, show gaps and excess, fit the smallest patch, compare checked plate totals | 0.04 mm horizontal samples, finite difference overlay | Per-patch navigation, adhesion testing and exclusion-zone measurements |
@@ -188,6 +189,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Adjust support and inspect the gap
+
+Build 280 keeps the color controls in Slicing Result. On the [mixed plate](validation/everyday218/README.md#compare-preview-colors-and-layer-times) at 0.16 mm, inspect layer 2 in Width. Choose Widest, return to the complete layer and check Height. At layer 40 in Layer time, click the second bar to reach layer 46. In Object, click the post and then Only part. The test window showed 21 of 695 moves and kept the same checked program. Compare the slider, chart and legend side by side with Studio.
 
 Build 279 puts **Support painting** on the Prepare toolbar and in **Process → Global → Support**. On the [bracket](validation/everyday218/README.md#keep-a-bore-clear), select the part and enable support. Use Fit part, Front and a short upward drag to see both undersides. In a 1440 × 900 pt Mac window, clicking the bore ceiling marked its two triangles red. Enforcing the ledge marked two more green. Done returned to Prepare. Two live Undo steps restored the exact original input. Repeat on a curved bore and check how easy it is to identify the separate patches.
 

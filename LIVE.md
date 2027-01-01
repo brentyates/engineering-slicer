@@ -190,7 +190,9 @@ A processed request does not imply that project checks passed.
 | auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Rotation permits multiples of 90°. Only free objects can turn. The requested gap applies to all pairs, including pins, for this operation. Skirts or brims can require larger gaps. |
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
-| peak-move | In Preview, choose `speed` or `flow`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
+| line-width, layer-height, layer-time, object-color | Choose a Preview color scheme. Requires the current target and revision. Time needs a complete X1C estimate. |
+| slowest-layer | Switch to Layer time and show the first layer with the highest estimated duration. Clears the move cursor and keeps the visibility filters. |
+| peak-move | In Preview, choose `speed`, `flow`, `narrowest` or `widest`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
@@ -417,6 +419,14 @@ Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_l
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Include `--measure-paths true` or MCP `measure_paths: true` to obtain current contact. The geometric screen leaves candidate contacts null. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 
 Headless `compare_opening` accepts a relative editable `model`, an integer `opening`, a `rotation` such as `x,90` and optional `expect_sha256` from the original `check_project` program. It uses the saved settings, reevaluates a single X or Y rotation up to 90° and writes no files. Read `measured`, `trial.openings`, `trial.available`, `trial.message` and `trial.program_sha256`. Use the [CLI example](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) to compare the same trial.
+
+## Compare Preview metrics
+
+Send `line-width` in Preview. On the current inspection page, `path_metrics.width_min_mm` and `width_max_mm` describe the filtered layer. Use `narrowest_move` and `widest_move` only when nonzero. The values are one-based in the unfiltered sequence. After `peak-move` with value `widest`, compare `path_metrics.selected.width_mm` with `deposit_detail.width_mm`. An empty filter leaves the move cursor untouched. The prime tower has no seekable move number. `height_mm` is thickness, independent of `layer_z_mm` or the position of the bottom slider.
+
+For a timed Preview, `layer_seconds[0]` is layer 1. Add the array to `non_layer_seconds` to recover `estimated_seconds`. The layer clock includes approach motion and waits within layer boundaries. The feature clock groups the same duration by activity. Do not add the two clocks together. The preparation category can include approach inside the first layer.
+
+Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_layer_seconds`. For a checked X1C archive use `inspect` with `x1c_audit` set to true. Compare `x1c_audit.program_sha256` with the current check before comparing its `layer_seconds`, `non_layer_seconds` and `estimated_total_seconds`. An empty array indicates unavailable timing.
 
 ## Paint support
 

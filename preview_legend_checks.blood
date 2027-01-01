@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "preview legend bins cover each layer once and choose the earliest tied maximum" {
+    assert time_bars([]).is_empty()
+    for n in [1u64,15,16,17,103,500] {
+        let seconds=Vec.new<f64>()
+        for i in 0..n {seconds.push(if i%5==0 {5.0} else {1.0})}
+        let bars=time_bars(seconds)
+        assert bars.len()==std.num.min(n,16u64)
+        let next=0u64
+        for b in bars {
+            assert next==b.start && b.start<=b.peak && b.peak<b.stop
+            assert b.seconds==seconds[b.peak]
+            for i in b.start..b.stop {
+                assert seconds[i]<=b.seconds
+                if i<b.peak {assert seconds[i]<b.seconds}
+            }
+            next=b.stop
+        }
+        assert next==n
+    }
+    let colors=Set.new<u32>()
+    for part in 0..64u64 {assert colors.insert(object_ink(part))}
+    let linear=PreviewScale{low:0.4,high:0.6}
+    let time=PreviewScale{high:400.0,root:true}
+    assert scale_tick(time,1)==25.0 && scale_tick(time,2)==100.0 && scale_tick(time,3)==225.0
+    for i in 0..5u64 {
+        let expected=speed_color(i.to_f64(),4.0)
+        assert scale_color(time,scale_tick(time,i))==expected
+        assert scale_color(linear,scale_tick(linear,i))==expected
+    }
+    assert scale_color(PreviewScale{low:0.2,high:0.2},0.2)==0x56dbac
+}
+
+test "preview legend line width and height colors track the emitter through first layer and hidden objects" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--copies","2",
+            "--layer","0.16","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        d.shading="layer-height"
+        d.current=0
+        let a=path_metrics(d)
+        let height=metric_scale(d.shading,a)
+        assert a.height_mm==0.20 && height.low==0.16 && height.high==0.2
+        assert stack_color(d,0,0,0.4,height,0)==0xff765d
+        assert stack_color(d,1,0,0.4,height,0)==0x7779f6
+        d.current=1
+        d.shading="line-width"
+        let w=metric_scale(d.shading,path_metrics(d))
+        assert w.low<=d.job.outer_width && w.high>=d.job.first_width
+        assert visibility_action(mut d,"solo=walls") && visibility_action(mut d,"object")
+        let m=path_metrics(d)
+        assert m.height_mm==0.16 && m.width_min_mm==d.job.outer_width && m.width_max_mm==d.job.inner_width
+        assert m.plate_width_min_mm==w.low && m.plate_width_max_mm==w.high
+        for action in ["narrowest","widest"] {
+            assert peak_move(mut d,action)
+            let .Some(info)=deposit_info(d) else {assert false;return}
+            let expected=if action=="widest" {d.job.inner_width} else {d.job.outer_width}
+            assert info.width_mm==expected && info.part==d.active+1 && path_metrics(d).selected.width_mm==expected
+            assert stack_color(d,1,0,expected,w,0)==scale_color(w,expected)
+        }
+        assert visibility_action(mut d,"toggle=walls")
+        let before=d.cursor.number
+        assert !peak_move(mut d,"narrowest") && d.cursor.number==before
+        assert !peak_move(mut d,"widest") && !visible_cursor(d)
+        assert path_metrics(d).deposits==0 && path_metrics(d).widest_move==0
+        d.shading="object-color"
+        assert stack_color(d,1,1,0.4,w,0)==object_ink(1)
+    }
+}
+
+test "preview legend compact Mac click selects the bin peak without changing the document" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        slice_plate(mut s.d)?
+        s.d.stats.layer_seconds.clear()
+        for i in 0..s.d.layers.len() {s.d.stats.layer_seconds.push(i.to_f64()+1.0)}
+        s.d.stats.estimated_total_seconds=2000.0
+        s.d.shading="layer-time"
+        let scene=ui.Scene.open<WindowAction>(850,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let result=workspace_root().child("work").child("slicing-result")
+        let .Some(b)=scene.rect_of(result.child("time-plot").child("bin8")) else {assert false;return}
+        assert b.w>8.0 && b.h>=42.0 && b.x>750.0 && b.x+b.w<1120.0 && b.y>0.0 && b.y+b.h<720.0
+        let bars=time_bars(s.d.stats.layer_seconds)
+        scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+        scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+        assert s.events.len()==1 && s.events[0].action=="layer"
+        let action=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,action)
+        assert s.d.current==bars[8].peak && s.d.shading=="layer-time" && !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "preview legend archive clock skips progress storage without changing layer costs" {
+    let code="G91\nG1 F600\n; CHANGE_LAYER\n; FEATURE: Inner wall\nG1 X5 E.1\nG1 X10 E.1\n; CHANGE_LAYER\nG1 X30 E.2\nG4 P50\nG1 X10 E.1\n; MACHINE_END_GCODE_START\nG1 X1\nG1 Y10\n"
+    let export_clock=predict_x1c(code)
+    let readback=predict_tools(code,false,false)
+    assert readback.positions.is_empty() && readback.elapsed.len()==2 && export_clock.elapsed.len()>2
+    assert readback.total==export_clock.total && readback.layer_seconds==export_clock.layer_seconds
+    assert readback.layer_seconds.len()==2 && readback.volume_mm3==export_clock.volume_mm3
+}
