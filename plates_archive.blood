@@ -1,11 +1,11 @@
 namespace engineering_slicer
 
-// ESPLATES v1. All integers are little-endian u32. The checksum covers
+// ESPLATES v1 and v2. All integers are little-endian u32. The checksum covers
 // the header and every ordered pair of UTF-8 name and checkpoint. It
 // detects damage, so we still validate every mesh, setting and revision.
 const PLATE_LIMIT:u64=12
-struct PlatesCopy {active:u64,names:Vec<str>,copies:Vec<RecoveryCopy>}
-struct OpenPlates {active:u64,names:Vec<str>,desks:Vec<Desk>}
+struct PlatesCopy {links:Vec<PlateLink>=[],active:u64,names:Vec<str>,copies:Vec<RecoveryCopy>}
+struct OpenPlates {links:Vec<PlateLink>=[],active:u64,names:Vec<str>,desks:Vec<Desk>}
 
 fn valid_plate_name(name:str) -> bool {
     name.len()<=64 && valid_object_name(name)
@@ -56,7 +56,7 @@ fn encode_plates(p:PlatesCopy) -> Vec<u8> fails {std.Malformed,std.json.Bad} {
     }
     let raw=std.bytes.Bytes.with_capacity(minimum)
     raw.push_str("ESPLATES")
-    raw.push_u32_le(1u32)
+    raw.push_u32_le(if p.links.is_empty() {1u32} else {2u32})
     raw.push_u32_le(count.to_u32())
     raw.push_u32_le(p.active.to_u32())
     for i in 0..count {
@@ -68,14 +68,23 @@ fn encode_plates(p:PlatesCopy) -> Vec<u8> fails {std.Malformed,std.json.Bad} {
         raw.push_str(name)
         raw.push_bytes(data)
     }
+    // Version 2 appends the ordered transfer log before the checksum.
+    // Keep using version 1 when histories are independent.
+    if !p.links.is_empty() {
+        if p.links.len()>count*HISTORY_LIMIT/2 {fail std.Malformed{at:0}}
+        let log=std.json.encode(p.links)
+        if log.len()>65536 || raw.len()+log.len()+32>RECOVERY_PAYLOAD_LIMIT {fail std.Malformed{at:0}}
+        raw.push_str(log)
+    }
     let digest=std.crypto.sha256(raw.view_of())
     raw.push_bytes(digest)
     std.bytes.Bytes.into_vec(move raw)
 }
 
 fn decode_plates(raw:[u8]) -> OpenPlates needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
-    if raw.len()<52 || raw.len()>RECOVERY_PAYLOAD_LIMIT || !plates_header(raw) ||
-       std.bytes.load_u32_le(raw,8)!=1 {fail std.Malformed{at:0}}
+    if raw.len()<52 || raw.len()>RECOVERY_PAYLOAD_LIMIT || !plates_header(raw) {fail std.Malformed{at:0}}
+    let version=std.bytes.load_u32_le(raw,8)
+    if version!=1 && version!=2 {fail std.Malformed{at:8}}
     let count=std.bytes.load_u32_le(raw,12).to_u64()
     let active=std.bytes.load_u32_le(raw,16).to_u64()
     if count<2 || count>PLATE_LIMIT || active>=count {fail std.Malformed{at:12}}
@@ -100,11 +109,45 @@ fn decode_plates(raw:[u8]) -> OpenPlates needs {std.sys.Stdio} fails {std.Malfor
         result.desks.push(move d)
         pos+=size
     }
-    if pos!=end {fail std.Malformed{at:pos}}
+    if version==2 {
+        if pos>=end || end-pos>65536 {fail std.Malformed{at:pos}}
+        result.links=std.json.decode_bytes<Vec<PlateLink>>(raw[pos..end])?
+        if !valid_links(result) {fail std.Malformed{at:pos}}
+    } else if pos!=end {fail std.Malformed{at:pos}}
     move result
 }
 
 fn write_plates_save(path:str,bytes:Vec<u8>,expected:str="") -> EditableSave needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
     if bytes.len()>RECOVERY_PAYLOAD_LIMIT || !plates_header(bytes) {fail std.Malformed{at:0}}
     publish_verified_save(path,bytes,expected,.None,false,true)?
+}
+
+// A coupled edge must be reachable from both sides in the same direction.
+// Commit order rules out duplicate links and cycles across three or more tabs.
+fn plate_size_at(d:Desk,pos:u64) -> u64 {
+    let now=d.undo.len()
+    if pos==now {return d.board.items.len()}
+    if pos<now {return d.undo[pos].items.len()}
+    d.redo[d.redo.len()-(pos-now)].items.len()
+}
+
+fn valid_links(w:OpenPlates) -> bool {
+    let count=w.desks.len()
+    if w.links.is_empty() || w.links.len()>count*HISTORY_LIMIT/2 {return false}
+    let last=Vec.filled<u64>(count,0u64)
+    for p in w.links {
+        if p.source==0 || p.source>count || p.dest==0 || p.dest>count || p.source==p.dest {return false}
+        let a=p.source-1
+        let b=p.dest-1
+        let i=history_edge(w.desks[a],p.departure)
+        let k=history_edge(w.desks[b],p.arrival)
+        if i<=last[a] || k<=last[b] || (i>w.desks[a].undo.len())!=(k>w.desks[b].undo.len()) {return false}
+        let from=plate_size_at(w.desks[a],i-1)
+        let left=plate_size_at(w.desks[a],i)
+        let to=plate_size_at(w.desks[b],k-1)
+        if from<=left || to+(from-left)!=plate_size_at(w.desks[b],k) {return false}
+        last[a]=i
+        last[b]=k
+    }
+    true
 }

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 248 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 249 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v22`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v23`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -118,13 +118,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening fourteen isolated native windows in sequence with the compiled slicer from Build 248 or later.
+On a logged-in Mac, opt in to opening fifteen isolated native windows in sequence with the compiled slicer from Build 249 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all fourteen scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all fifteen scenarios as skipped. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -137,6 +137,14 @@ The [native independent plate checks and undo](plates.blood) case reopens the tw
 **Duplicate plate** must open a separate target with the same input and no inherited preview, approval or history. A rename addressed to the original target at the current revision must fail. The runner names the copy **Équerre**, sets elephant foot compensation to zero, then slices and checks the copy. Its input and program digests must differ from the original. The runner moves the copy to position 1 and selects the original at position 2. Each target must follow its plate through reordering and retain its own checked preview and history.
 
 The runner returns to the copy and undoes its compensation edit. Only the copy must lose approval. Its input must match the original again, with one redo available. The final switch must restore the original checked program and two undo steps. Read `plates` on case 24 (zero-based) for both input and program digests, history depths and stale target rejection. This live case sends no save or export commands.
+
+### Move linked posts between plates
+
+The [native linked part transfer and paired undo](transfers.blood) case opens the linked posts and bridge from the [turn fixture](#turn-two-linked-posts-together) before rotation. It adds the [two-foot project](#inspect-two-missing-contacts) as plate 2. On plate 1 it selects posts 1 and 2 in that order. A move specifying the reversed selection must fail at the current revision without changing the document.
+
+The runner moves both posts to plate 2. It compares their links, centers, dimensions, orientations and individual overrides with the originals. The bridge on plate 1 and existing model on plate 2 must keep their positions. It checks the 30-layer combined plate and the 20-layer bridge. Undo on plate 2 must return both plates to their starting geometry and clear both checks. Redo must restore both edited inputs. Undo on plate 1 must also restore the pair.
+
+Copying those same posts to plate 2 must reproduce the moved destination while leaving three parts on plate 1. After undoing the copy, both plates must match their original checked CLI programs. Read `transfers` on case 25 (zero-based) for the four program digests and the move, copy and history checks.
 
 ### Replace linked meshes and branch from retained history
 
@@ -273,4 +281,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 25 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, nine passing cases and fourteen skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 26 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, nine passing cases and fifteen skipped windows. Neither failed plan should carry an archive digest.

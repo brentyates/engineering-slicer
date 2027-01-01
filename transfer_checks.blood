@@ -1,0 +1,144 @@
+namespace engineering_slicer
+
+fn move_fixture(mut s:Workbench,op:str,value:str="") -> bool needs {std.sys.Stdio,std.sys.Env,std.tasks.Tasks,std.sys.Clock,std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    desktop_action(mut s,LiveAction{action:op.clone(),revision:s.revision,value:value.clone(),target:live_target(s)},true)?
+}
+
+test "plate transfer undo and redo survive reorder workspace save and recovered copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let start=input_identity(s.d)
+        assert move_fixture(mut s,"plate-copy")?
+        assert move_fixture(mut s,"select","1")?
+        let rev=s.revision
+        let request=LiveAction{action:"plate-move",value:"1:1",revision:rev,target:live_target(s)}
+        s.connected=false
+        assert !desktop_action(mut s,request,true)?
+        s.connected=true
+        s.plates.destination=1
+        assert live_refusal(s,request).contains("transfer") && !desktop_action(mut s,request,true)?
+        assert live_refusal(s,LiveAction{action:"status"}).is_empty()
+        s.plates.destination=0
+        assert !desktop_action(mut s,LiveAction{action:"plate-move",value:"1:1",revision:rev-1},true)?
+        assert s.plates.links.is_empty() && s.revision==rev
+        for invalid in ["","1:all","1:1,1","1:02","1:2","1:1,2","2:1","3:1","01:1","1:1:2"] {
+            assert !move_fixture(mut s,"plate-move",invalid)?
+            assert rev==s.revision && input_identity(s.d)==start && s.d.undo.is_empty()
+        }
+        assert move_fixture(mut s,"plate-move","1:1")?
+        assert s.d.board.items.len()==3 && s.plates.parked[0].d.board.items.len()==1
+        let after=input_identity(s.d)
+        let source=input_identity(s.plates.parked[0].d)
+        assert paired_tab(s,true)==2 && paired_tab(s,false)==0
+        assert move_fixture(mut s,"plate-order","2")?
+        assert paired_tab(s,true)==1
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let bytes=encode_plates(copy)?
+        assert std.bytes.load_u32_le(bytes,8)==2
+        let loaded=decode_plates(bytes)?
+        assert loaded.links.len()==1 && loaded.links[0].source==1 && loaded.links[0].dest==2
+        install_plates(mut s,move loaded,false)
+        assert current_plate(s)==2 && input_identity(s.d)==after && !s.dirty
+        assert move_fixture(mut s,"undo")?
+        assert paired_tab(s,false)==1 && paired_tab(s,true)==0
+        assert s.dirty && s.d.redo.len()==1 && s.plates.parked[0].d.redo.len()==1
+        assert input_identity(s.d)==start && input_identity(s.plates.parked[0].d)==start
+        assert move_fixture(mut s,"plate-select","1")?
+        assert move_fixture(mut s,"redo")?
+        assert input_identity(s.d)==source && input_identity(s.plates.parked[0].d)==after && !s.dirty
+        assert move_fixture(mut s,"history-jump","0")?
+        let .Some(back)=plates_copy(s) else {assert false;return}
+        install_plates(mut s,decode_plates(encode_plates(back)?)?,true)
+        assert s.dirty && s.plates.recovered && input_identity(s.d)==start
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==source && input_identity(s.plates.parked[0].d)==after
+        for issue in ["source","dest","step","duplicate","direction"] {
+            let malformed=copy.clone()
+            match issue {
+                "source"=>malformed.links[0].source=0
+                "dest"=>malformed.links[0].dest=1
+                "step"=>malformed.links[0].departure=64
+                "duplicate"=>malformed.links.push(copy.links[0].clone())
+                _=>malformed.links[0]=PlateLink{source:2,departure:1,dest:1,arrival:1}
+            }
+            let bad=encode_plates(malformed)?
+            let rejected:Option<OpenPlates>=try decode_plates(bad)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "plate transfer respects later edits and retires both sides of a discarded redo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"plate-move","1:2")?
+        let arrival=input_identity(s.d)
+        assert move_fixture(mut s,"set","walls=4")?
+        let more=input_identity(s.d)
+        assert !move_fixture(mut s,"history-jump","0")?
+        assert move_fixture(mut s,"plate-select","2")?
+        let n=s.revision
+        assert !move_fixture(mut s,"undo")?
+        assert s.notice.contains("plate 1") && s.revision==n && input_identity(s.plates.parked[0].d)==more
+        assert move_fixture(mut s,"plate-select","1")?
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==arrival
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert s.d.redo.len()==2 && s.plates.parked[0].d.redo.len()==1
+        assert move_fixture(mut s,"plate-select","2")?
+        assert move_fixture(mut s,"set","walls=3")?
+        assert s.plates.links.is_empty() && s.d.redo.is_empty()
+        assert move_fixture(mut s,"plate-select","1")?
+        assert s.d.redo.is_empty() && !move_fixture(mut s,"redo")?
+        assert input_identity(s.d)==before && s.d.board.assets.len()==1
+    }
+}
+
+test "plate transfer ages paired history and copy preserves source edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"select","1")?
+        assert move_fixture(mut s,"plate-move","1:1")?
+        for i in 0..HISTORY_LIMIT {
+            assert move_fixture(mut s,"set",if i%2==0 {"walls=4"} else {"walls=3"})?
+        }
+        assert s.plates.links.is_empty() && s.d.undo.len()==HISTORY_LIMIT
+        assert s.plates.parked[0].d.undo.is_empty()
+        let prior=input_identity(s.d)
+        assert move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"plate-send","2:2")?
+        assert current_plate(s)==2 && s.d.board.items.len()==2 && s.plates.links.is_empty()
+        assert move_fixture(mut s,"undo")? && s.d.board.items.len()==1
+        assert input_identity(s.plates.parked[0].d)==prior && s.plates.parked[0].d.undo.len()==HISTORY_LIMIT
+    }
+}
+
+test "plate transfer branches retire dependent redos across three tabs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"plate-copy")?
+        assert move_fixture(mut s,"select","1")? && move_fixture(mut s,"plate-move","2:1")?
+        assert move_fixture(mut s,"select","3")? && move_fixture(mut s,"plate-move","1:3")?
+        assert s.plates.links.len()==2 && paired_tab(s,true)==2
+        let .Some(stack)=plates_copy(s) else {assert false;return}
+        install_plates(mut s,decode_plates(encode_plates(stack)?)?,false)
+        assert move_fixture(mut s,"plate-select","3")?
+        assert !move_fixture(mut s,"undo")? && s.notice.contains("plate 2")
+        assert move_fixture(mut s,"plate-select","2")?
+        assert paired_tab(s,true)==1 && move_fixture(mut s,"undo")?
+        assert paired_tab(s,true)==3 && paired_tab(s,false)==1
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert s.d.redo.len()==2
+        assert move_fixture(mut s,"plate-select","3")?
+        assert move_fixture(mut s,"rename-object","New branch")?
+        assert s.plates.links.is_empty() && !move_fixture(mut s,"redo")?
+        for slot in s.plates.parked {
+            assert slot.d.redo.is_empty() && input_identity(slot.d)==before
+        }
+        let .Some(pair)=plates_copy(s) else {assert false;return}
+        let v1=encode_plates(pair)?
+        assert std.bytes.load_u32_le(v1,8)==1
+        assert decode_plates(v1)?.links.is_empty()
+    }
+}

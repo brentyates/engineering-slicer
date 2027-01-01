@@ -1,0 +1,139 @@
+namespace engineering_slicer
+
+// Position 0 is the oldest reachable state and has no incoming edge.
+// A step number remains unique when edits branch and can skip numbers.
+fn history_step_at(d:Desk,pos:u64) -> u64 {
+    let now=d.undo.len()
+    if pos==now {return d.mark.number}
+    if pos<now {return d.undo[pos].mark.number}
+    d.redo[d.redo.len()-(pos-now)].mark.number
+}
+
+fn history_edge(d:Desk,step:u64) -> u64 {
+    if step==0 {return 0}
+    let total=d.undo.len()+d.redo.len()
+    for i in 0..total {
+        if history_step_at(d,i+1)==step {return i+1}
+    }
+    0
+}
+
+fn has_edge(s:Workbench,id:u64,step:u64) -> bool {
+    if plate_key(s,current_plate(s))==id {return history_edge(s.d,step)!=0}
+    let i=parked_index(s,id)
+    i!=std.u64.MAX && history_edge(s.plates.parked[i].d,step)!=0
+}
+
+// A new edit discards a redo branch. The history cap can similarly
+// retire an old undo. Retire just the unreachable side of the other
+// stack as well, so a future undo cannot lose or duplicate geometry.
+fn retire_edge(mut d:Desk,step:u64) {
+    let pos=history_edge(d,step)
+    if pos==0 {return}
+    if pos<=d.undo.len() {
+        for _ in 0..pos {let _=d.undo.remove(0) ?? {return}}
+    } else {
+        let count=d.redo.len()+d.undo.len()-pos+1
+        for _ in 0..count {let _=d.redo.remove(0) ?? {return}}
+    }
+    compact_meshes(mut d)
+}
+
+fn retire_link(mut s:Workbench,id:u64,step:u64) {
+    if plate_key(s,current_plate(s))==id {retire_edge(mut s.d,step);return}
+    let i=parked_index(s,id)
+    if i!=std.u64.MAX {retire_edge(mut s.plates.parked[i].d,step)}
+}
+
+fn trim_transfer_history(mut s:Workbench) {
+    let i=0u64
+    while i<s.plates.links.len() {
+        let pair=s.plates.links[i].clone()
+        let a=has_edge(s,pair.source,pair.departure)
+        let b=has_edge(s,pair.dest,pair.arrival)
+        if a && b {i+=1;continue}
+        if a {retire_link(mut s,pair.source,pair.departure)}
+        if b {retire_link(mut s,pair.dest,pair.arrival)}
+        let _=s.plates.links.remove(i) ?? {return}
+        i=0
+    }
+}
+
+// Prepare both plans before committing. Never skip a later edit on the
+// opposite plate or silently roll it back to make a move undoable.
+fn paired_plan(d:Desk,back:bool) -> (Revision,Plan) needs {std.sys.Stdio} fails {std.Malformed} {
+    let state=if back {d.undo[d.undo.len()-1].clone()} else {d.redo[d.redo.len()-1].clone()}
+    let plan=arrange(d.board.assets,state.items,state.job)?
+    if !plan.tools.order.available {state.job.ams_order="studio";state.job.ams_fit_tower=false}
+    (move state,move plan)
+}
+
+fn next_edge(d:Desk,back:bool) -> u64 {
+    if back {return if d.undo.is_empty() {0u64} else {d.mark.number}}
+    if d.redo.is_empty() {0u64} else {d.redo[d.redo.len()-1].mark.number}
+}
+
+fn apply_paired_history(mut s:Workbench,id:u64,step:u64,back:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let k=parked_index(s,id)
+    if k==std.u64.MAX {return false}
+    let pos=tab_position(s,id)
+    if next_edge(s.plates.parked[k].d,back)!=step {
+        let action=if back {"undo later changes"} else {"redo earlier changes"}
+        s.notice="Plate move   ·   First $action on plate $pos"
+        return false
+    }
+    let (state,plan)=paired_plan(s.d,back)?
+    let (peer,layout)=paired_plan(s.plates.parked[k].d,back)?
+    apply_history(mut s.d,back,1,move state,move plan)
+    apply_history(mut s.plates.parked[k].d,back,1,move peer,move layout)
+    s.plates.parked[k].review_id=""
+    s.plates.parked[k].openings=OpeningBrowser{}
+    s.plates.parked[k].d.camera=plate_camera()
+    s.d.camera=plate_camera()
+    s.d.status=if back {"Undid move with plate $pos"} else {"Redid move with plate $pos"}
+    s.plates.serial+=1
+    true
+}
+
+fn workspace_history(mut s:Workbench,back:bool,count:u64) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if count==0 || count>if back {s.d.undo.len()} else {s.d.redo.len()} {return false}
+    let id=plate_key(s,current_plate(s))
+    for k in 0..count {
+        let step=history_step_at(s.d,if back {s.d.undo.len()-k} else {s.d.undo.len()+k+1})
+        for i in 0..s.plates.links.len() {
+            let p=s.plates.links[i].clone()
+            let out=p.source==id && p.departure==step
+            if !out && !(p.dest==id && p.arrival==step) {continue}
+            if count!=1 {
+                s.notice="Plate move   ·   Use Undo or Redo one step at a time across plates"
+                return false
+            }
+            if out {return apply_paired_history(mut s,p.dest,p.arrival,back)?}
+            return apply_paired_history(mut s,p.source,p.departure,back)?
+        }
+    }
+    history(mut s.d,back,count)?
+    true
+}
+
+fn workspace_jump(mut s:Workbench,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if s.plates.links.is_empty() {return jump_edit(mut s.d,value)?}
+    let step=std.num.parse_u64(value) catch {_=>{return false}}
+    let now=s.d.undo.len()
+    for pos in 0..=now+s.d.redo.len() {
+        if pos==now || history_step_at(s.d,pos)!=step {continue}
+        return workspace_history(mut s,pos<now,if pos<now {now-pos} else {pos-now})?
+    }
+    false
+}
+
+fn paired_tab(s:Workbench,back:bool) -> u64 {
+    let step=next_edge(s.d,back)
+    if step==0 {return 0}
+    let id=plate_key(s,current_plate(s))
+    for p in s.plates.links {
+        if p.source==id && p.departure==step {return tab_position(s,p.dest)}
+        if p.dest==id && p.arrival==step {return tab_position(s,p.source)}
+    }
+    0
+}

@@ -44,7 +44,7 @@ Read `recovery` on the live state. During `pending` or `invalid` the app accepts
 
 Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and up to 12 editable plates in a [workspace](README.md#work-with-several-plates).
 
-Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-copy`, `plate-select` or `plate-undo` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
+Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-copy`, `plate-select`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
 
 * `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
 * `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
@@ -133,9 +133,10 @@ A processed request does not imply that project checks passed.
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
+| plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
-| plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Ordinary undo and redo operate on the selected plate. |
+| plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Check `undo_with_plate` and `redo_with_plate` before undo or redo. |
 | open, add, plate-add | Local CLI only. Pass a file path. Open accepts .esplates and refuses to replace unsaved edits. Use plate-add for a separate model or 3MF tab. Studio multi-plate choice stays with the user. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
@@ -331,6 +332,14 @@ With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respecti
 Read `selected_parts`, `selected` (anchor), `moving_parts` and the object centers before editing. Numbers are one-based. Use a fresh target and revision for each step. A single `place-selection` or `nudge` creates one undo step. The camera, Move tool and part selection change the window revision without changing the project. The selection is temporary. Recheck it after slicing, history changes, or edits to the plate. Select one part with `select` before editing its individual settings.
 
 On three stacked copies of the example rail, try `select-parts` with `1,2`, turn `move-mode` on and use `place-selection` with `78.25,72.75`. A second move to `128,128` would put part 2 on part 3. Inspect the rejection and confirm unchanged centers before continuing. A rejected batch leaves earlier successful edits intact.
+
+## Transfer selected parts to another plate
+
+Use `live status` or inspect through live MCP. Confirm the source target, revision, destination number and tab name in `plates`. In Prepare, select the intended parts with `select-parts`. Read `selected_parts` again. The order matters. A nonzero `transfer_destination` means the person at the window is choosing a destination. Wait for them to finish.
+
+For example, with parts 1 and 3 selected on plate 1, make the final batch step `{"action":"plate-move","value":"2:1,3"}`. At least one part must remain behind. Use `plate-send` to copy. The reply carries the new target and revision. Inspect both plates before continuing. Transfers use the [destination process and layout rules](README.md#transfer-parts-between-plates).
+
+Read `undo_with_plate` and `redo_with_plate`. Zero means the next action has no paired plate. A positive value identifies the other current tab position affected by that operation. Never discard someone else's later edit to force an undo through. If blocked, inspect both histories and report the dependency. Multi-step history jumps across coupled edits are refused. Any plate whose parts change needs a new slice and check.
 
 ## Turn several objects together
 

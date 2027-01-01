@@ -1,0 +1,139 @@
+namespace engineering_slicer
+
+// Staging borrows both live desks. Only after both layouts pass can the
+// caller append these meshes to the destination and commit the edits.
+struct TransferPlan {
+    incoming:Revision,arrival:Plan,assets:Vec<Mesh>
+    outgoing:Option<Revision>=.None,departure:Option<Plan>=.None
+}
+
+fn transfer_ready(d:Desk) -> bool {
+    if !can_store_plate(d) || d.plan.parts.len()!=d.board.items.len() || d.board.items.len()>64 ||
+        !d.job.intent.features.is_empty() || !d.job.intent.paths.is_empty() || d.job.intent.review.required ||
+        !d.job.zones.is_empty() || !d.job.roof_pins.is_empty() || !d.job.pin_routes.is_empty() ||
+        !d.job.roundness_holes.is_empty() || !d.change_script.is_empty() {return false}
+    for i in 0..d.board.items.len() {
+        let id=d.board.items[i].source
+        if id>=d.board.assets.len() || d.plan.parts[i].item.source!=id {return false}
+    }
+    true
+}
+
+// Prefer the original coordinates, including valid interlocking footprints.
+// For a collision, solve for the nearest common shift using conservative
+// rectangles. One exclusion per pair lets a fixed part sit between two
+// moving ones. The final plan repeats the full geometry and nozzle checks.
+fn transfer_offset(assets:Vec<Mesh>,parts:Vec<Placement>,start:u64,job:Job) -> Option<XY> {
+    let skirt=if job.skirts==0 {0.0f64} else {job.skirt_distance+job.first_width*job.skirts.to_f64()}
+    let bed=pack_area(job,2.0,outer_allowance(job)+skirt)
+    let low=XY{x: -job.bed,y: -job.bed}
+    let high=XY{x:job.bed,y:job.bed}
+    let bounds=Vec.new<GridExclusion>()
+    let exact=true
+    for i in start..parts.len() {
+        let p=parts[i]
+        let r=nest_box(p,p.center_x,p.center_y,0.0)
+        low.x=low.x.max(bed.box.left-r.left)
+        low.y=low.y.max(bed.box.front-r.front)
+        high.x=high.x.min(bed.box.right-r.right)
+        high.y=high.y.min(bed.box.back-r.back)
+        if low.x>high.x || low.y>high.y {return .None}
+        if !refit_in_bed(p,p.center_x,p.center_y,bed) {exact=false}
+        bounds.push(GridExclusion{left: -2.0*job.bed,front: -2.0*job.bed,right:bed.cut.x-r.left,back:bed.cut.y-r.front})
+        for j in 0..start {
+            let q=parts[j]
+            if exact && placement_conflict(assets,job,p,q,p.center_x,p.center_y,true) {exact=false}
+            let x=q.center_x-p.center_x
+            let y=q.center_y-p.center_y
+            let w=0.5*(p.size.x+q.size.x)+bed.gap
+            let h=0.5*(p.size.y+q.size.y)+bed.gap
+            if x+w<=low.x || x-w>=high.x || y+h<=low.y || y-h>=high.y {continue}
+            bounds.push(GridExclusion{left:x-w,right:x+w,front:y-h,back:y+h})
+        }
+    }
+    if exact {return .Some(XY{x:0.0,y:0.0})}
+    free_origin(move bounds,0.0,0.0,low.x,low.y,high.x,high.y)
+}
+
+fn transfer_layout(d:Desk,mut state:Revision,parts:Vec<Placement>) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+    // Even the original objects can gain different automatic row origins
+    // after adding or removing a neighbor. Rebase every offset together.
+    rebase_centers(d,mut state.items,parts)?
+    let plan=arrange(d.board.assets,state.items,state.job)?
+    if !inspect_print_area(plan,state.job,false).inside {fail std.Malformed{at:0}}
+    for i in 0..parts.len() {
+        let a=parts[i]
+        let b=plan.parts[i]
+        if a.axis!=b.axis || (a.center_x-b.center_x).abs().max((a.center_y-b.center_y).abs())>1e-7 {
+            fail std.Malformed{at:i}
+        }
+    }
+    move plan
+}
+
+fn stage_transfer(source:Desk,dest:Desk,ids:Vec<u64>,cut:bool) -> TransferPlan needs {std.sys.Stdio} fails {std.Malformed} {
+    let count=source.board.items.len()
+    let base=dest.board.items.len()
+    if ids.is_empty() || ids.len()>count || (cut && ids.len()==count) ||
+        base+ids.len()>64 || !transfer_ready(source) || !transfer_ready(dest) {fail std.Malformed{at:0}}
+    let selected=Set.new<u64>()
+    let links=Map.new<u64,u64>()
+    let added=0u64
+    let meshes=Vec.new<u64>()
+    for n in ids {
+        if n==0 || n>count || !selected.insert(n) {fail std.Malformed{at:n}}
+        let old=source.board.items[n-1].source
+        if !links.contains(old) {
+            links.insert(old,dest.board.assets.len()+meshes.len())
+            meshes.push(old)
+            added+=source.board.assets[old].faces.len()
+        }
+    }
+    if !fits_mesh_budget(dest,added) {fail std.Malformed{at:0}}
+
+    let draft=slice_snapshot(dest)
+    for old in meshes {draft.board.assets.push(source.board.assets[old].clone())}
+    let incoming=snapshot(dest)
+    incoming.active=base
+    let parts=dest.plan.parts.clone()
+    for n in ids {
+        let p=source.plan.parts[n-1].clone()
+        p.item=source.board.items[n-1].clone()
+        let index=links.get(p.item.source) ?? {fail std.Malformed{at:n}}
+        p.item.source=index
+        // A different plate can have a different orientation policy.
+        // Freeze only incoming objects to the actual face the user saw.
+        p.item.axis=p.axis
+        incoming.items.push(p.item.clone())
+        parts.push(move p)
+    }
+    let .Some(delta)=transfer_offset(draft.board.assets,parts,base,dest.job) else {fail std.Malformed{at:base}}
+    for i in base..parts.len() {
+        parts[i].center_x+=delta.x
+        parts[i].center_y+=delta.y
+    }
+    let arrival=transfer_layout(draft,mut incoming,parts)?
+    let assets=Vec.new<Mesh>()
+    let idx=0u64
+    for mesh in move draft.board.assets {
+        if idx>=dest.board.assets.len() {assets.push(move mesh)}
+        idx+=1
+    }
+    let result=TransferPlan{incoming:move incoming,arrival:move arrival,assets:move assets}
+    if cut {
+        let state=snapshot(source)
+        state.items.clear()
+        let peers=Vec.new<Placement>()
+        state.active=0
+        for i in 0..count {
+            if selected.contains(i+1) {continue}
+            if i<source.active {state.active+=1}
+            state.items.push(source.board.items[i].clone())
+            peers.push(source.plan.parts[i].clone())
+        }
+        state.active=std.num.min(state.active,state.items.len()-1)
+        result.departure=.Some(transfer_layout(source,mut state,peers)?)
+        result.outgoing=.Some(move state)
+    }
+    move result
+}

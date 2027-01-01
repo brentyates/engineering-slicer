@@ -1,0 +1,135 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeTransfers {
+    source_program_sha256:str,destination_program_sha256:str
+    remaining_program_sha256:str,combined_program_sha256:str
+    linked_posts:u64,stale_selection_rejected:bool,paired_undo:bool,paired_redo:bool
+    copy_matched_move:bool,final_revision:u64
+}
+
+// A move changes both histories. No checked result may outlive its input,
+// even when one of the affected plates is parked.
+fn transfer_rows(v:std.json.Value,moved:bool) -> bool {
+    let rows=field(v,"plates")
+    if rows.len()!=2 || !unchecked(v) {return false}
+    for i in 0..2u64 {
+        let row=rows.at(i) ?? .Null
+        if count(row,"parts")!=(if moved==(i==1) {3u64} else {1u64}) ||
+            field(row,"undo").as_u64()!=.Some(if moved {1u64} else {0u64}) ||
+            field(row,"redo").as_u64()!=.Some(if moved {0u64} else {1u64}) ||
+            field(row,"checked").as_bool()!=.Some(false) || !text(row,"program_sha256").is_empty() ||
+            field(row,"layers").as_u64()!=.Some(0) {return false}
+    }
+    true
+}
+
+fn transfer_objects(peer:NativePeer,v:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let info=edit(peer,v,"inspect","1")
+    let state=field(info,"state")
+    if !yes(info,"ok") || text(state,"target")!=text(v,"target") || count(state,"revision")!=count(v,"revision") {return .Null}
+    field(info,"objects")
+}
+
+// All four original positions are clear across the two fixture plates.
+// Use each initial object as the control, including instance-specific values.
+fn transfer_geometry(rows:std.json.Value,posts:std.json.Value,feet:std.json.Value,arrival:bool) -> bool {
+    if rows.len()!=(if arrival {3u64} else {1u64}) || posts.len()!=3 || feet.len()!=1 {return false}
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        let prior=if !arrival {posts.at(2) ?? .Null} else if i==0 {feet.at(0) ?? .Null} else {posts.at(i-1) ?? .Null}
+        if count(row,"number")!=i+1 {return false}
+        for key in ["name","source_instances","up","turns","size_mm","triangles","scale","filament","process"] {
+            if field(row,key).encode()!=field(prior,key).encode() {return false}
+        }
+        for key in ["center_x_mm","center_y_mm"] {
+            if (measure(row,key)-measure(prior,key)).abs()>0.0001 {return false}
+        }
+    }
+    true
+}
+
+fn check_native_transfers(app:str,project:str,destination:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The original linked post assembly did not pass CLI replay."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let posts=transfer_objects(peer,initial)
+    if !ready(cli) || !exact(cli.value) || !turn_geometry(posts,true,false) {return}
+    outcome.reason="Add plate did not open the two-foot model on a new target in this document."
+    let start=edit(peer,initial,"plate-add",destination)
+    if !busy_job(start) || text(job(start),"kind")!="plate-add" || text(job(start),"target")!=text(initial,"target") {return}
+    let added=wait_job(peer,text(initial,"target"),count(job(start),"id"),true)
+    if !plate_step(start,added,2) || text(job(added),"phase")!="completed" || text(added,"model")!="feet.3mf" ||
+        count(added,"parts")!=1 || text(added,"input_sha256").len()!=64 {return}
+    let feet=transfer_objects(peer,added)
+    outcome.reason="The original plate did not retain the two selected posts."
+    let source=edit(peer,added,"plate-select","1")
+    let selected=edit(peer,source,"select-parts","1,2")
+    if !plate_step(added,source,1) || !plate_step(source,selected,1) || text(selected,"target")!=text(initial,"target") ||
+        field(selected,"selected_parts").encode()!="[1,2]" || text(selected,"input_sha256")!=text(initial,"input_sha256") {return}
+    outcome.reason="A stale selection was accepted or altered the workspace."
+    let refused=edit(peer,selected,"plate-move","2:2,1")
+    let same=status(peer)
+    if field(refused,"ok").as_bool()!=.Some(false) || !yes(same,"ok") {return}
+    for key in ["target","revision","plates","selected_parts","input_sha256"] {
+        if field(same,key).encode()!=field(selected,key).encode() {return}
+    }
+
+    outcome.reason="Moving both posts did not preserve the destination, links, placement and overrides."
+    let moved=edit(peer,same,"plate-move","2:1,2")
+    if !plate_step(same,moved,2) || text(moved,"target")!=text(added,"target") || !transfer_rows(moved,true) ||
+        count(moved,"active_sources")!=2 || !transfer_geometry(transfer_objects(peer,moved),posts,feet,true) {return}
+    outcome.reason="The combined plate did not produce a checked 30-layer program."
+    let combined=replay_layers(peer,moved,30,mut outcome)
+    if !yes(combined,"check_passed") || text(combined,"program_sha256").len()!=64 ||
+        text(combined,"program_sha256")==outcome.program_sha256 {return}
+    outcome.reason="The source bridge did not retain its pose after the move."
+    let bridge=edit(peer,combined,"plate-select","1")
+    if !plate_step(combined,bridge,1) || text(bridge,"target")!=text(initial,"target") ||
+        count(bridge,"active_sources")!=1 || !transfer_geometry(transfer_objects(peer,bridge),posts,feet,false) {return}
+    outcome.reason="The remaining plate did not produce a checked 20-layer program."
+    let remaining=replay_layers(peer,bridge,20,mut outcome)
+    if !yes(remaining,"check_passed") || text(remaining,"program_sha256").len()!=64 ||
+        text(remaining,"program_sha256")==text(cli.value,"program_sha256") {return}
+    let back=edit(peer,remaining,"plate-select","2")
+    if !plate_step(remaining,back,2) || text(back,"program_sha256")!=text(combined,"program_sha256") {return}
+
+    outcome.reason="Undo on the destination did not revert both plates and clear both checks."
+    let undone=edit(peer,back,"undo")
+    if !plate_step(back,undone,2) || !transfer_rows(undone,false) ||
+        text(undone,"input_sha256")!=text(added,"input_sha256") {return}
+    outcome.reason="Redo on the destination did not restore both moved inputs."
+    let redone=edit(peer,undone,"redo")
+    if !plate_step(undone,redone,2) || !transfer_rows(redone,true) ||
+        text(redone,"input_sha256")!=text(moved,"input_sha256") {return}
+    let again=edit(peer,redone,"plate-select","1")
+    if !plate_step(redone,again,1) || text(again,"input_sha256")!=text(bridge,"input_sha256") {return}
+    outcome.reason="Undo on the source did not restore both original plates."
+    let reset=edit(peer,again,"undo")
+    if !plate_step(again,reset,1) || !transfer_rows(reset,false) || text(reset,"input_sha256")!=text(initial,"input_sha256") ||
+        !turn_geometry(transfer_objects(peer,reset),true,false) {return}
+
+    outcome.reason="Copy did not preserve the source and reproduce the moved destination."
+    let picked=edit(peer,reset,"select-parts","1,2")
+    if field(picked,"selected_parts").encode()!="[1,2]" {return}
+    let sent=edit(peer,picked,"plate-send","2:1,2")
+    let original=field(sent,"plates").at(0) ?? .Null
+    if !plate_step(picked,sent,2) || count(original,"parts")!=3 || field(original,"undo").as_u64()!=.Some(0) ||
+        count(sent,"undo")!=1 || text(sent,"input_sha256")!=text(moved,"input_sha256") {return}
+    outcome.reason="Undoing the copy did not reproduce the original two-foot program."
+    let restored=edit(peer,sent,"undo")
+    if !plate_step(sent,restored,2) || text(restored,"input_sha256")!=text(added,"input_sha256") {return}
+    let dest=replay_layers(peer,restored,20,mut outcome)
+    if !yes(dest,"check_passed") || text(dest,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="The original linked assembly failed to reproduce its exact CLI program."
+    let final=edit(peer,dest,"plate-select","1")
+    if !plate_step(dest,final,1) || text(final,"input_sha256")!=text(initial,"input_sha256") {return}
+    let checked=replay_layers(peer,final,30,mut outcome)
+    if !yes(inspect_cli_match(peer,checked,cli.value),"ok") {return}
+    outcome.transfers=.Some(NativeTransfers{source_program_sha256:text(checked,"program_sha256"),
+        destination_program_sha256:text(dest,"program_sha256"),remaining_program_sha256:text(remaining,"program_sha256"),
+        combined_program_sha256:text(combined,"program_sha256"),linked_posts:2,stale_selection_rejected:true,
+        paired_undo:true,paired_redo:true,copy_matched_move:true,final_revision:count(checked,"revision")})
+    outcome.status="passed"
+    outcome.reason=""
+}

@@ -102,7 +102,17 @@ Click a tab to return to its camera, layer, settings and undo history. A star ma
 
 **Save project** writes one editable 3MF for a single plate or an Engineering Slicer `.esplates` workspace for 2–12 plates. **Save plate as 3MF…** makes a separate editable copy and leaves workspace changes unsaved. Export applies to the active checked plate. Reopen a workspace with **Open** or `engineering-slicer studio FILE.esplates`. It restores the active tab, order, names, parts, settings and per-plate edit histories. Slice and check again after opening.
 
-Version 1 supports ordinary single-spool X1C 0.4 mm plates in slot 1. The file is limited to 160 MiB total, with the recovery limits per plate. Workspace saves and recovery require every retained edit to fit. Imported custom scripts, protected Studio settings, experimental jobs and multi-slot history can prevent saving. In that case keep the window open and save individual 3MF copies. Studio cannot open the workspace format.
+Workspaces support ordinary single-spool X1C 0.4 mm plates in slot 1. The file is limited to 160 MiB total, with the recovery limits per plate. Workspace saves and recovery require every retained edit to fit. Imported custom scripts, protected Studio settings, experimental jobs and multi-slot history can prevent saving. In that case keep the window open and save individual 3MF copies. Studio cannot open the workspace format.
+
+### Transfer parts between plates
+
+In **Prepare**, select the parts on the bed or under **Objects**. Choose **Plates → Transfer…**, check the destination name and use the arrows to change it. **Copy here** leaves the originals in place. **Move here** requires at least one part to stay on the source plate. Escape cancels.
+
+The app keeps the selected parts together. It tries their original XY centers, then looks for a free spot without moving other objects or changing orientation. Parts retain names, scale, per-object settings and links within the transferred set. The destination supplies global settings. Check the result and slice each changed plate again. If the group cannot fit, try making room or selecting fewer parts. This search can miss tightly interlocking layouts. Plates with feature-specific engineering instructions are excluded.
+
+**Undo both** and **Redo both** work from either plate after a move. If the other plate has later edits, undo those first. Step across a move one action at a time. Editing after undo drops the affected redo branch on both plates. The 48-step history limit can also retire a shared move on both sides. A copy has an ordinary destination-only undo.
+
+Workspaces with shared moves use version 2 and need Build 249 or later. The app still reads version 1 and uses it for workspaces with independent histories.
 
 ## Open one Studio plate
 

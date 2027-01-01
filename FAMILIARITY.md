@@ -4,14 +4,14 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 248 coverage
+## Build 249 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
 | Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate with optional arrangement or individual item, one material for whole plates, bounded recovery history | Recent files |
-| Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history | Single-spool X1C, one Studio selection per import | Delete an edited plate, transfer selected objects between plates, slice all plates |
+| Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, one Studio selection per import, move leaves one or more parts behind | Delete an edited plate, drag objects between plates, slice all plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and persistent locks |
@@ -38,7 +38,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
-| Open and inspect a plate | Prepare, with a whole-bed view and the active model name under the bed | Finder open and drop, recent files, camera shortcut comparison and direct transfer between plates |
+| Open and inspect a plate | Prepare, with a whole-bed view and the active model name under the bed | Finder open and drop, recent files, camera shortcut comparison and dragging parts between plates |
 | Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
@@ -111,3 +111,10 @@ Build 247 adds **Coverage** in the same row. The native window showed the uncove
 In the light workspace choose **Plates** and **Duplicate plate**. Rename the copy, change Elephant foot and check it. Move it left. Click the original and verify the earlier layer, camera, compensation and checked output. Save the project and reopen it. Expect both names in order and an independent history on each plate. Slice and check each again.
 
 The Build 248 Mac run used a 1440 × 900 pt window, live commands and synthesized clicks for tab selection and Save. The [layout checks](plates_ui_checks.blood) cover 1120, 1280, 1440 and 1660 pt widths, including long names and the rename field. Compare tab discovery and switching with a human using the familiar slicer before revising placement.
+
+
+## Move a selection between plates
+
+In Prepare choose the two posts under **Objects**, open **Plates → Transfer…** and check the destination and remaining object count. Escape should keep the same selection. Choose **Move here**. The new tab should show the transferred objects selected. Save, close and reopen. Check **Undo both**, then **Redo both**. Compare the original and combined plates using the [linked post fixture](validation/everyday218/README.md#move-linked-posts-between-plates).
+
+Build 249 passed this round trip in a 1440 × 900 pt light Mac window using live selection and synthesized clicks for Transfer, Move here, Save, Undo both and Redo both. The chooser held off an AI settings edit. Compact and wide headless checks covered paging, cancellation and long names. Direct drag between beds and human discoverability remain open.
