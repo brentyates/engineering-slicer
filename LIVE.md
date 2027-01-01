@@ -281,7 +281,7 @@ A processed request does not imply that project checks passed.
 | preview-align-parts | Same value. Open the alignment draft for the user to adjust and apply or cancel. Read `alignment_pending`, `alignment_problem` and `alignment_targets` in inspection. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
-| select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
+| select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. A [box drawn in Prepare](README.md#navigate-the-bed) lists hits in Objects order. Extending it appends new rows after the existing selection. Read `selected_parts` again if the revision changes. |
 | move-mode | `on` opens top-down Move with visible X/Y handles. `off` finishes Move. |
 | place-selection | Enter the anchor center in plate millimeters, for example `78.25,72.75`. Move all selected parts by the same distance. |
 | nudge | Use `x+`, `x-`, `y+` or `y-` for 1 mm in plate coordinates. Add `fine-` for 0.1 mm, such as `fine-x+`. |

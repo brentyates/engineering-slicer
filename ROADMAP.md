@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 302
+## Evidence at Build 303
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Box selection](box_selection_checks.blood) in Prepare uses projected faces, skips hidden objects, preserves order on extension and yields to a newer live revision. | Compare real pointer gestures and lag on large meshes at compact and wide window sizes. |
 | [Recovery preview](README.md#review-a-recovery-copy) shows each plate and retained changes before restoring. [Process interruption test](recovery_interruption_checks.blood) verifies a fresh session, the local-only decision, undo and redo, and two checked programs after restoring a copy. | [Build 302](recovery_staging_checks.blood) interrupts a real four-plate checkpoint replacement, checks the fallback and exercises Review recovery after deferral. A schema migration, sustained memory pressure and physical power loss remain open. |
 | [Show changes](history_detail.blood) compares retained steps in History, live CLI and MCP. [The atomic case](validation/everyday218/atomic.blood) compares both rail placements, the name, two overrides and adhesion through undo. | Inventory changes need stable per-instance IDs for cross-row comparison. Review remaining continuous gestures. |
 | [Clone and delete a selection](README.md#clone-or-delete-a-selection) preserves other placements. [Case 63](validation/everyday218/README.md#clone-and-delete-a-linked-selection) compares the checked five-part plate across live, CLI and MCP workflows and verifies undo. | [Case 64](validation/everyday218/nested_clone.blood) checks a linked copy when rectangular placement fails. Overflow to another plate remains manual. |

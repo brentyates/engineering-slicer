@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+test "box selection crosses a face in either winding and rejects empty corners and edge-on faces" {
+    let a=V{x:0.0,y:0.0,z:1.0}
+    let b=V{x:10.0,y:0.0,z:3.0}
+    let c=V{x:0.0,y:10.0,z:2.0}
+    let inside=PickBox{left:2.0,right:3.0,top:1.0,bottom:2.0}
+    assert box_hits_face(inside,a,b,c) && box_hits_face(inside,c,b,a)
+    assert box_hits_face(PickBox{left:4.0,right:5.0,top:-1.0,bottom:8.0},a,b,c)
+    assert !box_hits_face(PickBox{left:7.0,right:9.0,top:7.0,bottom:9.0},a,b,c)
+    assert !box_hits_face(inside,a,c,c)
+}
+
+test "box selection sees through a real bolt hole and respects transformed shared instances and hidden rows" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        s.d.camera=plate_camera()
+        s.d.camera.yaw=0.48
+        s.d.camera.pan_x=32.0
+        s.d.camera.zoom=2.0
+        let p=s.d.plan.parts[1]
+        let cam=camera_projection(s.d)
+        let hole=screen_point(cam,p.center_x,p.center_y)
+        let web=screen_point(cam,p.center_x+8.0,p.center_y)
+        assert box_members(s.d,PickBox{left:hole.x-3.0,right:hole.x+3.0,top:hole.y-3.0,bottom:hole.y+3.0}).is_empty()
+        let r=PickBox{left:web.x-2.0,right:web.x+2.0,top:web.y-2.0,bottom:web.y+2.0}
+        assert box_members(s.d,r)==[2u64]
+        s.d.hidden=[2]
+        assert box_members(s.d,r).is_empty()
+        let whole=PickBox{left:0.0,top:0.0,right:1440.0,bottom:1080.0}
+        assert box_members(s.d,whole)==[1u64]
+        s.d.preview=true
+        assert box_members(s.d,whole).is_empty()
+    }
+}
+
+test "box selection replaces in row order and extends in anchor order with one live selection and no document edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=Workbench{d:alignment_fixture([50.0,120.0,190.0],[128.0,128.0,128.0])?}
+        s.d.camera=plate_camera()
+        let from=screen_point(camera_projection(s.d),205.0,145.0)
+        let to=screen_point(camera_projection(s.d),105.0,110.0)
+        let before=input_identity(s.d)
+        let steps=s.d.undo.len()
+        let rev=s.revision
+        context_test_input(mut s,.Down{button:.Left,clicks:1},from.x.to_f32()/2.0,from.y.to_f32()/2.0,ui.Mods{cmd:true})
+        context_test_input(mut s,.Move,to.x.to_f32()/2.0,to.y.to_f32()/2.0)
+        assert s.box_selection.moved && s.events.len()==1 && s.events[0].action=="drag-frame" && s.revision==rev
+        assert s.d.active==0 && !multi(s)
+        s.events.clear()
+        context_test_input(mut s,.Up{button:.Left},to.x.to_f32()/2.0,to.y.to_f32()/2.0)
+        assert !s.box_selection.press.active && s.events.len()==1
+        let a=s.events[0].clone()
+        assert a.action=="select-parts" && a.value=="2,3" && a.revision==rev
+        s.events.clear()
+        window_command(mut s,a)
+        assert selected_parts(s)==[2u64,3u64] && s.page==2 && s.revision==rev+1
+        context_test_input(mut s,.Down{button:.Left,clicks:1},110.0,110.0,ui.Mods{cmd:true,shift:true})
+        context_test_input(mut s,.Up{button:.Left},900.0,600.0)
+        assert s.events.len()==1 && s.events[0].value=="2,3,1"
+        let extend=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,extend)
+        assert live_summary(s).selected_parts==[2u64,3u64,1u64] && s.d.active==1 && !s.dirty
+        assert s.d.undo.len()==steps && before==input_identity(s.d)
+        assert !desktop_action(mut s,a,false)?
+    }
+}
+
+test "box selection drops cancelled stale and empty gestures and leaves Shift pan available" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        for n in 0..4u64 {
+            context_test_input(mut s,.Down{button:.Left,clicks:1},15.0,15.0,ui.Mods{cmd:true})
+            assert s.box_selection.press.active
+            context_test_input(mut s,.Move,36.0,40.0)
+            s.events.clear()
+            if n==0 {context_test_input(mut s,.Cancel,0.0,0.0)}
+            if n==1 {s.revision+=1}
+            if n==2 {window_command(mut s,LiveAction{action:"cancel-box"})}
+            let x=if n==3 {36.0f32} else {700.0f32}
+            context_test_input(mut s,.Up{button:.Left},x,x)
+            assert !s.box_selection.press.active && s.button==0 && !multi(s)
+            for a in s.events {assert a.action=="drag-end"}
+            s.events.clear()
+        }
+        context_test_input(mut s,.Down{button:.Left,clicks:1},200.0,200.0,ui.Mods{shift:true})
+        context_test_input(mut s,.Move,224.0,204.0)
+        assert s.events.len()==1 && s.events[0].action=="pan"
+    }
+}
+
+test "box selection paints both resolutions and Escape cancels the drag in a light scene" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let scene=ui.Scene.open<WindowAction>(1103,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let model=workspace_root().child("work").child("stage").child("bed-frame").child("viewport").child("model")
+        let .Some(rect)=scene.rect_of(model) else {assert false;return}
+        viewport_event(mut s,ui.InputEvent{kind:.Down{button:.Left,clicks:1},x:rect.w/4.0,y:rect.h/4.0,rect,mods:ui.Mods{cmd:true},time_ns:1})
+        viewport_event(mut s,ui.InputEvent{kind:.Move,x:rect.w*0.75,y:rect.h*0.75,rect,mods:ui.Mods{},time_ns:2})
+        assert s.box_selection.moved && s.events.len()==1
+        s.events.clear()
+        for small in [false,true] {
+            let c=desktop_frame(s,small)
+            assert c.pixels[(c.width*(c.height/4)+c.width/2).to_u64()]==0x1266b0
+        }
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        scene.input(mut s,.Key{key:.Escape,mods:ui.Mods{cmd:true}})
+        assert s.events.len()==1 && s.events[0].action=="cancel-box"
+        let a=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,a)
+        viewport_event(mut s,ui.InputEvent{kind:.Up{button:.Left},x:rect.w*0.75,y:rect.h*0.75,rect,mods:ui.Mods{},time_ns:3})
+        assert !s.box_selection.press.active && s.events.is_empty() && !multi(s) && !s.dirty
+    }
+}
+
+test "box selection yields to a live edit before release without changing the AI choice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        context_test_input(mut s,.Down{button:.Left,clicks:1},100.0,100.0,ui.Mods{cmd:true})
+        context_test_input(mut s,.Move,600.0,450.0)
+        assert s.box_selection.moved
+        s.events.clear()
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2",revision:s.revision,target:live_target(s)},true)?
+        context_test_input(mut s,.Up{button:.Left},600.0,450.0)
+        assert s.events.len()==1 && s.events[0].action=="drag-end"
+        assert !s.box_selection.press.active && live_summary(s).selected_parts==[2u64]
+    }
+}

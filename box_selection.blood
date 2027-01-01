@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+// Pointer positions use the same reference canvas as face_at. Delay the
+// Command-click until release so a drag never toggles its starting object.
+@derive(Copy)
+struct BoxSelection {
+    press:ContextPress=ContextPress{},extend:bool=false,moved:bool=false
+    x:f64=0.0,y:f64=0.0
+}
+
+@derive(Copy)
+struct PickBox {left:f64,right:f64,top:f64,bottom:f64}
+
+fn selection_box(b:BoxSelection) -> PickBox {
+    PickBox{left:b.press.x.min(b.x),right:b.press.x.max(b.x),top:b.press.y.min(b.y),bottom:b.press.y.max(b.y)}
+}
+
+// Project the rectangle on the inward normal of a triangle edge.
+// If even the furthest corner lies outside, the two shapes are disjoint.
+fn box_outside(r:PickBox,a:V,b:V,sign:f64) -> bool {
+    let nx=(a.y-b.y)*sign
+    let ny=(b.x-a.x)*sign
+    let x=if nx>=0.0 {r.right} else {r.left}
+    let y=if ny>=0.0 {r.bottom} else {r.top}
+    nx*(x-a.x)+ny*(y-a.y)<0.0
+}
+
+fn box_hits_face(r:PickBox,a:V,b:V,c:V) -> bool {
+    if r.left>a.x.max(b.x).max(c.x) || r.right<a.x.min(b.x).min(c.x) ||
+       r.top>a.y.max(b.y).max(c.y) || r.bottom<a.y.min(b.y).min(c.y) {return false}
+    let det=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+    if det.abs()<1e-9 {return false}
+    let sign=if det>0.0 {1.0f64} else {-1.0f64}
+    !box_outside(r,a,b,sign) && !box_outside(r,b,c,sign) && !box_outside(r,c,a,sign)
+}
+
+// Select through overlapping projections, ignoring hidden rows. Evaluate
+// facets once on release, stopping at the first hit for each instance.
+fn box_members(d:Desk,r:PickBox) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    if d.preview {return move ids}
+    let cam=camera_projection(d)
+    for i in 0..d.plan.parts.len() {
+        if prepare_hidden(d,i) {continue}
+        let p=d.plan.parts[i]
+        let mesh=d.board.assets[p.item.source]
+        for t in mesh.faces {
+            if box_hits_face(r,screen(cam,locate(t.a,p)),screen(cam,locate(t.b,p)),screen(cam,locate(t.c,p))) {
+                ids.push(i+1)
+                break
+            }
+        }
+    }
+    move ids
+}
+
+fn box_ready(s:Workbench) -> bool {
+    context_ready(s) && !s.guide.open && !choosing_file(s) && s.button==0
+}
+
+fn box_gesture(mut s:Workbench,e:ui.InputEvent,x:f64,y:f64) -> bool {
+    let b=s.box_selection
+    let p=b.press
+    s.box_selection=BoxSelection{}
+    if e.kind is .Down{button,..} {
+        if button!=.Left || !e.mods.cmd || e.mods.ctrl || !box_ready(s) || !cube_pointer(s,x,y).is_empty() {return false}
+        s.box_selection=BoxSelection{press:ContextPress{active:true,button,revision:s.revision,rect:e.rect,
+            local_x:e.x,local_y:e.y,x:x+720.0,y:y+540.0},extend:e.mods.shift}
+        return true
+    }
+    if !p.active {return false}
+    if p.revision!=s.revision || p.rect!=e.rect || !box_ready(s) {
+        if b.moved {s.events.push(LiveAction{action:"drag-end"})}
+        return true
+    }
+    let release=false
+    match e.kind {
+        .Move=>{}
+        .Up{button}=>{if button!=p.button {s.box_selection=b;return true};release=true}
+        .Wheel{..}=>{if b.moved {s.events.push(LiveAction{action:"drag-end"})};return false}
+        _=>{if b.moved {s.events.push(LiveAction{action:"drag-end"})};return true}
+    }
+    b.moved=b.moved || (e.x-p.local_x).abs().max((e.y-p.local_y).abs())>=4.0
+    b.x=(x+720.0).max(0.0).min(1440.0)
+    b.y=(y+540.0).max(0.0).min(1080.0)
+    if !release {
+        s.box_selection=b
+        if b.moved {s.events.push(LiveAction{action:"drag-frame"})}
+    } else if !b.moved {
+        if e.x>=0.0 && e.y>=0.0 && e.x<e.rect.w && e.y<e.rect.h {
+            let part=model_at(s.d,p.x,p.y)
+            if part>0 && (!b.extend || !in_group(selected_parts(s),part)) {
+                s.events.push(LiveAction{action:"toggle-part",value:"$part",revision:p.revision})
+            }
+        }
+    } else {
+        let hits=box_members(s.d,selection_box(b))
+        if hits.is_empty() {
+            s.events.push(LiveAction{action:"drag-end"})
+            return true
+        }
+        let ids=if b.extend {selected_parts(s)} else {Vec.new<u64>()}
+        for n in hits {if !in_group(ids,n) {ids.push(n)}}
+        s.events.push(LiveAction{action:"select-parts",value:selection_ids(ids),revision:p.revision})
+    }
+    true
+}
+
+fn box_overlay(mut c:Canvas,s:Workbench) {
+    let b=s.box_selection
+    if !b.moved || b.press.revision!=s.revision || !box_ready(s) {return}
+    let r=selection_box(b)
+    let k=c.width.to_f64()/1440.0
+    let a=XY{x:r.left*k,y:r.top*k}
+    let z=XY{x:r.right*k,y:r.bottom*k}
+    let ink=if b.extend {0x00783du32} else {0x1266b0u32}
+    for corner in [XY{x:a.x,y:z.y},XY{x:z.x,y:a.y}] {
+        measure_line(mut c,a,corner,ink,k)
+        measure_line(mut c,corner,z,ink,k)
+    }
+}

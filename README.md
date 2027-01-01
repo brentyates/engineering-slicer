@@ -114,6 +114,10 @@ To remove several objects at once, choose **Delete selection** in Objects or the
 
 ### Navigate the bed
 
+**Select several objects.** In Prepare, finish any open tool, then hold **⌘** and drag a box across the bed. Release to select every object whose projected surface touches the box. Parts behind other objects count. Hidden rows and empty space inside through-holes are skipped. Use the top view to separate overlapping parts.
+
+**⇧⌘-drag** adds to the selection and keeps the current anchor. **⌘-click** toggles one object. A new box starts with the first matching row in Objects, regardless of drag direction. Escape cancels the drag. An empty box leaves the selection alone.
+
 **Fit selection (⇧Z)** keeps the current angle and centers the selected objects. In Prepare, ⌘-click to include more objects, then click **Fit selection** above the bed or right-click the selection. Drag to orbit around the center of the framed group. In Preview, ⇧Z frames the active part while keeping the layer and selected move. Finish Move or a pending edit first. Use **Plate** for the whole bed or **Fit part** for a top view that follows one part.
 
 **Pan and zoom.** Right-drag, middle-drag or Shift-drag to pan. Scroll over a feature to zoom around the pointer. To reverse wheel and trackpad zoom, press **⇧V** or right-click empty space in Prepare and choose **Reverse zoom direction**. The preference stays on this Mac and leaves the layer sliders and the **+** and **−** buttons alone.
