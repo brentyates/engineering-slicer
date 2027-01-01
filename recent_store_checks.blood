@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "recent files persist ordered Unicode paths, move repeats first and cap at ten" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recent-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Application Support/Recent"
+        let initial=read_recent(dir)
+        assert initial.paths.is_empty() && !initial.unavailable
+        for i in 1..=11u64 {
+            let row=update_recent(dir,"remember","$root/日本語 $i/gear.3MF")
+            assert !row.unavailable && row.paths[0]=="$root/日本語 $i/gear.3MF"
+        }
+        let disk=read_recent(dir)
+        assert disk.paths.len()==10 && disk.paths[9]=="$root/日本語 2/gear.3MF"
+        let selected=update_recent(dir,"remember",disk.paths[6])
+        assert selected.paths.len()==10 && selected.paths[0]==disk.paths[6] && selected.paths[1]==disk.paths[0]
+        assert std.sys.Fs.lstat(dir)?.mode.to_u32()%512u32==448u32
+        assert std.sys.Fs.lstat("$dir/recent.json")?.mode.to_u32()%512u32==384u32
+        let current=update_recent(dir,"remember","$root/Fastener kit.esplates")
+        assert current.paths.len()==10
+        let after=update_recent(dir,"forget",disk.paths[0])
+        assert after.paths.len()==9 && after.paths[0]==current.paths[0] && !among(after.paths,disk.paths[0])
+        assert std.json.encode(read_recent(dir).paths)==std.json.encode(after.paths)
+        assert !update_recent(dir,"clear","").unavailable
+        assert !std.sys.Fs.exists("$dir/recent.json")? && read_recent(dir).paths.is_empty()
+    }
+}
+
+test "recent files reject unsupported paths and preserve malformed or oversized lists until clear" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recent-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recent"
+        let file="$dir/recent.json"
+        assert !update_recent(dir,"remember","$root/Café.STL").unavailable
+        let prior=std.sys.Fs.read(file)?
+        for path in ["","relative.3mf","/a/../x.obj","/a.gcode.3MF","/a.gcode","/a\nb.obj","/a.esprocess"] {
+            assert update_recent(dir,"remember",path).unavailable
+            assert std.bytes.eq(prior,std.sys.Fs.read(file)?)
+        }
+        let large="x"
+        for _ in 0..17u64 {let more=large.clone();large.push(more)}
+        for broken in ["{",r#"{"version":2,"paths":[]}"#,r#"{"version":1,"paths":["a.obj"]}"#,
+           r#"{"version":1,"paths":["/a.obj","/a.obj"]}"#,r#"{"version":1,"paths":[],"key":1}"#,
+           r#"{"version":1,"version":1,"paths":[]}"#,large.clone()] {
+            std.sys.Fs.write_atomic(file,std.bytes.of_str(broken))?
+            assert read_recent(dir).unavailable && update_recent(dir,"remember","$root/plate.obj").unavailable
+            assert std.bytes.eq(std.sys.Fs.read(file)?,std.bytes.of_str(broken))
+        }
+        assert !update_recent(dir,"clear","").unavailable
+        assert !read_recent(dir).unavailable
+    }
+}
+
+test "recent files never follow a symlink in the directory, data file or writer lock" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recent-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recent"
+        let other="$root/Other"
+        let model="$root/part.obj"
+        assert !update_recent(other,"remember",model).unavailable
+        std.sys.Fs.symlink(other,"$root/Alias")?
+        assert read_recent("$root/Alias").unavailable && update_recent("$root/Alias","clear","").unavailable
+        prepare_recovery_directory(dir)?
+        std.sys.Fs.symlink("$other/recent.json","$dir/recent.json")?
+        assert read_recent(dir).unavailable && update_recent(dir,"forget",model).unavailable
+        assert update_recent(dir,"clear","").unavailable
+        let locked="$root/Locked"
+        prepare_recovery_directory(locked)?
+        std.sys.Fs.symlink("$other/recent.json","$locked/recent.lock")?
+        assert update_recent(locked,"remember",model).unavailable
+        assert read_recent(other).paths[0]==model
+    }
+}
+
+test "recent files skip a busy writer and retry from the newest list" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recent-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recent"
+        let first="$root/plate A.3mf"
+        let next="$root/plate B.3mf"
+        assert !update_recent(dir,"remember",first).unavailable
+        let owner=std.sys.Fs.lock_path("$dir/recent.lock")?
+        let busy=update_recent(dir,"remember",next)
+        owner.release()
+        assert busy.unavailable && read_recent(dir).paths.len()==1
+        let done=update_recent(dir,"remember",next)
+        assert !done.unavailable && done.paths.len()==2 && done.paths[0]==next && done.paths[1]==first
+    }
+}

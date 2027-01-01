@@ -2,6 +2,8 @@
 
 Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Fresh slices and project checks run in a background worker. The footer shows the job, input step, stage and elapsed time. Layer height, process and six-axis comparisons use the same background job slot. Combined edits with rechecks, other comparison tools and imports still run on the window thread.
 
+When `file_picker` is true, the person at the Mac is choosing a recent file or reviewing a Finder selection. Status and inspection remain available while live access is enabled. Wait for the picker to close and inspect the target and revision again before editing. The list, search and pasted paths stay outside live responses. A successful replacement changes the target. Use the existing file actions for explicit paths.
+
 From the checkout, inspect the current document first.
 
 ```sh

@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+// Local window state only. Never serialize this list in a document, trace,
+// recovery record or live response. Reading it does not probe any model.
+struct RecentFiles {paths:Vec<str>=[],unavailable:bool=false}
+
+@derive(std.Json)
+struct RecentFileList {version:u64,paths:Vec<str>}
+
+const RECENT_LIMIT:u64=10
+const RECENT_BYTES:u64=65536
+
+fn valid_recent_path(path:str) -> bool {
+    if path.is_empty() || path.len()>2048 || !std.path.is_abs(path) || std.path.normalize(path)!=path {return false}
+    // Keep labels single-line and prevent a control character from
+    // concealing the filename or changing the displayed extension.
+    for ch in path.chars() {
+        let u:u32=ch
+        if u<32 || (u>=127 && u<=159) || u==0x2028 || u==0x2029 ||
+            (u>=0x202a && u<=0x202e) || (u>=0x2066 && u<=0x2069) {return false}
+    }
+    let lower=std.text.lower(path)
+    lower.ends_with(".stl") || lower.ends_with(".obj") || lower.ends_with(".esplates") ||
+        (lower.ends_with(".3mf") && !lower.ends_with(".gcode.3mf"))
+}
+
+fn recent_from_disk(file:str) -> RecentFiles needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    if recovery_stat(file)?.is_none() {return RecentFiles{}}
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,RECENT_BYTES)?
+    let data=std.json.decode_bytes<RecentFileList>(bytes.view_of())?
+    if data.version!=1 || data.paths.len()>RECENT_LIMIT {fail std.Malformed{at:0}}
+    let cursor=std.json.Cursor.new(bytes.view_of())
+    let keys=Set.new<str>()
+    loop {
+        let .Some(field)=cursor.next_field()? else {break}
+        let key=field.key_str()?
+        if !among(["version","paths"],key) || !keys.insert(key.clone()) {fail std.Malformed{at:0}}
+    }
+    if keys.len()!=2 {fail std.Malformed{at:0}}
+    let names=Set.new<str>()
+    for p in data.paths {
+        if !valid_recent_path(p) || !names.insert(p.clone()) {fail std.Malformed{at:0}}
+    }
+    RecentFiles{paths:move data.paths}
+}
+
+fn read_recent(dir:str) -> RecentFiles needs {std.sys.Fs} {
+    prepare_recovery_directory(dir) catch {_=>{return RecentFiles{unavailable:true}}}
+    recent_from_disk("$dir/recent.json") ?? RecentFiles{unavailable:true}
+}
+
+fn change_recent(dir:str,op:str,path:str) -> RecentFiles needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    if op=="clear" {
+        if !path.is_empty() {fail std.Malformed{at:0}}
+    } else if (op!="remember" && op!="forget") || !valid_recent_path(path) {fail std.Malformed{at:0}}
+    prepare_recovery_directory(dir)?
+    // Concurrent builds can share the directory. Re-read after locking,
+    // so an old window cannot erase another window's newer entries.
+    let lock_path="$dir/recent.lock"
+    let _=recovery_stat(lock_path)?
+    let guard=std.sys.Fs.try_lock_path(lock_path)?
+    let .Some(owner)=move guard else {fail std.Malformed{at:0}}
+    defer owner.release()
+    let file="$dir/recent.json"
+    let before=recovery_stat(file)?
+    if op=="clear" {
+        // A deliberate clear can also discard a damaged regular list.
+        if before.is_some() {
+            std.sys.Fs.remove(file)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        }
+        return RecentFiles{}
+    }
+    let prior=recent_from_disk(file)?
+    if op=="remember" && !prior.paths.is_empty() && prior.paths[0]==path {return move prior}
+    if op=="forget" && !among(prior.paths,path) {return move prior}
+    let next=RecentFileList{version:1,paths:[]}
+    if op=="remember" {next.paths.push(path.clone())}
+    for item in prior.paths {
+        if item!=path && next.paths.len()<RECENT_LIMIT {next.paths.push(item.clone())}
+    }
+    let bytes=std.json.encode(next)
+    if bytes.len()>RECENT_BYTES {fail std.Malformed{at:0}}
+    let stage={
+        let pending=std.sys.AtomicFile.create(file,384u32)?
+        errdefer std.sys.AtomicFile.abort(move pending)
+        std.sys.AtomicFile.write_all(pending,std.bytes.of_str(bytes))?
+        if recovery_stat(file)?!=before {fail std.Malformed{at:0}}
+        move pending
+    }
+    std.sys.AtomicFile.commit_durable(move stage,.Ordered)?
+    RecentFiles{paths:move next.paths}
+}
+
+fn update_recent(dir:str,op:str,path:str) -> RecentFiles needs {std.sys.Fs} {
+    change_recent(dir,op,path) ?? RecentFiles{unavailable:true}
+}

@@ -8,6 +8,8 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
+For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
+
 The runner reports one JSON record with corpus version `everyday218/v60`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--native`, twenty-five additional cases run for a total of 61.
 
 | Case | Pass condition |

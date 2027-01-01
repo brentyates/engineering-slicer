@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 293 coverage
+## Build 294 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -12,7 +12,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 |---|---|---|---|
 | Feature guide (⌘F) | Find settings and tools by location or availability. Search “support” to compare enabled settings, limited painting and missing tree supports. | The guide describes common desktop tasks and available process fields | Full Studio inventory and profile translation |
 | Device | Current plate, Slice, Check, Export, embedded thumbnail, read-only inspection of a saved file, program comparison and whole-file verification of a local copy | Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
-| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Recent files |
+| Prepare and file controls | Background Open, [Recent and Paste from Finder](README.md#open-recent-files-and-paste-from-finder), Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Finder double-click and drag and drop, empty plate |
 | Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Starts with PLA 1 and fresh settings. Review up to 23 global settings and apply selected changes | Object overrides, full profiles, painted regions and modifiers |
 | Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
 | Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
@@ -62,7 +62,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
-| Open and inspect a plate | Prepare, with a whole-bed view and the active model name under the bed | Finder open and drop, recent files, camera shortcut comparison and dragging parts between plates |
+| Open and inspect a plate | Open or Recent above Prepare. Paste a Finder selection with ⇧⌘V. | Finder double-click and drop, camera shortcut comparison and dragging parts between plates |
 | Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |

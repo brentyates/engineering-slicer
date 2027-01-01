@@ -1,0 +1,141 @@
+namespace engineering_slicer
+
+// Neither list is part of a revision, a saved plate, or live inspection.
+// Only a successful document replacement can promote an imported source.
+struct RecentPanel {
+    open:bool=false,focus:bool=false,files:RecentFiles=RecentFiles{}
+    query:str="",selected:u64=0,confirm:str="",notice:str=""
+}
+
+struct FinderPrompt {paths:Vec<str>=[],replace:bool=false,notice:str=""}
+
+fn choosing_file(s:Workbench) -> bool {s.recent.open || !s.finder.paths.is_empty()}
+
+fn recent_rows(s:Workbench) -> Vec<u64> {
+    let rows=Vec.new<u64>()
+    let needle=std.text.lower(s.recent.query.trim())
+    for i in 0..s.recent.files.paths.len() {
+        let path=s.recent.files.paths[i]
+        if needle.is_empty() || std.text.lower(path).contains(needle) ||
+            std.text.lower(recent_type(path)).contains(needle) {rows.push(i+1)}
+    }
+    move rows
+}
+
+fn select_first_recent(mut s:Workbench) {
+    let rows=recent_rows(s)
+    s.recent.selected=if rows.is_empty() {0} else {rows[0]}
+}
+
+fn recent_index(s:Workbench,value:str) -> u64 {
+    let n=if value.is_empty() {s.recent.selected} else {std.num.parse_u64(value) ?? 0}
+    for row in recent_rows(s) {if row==n {return n}}
+    0
+}
+
+fn remember_document(s:Workbench,path:str) needs {std.sys.Fs} {
+    if !s.recent_dir.is_empty() && valid_recent_path(path) {
+        let _=update_recent(s.recent_dir,"remember",path)
+    }
+}
+
+fn show_recent(mut s:Workbench) needs {std.sys.Fs} {
+    s.recent=RecentPanel{open:true,focus:true,files:read_recent(s.recent_dir)}
+    select_first_recent(mut s)
+    s.revision+=1
+}
+
+fn focus_recent(mut s:Workbench,mut scene:ui.Scene<WindowAction>) {
+    if !s.recent.open || !s.recent.focus || !s.recent.confirm.is_empty() || !s.finder.paths.is_empty() {return}
+    let id=ui.Id.root().child("recent").child("find").child("query")
+    if scene.rect_of(id).is_none() {return}
+    s.recent.focus=false
+    scene.input(mut s,.Focus{id})
+}
+
+fn close_file_picker(mut s:Workbench) {
+    s.finder=FinderPrompt{}
+    s.recent=RecentPanel{}
+    s.revision+=1
+}
+
+fn queue_recent(mut s:Workbench) needs {std.sys.Clock} {
+    let n=recent_index(s,"")
+    if n==0 {return}
+    let path=s.recent.files.paths[n-1].clone()
+    if queue_import(mut s,[move path],"open",false) {
+        s.recent_job=s.slice_job.id
+        close_file_picker(mut s)
+    } else {
+        s.recent.confirm=""
+        s.recent.notice="Finish the current action before opening a file."
+    }
+}
+
+fn change_recent_list(mut s:Workbench,op:str,path:str) needs {std.sys.Fs} {
+    let changed=update_recent(s.recent_dir,op,path)
+    if changed.unavailable {
+        s.recent.notice="Could not update the list. Close and reopen Open Recent to retry."
+        return
+    }
+    s.recent.files=move changed
+    s.recent.notice=if op=="forget" {"Removed from the list. File kept."} else {"List cleared. Files kept."}
+    select_first_recent(mut s)
+}
+
+fn recent_command(mut s:Workbench,a:LiveAction) needs {std.sys.Clock,std.sys.Fs} {
+    let op=a.action
+    let value=a.value
+    if !s.recent.open {return}
+    if !s.recent.confirm.is_empty() {
+        if op=="recent-cancel" {s.recent.confirm="";return}
+        if op!="recent-confirm" {return}
+        let prior=s.recent.confirm.clone()
+        s.recent.confirm=""
+        if prior=="replace" {queue_recent(mut s)}
+        else if prior=="clear" {change_recent_list(mut s,"clear","")}
+        return
+    }
+    if op=="recent-close" {close_file_picker(mut s);return}
+    if op=="recent-query" {
+        s.recent.query=ellipsis(value,128)
+        s.recent.notice=""
+        select_first_recent(mut s)
+    }
+    if op=="recent-next" || op=="recent-prev" {
+        let rows=recent_rows(s)
+        if rows.is_empty() {return}
+        let pos=0u64
+        for i in 0..rows.len() {if rows[i]==s.recent.selected {pos=i}}
+        let step=if op=="recent-next" {1u64} else {rows.len()-1}
+        s.recent.selected=rows[(pos+step)%rows.len()]
+    }
+    if op=="recent-clear" {s.recent.confirm="clear";return}
+    if op!="recent-open" && op!="recent-forget" {return}
+    let n=recent_index(s,value)
+    if n==0 {return}
+    if op=="recent-forget" {
+        if !value.is_empty() {change_recent_list(mut s,"forget",s.recent.files.paths[n-1].clone())}
+        return
+    }
+    s.recent.selected=n
+    if s.dirty {s.recent.confirm="replace";return}
+    queue_recent(mut s)
+}
+
+// An import can spend many frames in validation, an archive chooser,
+// cancellation or a failed worker. Only the published target counts.
+fn finish_recent_import(mut s:Workbench,prior:u64) needs {std.sys.Fs} {
+    let job=s.slice_job
+    if job.phase=="completed" && s.document_number!=prior && !s.import_source.paths.is_empty() &&
+       (job.kind=="open" || studio_selection(job.kind)) {
+        remember_document(s,s.import_source.paths[0])
+    }
+    if s.recent_job==0 || slice_active(s) {return}
+    let failed=job.id==s.recent_job && job.phase=="failed"
+    s.recent_job=0
+    if failed && guide_ready(s) {
+        show_recent(mut s)
+        s.recent.notice="Could not open that file. Check its location or use Open another file. Your project is unchanged."
+    }
+}

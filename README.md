@@ -36,6 +36,18 @@ Use **Feature guide** or **⌘F** to search for Studio terms. Try “tree”, �
 
 In **Preview**, open the **Color scheme** selector in **Slicing Result**. The legend counts visible moves by type on the active layer. Use the two handles on the right for layers and the bottom slider for moves. [Everyday coverage](FAMILIARITY.md) lists the tested limits.
 
+## Open recent files and paste from Finder
+
+Click **Recent** beside **Open** (▾ in narrow windows) or press **⇧⌘O**. Type a file name, folder or type, use ↑ and ↓ to select a match and press Return. Escape goes back. If a file moved, use **Open another file** to find it. Removing an entry or clearing the list keeps the original files.
+
+For a file already selected in Finder, press **⌘C**, switch to Engineering Slicer and press **⇧⌘V**. Review the names and folders before choosing an action.
+
+- **Open** replaces the project with one STL, OBJ, editable 3MF or .esplates workspace. Unsaved changes require a separate confirmation.
+- **Add to current plate** adds one or more STL or OBJ files together. The plate limit is 64 objects. Undo removes the batch.
+- **Add as new plate** keeps the existing plates and opens one model or project in another tab when the workspace supports it.
+
+The list holds up to ten distinct file paths in `~/Library/Application Support/Engineering Slicer/Recent`. Successful ordinary opens and verified editable saves update it. The starter sample, model additions, printer exports and failed imports do not. The app reads copied file URLs only when you request a paste. Text paths, mixed project batches and sliced G-code archives are excluded. Finder drag and drop is still unavailable.
+
 ## Get a sliced file for the X1C
 
 Open **Device** to see the active plate and its next action. **Slice plate** opens Preview. Inspect the paths, **Check project** and resolve any holds. **Export 3MF** asks for confirmation and saves a local `.gcode.3mf` with the G-code, plate metadata and thumbnails. Keep your editable project separately with **Save project**.
