@@ -26,8 +26,8 @@ test "process preset persistence rejects stale, malformed and unknown data witho
         let duplicate:Vec<ProcessPreset>=[r.clone(),r.clone()]
         let entries=std.json.encode(duplicate)
         let extra=row.replace("{",r#"{"output":"/unknown","#)
-        let valid=std.json.encode(RecipeFile{version:4,entries:[r.clone()]})
-        for content in ["{",valid.replace(r#""version":4"#,r#""version":99"#),
+        let valid=std.json.encode(RecipeFile{version:5,entries:[r.clone()]})
+        for content in ["{",valid.replace(r#""version":5"#,r#""version":99"#),
             valid.replace(row,extra),valid.replace("[$row]",entries),
             valid.replace(r#""walls":6"#,r#""walls":0"#),valid.replace(r#""slot":1"#,r#""slot":7"#),
             valid.replace(r#""pattern":"grid""#,r#""pattern":"bogus""#)] {
@@ -54,6 +54,8 @@ test "process preset live edits preserve machine, motion limits and local overri
         r.walls=3
         r.density=0.275
         r.pattern="cubic"
+        r.direction=.Some(-22.5)
+        r.inner_first=.Some(false)
         r.supports=true
         r.top=7
         r.bottom=4
@@ -77,6 +79,7 @@ test "process preset live edits preserve machine, motion limits and local overri
         assert !s.d.preview && !s.d.project_check.checked_export_available && s.dirty
         assert s.d.undo.len()==1 && s.revision==3 && s.d.job.layer==0.16 && s.d.job.initial_height==0.20
         assert s.d.job.walls==3 && s.d.job.density==0.275 && s.d.job.support && s.d.job.pattern=="cubic"
+        assert s.d.job.direction== -22.5 && !s.d.job.inner_first
         assert s.d.job.top==7 && s.d.job.bottom==4 && s.d.job.limit_flow && s.d.job.limit_wipes
         assert s.d.job.machine=="x1c" && s.d.job.build_plate=="supertack" && s.d.job.nozzle_mm==0.4
         assert instance_process(s.d,1).walls==4 && instance_process(s.d,1).infill_percent==32.5
@@ -84,8 +87,59 @@ test "process preset live edits preserve machine, motion limits and local overri
         assert desktop_action(mut s,LiveAction{action:"undo"},false)?
         assert std.json.encode(s.d.job)==original && s.d.undo.is_empty()
         assert desktop_action(mut s,LiveAction{action:"redo"},false)?
-        assert s.d.job.walls==3
+        assert s.d.job.walls==3 && s.d.job.direction== -22.5 && !s.d.job.inner_first
         s.d.job.experimental=true
         assert !recipe_supported(s.d)
+    }
+}
+
+test "v4 presets preserve angle and wall order through migration until a user replaces that slot" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("path-presets")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let file=std.path.join(root.path(),"process-presets.json")
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        let legacy=r#"{"version":4,"entries":[{"slot":1,"layer_mm":0.2,"walls":3,"density":0.15,"pattern":"grid","top":4,"bottom":3,"supports":false,"support_plate_only":false,"support_angle":0,"support_top_gap":0,"support_xy_gap":0,"support_spacing":0,"support_interface_layers":0,"support_interface_spacing":0.2}]}"#
+        std.sys.Fs.write_atomic(file,legacy)?
+        let shelf=read_recipes(root.path())?
+        assert std.sys.Fs.read_text(file)?==legacy
+        assert shelf.entries[0].direction.is_none() && shelf.entries[0].inner_first.is_none()
+        assert recipe_paths(shelf.entries[0]).contains("Keep current")
+        let tuned=d.job.clone()
+        tuned.walls=2
+        tuned.direction= -30.0
+        tuned.inner_first=false
+        assert change_recipes(mut shelf,root.path(),tuned,2,false)?
+        let current=std.sys.Fs.read_text(file)?
+        assert current.contains(r#""version":5"#) && current.contains(r#""direction":null"#)
+        let saved=read_recipes(root.path())?
+        assert recipe_paths(saved.entries[1]).contains("-30°") && recipe_paths(saved.entries[1]).contains("Outer first")
+        assert apply_recipe(mut d,saved,"2")? && d.job.direction== -30.0 && !d.job.inner_first
+        assert apply_recipe(mut d,saved,"1")? && d.job.walls==3 && d.job.direction== -30.0 && !d.job.inner_first
+        assert !apply_recipe(mut d,saved,"1")? && d.undo.len()==2
+        assert change_recipes(mut saved,root.path(),d.job,1,false)?
+        let replaced=read_recipes(root.path())?
+        let .Some(r)=find_recipe(replaced,1) else {assert false;return}
+        assert r.direction==.Some(-30.0) && r.inner_first==.Some(false)
+        for edge in [-360.0f64,0.0,360.0] {
+            let row=r.clone()
+            row.direction=.Some(edge)
+            assert recipe_valid(row)
+        }
+        let field="\"direction\":${std.json.encode(tuned.direction)}"
+        for bad in [legacy.replace(r#""version":4"#,r#""version":5"#),
+            current.replace(r#""version":5"#,r#""version":4"#),
+            current.replace(r#""direction":null"#,r#""direction":42"#),
+            current.replace(r#""inner_first":null"#,r#""inner_first":true"#),
+            current.replace(r#""inner_first":false"#,r#""inner_first":"false""#),
+            current.replace(field,r#""direction":360.01"#),
+            current.replace(field,r#""direction":-360.01"#),
+            current.replace(r#""inner_first":false"#,r#""inner_first":false,"inner_first":true"#)] {
+            assert bad!=current
+            std.sys.Fs.write_atomic(file,bad)?
+            let rejected:Option<RecipeShelf>=try read_recipes(root.path())
+            assert rejected.is_none() && std.sys.Fs.read_text(file)?==bad
+        }
     }
 }

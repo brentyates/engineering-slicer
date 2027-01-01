@@ -36,7 +36,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 25 numbers and nine choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 28 numbers and ten choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -406,7 +406,15 @@ Choose **Quality → Compare layer heights** to see estimated time, material and
 
 Use **Strength → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
-Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+
+### Change wall order and infill direction
+
+In **Process → Global → Quality**, click **Order of walls** to switch between **Inner/Outer** and **Outer/Inner**. This controls which perimeter prints first. **Clockwise walls** changes the direction around a loop. A single perimeter has no second wall to reorder. An outer brim can require the outer wall first on layer 1.
+
+In **Strength → Infill**, set **Infill direction** between −360° and 360°. The default is 45°. On a grid, 0° gives horizontal and vertical passes. Zig-zag rotates on alternate layers and cubic adds two more directions. The angle applies to sparse infill. Solid top and bottom surfaces have their own raster directions. Specialized routes that depend on diagonal grid crossings may change as well. At 0% density there are no sparse lines. Explicit experimental angle lists and load-based schedules take precedence.
+
+Search for either setting or use **Changed** to reset them separately. Slice again, inspect an interior layer in **Single** and press **M** to compare the first few moves. See the [Post walkthrough](validation/everyday218/README.md#compare-wall-order-and-infill-direction). Recheck older projects using non-default directions before export. They can now use the fitted solid surface paths at those angles.
 
 ### Pick a path in Preview
 

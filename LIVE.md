@@ -233,6 +233,7 @@ A processed request does not imply that project checks passed.
 | x1c-preset | supertack or textured-pei. Replaces global settings with X1 Carbon, 0.4 mm, Generic PLA and 0.20 mm Standard. |
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
 | filament | No value. Show the sliced paths by filament in Preview. |
+| wall-order | Use `inner-first` or `outer-first` for an explicit choice. Omit the value to toggle. Read `inner_first` in the status. |
 | set | One numeric assignment in the displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. See process_fields in inspect. |
 | process-changes | `show` or `hide` the Changed panel without editing the plate. |
 | process-reference | Choose `opened` or `applied` when both are available. Opens the comparison and changes the reset source. |
@@ -563,9 +564,21 @@ In Prepare inspect `setup` for effective machine, nozzle, plate, temperature, ma
 
 Use `spool-color` on ordinary editable single-spool projects. Protected imports and AMS configurations keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
 
+## Set the perimeter sequence and infill direction
+
+Inspect the current target and revision. Read `state.inner_first`, `state.infill_direction`, `state.walls` and `state.infill`. To make both edits in one undo step, pass this steps array to a revision-bound atomic edit.
+
+```json
+[{"action":"wall-order","value":"outer-first"},{"action":"set","value":"infill-direction=0"}]
+```
+
+Use `process-changes` with `show` and read `choice_changes` and `number_changes`. Either key also works with `reset-setting`. After editing, slice and check the project again. New local preset slots record both settings. Older slots have null `direction` and `inner_first` in inspection and preserve the current values on apply.
+
+For headless `prepare_project`, use numeric `direction` in degrees and `wall_order` with `inner wall/outer wall` or `outer wall/inner wall`. The same fields are available in plan, slice, estimate, export, package, benchmark and orient. The [Post comparison](validation/everyday218/README.md#compare-wall-order-and-infill-direction) checks the resulting file.
+
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` contains 25 numbers with ranges and eight choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` lists up to 28 numbers with ranges and nine choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
 
 For **On build plate only**, send `{"action":"adhesion","value":"supports=on,support-plate-only=on"}` as one revision-checked edit. To leave Enable support unchanged send just `support-plate-only=on` or `support-plate-only=off`. Use `reset-setting support-plate-only` for the current reference. Read `state.normal_support.plate_only` for the saved switch and `state.normal_support.enabled` for support generation. The CLI accepts `--support --support-plate-only true` and headless MCP accepts `"support":true,"support_plate_only":true`.
 

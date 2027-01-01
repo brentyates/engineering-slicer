@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 283 coverage
+## Build 284 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -19,7 +19,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and custom mirror planes |
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
-| Process → Global | Five categories, local presets, search and individual resets for 25 numbers and nine choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Global | Five categories, local presets, search and individual resets for 28 numbers and ten choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups and group spacing constraints during Arrange |
@@ -192,6 +193,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Adjust support and inspect the gap
+
+Build 284 ran the [Post exercise](validation/everyday218/README.md#compare-wall-order-and-infill-direction) in a 1440 × 900 pt light window. A synthesized click changed the order from Preview, and typing 0 under Strength changed the grid. Changed showed both settings. Clicking Reset on Order of walls retained the 0° grid. Undoing the reset and both edits restored the clean checked program. Repeat with a human using a bracket that has narrow ribs and an outer brim.
 
 Build 283 opened in light mode at 1440 × 900 pt. On [Post at layer 100](validation/everyday218/README.md#pick-a-wall-and-step-through-seams), a synthesized click selected inner wall move 4. Shift → showed seam 2 at move 5. The sidebar arrow selected seam 1. Clicking the outer ring recovered move 5 and clicking a helical lift switched the bottom slider to event 4. The checked input, program and empty undo stack stayed intact. Human pointing accuracy at normal working zoom remains open.
 

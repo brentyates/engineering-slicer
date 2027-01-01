@@ -1,0 +1,67 @@
+namespace engineering_slicer
+
+test "ordinary tools advertise typed infill direction and wall sequence with the slicer's defaults" {
+    let tools=std.json.Value.parse(tools_list())?.get("tools")?
+    let count=0u64
+    for i in 0..tools.len() {
+        let tool=tools.at(i)?
+        let name=tool.get("name")?.as_str() ?? ""
+        if !among(["prepare_project","plan","slice","estimate","export","package","benchmark","orient"],name) {continue}
+        let fields=tool.get("inputSchema")?.get("properties")?
+        let angle=fields.get("direction")?
+        assert angle.get("type")?.as_str()==.Some("number") && angle.get("default")?.as_f64()==.Some(45.0)
+        assert angle.get("minimum")?.as_f64()==.Some(-360.0) && angle.get("maximum")?.as_f64()==.Some(360.0)
+        let order=fields.get("wall_order")?
+        assert order.get("default")?.as_str()==.Some("inner wall/outer wall")
+        assert order.get("enum")?.at(1)?.as_str()==.Some("outer wall/inner wall")
+        count+=1
+    }
+    assert count==8
+}
+
+test "headless process settings keep signed directions and reject mistyped or invalid values" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let args=std.json.Value.parse(r#"{"model":"examples/Post.obj","plate":"supertack","direction":-30.5,"wall_order":"outer wall/inner wall"}"#)?
+        let response=std.json.Value.parse(call_tool("plan",args,""))?
+        assert response.get("isError")?.as_bool()==.Some(false)
+        let settings=response.get("structuredContent")?.get("settings")?
+        assert settings.get("direction")?.as_f64()==.Some(-30.5) && settings.get("inner_first")?.as_bool()==.Some(false)
+        for invalid in [r#"{"model":"examples/Post.obj","plate":"supertack","direction":"0"}"#,
+                        r#"{"model":"examples/Post.obj","plate":"supertack","direction":-361}"#,
+                        r#"{"model":"examples/Post.obj","plate":"supertack","direction":360.1}"#,
+                        r#"{"model":"examples/Post.obj","plate":"supertack","wall_order":false}"#,
+                        r#"{"model":"examples/Post.obj","plate":"supertack","wall_order":"outside"}"#] {
+            let bad=std.json.Value.parse(invalid)?
+            assert std.json.Value.parse(call_tool("plan",bad,""))?.get("isError")?.as_bool()==.Some(true)
+        }
+        for angle in ["-360","0","360"] {
+            let path="examples/Post.obj"
+            let o=arguments(["prepare-project",path.clone(),"--plate","supertack","--direction",angle.clone(),"--wall-order","outer wall/inner wall"])?
+            let d=workspace_for(path,o)?
+            let saved=saved_job(model_archive(d.board,d.plan,d.job)?,false)?
+            assert saved.direction==std.num.parse_f64(angle)? && !saved.inner_first
+        }
+    }
+}
+
+test "prepare-project and prepare_project preserve a zero angle and outer-first walls in the same reviewed program" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("prepare-direction")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"coupon.stl"),std.sys.Fs.read("examples/coupon.stl")?)?
+        let o=arguments(["prepare-project","coupon.stl","--plate","supertack","--direction","0",
+            "--wall-order","outer wall/inner wall","-o","review.3mf"])?
+        let prepared=prepare_command(o,tmp.path())?
+        assert prepared.passed && prepared.saved && prepared.direction==0.0 && prepared.wall_order=="outer wall/inner wall"
+        let job=saved_job(std.sys.Fs.read(std.path.join(tmp.path(),"review.3mf"))?,false)?
+        assert job.direction==0.0 && !job.inner_first && job.limit_flow && job.limit_wipes
+        let args=std.json.Value.parse(r#"{"model":"coupon.stl","plate":"supertack","direction":0,"wall_order":"outer wall/inner wall"}"#)?
+        let response=std.json.Value.parse(call_tool("prepare_project",args,tmp.path()))?
+        assert response.get("isError")?.as_bool()==.Some(false)
+        let result=response.get("structuredContent")?
+        assert result.get("direction")?.as_f64()==.Some(0.0) && result.get("wall_order")?.as_str()==.Some("outer wall/inner wall")
+        assert result.get("saved")?.as_bool()==.Some(false)
+        assert result.get("check")?.get("program_sha256")?.as_str()==.Some(prepared.predicted_sha256.clone())
+    }
+}

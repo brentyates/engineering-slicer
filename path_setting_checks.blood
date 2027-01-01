@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+test "wall order and signed sparse angle form one reversible live proposal and reject invalid drafts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let angle=process_results(s.d.job,"sparse fill angle")
+        let order=process_results(s.d.job,"wall_sequence")
+        assert angle.len()==1 && angle[0].key=="infill-direction" && angle[0].tab==1 && angle[0].unit=="°"
+        assert order.len()==1 && order[0].key=="wall-order" && order[0].tab==0
+        assert s.d.job.direction==45.0 && s.d.job.inner_first
+        assert process_hit(s.d.job,"wall-order",true).is_none()
+        assert process_hit(s.d.job,"infill-direction",true).is_none()
+        for raw in [r#"{"action":"set","value":"infill-direction=-360.1"}"#,
+                    r#"{"action":"set","value":"infill-direction=361"}"#,
+                    r#"{"action":"wall-order","value":"reverse"}"#] {
+            let bad:Option<LiveAction>=try parse_live_step(std.json.Value.parse(raw)?,1)
+            assert bad.is_none()
+        }
+        let toggle=parse_live_step(std.json.Value.parse(r#"{"action":"wall-order"}"#)?,s.revision)?
+        let same=parse_live_step(std.json.Value.parse(r#"{"action":"wall-order","value":"inner-first"}"#)?,s.revision)?
+        assert desktop_action(mut s,same,true)? && s.d.undo.is_empty() && s.revision==toggle.revision
+        let rev=s.revision
+        let job=std.json.encode(s.d.job)
+        let edits=r#"[{"action":"wall-order","value":"outer-first"},{"action":"set","value":"infill-direction=-30.5"}]"#
+        let request=atomic_test_request(s,edits)
+        let result=std.json.Value.parse(atomic_reply(mut s,request))?
+        assert result.get("ok")?.as_bool()==.Some(true)
+        assert s.revision==rev+1 && s.d.undo.len()==1 && s.dirty && !s.d.job.inner_first && s.d.job.direction== -30.5
+        assert !desktop_action(mut s,toggle,true)?
+        assert global_change_count(s)==2 && changed_numbers(s)[0].after=="-30.5" && changed_choices(s)[0].after=="Outer/Inner"
+        let reopened=saved_job(model_archive(s.d.board,s.d.plan,s.d.job)?,false)?
+        assert !reopened.inner_first && reopened.direction== -30.5
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert global_change_count(s)==0 && std.json.encode(s.d.job)==job && s.d.undo.is_empty()
+    }
+}
+
+test "light sidebar order button and angle field reset independently and invalidate a prior check" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        slice_for_review(mut s.d)?
+        s.d.project_check=ProjectCheck{checked_export_available:true}
+        let scene=ui.Scene.open<WindowAction>(884,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let row=panel.child("row-wall-order")
+        let .Some(hit)=scene.rect_of(row.child("-wall-order-")) else {assert false;return}
+        scene.input(mut s,.Down{x:hit.x+5.0,y:hit.y+5.0})
+        scene.input(mut s,.Up{x:hit.x+5.0,y:hit.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="wall-order"
+        let toggle=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,toggle)
+        assert !s.d.job.inner_first && !s.d.preview && !live_summary(s).checked_export_available && s.d.undo.len()==1
+        window_command(mut s,LiveAction{action:"process-pick",value:"infill-direction"})
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        assert s.process_tab==1 && scene.rect_of(panel.child("row-infill-direction").child("value-infill-direction")).is_some()
+        window_command(mut s,LiveAction{action:"number-field-infill-direction",value:"-12.5"})
+        assert s.number_warning.is_empty() && s.d.job.direction==45.0
+        window_command(mut s,LiveAction{action:"number-apply"})
+        assert s.d.job.direction== -12.5 && s.d.undo.len()==2 && global_change_count(s)==2
+        window_command(mut s,LiveAction{action:"reset-setting",value:"wall-order"})
+        assert s.d.job.inner_first && s.d.job.direction== -12.5 && global_change_count(s)==1
+        window_command(mut s,LiveAction{action:"reset-setting",value:"infill-direction"})
+        assert s.d.job.direction==45.0 && global_change_count(s)==0
+    }
+}
+
+test "signed sparse infill angles preserve the fitted first and last solid Post surfaces" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c","--orientation","y","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        let top=d.layers.len()-1
+        let bottom=d.layers[0].objects[0].lines.clone()
+        let finish=d.layers[top].objects[0].lines.clone()
+        let grid=d.layers[19].objects[0].lines.len()
+        assert bottom.len()>100 && finish.len()>100
+        for angle in ["0","-30.5"] {
+            assert set_number(mut d,"infill-direction",angle)?
+            slice_plate(mut d)?
+            assert d.layers[19].objects[0].lines.len()!=grid
+            for i in [0u64,top] {
+                let actual=d.layers[i].objects[0].lines.view_of()
+                let initial=if i==0 {bottom.view_of()} else {finish.view_of()}
+                assert actual.len()==initial.len()
+                for k in 0..actual.len() {
+                    let a=actual[k]
+                    let b=initial[k]
+                    assert a.kind==b.kind && a.dry==b.dry && a.width==b.width
+                    assert a.a.x==b.a.x && a.a.y==b.a.y && a.b.x==b.b.x && a.b.y==b.b.y
+                }
+            }
+        }
+    }
+}

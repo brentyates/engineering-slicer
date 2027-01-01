@@ -1,0 +1,141 @@
+namespace everyday_acceptance
+
+@derive(Copy,std.Json)
+struct PostPaths {
+    first_inner:u64=0,first_outer:u64=0
+    diagonal:u64=0,horizontal:u64=0,vertical:u64=0
+}
+
+@derive(std.Json)
+struct WallSequenceRun {
+    up:str,layer:u64=20,baseline_sha256:str,before:PostPaths,after:PostPaths
+    mcp_identical:bool,native_undo_sha256:Option<str>=.None
+}
+
+// Independently follow XY motion and relative extrusion on a mid-body plane.
+// Read only long sparse strokes, excluding connectors between grid lines.
+// Both orientations of the Post have a short side of 16 mm.
+fn post_paths(path:str,plane:u64) -> PostPaths needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let report=PostPaths{}
+    let layer=0u64
+    let feature=""
+    let number=0u64
+    let p=SavedPosition{}
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {
+            layer+=1
+            if layer>plane {break}
+            continue
+        }
+        if layer!=plane {continue}
+        if line.starts_with("; FEATURE: ") {feature=line.trim().clone();continue}
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let q=p
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {q.x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {q.y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        let dx=(p.x-q.x).abs()
+        let dy=(p.y-q.y).abs()
+        p=q
+        if e<=0.0 || dx+dy==0.0 {continue}
+        number+=1
+        if feature=="; FEATURE: Inner wall" && report.first_inner==0 {report.first_inner=number}
+        if feature=="; FEATURE: Outer wall" && report.first_outer==0 {report.first_outer=number}
+        if feature!="; FEATURE: Sparse infill" || !line.starts_with("G1 ") || dx.max(dy)<9.0 {continue}
+        if (dx-dy).abs()<0.003 {report.diagonal+=1}
+        else if dy<0.003 {report.horizontal+=1}
+        else if dx<0.003 {report.vertical+=1}
+        else {return PostPaths{}}
+    }
+    move report
+}
+
+fn wall_sequence_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let input=std.path.join(dir,"sequence.obj")
+    let changed=std.path.join(dir,"sequence.3mf")
+    let base=std.path.join(dir,"sequence-base.3mf")
+    let before_file=std.path.join(dir,"sequence-base.gcode.3mf")
+    let after_file=std.path.join(dir,"sequence.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/Post.obj")?)?
+    outcome.reason="Prepare the Post with outer walls first and a 0° grid."
+    let prepared=run(app,["prepare-project",input.clone(),"--plate","supertack","--direction","0",
+        "--wall-order","outer wall/inner wall","-o",changed.clone()])?
+    let p=prepared.value
+    let up=text(p,"selected_up")
+    if !ready(prepared) || !yes(p,"passed") || !yes(p,"saved") || up.is_empty() ||
+        measure(p,"direction")!=0.0 || text(p,"wall_order")!="outer wall/inner wall" || !exact(field(p,"check")) {return}
+    outcome.reason="MCP preparation did not match the CLI orientation and predicted Post program."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prepare_project","arguments":{"model":"sequence.obj","plate":"supertack","direction":0,"wall_order":"outer wall/inner wall"}}}"#
+    let remote=plate_tool(app,dir,request)?
+    if !yes(remote,"passed") || text(remote,"selected_up")!=up || !exact(field(remote,"check")) ||
+        text(field(remote,"check"),"program_sha256")!=text(p,"predicted_sha256") {return}
+
+    // Hold the winning orientation fixed so the process is the only variable.
+    outcome.reason="The default Post control could not be saved in the same orientation."
+    if !ready(run(app,["export",input.clone(),"--machine","x1c","--orientation",up.clone(),"--plate","supertack",
+        "--limit-flow","true","--limit-wipes","true","-o",base.clone()])?) {return}
+    let control=Case{name:"default Post"}
+    checked(app,base,before_file,mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    checked(app,changed,after_file,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The reopened Post should reproduce the proposed program and differ from the control."
+    if outcome.program_sha256!=text(p,"predicted_sha256") || outcome.program_sha256==control.program_sha256 {return}
+    let layer=20u64
+    let before=post_paths(before_file,layer)?
+    let after=post_paths(after_file,layer)?
+    outcome.wall_sequence=.Some(WallSequenceRun{up,layer,baseline_sha256:control.program_sha256.clone(),
+        before,after,mcp_identical:true})
+    outcome.reason="The Post archives must swap inner and outer wall moves 1 and 5 and rotate long diagonal grid lines onto both axes."
+    if before.first_inner!=1 || before.first_outer!=5 || before.diagonal<2 ||
+        after.first_outer!=1 || after.first_inner!=5 || after.diagonal!=0 || after.horizontal==0 || after.vertical==0 {return}
+    if native {spawn_native(app,mut outcome,base,"wall-sequence")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_sequence(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.wall_sequence.clone() else {return}
+    let .Some(replay)=outcome.replay else {return}
+    outcome.reason="The opened Post needs inner walls first, a 45° grid and the original program."
+    if !yes(initial,"inner_first") || measure(initial,"infill_direction")!=45.0 || measure(initial,"height")!=0.2 {return}
+    let base=replay_layers(peer,initial,replay.layers,mut outcome)
+    if !yes(base,"check_passed") || text(base,"program_sha256")!=report.baseline_sha256 {return}
+    outcome.reason="Switching wall order must clear the previous check and change just the wall sequence."
+    let outer=process_edit(peer,base,"wall-order","",1)
+    if field(outer,"inner_first").as_bool()!=.Some(false) || measure(outer,"infill_direction")!=45.0 {return}
+    outcome.reason="Changing infill direction must leave two distinct settings in Changed."
+    let changed=process_edit(peer,outer,"set","infill-direction=0",2)
+    let page=process_page(peer,changed,2)
+    let choices=field(page,"choice_changes")
+    let numbers=field(page,"number_changes")
+    if !yes(page,"ok") || measure(changed,"infill_direction")!=0.0 || field(changed,"inner_first").as_bool()!=.Some(false) ||
+        text(choices.at(0) ?? .Null,"key")!="wall-order" || text(numbers.at(0) ?? .Null,"key")!="infill-direction" {return}
+    outcome.reason="The edited native Post program and review must match the checked CLI archive."
+    let cli_path=std.path.join(std.path.parent(project) ?? "","sequence.3mf")
+    let cli=run(app,["check-project",cli_path.clone(),"--plate","supertack"])?
+    let current=replay_layers(peer,changed,replay.layers,mut outcome)
+    if !ready(cli) || !exact(cli.value) || text(current,"program_sha256")!=outcome.program_sha256 ||
+        !yes(inspect_cli_match(peer,current,cli.value),"ok") {return}
+    outcome.reason="Undo must restore the previous angle, then the original wall sequence and program."
+    let one=edit(peer,current,"undo")
+    if !yes(one,"ok") || !unchecked(one) || text(one,"input_sha256")!=text(outer,"input_sha256") || count(one,"undo")!=1 {return}
+    let two=edit(peer,one,"undo")
+    if !yes(two,"ok") || field(two,"dirty").as_bool()!=.Some(false) || count(two,"redo")!=2 ||
+        text(two,"input_sha256")!=text(initial,"input_sha256") || !yes(process_page(peer,two,0),"ok") {return}
+    let restored=replay_layers(peer,two,replay.layers,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.native_undo_sha256=.Some(text(restored,"program_sha256"))
+    outcome.wall_sequence=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}
