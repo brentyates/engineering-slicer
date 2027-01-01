@@ -1,0 +1,94 @@
+namespace engineering_slicer
+
+fn crowded_review(n:u64) -> ReviewQueue {
+    let queue=ReviewQueue{status:"warning",warnings:n}
+    for i in 1..(n+1) {
+        queue.findings.push(ReviewFinding{id:"opening-$i",severity:"warning",source:"opening",
+            title:"Narrow opening",detail:"Ø 4.1 of 4.4 mm",feature:"Outer wall",part:1+(i-1)/6,
+            index:i,layer:21,measured:.Some(0.3),limit:.Some(0.05),unit:"mm diameter loss"})
+    }
+    move queue
+}
+
+test "live review pages preserve all plate, previous and proposed findings within the socket limit" {
+    provide {std.sys.Host} {
+        let s=proposal_test_plate()?
+        let q=crowded_review(144)
+        s.d.project_check.review=q.clone()
+        for f in q.findings {
+            s.d.project_check.bores.zones.push(BoreZone{part:f.part,axis:1,first:1,last:20,
+                section_mm:4.4,opening_mm:4.1,measured:true,attention:true,tight_layer:2})
+            s.reviews.comparison.retained.push(f.id.clone())
+        }
+        s.reviews.comparison.before.review=q.clone()
+        s.pending_group=.Some(GroupPreview{id:1,title:"Test proposal",target:live_target(s),labels:["Flip #2"],
+            state:snapshot(s.d),plan:s.d.plan.clone(),camera:s.d.camera.clone(),
+            analysis:GroupAnalysis{phase:"complete",review:q.clone()}})
+        let .Some(status)=live_summary(s).group_preview else {assert false;return}
+        assert status.review_page.total==144 && status.review_page.more && status.analysis.review.findings.len()==32
+        for p in 1..6u64 {
+            let raw=inspect_live(s,p)
+            assert raw.len()+1<=196608
+            let msg=std.json.Value.parse(raw)?
+            let expected=if p==5 {16u64} else {32u64}
+            let start=(p-1)*32
+            assert msg.get("more")?.as_bool()==.Some(p<5)
+            assert msg.get("openings")?.len()==expected && msg.get("state")?.get("review_count")?.as_u64()==.Some(144)
+            let delta=msg.get("review_delta")?
+            let group=msg.get("state")?.get("group_preview")?
+            let pages=msg.get("review_pages")?
+            for info in [pages.get("current")?,pages.get("previous")?,pages.get("retained")?,group.get("review_page")?] {
+                assert info.get("total")?.as_u64()==.Some(144) && info.get("offset")?.as_u64()==.Some(start)
+                assert info.get("count")?.as_u64()==.Some(expected) && info.get("more")?.as_bool()==.Some(p<5)
+            }
+            for queue in [msg.get("review")?,delta.get("before")?.get("review")?,group.get("analysis")?.get("review")?] {
+                let findings=queue.get("findings")?
+                assert queue.get("warnings")?.as_u64()==.Some(144) && findings.len()==expected
+                for i in 0..expected {
+                    assert findings.at(i)?.get("id")?.as_str()==.Some("opening-${start+i+1}")
+                }
+            }
+            let ids=delta.get("retained")?
+            assert ids.len()==expected && ids.at(0)?.as_str()==.Some("opening-${start+1}")
+        }
+        assert !live_ok(inspect_live(s,6)) && !live_ok(inspect_live(s,std.u64.MAX))
+        assert s.d.project_check.review.findings.len()==144 && s.reviews.comparison.retained.len()==144
+        assert s.reviews.comparison.before.review.findings.len()==144
+    }
+}
+
+test "live review pages continue past the last object and retain small lists" {
+    provide {std.sys.Host} {
+        let s=proposal_test_plate()?
+        s.d.project_check.review=crowded_review(64)
+        assert !live_ok(inspect_live(s,2))
+        s.reviews.comparison.before.review=crowded_review(65)
+        s.reviews.comparison.added=["walls"]
+        let third=std.json.Value.parse(inspect_live(s,3))?
+        assert third.get("more")?.as_bool()==.Some(false) && third.get("objects")?.len()==0
+        assert third.get("review")?.get("findings")?.len()==64
+        let prior=third.get("review_delta")?.get("before")?.get("review")?
+        assert prior.get("findings")?.len()==1 && prior.get("findings")?.at(0)?.get("id")?.as_str()==.Some("opening-65")
+        assert third.get("review_delta")?.get("added")?.len()==1
+        assert third.get("review_pages")?.get("current")?.get("offset")?.as_u64()==.Some(0)
+        assert !live_ok(inspect_live(s,4))
+    }
+}
+
+test "large opening histories keep IDs ordered through the last finding and page independently" {
+    let q=crowded_review(4096)
+    let r=ProjectCheck{review:q.clone()}
+    r.review.findings[0].id="walls"
+    r.review.findings[4095].layer=5
+    let changes=ReviewDelta{before:ReviewBaseline{review:q.clone()}}
+    review_group_changes(mut changes,r)
+    assert changes.retained.len()==4094 && changes.retained[0]=="opening-2" && changes.retained[4093]=="opening-4095"
+    assert changes.changed.len()==1 && changes.changed[0]=="opening-4096"
+    assert changes.added.len()==1 && changes.added[0]=="walls"
+    assert changes.unavailable.len()==1 && changes.unavailable[0]=="opening-1"
+    assert next_finding_page(0,4096,false)==682 && next_finding_page(682,4096,true)==0
+    let pages=live_review_pages(r.review,mut changes,4064)
+    assert pages.previous.count==32 && pages.previous.total==4096 && !pages.previous.more
+    assert changes.before.review.findings[31].id=="opening-4096" && changes.retained.len()==30
+    assert q.findings.len()==4096 && q.findings[4095].layer==21
+}

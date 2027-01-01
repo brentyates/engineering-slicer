@@ -311,6 +311,15 @@ For headless MCP use `plan` with `plate_actions` and `compare_process`. Read `cl
 
 In a live Preview, use **S** for a single layer, **F** to set the first visible layer and **A** for the full stack. Home and End jump to the first and last layers. The selected layer is rendered in full detail. Lower layers provide sampled context. These controls preserve the checked program.
 
+## Large opening reviews
+
+After `check-project`, compare `state.bores` with the number of rows collected from `openings`. The array contains constant-radius regions. A shaft and its recess share an axis on one part and have different opening numbers. Use `bore` with a one-based region number to select its part and show only its tightest layer. Only measured regions can be focused. `review-focus` accepts an existing locatable finding such as `opening-141`. Refresh status after a focus command. IDs refer to the current scan and can change after edits.
+
+* Keep the target and revision fixed while reading pages. Read `openings_partial` before interpreting coverage. The retained probe limit is 4,096. An incomplete scan reports an unknown finding. Missing wall evidence can also leave an individual region unmeasured.
+* `opening_mm` includes all extrusions. `model_opening_mm` omits support, brim and skirt. Compare `role` and `tight_layer` with `model_role` and `model_layer` to see which path limits each diameter. This is a nominal check only.
+* `review_pages.current` describes the rows in `review.findings`. The previous review, changes and proposal use independent ranges. Read `review_pages.previous` for `review_delta.before.review.findings`, `review_pages.added`, `removed`, `changed`, `retained` and `unavailable` for their respective delta lists, and `state.group_preview.review_page` for proposal findings. Each range gives `total`, zero-based `offset`, `count` and `more`.
+* Lists of up to 64 findings or change IDs stay inline and repeat on later pages. Larger lists use 32 rows per page. Place each slice at its given offset to avoid duplicates. Counts by severity cover the entire review. Status includes the first proposal page. Continue inspection until the top-level `more` is false. On the supported rails the warnings occupy three pages and opening measurements occupy five.
+
 ## Review a group of edits
 
 Use a **preview** to ask for a decision in the native window. This example flips the second rail in the [mixed plate walkthrough](validation/everyday218/README.md#revise-one-part-of-a-mixed-plate). Read status first and substitute the current target and revision in these `slicer_batch` arguments.
@@ -348,7 +357,7 @@ Groups support 1–12 [plate and process edits](atomic_plate.blood) on standard 
 Use `live-mcp` for the visible document. The stdio adapter provides four tools.
 
 * `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
-* `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages.
+* `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages. See [large opening reviews](#large-opening-reviews) for paged findings.
 * `slicer_batch` runs 1–12 steps on the visible document. By default each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. For one reversible edit or a human decision, use [group review](#review-a-group-of-edits). Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
 * `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}` using the actual returned revision and target. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
 

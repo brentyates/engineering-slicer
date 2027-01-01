@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 235 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 236 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v10`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v11`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,7 +39,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening seven isolated native windows in sequence with the compiled slicer from Build 235 or later.
+On a logged-in Mac, opt in to opening seven isolated native windows in sequence with the compiled slicer from Build 236 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -52,6 +52,14 @@ Each window uses its own temporary home. The runner verifies the private socket'
 The **native background height trials** case opens 24 supported rails. It starts a height comparison in Prepare and changes the wall count to four. The obsolete job must be superseded and leave no report. The runner slices and checks the changed plate, selects layers 5 through 10 and move 2, then starts another comparison. During a candidate calculation it measures the response time to a zoom request, cancels the job and checks that no partial report appeared.
 
 A retry must report all three grids with 24 part measurements each. The 0.20 mm program must match the checked program. Cancellation and completion must preserve the original check, selected part, layer range and move, zoom, content revision and undo history. The `heights` field records the original and changed input digests, terminal job IDs and elapsed times, stage at cancellation, zoom response time and candidate program digests in 0.16, 0.20 and 0.24 mm order. Job elapsed times begin at submission.
+
+### Inspect every opening on the 24-rail plate
+
+After the retry, the same window supplies five pages of 32, 32, 32, 32 and 16 opening regions at one revision. The [opening check](openings.blood) verifies three axes on each part. Each axis has a recess on layers 1–20 and a shaft on layers 21–40. The toolpaths narrow all 72 recesses to a nominal 4.397 mm with support included and leave 8.388 mm with model paths alone. All 72 shafts measure 4.393 mm. A complete scan still carries warnings. The nominal values do not establish physical fit after support removal.
+
+The 74 warning IDs must arrive once each, in order, across three independent finding pages. Two warnings cover walls and support. The remaining 72 identify the supported recesses. The fourth and fifth opening pages carry no additional findings.
+
+The runner focuses opening 1 on layer 1, rejects a request with an old revision, then focuses opening 144 on part 24, axis 3, layer 22. It rejects opening 145 and rereads the final page. Only the two valid focus operations can advance the live revision. The program digest, check, review, content revision, dirty marker and undo and redo depths must stay intact. The case records page counts, focus positions, review status and digests under `openings`.
 
 ### Commit a group of AI edits
 

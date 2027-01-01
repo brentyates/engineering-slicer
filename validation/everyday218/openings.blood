@@ -1,0 +1,124 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeOpenings {
+    page_sizes:Vec<u64>, measured:u64, supported_recesses:u64, clear_shafts:u64
+    partial:bool, review_status:str, first_focus:u64, first_layer:u64, last_focus:u64, last_layer:u64, last_part:u64, last_axis:u64
+    initial_revision:u64, final_revision:u64, content_revision:u64, undo:u64
+    stale_rejected:bool, outside_rejected:bool, program_sha256:str
+}
+
+// Each downward-facing rail contributes three recesses and then three
+// through shafts. Layer and axis identity must survive a page boundary.
+fn rail_opening(row:std.json.Value,index:u64) -> bool {
+    let recess=index%6<3
+    let first=if recess {1u64} else {21u64}
+    let last=first+19
+    let tight=count(row,"tight_layer")
+    let model=count(row,"model_layer")
+    let size=if recess {8.388f64} else {4.393f64}
+    if count(row,"part")!=1+index/6 || count(row,"axis")!=1+index%3 ||
+        count(row,"first")!=first || count(row,"last")!=last || !yes(row,"measured") ||
+        count(row,"wall_layers")!=20 || tight<first || tight>last || model<first || model>last ||
+        field(row,"section_mm").as_f64()!=.Some(size) || field(row,"model_opening_mm").as_f64()!=.Some(size) ||
+        text(row,"model_role")!="Outer wall" || field(row,"attention").as_bool()!=.Some(recess) {return false}
+    if recess {
+        return text(row,"role")=="support" && field(row,"opening_mm").as_f64()==.Some(4.397)
+    }
+    text(row,"role")=="Outer wall" && field(row,"opening_mm").as_f64()==.Some(size)
+}
+
+fn opening_page(base:std.json.Value,info:std.json.Value,page:u64) -> bool {
+    let rev=count(base,"revision")
+    let state=field(info,"state")
+    yes(info,"ok") && count(info,"page")==page && count(info,"revision")==rev &&
+        text(info,"target")==text(base,"target") && field(info,"openings_partial").as_bool()==.Some(false) &&
+        field(info,"more").as_bool()==.Some(page<5) && count(state,"bores")==144 &&
+        same_review(base,state,rev,count(base,"layer"),count(base,"deposit")) &&
+        count(state,"focus_bore")==count(base,"focus_bore") && count(state,"selected")==count(base,"selected") &&
+        text(state,"review_status")==text(base,"review_status") && count(state,"review_count")==count(base,"review_count")
+}
+
+// Findings and geometry use independent pages. Reassemble the 74
+// warning IDs in order, including the last supported region on part 24.
+fn rail_review_page(info:std.json.Value,page:u64) -> bool {
+    let meta=field(field(info,"review_pages"),"current")
+    let q=field(info,"review")
+    let rows=field(q,"findings")
+    let offset=std.num.min(74u64,(page-1)*32)
+    let n=std.num.min(32u64,74-offset)
+    if text(q,"status")!="warning" || count(q,"warnings")!=74 || count(meta,"total")!=74 ||
+        count(meta,"offset")!=offset || count(meta,"count")!=n || rows.len()!=n ||
+        field(meta,"more").as_bool()!=.Some(page<3) || field(q,"unknown").as_u64()!=.Some(0) ||
+        field(q,"blocked").as_u64()!=.Some(0) {return false}
+    for i in 0..n {
+        let j=offset+i
+        let id=if j==0 {"walls"} else if j==1 {"support"} else {
+            let zone=6*((j-2)/3)+(j-2)%3+1
+            "opening-${zone}"
+        }
+        let row=rows.at(i) ?? .Null
+        if text(row,"id")!=id || text(row,"severity")!="warning" {return false}
+    }
+    true
+}
+
+fn check_native_openings(peer:NativePeer,base:std.json.Value,first:std.json.Value,mut outcome:Case) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    outcome.reason="The checked plate did not report all 144 regions of 24 rails."
+    if count(base,"bores")!=144 || !opening_page(base,first,1) {return false}
+    outcome.reason="The review did not retain warnings or still reported incomplete inspection."
+    if text(base,"review_status")!="warning" || field(field(first,"review"),"unknown").as_u64()!=.Some(0) {return false}
+    let counts=Vec.new<u64>()
+    let measured=0u64
+    let supported=0u64
+    let first_layer=0u64
+    let last_layer=0u64
+    let last_axis=0u64
+    for page in 1..6u64 {
+        let report=if page==1 {first.clone()} else {edit(peer,base,"inspect","$page")}
+        outcome.reason="Opening page $page lost the checked input, revision, review or pagination."
+        if !opening_page(base,report,page) || !rail_review_page(report,page) {return false}
+        let rows=field(report,"openings")
+        if rows.len()!=std.num.min(32u64,144-measured) {return false}
+        counts.push(rows.len())
+        for i in 0..rows.len() {
+            let row=rows.at(i) ?? .Null
+            if !rail_opening(row,measured) {
+                outcome.reason="Opening ${measured+1} has the wrong part, axis, layer coverage or clearance."
+                return false
+            }
+            if yes(row,"attention") {supported+=1}
+            if measured==0 {first_layer=count(row,"tight_layer")}
+            last_layer=count(row,"tight_layer")
+            last_axis=count(row,"axis")
+            measured+=1
+        }
+    }
+    outcome.reason="The expected 72 supported recesses and 72 clear shafts did not match the fixture."
+    if measured!=144 || supported!=72 || first_layer!=1 || last_layer!=22 {return false}
+
+    let rev=count(base,"revision")
+    outcome.reason="The first round opening did not focus on its tightest layer."
+    let start=edit(peer,base,"bore","1")
+    if !same_review(base,start,rev+1,first_layer,0) || count(start,"focus_bore")!=1 || count(start,"selected")!=1 {return false}
+    outcome.reason="An old revision could still focus an opening."
+    let stale=edit(peer,base,"bore","144")
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") {return false}
+    outcome.reason="Focusing opening 144 did not keep the program or select the last rail."
+    let end=edit(peer,start,"bore","144")
+    if !same_review(base,end,rev+2,last_layer,0) || count(end,"focus_bore")!=144 || count(end,"selected")!=24 {return false}
+    outcome.reason="An invalid opening changed the checked program, review, history or focus."
+    let outside=edit(peer,end,"bore","145")
+    if field(outside,"ok").as_bool()!=.Some(false) {return false}
+    let final_page=edit(peer,end,"inspect","5")
+    let tail=field(final_page,"openings")
+    if !opening_page(end,final_page,5) || !rail_review_page(final_page,5) ||
+        tail.len()!=16 || !rail_opening(tail.at(15) ?? .Null,143) {return false}
+    outcome.openings=.Some(NativeOpenings{page_sizes:move counts,measured,supported_recesses:supported,
+        clear_shafts:measured-supported,partial:false,review_status:text(end,"review_status"),
+        first_focus:count(start,"focus_bore"),first_layer,last_focus:count(end,"focus_bore"),
+        last_layer,last_axis,last_part:count(end,"selected"),
+        initial_revision:rev,final_revision:count(end,"revision"),content_revision:count(end,"content_revision"),
+        undo:count(end,"undo"),stale_rejected:true,outside_rejected:true,program_sha256:text(end,"program_sha256")})
+    true
+}

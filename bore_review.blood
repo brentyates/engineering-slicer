@@ -21,9 +21,13 @@ struct BoreProbe {
     center:XY, radius:f64, section:f64, zone:BoreZone
     gap:f64=1e9, model_gap:f64=1e9, wall_layer:u64=0
 }
+// Bound the retained measurements, independently of the 32-row live pages.
+const OPENING_LIMIT:u64=4096
+
 struct BoreScan {
     requested:bool=false, partial:bool=false
     probes:Vec<BoreProbe> = []
+    bins:Vec<Vec<u64>>=[], largest:f64=0.0
 }
 
 fn observe_bores(mut scan:BoreScan,parts:Vec<Vec<Section>>) {
@@ -59,12 +63,36 @@ fn observe_bores(mut scan:BoreScan,parts:Vec<Vec<Section>>) {
                     scan.probes[chosen].zone.last=i+1
                     continue
                 }
-                if scan.probes.len()>=64 {scan.partial=true;return}
+                // Finish the accepted runs of this part even if another
+                // opening does not fit. Stopping here loses later layers.
+                if scan.probes.len()>=OPENING_LIMIT {scan.partial=true;continue}
                 if axis==0 {axes+=1;axis=axes}
                 scan.probes.push(BoreProbe{center,radius:b.radius,section:size,
                     zone:BoreZone{part:j+1,axis,first:i+1,last:i+1,section_mm:0.0}})
             }
         }
+        if scan.partial {break}
+    }
+    index_openings(mut scan)
+}
+
+// One bucket per 16 mm square on the X1C. Clamp outlying coordinates
+// monotonically into the boundary bins. Each probe belongs to one bin,
+// so a deposit never visits it twice. Preserve the original report order.
+fn opening_cell(x:f64) -> u64 {
+    (x/16.0).max(0.0).min(15.0).floor().to_u64()
+}
+
+fn index_openings(mut scan:BoreScan) {
+    scan.bins.clear()
+    scan.largest=0.0
+    if scan.probes.len()<12 {return}
+    for _ in 0..256u64 {scan.bins.push([])}
+    for i in 0..scan.probes.len() {
+        let p=scan.probes[i]
+        scan.largest=scan.largest.max(p.radius)
+        let bin=opening_cell(p.center.x)+16*opening_cell(p.center.y-2.0)
+        scan.bins[bin].push(i)
     }
 }
 
@@ -74,31 +102,55 @@ fn bore_deposit(mut scan:BoreScan,layer:u64,a:XY,b:XY,op:u8,w:MotionWords,width:
     let offset=if op==49 {XY{x:0.0,y:0.0}} else {XY{x:arc_component(w.i.to_f64()),y:arc_component(w.j.to_f64())}}
     let origin=XY{x:a.x+offset.x,y:a.y+offset.y}
     let error=if op==49 {0.0f64} else {(dist(a,origin)-dist(b,origin)).abs()}
-    for p in mut scan.probes {
-        if layer<p.zone.first || layer>p.zone.last || p.zone.last==p.zone.first {continue}
-        let c=XY{x:p.center.x,y:p.center.y-2.0}
-        // Cull straight moves only. Near-full circles can have adjacent endpoints.
-        let reach=p.radius+width+0.6
-        if op==49 && (c.x<a.x.min(b.x)-reach || c.x>a.x.max(b.x)+reach ||
-                      c.y<a.y.min(b.y)-reach || c.y>a.y.max(b.y)+reach) {continue}
-        let d=shaft_distance(c,a,b,offset,op==50)
-        if wall && p.wall_layer!=layer && (d-p.radius).abs()<=width+0.3 {
-            p.zone.wall_layers+=1
-            p.wall_layer=layer
+    if scan.bins.is_empty() {
+        for p in mut scan.probes {
+            opening_contact(mut p,layer,a,b,op,offset,error,width,wall,model,role)
         }
-        let gap=(d-error)*2.0-width
-        // A removable path can hide a second obstruction in the model.
-        // Keep separate minima using the reader's existing role classification.
-        if model && gap<p.model_gap {
-            p.model_gap=gap
-            p.zone.model_layer=layer
-            p.zone.model_role=role.clone()
+        return
+    }
+    // Major arcs can have adjacent endpoints. Enclose the full circle,
+    // both endpoints and the reader's radial error allowance. A measured
+    // region has a model wall within radius + width + 0.3. With width at
+    // most 1 mm a path beyond radius + 2 + error cannot set either minimum.
+    let arc=if op==49 {0.0f64} else {dist(a,origin)+error}
+    let pad=scan.largest+2.0+error+1e-6
+    let left=opening_cell(a.x.min(b.x).min(origin.x-arc)-pad)
+    let right=opening_cell(a.x.max(b.x).max(origin.x+arc)+pad)
+    let low=opening_cell(a.y.min(b.y).min(origin.y-arc)-pad)
+    let high=opening_cell(a.y.max(b.y).max(origin.y+arc)+pad)
+    for y in low..=high {
+        for x in left..=right {
+            for i in scan.bins[y*16+x] {
+                opening_contact(mut scan.probes[i],layer,a,b,op,offset,error,width,wall,model,role)
+            }
         }
-        if gap<p.gap {
-            p.gap=gap
-            p.zone.tight_layer=layer
-            p.zone.role=role.clone()
-        }
+    }
+}
+
+fn opening_contact(mut p:BoreProbe,layer:u64,a:XY,b:XY,op:u8,offset:XY,error:f64,width:f64,wall:bool,model:bool,role:str) {
+    if layer<p.zone.first || layer>p.zone.last || p.zone.last==p.zone.first {return}
+    let c=XY{x:p.center.x,y:p.center.y-2.0}
+    // Cull straight moves only. Near-full circles can have adjacent endpoints.
+    let reach=p.radius+width+0.6
+    if op==49 && (c.x<a.x.min(b.x)-reach || c.x>a.x.max(b.x)+reach ||
+                  c.y<a.y.min(b.y)-reach || c.y>a.y.max(b.y)+reach) {return}
+    let d=shaft_distance(c,a,b,offset,op==50)
+    if wall && p.wall_layer!=layer && (d-p.radius).abs()<=width+0.3 {
+        p.zone.wall_layers+=1
+        p.wall_layer=layer
+    }
+    let gap=(d-error)*2.0-width
+    // A removable path can hide a second obstruction in the model.
+    // Keep separate minima using the reader's existing role classification.
+    if model && gap<p.model_gap {
+        p.model_gap=gap
+        p.zone.model_layer=layer
+        p.zone.model_role=role.clone()
+    }
+    if gap<p.gap {
+        p.gap=gap
+        p.zone.tight_layer=layer
+        p.zone.role=role.clone()
     }
 }
 
@@ -119,7 +171,7 @@ fn finish_bores(scan:BoreScan) -> BoreReview {
     }
     r.checked= !r.zones.is_empty()
     if r.checked {r.note="Opening includes every deposited path. Model only excludes support, brim and skirt. Both use nominal bead widths. Review missing wall evidence or more than 0.05 mm diameter loss. No shrinkage, sag or physical fit prediction."}
-    if r.partial {r.note.push(" Review incomplete at the 64 region limit.")}
+    if r.partial {r.note.push(" Review incomplete at the $OPENING_LIMIT region limit.")}
     move r
 }
 
