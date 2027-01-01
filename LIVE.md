@@ -176,6 +176,7 @@ A processed request does not imply that project checks passed.
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
 | slice-start | Queue a fresh slice and return its job ID immediately. |
 | slice-cancel | Request cooperative cancellation of the active slice. |
+| interface-layer | Frame the next occupied top interface in Preview. No value required. |
 | review-focus | Select an ID from the current review with a verified layer. Requires the latest revision. |
 | review-setting | Reveal the related Process settings for a current finding ID. |
 | motion-limit | In Prepare set one flow or wipe limit on or off. |
@@ -510,13 +511,13 @@ Use `spool-color` on ordinary editable single-spool projects. Protected imports 
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` contains 23 numbers with ranges and eight choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` contains 25 numbers with ranges and eight choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
 
 For **On build plate only**, send `{"action":"adhesion","value":"supports=on,support-plate-only=on"}` as one revision-checked edit. To leave Enable support unchanged send just `support-plate-only=on` or `support-plate-only=off`. Use `reset-setting support-plate-only` for the current reference. Read `state.normal_support.plate_only` for the saved switch and `state.normal_support.enabled` for support generation. The CLI accepts `--support --support-plate-only true` and headless MCP accepts `"support":true,"support_plate_only":true`.
 
 Read `plate_support` after slicing or in `check_project`. When enabled, `clipped_layers` counts affected part and layer combinations. `removed_mm2` is the largest single loss of planned support area. After checking, `review-focus support-placement` locates that layer and highlights the omitted footprint. The missing support has no deposit ordinal. Use `review-setting support-placement` to reveal the switch. Check `support_layers` before interpreting fewer gap warnings. A plate with zero supports cannot produce a paired gap reading.
 
-For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for availability, enabled state, effective angle, actual gap in layers and mm, XY clearance and line pitches. The raw numeric fields in `process_fields` use zero for Auto. An inactive support setting is retained. To enable support use `adhesion` with `supports=on` on a compatible plate. Use the current revision and target for every edit. For one undoable change send a `slicer_batch` with `atomic` set to true and four `set` steps.
+For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for availability, enabled state, effective angle, actual gap in layers and mm, XY clearance and line pitches. Only angle, top Z distance, XY distance and base spacing use zero for Auto. An inactive support setting is retained. To enable support use `adhesion` with `supports=on` on a compatible plate. Use the current revision and target for every edit. For one undoable change send a `slicer_batch` with `atomic` set to true and the relevant `set` steps.
 
 | Live value example | CLI option | Headless MCP field |
 |---|---|---|
@@ -524,6 +525,10 @@ For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for av
 | `support-top-gap=0.4` | `--support-top-gap 0.4` | `support_top_gap` |
 | `support-xy-gap=0.6` | `--support-xy-gap 0.6` | `support_xy_gap` |
 | `support-spacing=2.5` | `--support-spacing 2.5` | `support_spacing` |
+| `support-interface-layers=2` | `--support-interface-layers 2` | `support_interface_layers` |
+| `support-interface-spacing=0.2` | `--support-interface-spacing 0.2` | `support_interface_spacing` |
+
+Use 0–6 whole layers, with 0 disabling the top interface. Spacing is 0–2 mm, with 0 for no nominal gap. Read `state.normal_support.interface_layers` and `interface_spacing_mm`. After slicing, `support_interface` reports actual layers, moves, length and the first location. If moves are present, send `interface-layer` to frame the first deposited interface. When already viewing one, the command advances to the next occupied layer and wraps. For an exact move, use `layer` with `first_layer` and then `deposit` with `first_deposit`. Check `deposit_detail.feature` for `Support interface`. The base and interface share the Support filter. The X1C audit includes both in `motion.support_feed.checked` and counts the interface separately in `interface_moves`.
 
 Read [ranges and units](README.md#adjust-normal-support). Repeat the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) to verify the archive. Studio reference comparison requires the original Auto settings.
 

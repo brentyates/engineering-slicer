@@ -36,7 +36,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 23 numbers and nine choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 25 numbers and nine choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -364,7 +364,7 @@ On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift ins
 
 ### Adjust normal support
 
-In **Prepare → Process → Global → Support**, choose **Enable support**. These controls apply to a standard single-spool X1C 0.4 mm PLA plate on SuperTack. You can edit them with support off. They take effect when enabled. Enter **0** in a numeric field for Auto or choose **Reset** to restore the reference value.
+In **Prepare → Process → Global → Support**, choose **Enable support**. These controls apply to a standard single-spool X1C 0.4 mm PLA plate on SuperTack. You can edit them with support off. They take effect when enabled. Enter **0** for Auto on the threshold, top Z distance, XY distance or base spacing. For interface layers, 0 means off. For interface spacing, 0 means no nominal gap. Choose **Reset** to restore the reference value.
 
 | Setting | Range | Effect |
 |---|---|---|
@@ -373,6 +373,10 @@ In **Prepare → Process → Global → Support**, choose **Enable support**. Th
 | Top Z distance | 0.08–1.2 mm | The caption shows the gap rounded up to full layers. At 0.20 mm, entering 0.31 leaves two layers or 0.40 mm. Auto leaves one layer. |
 | Support/object XY distance | 0.2–1.5 mm | Horizontal clearance between support and model. Auto follows the normal line width. |
 | Base pattern spacing | 0.1–5 mm | Clear space between parallel base lines. At 0.42 mm width, 2.5 mm spacing gives 2.92 mm between centers. Auto follows three line widths. |
+| Top interface layers | 0–6 whole layers | Replace sparse fill immediately under the release gap. Default 0 keeps the original sparse supports. |
+| Top interface spacing | 0–2 mm | Nominal space between lines. The default 0.20 mm gives a pitch of 0.62 mm with a 0.42 mm line. |
+
+In **Preview → Slicing Result**, use **Top interface → Show** and **Next** to inspect the teal lines in Line Type view. The Support filter controls the base and interface together. The interface follows individual roof regions and respects **On build plate only**. On narrow strips it can turn along the strip. Some roofs leave room only for the support perimeter. In that case no interface lines appear. [Inspect the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to compare spacing and check the layer above the last support. Crossed lines can increase the measured support gaps. Inspect them before considering a print.
 
 Use **On build plate only** to avoid starting support on the model. Slice and check again. **Support clipped** shows where the setting cuts back a region. **No support left** means there are no remaining support paths on the plate, even though **Enable support** is on. Choose **Show** to see the largest omitted area outlined in orange above the preceding layer. Check the overhang before exporting. [Compare three floor shapes](validation/everyday218/README.md#restrict-support-to-the-build-plate).
 
@@ -392,7 +396,7 @@ Choose **Quality → Compare layer heights** to see estimated time, material and
 
 Use **Strength → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
-Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the four numeric support settings. Older presets default to unrestricted placement and keep their saved numeric values. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
 In Preview, open **Slicing Result → Time by type** to see estimated time spent on preparation, travel, extrusion features and finishing. The estimate covers the entire plate, even when only some paths are visible. Time by type requires an X1C program estimate. Motion times and percentages are rounded for display.
 

@@ -1,0 +1,202 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct InterfacePaths {
+    horizontal_moves:u64=0,vertical_moves:u64=0,base_moves:u64=0
+    first_deposit:u64=0,pitch_mm:f64=0.0,length_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct SupportInterfaceRun {
+    baseline_sha256:str,spaced:InterfacePaths=InterfacePaths{},solid:InterfacePaths=InterfacePaths{}
+    solid_sha256:str="",mcp_identical:bool=false,native_undo_sha256:Option<str>=.None
+}
+
+// Follow positive XY extrusion in the checked plate, including the travel
+// that locates the start of each straight fill line. On this rectangular
+// ledge the four perimeter moves remain ordinary support on both top layers.
+fn interface_paths(path:str,pitch:f64) -> InterfacePaths needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let result=InterfacePaths{}
+    let layer=0u64
+    let top=false
+    let support=false
+    let previous=0.0f64
+    let x=0.0f64
+    let y=0.0f64
+    let ordinal=0u64
+    for line in code.lines() {
+        if line.starts_with("; layer num/total_layer_count: ") {
+            top=false
+            support=false
+            layer+=1
+            previous=0.0
+            ordinal=0
+        }
+        if line.starts_with("; FEATURE: ") {
+            top=line.trim()=="; FEATURE: Support interface"
+            support=line.trim()=="; FEATURE: support"
+        }
+        if layer==0 || !line.starts_with("G1 X") {continue}
+        let words=line.split(" ")
+        if words.len()<3 || !words[2].starts_with("Y") {continue}
+        let last_x=x
+        let last_y=y
+        x=std.num.parse_f64(words[1][1..]) ?? -1.0
+        y=std.num.parse_f64(words[2][1..]) ?? -1.0
+        if words.len()<4 || !words[3].starts_with("E") || (std.num.parse_f64(words[3][1..]) ?? 0.0)<=0.0 {continue}
+        ordinal+=1
+        if support {result.base_moves+=1;continue}
+        if !top {continue}
+        let dx=(x-last_x).abs()
+        let dy=(y-last_y).abs()
+        let axis=if layer==158 {y} else {x}
+        if layer==158 && dx>34.0 && dy<0.001 {result.horizontal_moves+=1}
+        else if layer==159 && dy>22.0 && dx<0.001 {result.vertical_moves+=1}
+        else {return InterfacePaths{}}
+        if result.first_deposit==0 {result.first_deposit=ordinal}
+        if previous>0.0 {
+            let step=(axis-previous).abs()
+            if (step-pitch).abs()>0.001 {return InterfacePaths{}}
+            result.pitch_mm=(step*1000.0).round()/1000.0
+        }
+        previous=axis
+        result.length_mm+=dx+dy
+    }
+    move result
+}
+
+fn matches_interface(report:std.json.Value,paths:InterfacePaths) -> bool {
+    let total=paths.horizontal_moves+paths.vertical_moves
+    count(report,"layers")==2 && count(report,"first_layer")==158 && count(report,"last_layer")==159 &&
+        count(report,"moves")==total && count(report,"first_deposit")==paths.first_deposit &&
+        (measure(report,"length_mm")-paths.length_mm).abs()<=total.to_f64()*0.001
+}
+
+fn support_interface_case(app:str,dir:str,native:bool,ledge:Case,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let input=std.path.join(dir,"ledge.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/ledge.obj")?)?
+    let report=SupportInterfaceRun{baseline_sha256:ledge.program_sha256.clone()}
+    for name in ["spaced","solid"] {
+        let solid=name=="solid"
+        let spacing=if solid {0.0f64} else {0.2}
+        let project=std.path.join(dir,"interface-$name.3mf")
+        let archive=std.path.join(dir,"interface-$name.gcode.3mf")
+        let args=options("export",input)
+        for word in ["--support","--support-interface-layers","2","--support-interface-spacing","$spacing","-o"] {
+            args.push(word.clone())
+        }
+        args.push(project.clone())
+        outcome.reason="Could not reopen the $name interface settings on the ledge."
+        if !ready(run(app,move args)?) {return}
+        let reopened=run(app,["estimate",project.clone(),"--plate","supertack"])?
+        let settings=field(reopened.value,"settings")
+        if !ready(reopened) || !yes(settings,"support") || count(settings,"support_interface_layers")!=2 ||
+            measure(settings,"support_interface_spacing")!=spacing {return}
+        let candidate=Case{name:name.clone()}
+        checked(app,project,archive,mut candidate)?
+        if candidate.status!="passed" {outcome.reason="$name · ${candidate.reason}";return}
+        let .Some(replay)=candidate.replay else {return}
+        let inspect=run(app,["inspect",archive.clone(),"--x1c-audit","true","--support-audit","true","--support-z","31.8"])?
+        let stats=field(reopened.value,"stats")
+        let audit=audit_record(stats,inspect.value)
+        let feed=field(field(field(inspect.value,"x1c_audit"),"motion"),"support_feed")
+        outcome.reason="The $name interface must retain the 0.20 mm air gap below the ledge."
+        if !ready(inspect) || !motion_matches(inspect.value,replay,candidate.program_sha256,180) ||
+            audit.support_planes!=159 || audit.first_support_layer!=1 || audit.last_support_layer!=159 ||
+            audit.last_support_mm<=0.0 || count(inspect.value,"bridge_layers")==0 {return}
+        let paths=interface_paths(archive,0.42+spacing)?
+        let check=run(app,["check-project",project.clone(),"--plate","supertack"])?
+        let actual=field(check.value,"support_interface")
+        outcome.reason="The $name interface must cross on layers 158 and 159 at the requested pitch, with matching move counts and lengths."
+        let along_x=if solid {55u64} else {37u64}
+        let along_y=if solid {82u64} else {56u64}
+        if paths.first_deposit!=5 || paths.horizontal_moves!=along_x || paths.vertical_moves!=along_y ||
+            paths.base_moves!=3930 || (paths.length_mm-(along_x.to_f64()*34.32+along_y.to_f64()*22.74)).abs()>0.001 ||
+            paths.base_moves+paths.horizontal_moves+paths.vertical_moves!=audit.support_moves ||
+            count(feed,"interface_moves")!=paths.horizontal_moves+paths.vertical_moves ||
+            !matches_interface(field(stats,"support_interface"),paths) || !matches_interface(actual,paths) ||
+            !ready(check) || !exact(check.value) || text(check.value,"program_sha256")!=candidate.program_sha256 ||
+            candidate.program_sha256==ledge.program_sha256 {return}
+        if solid {
+            outcome.reason="Zero interface spacing must add lines on both planes without changing the base."
+            if paths.horizontal_moves<=report.spaced.horizontal_moves || paths.vertical_moves<=report.spaced.vertical_moves ||
+                paths.length_mm<=report.spaced.length_mm || paths.base_moves!=report.spaced.base_moves ||
+                candidate.program_sha256==outcome.program_sha256 {return}
+            report.solid_sha256=candidate.program_sha256.clone()
+            report.solid=move paths
+            continue
+        }
+        outcome.reason="Headless MCP must reproduce the CLI editable file, interface reading and checked program."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"ledge.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"support":true,"support_interface_layers":2,"support_interface_spacing":0.2,"output":"interface-mcp.3mf"}}}"#
+        if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"interface-mcp.3mf"))? {return}
+        let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"interface-mcp.3mf","plate":"supertack"}}}"#)?
+        if !exact(remote) || text(remote,"program_sha256")!=candidate.program_sha256 ||
+            field(remote,"support_interface").encode()!=actual.encode() {return}
+        report.spaced=move paths
+        report.mcp_identical=true
+        outcome.program_sha256=candidate.program_sha256.clone()
+        outcome.archive_sha256=candidate.archive_sha256.clone()
+        outcome.replay=.Some(replay)
+        outcome.audit=.Some(move audit)
+    }
+    outcome.support_interface=.Some(move report)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"ledge.3mf"),"support-interface")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_support_interface(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.support_interface.clone() else {return}
+    outcome.reason="The original ledge must reopen with no interface layers."
+    let prior=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let base=replay_layers(peer,initial,180,mut outcome)
+    if !ready(prior) || !exact(prior.value) || text(base,"program_sha256")!=report.baseline_sha256 ||
+        field(field(base,"normal_support"),"interface_layers").as_u64()!=.Some(0) ||
+        !yes(inspect_cli_match(peer,base,prior.value),"ok") {return}
+    outcome.reason="Setting two interface layers must clear the old check and show a single process change."
+    let prepare=edit(peer,base,"prepare")
+    let changed=process_edit(peer,prepare,"set","support-interface-layers=2",1)
+    let settings=field(changed,"normal_support")
+    if !yes(prepare,"ok") || !yes(changed,"ok") || count(settings,"interface_layers")!=2 ||
+        measure(settings,"interface_spacing_mm")!=0.2 {return}
+    let page=process_page(peer,changed,1)
+    let row=field(page,"number_changes").at(0) ?? .Null
+    if !yes(page,"ok") || text(row,"key")!="support-interface-layers" || text(row,"before")!="0" ||
+        text(row,"after")!="2" || count(row,"tab")!=3 || text(row,"label")!="Top interface layers" {return}
+    outcome.reason="The native ledge interface must reproduce the CLI numbers and program."
+    let path=std.path.join(std.path.parent(project) ?? "","interface-spaced.3mf")
+    let cli=run(app,["check-project",path,"--plate","supertack"])?
+    let current=replay_layers(peer,changed,180,mut outcome)
+    let inspected=inspect_cli_match(peer,current,cli.value)
+    if !ready(cli) || !exact(cli.value) || text(current,"program_sha256")!=outcome.program_sha256 ||
+        !yes(inspected,"ok") || !matches_interface(field(inspected,"support_interface"),report.spaced) {return}
+    outcome.reason="Preview must identify the first interface line on layer 158 and retain the checked input."
+    let first=edit(peer,current,"interface-layer")
+    if !same_review(current,first,count(current,"revision")+1,158,0) {return}
+    let second=edit(peer,first,"interface-layer")
+    if !same_review(current,second,count(current,"revision")+2,159,0) {return}
+    let ranged=edit(peer,second,"layer-view","range=157,158")
+    let number=report.spaced.first_deposit
+    if !same_review(current,ranged,count(current,"revision")+3,158,0) {return}
+    let selected=edit(peer,ranged,"deposit","$number")
+    if !same_review(current,selected,count(current,"revision")+4,158,number) {return}
+    let view=inspect_range(peer,selected,157)
+    let detail=field(view,"deposit_detail")
+    if !yes(view,"ok") || text(detail,"feature")!="Support interface" || count(detail,"number")!=number ||
+        measure(detail,"length_mm")<=34.0 {return}
+    outcome.reason="Undo must restore the original checked ledge with no interface."
+    let undo=edit(peer,selected,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || field(undo,"dirty").as_bool()!=.Some(false) ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || count(undo,"redo")!=1 ||
+        !yes(process_page(peer,undo,0),"ok") {return}
+    let restored=replay_layers(peer,undo,180,mut outcome)
+    if !yes(inspect_cli_match(peer,restored,prior.value),"ok") {return}
+    report.native_undo_sha256=.Some(text(restored,"program_sha256"))
+    outcome.support_interface=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

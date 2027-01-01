@@ -24,6 +24,7 @@ test "ordinary support controls preserve Build 274 bytes on Auto and survive che
         let recovered=decode_checkpoint(encode_checkpoint(checkpoint)?.view_of())?
         assert input_identity(recovered)==input_identity(edited)
         let defaults=arguments(["studio",path.clone(),"--plate","supertack","--support","--orientation","z",
+            "--support-interface-layers","0","--support-interface-spacing","0.2",
             "--support-plate-only","false","--support-angle","0","--support-top-gap","0","--support-xy-gap","0","--support-spacing","0"])?
         let reset=workspace_for(path,defaults)?
         assert input_identity(reset)==identity && model_archive(reset.board,reset.plan,reset.job)?==original
@@ -39,6 +40,8 @@ test "ordinary support controls exclude reference comparisons and invalid persis
         assert comparison.is_none()
         for bad in ["support_angle=4","support_angle=35.5","support_angle=81","support_spacing=0.09","support_spacing=5.01",
             "support_xy_gap=0.19","support_xy_gap=1.51","support_top_gap=0.07","support_top_gap=1.21",
+            "support_interface_layers=-1","support_interface_layers=1.5","support_interface_layers=7",
+            "support_interface_spacing=-0.1","support_interface_spacing=2.01",
             "reference=other.gcode","experimental=true","machine=marlin","plate=textured-pei"] {
             let choice=o.clone()
             let words=bad.split("=")
@@ -71,6 +74,10 @@ test "ordinary support controls are discoverable through project and slicer tool
         if !among(["prepare_project","plan","estimate","export","package","benchmark","orient"],name) {continue}
         let properties=tool.get("inputSchema")?.get("properties")?
         assert properties.get("support_plate_only")?.get("type")?.as_str()==.Some("boolean")
+        let layers=properties.get("support_interface_layers")?
+        let spacing=properties.get("support_interface_spacing")?
+        assert layers.get("type")?.as_str()==.Some("integer") && layers.get("maximum")?.as_u64()==.Some(6)
+        assert spacing.get("type")?.as_str()==.Some("number") && spacing.get("default")?.as_f64()==.Some(0.2)
         for key in ["support_angle","support_top_gap","support_xy_gap","support_spacing"] {
             assert properties.get(key)?.get("anyOf")?.len()==2
         }
@@ -90,6 +97,9 @@ test "ordinary support controls keep build plate placement through editable save
         validate_editable_save(saved,.Some(save_plate(d)))?
         let reopened=saved_job(saved,false)?
         assert reopened.support_plate_only && reopened.support && reopened.support_angle==0.0
+        assert reopened.support_interface_layers==0 && reopened.support_interface_spacing==0.2
+        // Build 277 editable with placement enabled, before top interface fields.
+        assert hex_digest(std.crypto.sha256(saved))=="732F45B008BE401E7A114C0E2CC085BE5CC98BB7D1CA1772932EFD7DC4A3EC9B"
         assert model_archive(d.board,d.plan,reopened)?==saved
         let .Some(copy)=recovery_copy(d) else {assert false;return}
         let recovered=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
@@ -130,5 +140,66 @@ test "ordinary support controls require typed placement in MCP" {
         assert response.get("structuredContent")?.get("settings")?.get("support_plate_only")?.as_bool()==.Some(true)
         let bad=std.json.Value.parse(r#"{"model":"examples/support-step.obj","plate":"supertack","support":true,"support_plate_only":"true"}"#)?
         assert std.json.Value.parse(call_tool("plan",bad,""))?.get("isError")?.as_bool()==.Some(true)
+    }
+}
+
+test "ordinary support controls restore top interface defaults, solid gaps and explicit spacing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let o=arguments(["studio",path.clone(),"--plate","supertack","--support","--orientation","z",
+            "--support-interface-layers","2","--support-interface-spacing","0"])?
+        let d=workspace_for(path,o)?
+        assert d.job.support_interface_layers==2 && d.job.support_interface_spacing==0.0
+        let raw=model_archive(d.board,d.plan,d.job)?
+        validate_editable_save(raw,.Some(save_plate(d)))?
+        let saved=saved_job(raw,false)?
+        assert saved.support_interface_layers==2 && saved.support_interface_spacing==0.0
+        assert model_archive(d.board,d.plan,saved)?==raw
+        let .Some(copy)=recovery_copy(d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
+        assert input_identity(restored)==input_identity(d)
+        let prior=input_identity(d)
+        d.job.support_interface_spacing=2.0
+        assert prior!=input_identity(d)
+        let other=input_identity(d)
+        d.job.support_interface_layers=6
+        assert other!=input_identity(d)
+        let next=saved_job(model_archive(d.board,d.plan,d.job)?,false)?
+        assert next.support_interface_layers==6 && next.support_interface_spacing==2.0
+        let archive=zip.Archive.from_bytes(raw)?
+        let data=std.text.from_utf8(archive.bytes(project_metadata(),zip.Options.default())?)?
+        for bad in [data.replace(r#""support_interface_spacing":0.0"#,r#""support_interface_spacing":-0.01"#),
+                    data.replace(r#""support_interface_layers":2"#,r#""support_interface_layers":7"#)] {
+            assert bad!=data
+            let broken=zip.Archive.new()
+            broken.put(project_metadata(),bad,.Deflated)?
+            let rejected:Option<Project>=try project_info(broken)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "ordinary support controls require numeric MCP top interface arguments without activating support" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let raw=r#"{"model":"examples/ledge.obj","plate":"supertack","support":false,"support_interface_layers":3,"support_interface_spacing":0}"#
+        let response=std.json.Value.parse(call_tool("plan",std.json.Value.parse(raw)?,""))?
+        assert response.get("isError")?.as_bool()==.Some(false)
+        let j=response.get("structuredContent")?.get("settings")?
+        assert j.get("support")?.as_bool()==.Some(false)
+        assert j.get("support_interface_layers")?.as_u64()==.Some(3)
+        assert j.get("support_interface_spacing")?.as_f64()==.Some(0.0)
+        for bad in [raw.replace(":3,",r#":"3","#),raw.replace(":3,",":2.5,"),raw.replace(":0}",r#":"0"}"#),
+                    raw.replace(":0}",":true}"),raw.replace(":0}",":2.1}")] {
+            assert raw!=bad
+            assert std.json.Value.parse(call_tool("plan",std.json.Value.parse(bad)?,""))?.get("isError")?.as_bool()==.Some(true)
+        }
+        for key in ["support_interface_layers","support_interface_spacing"] {
+            let o=arguments(["plan","examples/ledge.obj","--plate","supertack","--no-support"])?
+            o.data.insert(key.clone(),"1")
+            let j=to_job(o,"plan","balanced")?
+            assert !j.support && custom_normal_support(j)
+            let ref:Option<Job>=try to_job(o,"compare","balanced")
+            assert ref.is_none()
+        }
     }
 }

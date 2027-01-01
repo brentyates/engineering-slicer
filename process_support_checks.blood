@@ -45,7 +45,7 @@ test "support process search, bounds, changed values and automatic gaps follow t
     }
 }
 
-test "support panel exposes the four editable fields in a compact light window" {
+test "support panel exposes all six editable fields in a compact light window" {
     provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
         let path="examples/bolt-rail.obj"
         let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
@@ -57,7 +57,7 @@ test "support panel exposes the four editable fields in a compact light window" 
         let panel=workspace_root().child("work").child("settings")
         window_command(mut s,LiveAction{action:"process-pick",value:"support-angle"})
         let _=scene.step(s,mut sh,ui.OutlineText{})
-        for key in ["support-angle","support-top-gap","support-xy-gap","support-spacing"] {
+        for key in ["support-angle","support-top-gap","support-xy-gap","support-spacing","support-interface-layers","support-interface-spacing"] {
             let row=panel.child("row-$key")
             let .Some(b)=scene.rect_of(row.child("value-$key")) else {assert false;return}
             assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
@@ -203,16 +203,125 @@ test "plate only placement upgrades v2 presets on save and rejects missing or ou
         tuned.support=true
         assert change_recipes(mut shelf,root.path(),tuned,2,false)?
         let current=std.sys.Fs.read_text(file)?
-        assert current.contains(r#""version":3"#)
+        assert current.contains(r#""version":4"#)
         let saved=read_recipes(root.path())?
         assert apply_recipe(mut d,saved,"2")? && d.job.support_plate_only && d.job.support
         assert apply_recipe(mut d,saved,"1")? && !d.job.support_plate_only && d.job.support_angle==55.0
         history(mut d,true)?
         assert d.job.support_plate_only && d.job.support_angle==0.0
-        for bad in [legacy.replace(r#""version":2"#,r#""version":3"#),current.replace(r#""version":3"#,r#""version":2"#)] {
+        for bad in [legacy.replace(r#""version":2"#,r#""version":3"#),current.replace(r#""version":4"#,r#""version":2"#)] {
             std.sys.Fs.write_atomic(file,bad)?
             let rejected:Option<RecipeShelf>=try read_recipes(root.path())
             assert rejected.is_none()
         }
+    }
+}
+
+test "top interface values keep zero explicit through live change, reset, undo and unavailable processes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let layers="support-interface-layers"
+        let spacing="support-interface-spacing"
+        for key in [layers.clone(),spacing.clone()] {
+            let hits=process_results(s.d.job,number_label(key))
+            assert hits.len()==1 && hits[0].key==key && hits[0].tab==3 && !hits[0].range.contains("Auto")
+            assert number_error(key,"0").is_empty()
+            assert process_results(s.d.job,number_label(key),false,true).is_empty()
+            assert process_hit(s.d.job,key,true).is_none()
+        }
+        for bad in ["-1","1.5","7","2e0"] {assert !set_number(mut s.d,layers,bad)?}
+        for bad in ["-0.1","2.01","NaN"] {assert !set_number(mut s.d,spacing,bad)?}
+        assert !s.d.job.support && s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"set",value:"$layers=6",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"$spacing=0",revision:s.revision},true)?
+        assert s.process_tab==3 && s.reveal_key==spacing && global_change_count(s)==2 && s.d.undo.len()==2
+        let state=live_summary(s)
+        assert !state.normal_support.enabled && state.normal_support.interface_layers==6 && state.normal_support.interface_spacing_mm==0.0
+        let changes=changed_numbers(s)
+        assert changes[0].before=="0" && changes[0].after=="6"
+        assert changes[1].before=="0.2" && changes[1].after=="0.0" && changes[1].unit=="mm"
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:spacing.clone(),revision:s.revision},true)?
+        assert s.d.job.support_interface_spacing==0.2 && global_change_count(s)==1
+        history(mut s.d,true)?
+        assert s.d.job.support_interface_spacing==0.0
+        let other=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","textured-pei"])?)?
+        assert !set_number(mut other,layers,"2")? && !set_number(mut other,spacing,"0")?
+        assert process_results(other.job,"interface").is_empty() && other.undo.is_empty()
+    }
+}
+
+test "top interface preset upgrade keeps explicit solid spacing and rejects corrupt settings" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("interface-recipes")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let file=std.path.join(root.path(),"process-presets.json")
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        let legacy=r#"{"version":3,"entries":[{"slot":1,"layer_mm":0.2,"walls":2,"density":0.15,"pattern":"grid","top":4,"bottom":3,"supports":true,"support_plate_only":true,"support_angle":55,"support_top_gap":0.4,"support_xy_gap":0.5,"support_spacing":2.5}]}"#
+        std.sys.Fs.write_atomic(file,legacy)?
+        let shelf=read_recipes(root.path())?
+        assert std.sys.Fs.read_text(file)?==legacy
+        assert shelf.entries[0].support_interface_layers==0 && shelf.entries[0].support_interface_spacing==0.2
+        let j=d.job.clone()
+        j.support_interface_spacing=0.0
+        assert tuned_recipe(recipe_current(j,2))
+        j.support_interface_layers=3
+        j.support=true
+        assert change_recipes(mut shelf,root.path(),j,2,false)?
+        let current=std.sys.Fs.read_text(file)?
+        let saved=read_recipes(root.path())?
+        assert apply_recipe(mut d,saved,"2")? && d.job.support_interface_layers==3 && d.job.support_interface_spacing==0.0
+        assert apply_recipe(mut d,saved,"1")? && d.job.support_plate_only && d.job.support_interface_layers==0 && d.job.support_interface_spacing==0.2
+        history(mut d,true)?
+        assert d.job.support_interface_spacing==0.0 && d.job.support_interface_layers==3
+        let other=workspace_for(path,arguments(["studio",path.clone(),"--plate","textured-pei"])?)?
+        assert !apply_recipe(mut other,saved,"2")? && other.undo.is_empty()
+        for bad in [legacy.replace(r#""version":3"#,r#""version":4"#),
+            current.replace(r#""version":4"#,r#""version":3"#),
+            current.replace(r#""support_interface_layers":3"#,r#""support_interface_layers":7"#),
+            current.replace(r#""support_interface_spacing":0.0"#,r#""support_interface_spacing":2.1"#)] {
+            assert bad!=current
+            std.sys.Fs.write_atomic(file,bad)?
+            let rejected:Option<RecipeShelf>=try read_recipes(root.path())
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "top interface spacing can be typed and applied on a compact Support tab" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support",
+            "--support-plate-only","true","--support-interface-layers","3"])?)?}
+        capture_process(mut s,"Opened plate")
+        let scene=ui.Scene.open<WindowAction>(842,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        let key="support-interface-spacing"
+        window_command(mut s,LiveAction{action:"process-pick",value:key.clone()})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let field=panel.child("row-$key").child("value-$key")
+        scene.input(mut s,.Focus{id:field})
+        scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+        scene.input(mut s,.Key{key:.Char{ch:'0'}})
+        assert s.events.len()==1 && s.events[0].value=="0"
+        let typed=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,typed)
+        assert s.number_key==key && s.d.job.support_interface_spacing==0.2
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(b)=scene.rect_of(panel.child("apply-$key").child("-number-apply-")) else {assert false;return}
+        assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="number-apply"
+        let apply=s.events[0].clone()
+        window_command(mut s,apply)
+        assert s.d.job.support_interface_spacing==0.0 && s.d.job.support_interface_layers==3 && s.d.undo.len()==1
     }
 }

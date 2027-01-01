@@ -7,6 +7,7 @@ struct ProcessPreset {
     slot:u64, layer_mm:f64, walls:u64, density:f64, pattern:str
     top:u64, bottom:u64, supports:bool,support_plate_only:bool=false
     support_angle:f64=0.0,support_top_gap:f64=0.0,support_xy_gap:f64=0.0,support_spacing:f64=0.0
+    support_interface_layers:u64=0,support_interface_spacing:f64=0.2
 }
 @derive(std.Json)
 struct RecipeFile {version:u64, entries:Vec<ProcessPreset>}
@@ -29,11 +30,13 @@ fn recipe_current(j:Job,slot:u64) -> ProcessPreset {
     ProcessPreset{slot,layer_mm:j.layer,walls:j.walls,density:j.density,pattern:j.pattern.clone(),
         top:j.top,bottom:j.bottom,supports:j.support,support_plate_only:j.support_plate_only,
         support_angle:j.support_angle,support_top_gap:j.support_top_gap,
-        support_xy_gap:j.support_xy_gap,support_spacing:j.support_spacing}
+        support_xy_gap:j.support_xy_gap,support_spacing:j.support_spacing,
+        support_interface_layers:j.support_interface_layers,support_interface_spacing:j.support_interface_spacing}
 }
 
 fn tuned_recipe(r:ProcessPreset) -> bool {
-    r.support_plate_only || r.support_angle!=0.0 || r.support_top_gap!=0.0 || r.support_xy_gap!=0.0 || r.support_spacing!=0.0
+    r.support_plate_only || r.support_angle!=0.0 || r.support_top_gap!=0.0 || r.support_xy_gap!=0.0 || r.support_spacing!=0.0 ||
+        r.support_interface_layers!=0 || r.support_interface_spacing!=0.2
 }
 
 fn recipe_valid(r:ProcessPreset) -> bool {
@@ -43,7 +46,9 @@ fn recipe_valid(r:ProcessPreset) -> bool {
         number_allowed(process_number("support-angle"),r.support_angle) &&
         number_allowed(process_number("support-top-gap"),r.support_top_gap) &&
         number_allowed(process_number("support-xy-gap"),r.support_xy_gap) &&
-        number_allowed(process_number("support-spacing"),r.support_spacing)
+        number_allowed(process_number("support-spacing"),r.support_spacing) &&
+        number_allowed(process_number("support-interface-layers"),r.support_interface_layers.to_f64()) &&
+        number_allowed(process_number("support-interface-spacing"),r.support_interface_spacing)
 }
 
 fn valid_recipes(rows:Vec<ProcessPreset>) -> bool {
@@ -80,6 +85,8 @@ fn apply_recipe(mut d:Desk,shelf:RecipeShelf,value:str) -> bool needs {std.sys.S
     state.job.support_top_gap=r.support_top_gap
     state.job.support_xy_gap=r.support_xy_gap
     state.job.support_spacing=r.support_spacing
+    state.job.support_interface_layers=r.support_interface_layers
+    state.job.support_interface_spacing=r.support_interface_spacing
     if !valid_support_settings(state.job) {return false}
     // An imported Studio header no longer describes the modified process.
     state.studio_config=""
@@ -99,7 +106,7 @@ fn read_recipes(dir:str) -> RecipeShelf needs {std.sys.Fs} fails {std.sys.IoErro
     if !std.sys.Fs.exists(file)? {return RecipeShelf{}}
     let raw=std.sys.Fs.read_regular_bounded_nofollow(file,8192)?
     let data=std.json.decode_bytes<RecipeFile>(raw.view_of())?
-    if data.version<1 || data.version>3 || !valid_recipes(data.entries) {fail std.Malformed{at:0}}
+    if data.version<1 || data.version>4 || !valid_recipes(data.entries) {fail std.Malformed{at:0}}
     // This is a private storage format. Reject unrecognized fields and
     // ambiguous duplicate keys rather than dropping them on a later save.
     let root=std.json.Cursor.new(raw.view_of())
@@ -117,14 +124,15 @@ fn read_recipes(dir:str) -> RecipeShelf needs {std.sys.Fs} fails {std.sys.IoErro
             let .Some(f)=row.next_field()? else {break}
             let k=f.key_str()?
             let support=(data.version>=2 && among(["support_angle","support_top_gap","support_xy_gap","support_spacing"],k)) ||
-                (data.version==3 && k=="support_plate_only")
+                (data.version>=3 && k=="support_plate_only") ||
+                (data.version>=4 && among(["support_interface_layers","support_interface_spacing"],k))
             if (!support && !among(["slot","layer_mm","walls","density","pattern","top","bottom","supports"],k)) || !keys.insert(k.clone()) {
                 fail std.Malformed{at:0}
             }
         }
         // v1 predates distances. v1 and v2 allow supports on the model.
-        // Only legacy reads may supply defaults for absent fields.
-        let count=if data.version==1 {8u64} else if data.version==2 {12u64} else {13u64}
+        // v1 through v3 omit the interface and default to a 0.2 mm gap.
+        let count=if data.version==1 {8u64} else if data.version==2 {12u64} else if data.version==3 {13u64} else {15u64}
         if keys.len()!=count {fail std.Malformed{at:0}}
     }
     RecipeShelf{entries:move data.entries}
@@ -144,7 +152,7 @@ fn change_recipes(mut shelf:RecipeShelf,dir:str,j:Job,slot:u64,deleting:bool) ->
         if entries.len()==shelf.entries.len() {return false}
     } else {entries.push(recipe_current(j,slot))}
     if !valid_recipes(entries) {return false}
-    let next=RecipeFile{version:3,entries:move entries}
+    let next=RecipeFile{version:4,entries:move entries}
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.write_atomic("$dir/process-presets.json",std.json.encode(next))?
     shelf=RecipeShelf{entries:move next.entries}
@@ -212,6 +220,9 @@ fn recipe_controls(s:Workbench,mut v:ui.View<WindowAction>) {
                 let z=if r.support_top_gap==0.0 {"Auto"} else {"${mm3dp(r.support_top_gap)} mm"}
                 let xy=if r.support_xy_gap==0.0 {"Auto"} else {"${mm3dp(r.support_xy_gap)} mm"}
                 caption(mut v,"recipe-support$i","Support gaps   ·   Z $z   ·   XY $xy",12.0,0x465953)
+                if r.support_interface_layers>0 || r.support_interface_spacing!=0.2 {
+                    caption(mut v,"recipe-interface$i","Top interface   ·   ${r.support_interface_layers} layers   ·   ${mm3dp(r.support_interface_spacing)} mm",12.0,0x465953)
+                }
             }
             v.row("preset-actions$i",ui.Box{gap:4.0}) {mut v =>
                 if s.recipes.pending=="delete-$i" || s.recipes.pending=="replace-$i" {
