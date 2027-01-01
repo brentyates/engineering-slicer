@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 278 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 279 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v52`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-one fixture cases. With `--native`, twenty-one additional cases run for a total of 53.
+The runner reports one JSON record with corpus version `everyday218/v53`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-two fixture cases. With `--native`, twenty-one additional cases run for a total of 54.
 
 | Case | Pass condition |
 |---|---|
@@ -44,12 +44,34 @@ The runner reports one JSON record with corpus version `everyday218/v52`. Per-ca
 | Support start | Locate the first exposed support move above a short floor. Verify the 18 support pairs separately and preserve the Build 275 program. |
 | On build plate only | Remove all 19 elevated support planes on the short floor, keep bed support on the ledge and undo the native edit. |
 | Top support interface | Check the ledge’s last two support layers at 0.20 mm and zero spacing, select the first interface move in Preview and undo the change. |
+| Support painting | Keep the bore clear by blocking its ceiling or enforcing only the ledge. Verify identical checked programs, native Undo and offline MCP. |
 
 The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection, named groups, print exclusions, edit locks, the sloped shelf, the bevel plate, the tangent bracket, the faceted rails, normal support settings, the support step, support placement and top support interfaces.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Keep a bore clear
+
+[Case 54](support_paint.blood) uses a [bracket with a through bore](../../examples/PaintBracket.obj). The flat ceiling at Z 10 mm occupies triangles 45–46. The ledge at Z 16 mm occupies 33–34. Use this unchanged mesh and Z orientation to reproduce the numbers.
+
+```sh
+build/engineering-slicer export examples/PaintBracket.obj --machine x1c --orientation z \
+  --plate supertack --limit-flow true --limit-wipes true --support \
+  --support-interface-layers 2 --support-paint '1:block,45' -o painted.3mf
+build/engineering-slicer check-project painted.3mf --plate supertack
+```
+
+Open the project in Prepare, use Fit part, Front and orbit slightly below the part. The blocker is red. In **Support painting**, erase the ceiling and slice again. Now compare **Enforcers only** with the ledge marked green. Recheck the program after each change.
+
+| Support requests | Bore moves | Ledge moves | Interface layers |
+|---|---:|---:|---|
+| Automatic | 190 | 966 | 48, 49, 78, 79 |
+| Automatic with `1:block,45` | 0 | 966 | 78, 79 |
+| `1:manual;1:enforce,33` | 0 | 966 | 78, 79 |
+
+Read `cases[53].support_paint`. The case follows both ends of each positive support extrusion in the packaged G-code. The two painted programs must match exactly. Both have 15 horizontal and 20 vertical interface moves under the ledge. The native test blocks the ceiling, compares the checked program with the CLI and restores the automatic digest with Undo. These are path checks. Inspect the resulting unsupported bridge before deciding whether the part is printable.
 
 ## Inspect the top support interface
 
@@ -450,7 +472,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening isolated native windows in sequence with the compiled slicer from Build 278 or later.
+On a logged-in Mac, opt in to opening isolated native windows in sequence with the compiled slicer from Build 279 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -672,4 +694,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 53 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 54 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-one passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.

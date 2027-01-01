@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "support painting keeps independent instance marks in editable projects and both directions of history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--support","--orientation","z","--plate","supertack"])?)?
+        let original=model_archive(d.board,d.plan,d.job)?
+        let prior=input_identity(d)
+        assert piece_version(d.board.items)==1
+        d.active=1
+        assert paint_support(mut d,"manual")? && paint_support(mut d,"enforce,13")?
+        let after=input_identity(d)
+        assert after!=prior && !has_support_paint(d.board.items[0]) && d.board.items[1].support_manual
+        let marks=d.board.items[1].support_paint.clone()
+        assert marks.len()==2 && marks[0].face==13 && !marks[0].block && marks[1].face==14
+        let bytes=model_archive(d.board,d.plan,d.job)?
+        validate_editable_save(bytes,.Some(save_plate(d)))?
+        let loaded=decode_board("paint.3mf",bytes)?
+        assert loaded.assets.len()==1 && piece_version(loaded.items)==4 && !has_support_paint(loaded.items[0])
+        assert loaded.items[1].support_manual && loaded.items[1].support_paint==marks
+        history(mut d,true,2)?
+        assert input_identity(d)==prior && model_archive(d.board,d.plan,d.job)?==original
+        let .Some(copy)=recovery_copy(d) else {assert false;return}
+        assert copy.header.version==4 && copy.header.redo.len()==2
+        let restored=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
+        copy.header.version=1
+        let downgraded:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert downgraded.is_none()
+        copy.header.version=4
+        assert copy.header.redo[0].items[1].support_paint.len()==2
+        copy.header.redo[0].items[1].support_paint[1].face=21
+        let corrupt:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert corrupt.is_none()
+        history(mut restored,false,2)?
+        assert input_identity(restored)==after && restored.board.items[1].support_paint==marks
+        assert paint_support(mut restored,"clear")? && input_identity(restored)==prior
+    }
+}
+
+test "painted sources reject reordered geometry, missing bindings, bad face references and version downgrades" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--support","--orientation","z","--plate","supertack"])?)?
+        assert paint_support(mut d,"block,13")?
+        let original=project_zip(d.board,d.plan,d.job,false)?
+        let t=d.board.assets[0].faces[12]
+        d.board.assets[0].faces[12]=d.board.assets[0].faces[0]
+        d.board.assets[0].faces[0]=t
+        let changed=project_zip(d.board,d.plan,d.job,false)?
+        let file="3D/3dmodel.model"
+        let opts=zip.Options.default()
+        for kind in ["different","missing","duplicate","outside","downgrade"] {
+            let archive=zip.Archive.new()
+            let project=project_info(original)?
+            if kind=="duplicate" {project.items[0].support_paint[1].face=13}
+            if kind=="outside" {project.items[0].support_paint[1].face=21}
+            if kind=="downgrade" {project.version=1}
+            archive.put(project_metadata(),std.json.encode(project),.Deflated)?
+            if kind!="missing" {archive.put(paint_entry(),original.bytes(paint_entry(),opts)?,.Deflated)?}
+            if kind=="different" {archive.put(file,changed.bytes(file,opts)?,.Deflated)?}
+            else {archive.put(file,original.bytes(file,opts)?,.Deflated)?}
+            let invalid:Option<Board>=try decode_board("changed.3mf",archive.to_bytes())
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "support marks follow the original triangle order and prevent topology edits on affected copies only" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--support","--orientation","z","--plate","supertack"])?)?
+        assert paint_support(mut d,"block,13")?
+        let marks=d.board.items[0].support_paint.clone()
+        let before=input_identity(d)
+        assert !can_cut(d)
+        let cut:Option<bool>=try cut_part(mut d,"lower,8")
+        assert cut.is_none() && shell_result(mut d,"split-objects","1").contains("Clear support painting")
+        assert input_identity(d)==before
+        assert move_center(mut d,0,XY{x:80.0,y:80.0})?
+        assert pose_part(mut d,"rotate-part","z,20")?
+        assert mirror_result(mut d,"x,1").is_empty()
+        assert resize_result(mut d,"z=30").is_empty()
+        assert d.board.items[0].support_paint==marks && d.plan.parts[0].item.support_paint==marks
+        validate_editable_save(model_archive(d.board,d.plan,d.job)?,.Some(save_plate(d)))?
+        edit_plate(mut d,"duplicate")?
+        assert d.active==1 && d.board.items[1].support_paint==marks
+        assert paint_support(mut d,"clear")?
+        assert !has_support_paint(d.board.items[1]) && d.board.items[0].support_paint==marks
+        let step=d.mark.number
+        let mesh=std.sys.Fs.read(path)?
+        assert shell_result(mut d,"merge-objects","2,1").contains("Clear support painting")
+        let linked:Option<()>=try replace_model(mut d,Upload{name:"new.obj",bytes:mesh.clone()},true)
+        assert linked.is_none() && d.mark.number==step
+        replace_model(mut d,Upload{name:"new.obj",bytes:move mesh},false)?
+        assert d.board.items[0].source!=d.board.items[1].source && d.board.items[0].support_paint==marks
+    }
+}

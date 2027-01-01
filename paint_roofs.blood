@@ -1,0 +1,94 @@
+namespace engineering_slicer
+
+// A painted face belongs only to the transitions it crosses. Projecting
+// through an entire object could erase a second ledge at a different Z.
+struct PaintRoof {block:Vec<i64>=[],enforce:Vec<i64>=[]}
+struct PaintRoofs {manual:bool=false,planes:Vec<PaintRoof>=[]}
+
+fn paint_clip(points:Vec<V>,z:f64,above:bool) -> Vec<V> {
+    let result=Vec.new<V>()
+    if points.is_empty() {return []}
+    let prev=points[points.len()-1]
+    for next in points {
+        let a=if above {prev.z>=z} else {prev.z<=z}
+        let b=if above {next.z>=z} else {next.z<=z}
+        if a!=b {result.push(joint_step(prev,sub(next,prev),(z-prev.z)/(next.z-prev.z)))}
+        if b {result.push(next)}
+        prev=next
+    }
+    move result
+}
+
+fn paint_strip(t:Tri,lower:f64,upper:f64) -> Vec<i64> {
+    // Reverse the downward winding so that material is on the left.
+    let points=paint_clip(paint_clip([t.a,t.c,t.b],lower,true),upper,false)
+    let ring=Vec.new<Point>()
+    for v in points {ring.push(Point{x:micron(v.x),y:micron(v.y)})}
+    let shape=Vec.new<i64>()
+    append_ring(mut shape,ring)
+    move shape
+}
+
+fn painted_roofs(mesh:Mesh,p:Placement,plan:Plan,sections:[Section]) -> PaintRoofs {
+    let result=PaintRoofs{manual:p.item.support_manual}
+    if p.item.support_paint.is_empty() || sections.len()<2 {return move result}
+    let levels=Vec.new<f64>()
+    for i in 0..sections.len() {
+        result.planes.push(PaintRoof{})
+        levels.push(layer_z(plan,i)-0.5*layer_h(plan,i))
+    }
+    for mark in p.item.support_paint {
+        let f=mesh.faces[mark.face-1]
+        let t=Tri{a:locate(f.a,p),b:locate(f.b,p),c:locate(f.c,p)}
+        if cross(sub(t.b,t.a),sub(t.c,t.a)).z>=0.0 {continue}
+        let low=t.a.z.min(t.b.z).min(t.c.z)
+        let high=t.a.z.max(t.b.z).max(t.c.z)
+        // First section at or above the face. Horizontal faces belong
+        // to the upper section, matching the half-open section schedule.
+        let a=1u64
+        let b=levels.len()
+        while a<b {
+            let mid=(a+b)/2
+            if levels[mid]<low {a=mid+1} else {b=mid}
+        }
+        while a<levels.len() && levels[a-1]<high {
+            let i=a-1
+            if sections[i].paths!=sections[a].paths {
+                let strip=paint_strip(t,levels[i],levels[a])
+                if mark.block {result.planes[i].block=union_of(result.planes[i].block,strip)}
+                else {result.planes[i].enforce=union_of(result.planes[i].enforce,strip)}
+            }
+            a+=1
+        }
+    }
+    move result
+}
+
+fn paint_requests(mut checks:Vec<Clearance>,sections:[Section],job:Job,paint:PaintRoofs) {
+    for i in 0..checks.len() {
+        if paint.planes.is_empty() || i+1>=sections.len() {
+            if paint.manual {checks[i].need.clear()}
+            continue
+        }
+        let row=paint.planes[i]
+        if row.enforce.is_empty() {
+            if paint.manual {checks[i].need.clear()}
+        } else {
+            // Bypass the automatic angle threshold only. Preserve the exact
+            // contour start when a mark confirms an existing automatic roof.
+            let patch=diff(inside(row.enforce,sections[i+1].paths),sections[i].paths)
+            if !sections[i].seats.is_empty() {subtract_windows(mut patch,sections[i].seats)}
+            let extra=diff(patch,checks[i].need)
+            if paint.manual && !diff(checks[i].need,patch).is_empty() {
+                checks[i].need=move patch
+            } else if !extra.is_empty() {
+                checks[i].need=union_of(checks[i].need,extra)
+            }
+            if checks[i].keepout.is_empty() {checks[i].keepout=offset(sections[i].paths,support_xy_distance(job))}
+        }
+        if !row.block.is_empty() && !inside(checks[i].need,row.block).is_empty() {
+            checks[i].need=diff(checks[i].need,row.block)
+            checks[i].paint_trimmed=true
+        }
+    }
+}

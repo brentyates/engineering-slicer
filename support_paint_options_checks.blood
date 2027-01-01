@@ -1,0 +1,83 @@
+namespace engineering_slicer
+
+test "support paint command applies an ordered surface edit to one instance after layout" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let edits="1:manual;1:enforce,13;1:erase,14;1:auto;2:block,13;2:enforce,14;2:manual"
+        let o=arguments(["plan",path.clone(),"--plate","supertack","--orientation","z","--support",
+                         "--copies","2","--support-paint",edits])?
+        let report=execute("plan",o,"")?
+        let a=report.plan.parts[0].item
+        let b=report.plan.parts[1].item
+        assert a.source==b.source && !has_support_paint(a) && b.support_manual
+        assert b.support_paint.len()==2
+        assert b.support_paint[0].face==13 && b.support_paint[1].face==14
+        assert !b.support_paint[0].block && !b.support_paint[1].block
+        let desk=workspace_for(path,o)?
+        assert desk.board.items[1].support_paint==b.support_paint && desk.board.items[1].support_manual
+        assert !has_support_paint(desk.board.items[0])
+        o.data.insert("support_paint","2:manual;2:block,13;2:clear")
+        let cleared=execute("plan",o,"")?
+        assert !has_support_paint(cleared.plan.parts[1].item)
+    }
+}
+
+test "support paint command rejects invalid sequences without leaving partial edits" {
+    provide {std.sys.Host} {
+        let path="examples/ledge.obj"
+        let o=arguments(["studio",path.clone(),"--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        for bad in ["",";1:manual","1:manual;","1:manual;;1:auto","1:manual:clear","1:manual,1",
+                    "1:manual;2:block,13","1:block,13;1:enforce,999","01:block,13","1:block,1","0:manual",
+                    "1:block,0","1:erase,-2","1:enforce,1.5","1:manual;1:no-action"] {
+            o.data.insert("support_paint",bad.clone())
+            let rejected:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"studio")
+            assert rejected.is_none() && !has_support_paint(d.board.items[0])
+        }
+        o.data.insert("support_paint","1:block,13")
+        d.board.items[0].edit_locked=true
+        let locked:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"studio")
+        assert locked.is_none() && !has_support_paint(d.board.items[0])
+        d.board.items[0].edit_locked=false
+        let plan=arrange_with_support_paint(mut d.board,d.job,o,"studio")?
+        assert plan.parts[0].item.support_paint[0].block
+        let _=o.data.remove("support_paint")
+        o.studio_compare=true
+        let compare:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"package")
+        assert compare.is_none()
+        let duplicate:Option<Options>=try arguments(["plan",path,"--support-paint","1:manual","--support-paint=1:auto"])
+        assert duplicate.is_none()
+    }
+}
+
+test "offline tools advertise support paint on SuperTack and reject unsafe combinations" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tools=std.json.Value.parse(tools_list())?.get("tools")?
+        let seen=0u64
+        for i in 0..tools.len() {
+            let tool=tools.at(i)?
+            let name=tool.get("name")?.as_str() ?? ""
+            if !support_paint_command(name) {continue}
+            let properties=tool.get("inputSchema")?.get("properties")?
+            assert properties.get("support_paint")?.get("type")?.as_str()==.Some("string")
+            assert properties.get("plate")?.get("enum")?.encode().contains("supertack")
+            seen+=1
+        }
+        assert seen==8
+        let raw=r#"{"model":"examples/ledge.obj","plate":"supertack","support":true,"support_paint":"1:block,13","orientation":"z","measure_paths":true}"#
+        let result=std.json.Value.parse(call_tool("plan",std.json.Value.parse(raw)?,""))?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let data=result.get("structuredContent")?
+        let marks=data.get("plan")?.get("parts")?.at(0)?.get("item")?.get("support_paint")?
+        assert marks.len()==2 && marks.at(0)?.get("block")?.as_bool()==.Some(true)
+        assert data.get("stats")?.get("paths_measured")?.as_bool()==.Some(true)
+        assert data.get("stats")?.get("support_layers")?.as_u64()==.Some(0)
+        for bad in [raw.replace(r#""1:block,13""#,"true"),raw.replace("supertack","textured-pei"),
+                    raw.replace(r#""support":true"#,r#""support":false"#),raw.replace("1:block,13","1:manual;2:clear"),
+                    raw.replace(r#""orientation":"z""#,r#""experimental":true"#),
+                    raw.replace(r#""orientation":"z""#,r#""reference":"other.gcode""#)] {
+            assert bad!=raw
+            assert std.json.Value.parse(call_tool("plan",std.json.Value.parse(bad)?,""))?.get("isError")?.as_bool()==.Some(true)
+        }
+    }
+}

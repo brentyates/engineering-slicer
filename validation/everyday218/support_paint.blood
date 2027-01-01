@@ -1,0 +1,173 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct PaintPaths {
+    program_sha256:str="",bore_moves:u64=0,ledge_moves:u64=0
+    bore_interface_moves:u64=0,ledge_interface_moves:u64=0
+    layer_78_moves:u64=0,layer_79_moves:u64=0,ledge_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct SupportPaintRun {
+    automatic:PaintPaths=PaintPaths{},blocked:PaintPaths=PaintPaths{},enforced:PaintPaths=PaintPaths{}
+    mcp_identical:bool=false,native_undo_sha256:Option<str>=.None
+}
+
+// Inspect both ends of each positive XY extrusion in the emitted X1C frame.
+// Reject strokes in the gap or across the boundary. Travel between regions
+// is expected. The bore spans X117–125 and the ledge begins at X129.
+fn bracket_paths(path:str) -> PaintPaths needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let result=PaintPaths{}
+    let x=0.0f64
+    let y=0.0f64
+    let layer=0u64
+    let top=false
+    let support=false
+    for line in code.lines() {
+        if line.starts_with("; layer num/total_layer_count: ") {
+            layer+=1
+            top=false
+            support=false
+        }
+        if line.starts_with("; FEATURE: ") {
+            top=line.trim()=="; FEATURE: Support interface"
+            support=line.trim()=="; FEATURE: support"
+        }
+        if layer==0 || !line.starts_with("G1 X") {continue}
+        let words=line.split(" ")
+        if words.len()<3 || !words[2].starts_with("Y") {continue}
+        let prior_x=x
+        let prior_y=y
+        x=std.num.parse_f64(words[1][1..]) ?? -1.0
+        y=std.num.parse_f64(words[2][1..]) ?? -1.0
+        if (!top && !support) || words.len()<4 || !words[3].starts_with("E") ||
+            (std.num.parse_f64(words[3][1..]) ?? 0.0)<=0.0 {continue}
+        let dx=(x-prior_x).abs()
+        let dy=(y-prior_y).abs()
+        if y.min(prior_y)<121.0 || y.max(prior_y)>131.0 || (dx==0.0 && dy==0.0) || (dx>0.0 && dy>0.0) {return PaintPaths{}}
+        if x.min(prior_x)>=117.0 && x.max(prior_x)<=125.0 && layer>=21 && layer<=49 {
+            result.bore_moves+=1
+            if top {
+                if layer<48 {return PaintPaths{}}
+                result.bore_interface_moves+=1
+            }
+        } else if x.min(prior_x)>=129.0 && x.max(prior_x)<=143.0 && layer<=79 {
+            result.ledge_moves+=1
+            result.ledge_mm+=dx+dy
+            if top {
+                if layer==78 && dx>12.0 {result.layer_78_moves+=1}
+                else if layer==79 && dy>8.0 {result.layer_79_moves+=1}
+                else {return PaintPaths{}}
+                result.ledge_interface_moves+=1
+            }
+        } else {return PaintPaths{}}
+    }
+    move result
+}
+
+fn support_paint_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let input=std.path.join(dir,"PaintBracket.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/PaintBracket.obj")?)?
+    let report=SupportPaintRun{}
+    for name in ["auto","block","enforce"] {
+        let project=std.path.join(dir,"paint-$name.3mf")
+        let archive=std.path.join(dir,"paint-$name.gcode.3mf")
+        let args=options("export",input)
+        for word in ["--support","--support-interface-layers","2"] {args.push(word.clone())}
+        if name!="auto" {
+            args.push("--support-paint")
+            args.push(if name=="block" {"1:block,45"} else {"1:manual;1:enforce,33"})
+        }
+        args.push("-o")
+        args.push(project.clone())
+        outcome.reason="Could not reopen the $name support paint project."
+        if !ready(run(app,move args)?) {return}
+        let estimate=run(app,["estimate",project.clone(),"--plate","supertack"])?
+        let item=field(field(field(estimate.value,"plan"),"parts").at(0) ?? .Null,"item")
+        let marks=field(item,"support_paint")
+        if !ready(estimate) || field(item,"support_manual").as_bool()!=.Some(name=="enforce") ||
+            marks.len()!=(if name=="auto" {0u64} else {2u64}) {return}
+        for i in 0..marks.len() {
+            let mark=marks.at(i) ?? .Null
+            let first=if name=="block" {45u64} else {33u64}
+            if count(mark,"face")!=first+i || field(mark,"block").as_bool()!=.Some(name=="block") {return}
+        }
+        let candidate=Case{name:name.clone()}
+        checked(app,project,archive,mut candidate)?
+        if candidate.status!="passed" {outcome.reason="$name · ${candidate.reason}";return}
+        let .Some(replay)=candidate.replay else {return}
+        let inspect=run(app,["inspect",archive.clone(),"--x1c-audit","true","--support-audit","true","--support-z","15.8"])?
+        let stats=field(estimate.value,"stats")
+        let audit=audit_record(stats,inspect.value)
+        let feed=field(field(field(inspect.value,"x1c_audit"),"motion"),"support_feed")
+        let paths=bracket_paths(archive)?
+        paths.program_sha256=candidate.program_sha256.clone()
+        let bore=if name=="auto" {190u64} else {0u64}
+        let top=if name=="auto" {20u64} else {0u64}
+        outcome.reason="The $name bracket needs $bore bore moves and 966 ledge moves including 35 interface lines on layers 78 and 79."
+        if !ready(inspect) || !motion_matches(inspect.value,replay,candidate.program_sha256,100) ||
+            audit.support_planes!=79 || audit.support_moves!=966+bore || count(feed,"interface_moves")!=35+top ||
+            paths.bore_moves!=bore || paths.bore_interface_moves!=top || paths.ledge_moves!=966 ||
+            paths.ledge_interface_moves!=35 || paths.layer_78_moves!=15 || paths.layer_79_moves!=20 ||
+            (paths.ledge_mm-9325.62).abs()>0.01 {return}
+        if name=="auto" {report.automatic=move paths;continue}
+        if paths.program_sha256==report.automatic.program_sha256 {return}
+        if name=="enforce" {
+            outcome.reason="Equivalent bracket support requests must preserve perimeter starts, travel and program bytes."
+            if report.blocked.program_sha256!=paths.program_sha256 {return}
+            report.enforced=move paths
+            continue
+        }
+        outcome.reason="MCP must reproduce the bore blocker and its checked CLI program."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"PaintBracket.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"support":true,"support_interface_layers":2,"support_paint":"1:block,45","output":"paint-mcp.3mf"}}}"#
+        if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"paint-mcp.3mf"))? {return}
+        let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"paint-mcp.3mf","plate":"supertack"}}}"#)?
+        if !exact(remote) || text(remote,"program_sha256")!=candidate.program_sha256 ||
+            count(field(remote,"support_interface"),"moves")!=35 {return}
+        report.blocked=move paths
+        report.mcp_identical=true
+        outcome.program_sha256=candidate.program_sha256.clone()
+        outcome.archive_sha256=candidate.archive_sha256.clone()
+        outcome.replay=.Some(replay)
+        outcome.audit=.Some(move audit)
+    }
+    outcome.support_paint=.Some(move report)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"paint-auto.3mf"),"support-paint")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_support_paint(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.support_paint.clone() else {return}
+    outcome.reason="The original bracket must reopen with both support regions."
+    let prior=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let base=replay_layers(peer,initial,100,mut outcome)
+    if !ready(prior) || !exact(prior.value) || text(base,"program_sha256")!=report.automatic.program_sha256 ||
+        !yes(inspect_cli_match(peer,base,prior.value),"ok") {return}
+    outcome.reason="Blocking face 45 must invalidate the old check in one undoable change."
+    let prepare=edit(peer,base,"prepare")
+    let changed=process_edit(peer,prepare,"paint-support","block,45",0)
+    if !yes(prepare,"ok") || !yes(changed,"ok") {return}
+    let path=std.path.join(std.path.parent(project) ?? "","paint-block.3mf")
+    let cli=run(app,["check-project",path,"--plate","supertack"])?
+    outcome.reason="Native paint must match the checked CLI program and show both connected bore faces."
+    let current=replay_layers(peer,changed,100,mut outcome)
+    let inspected=inspect_cli_match(peer,current,cli.value)
+    let item=field(inspected,"objects").at(0) ?? .Null
+    if !ready(cli) || !exact(cli.value) || !yes(inspected,"ok") || text(current,"program_sha256")!=outcome.program_sha256 ||
+        count(item,"support_blocked_faces")!=2 || count(field(inspected,"support_interface"),"moves")!=35 {return}
+    outcome.reason="Undo must recover the original bracket input and automatic support program."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || field(undo,"dirty").as_bool()!=.Some(false) ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || count(undo,"redo")!=1 {return}
+    let restored=replay_layers(peer,undo,100,mut outcome)
+    if !yes(inspect_cli_match(peer,restored,prior.value),"ok") {return}
+    report.native_undo_sha256=.Some(text(restored,"program_sha256"))
+    outcome.support_paint=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

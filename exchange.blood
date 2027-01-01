@@ -15,15 +15,17 @@ fn matrix(p: Placement) -> str {
     move out
 }
 
-// Omit unset locks, print exclusions, groups and pins from project and checkpoint metadata
+// Omit unset locks, print exclusions, groups, paint and pins from project and checkpoint metadata
 // to preserve earlier bytes. In quoted strings these keys have escaped quotes.
 fn compact_piece_organization(encoded:str) -> str {
-    encoded.replace(r#","edit_locked":false"#,"").replace(r#","print_excluded":false"#,"").replace(r#","selection_group":"""#,"").replace(r#","arrange_fixed":false}"#,"}")
+    let organized=encoded.replace(r#","support_paint":[],"support_manual":false"#,"")
+    organized.replace(r#","edit_locked":false"#,"").replace(r#","print_excluded":false"#,"").replace(r#","selection_group":"""#,"").replace(r#","arrange_fixed":false}"#,"}")
 }
 
 // Reject older readers that would silently discard protected state.
-// Versions 1 and 2 retain their exact encoding when no locks are set.
+// Versions 1 through 3 retain their exact encoding when no support paint is set.
 fn piece_version(items:[Piece]) -> u64 {
+    for p in items {if has_support_paint(p) {return 4}}
     if locked_count(items)>0 {return 3}
     if excluded_count(items)>0 {return 2}
     1
@@ -80,6 +82,12 @@ fn project_zip(board: Board, plan: Plan, job: Job, sliced_plate: bool) -> zip.Ar
 <metadata name="Application">Engineering Slicer</metadata>
 <resources>"#
     let mapping = Map.new<u64,u64>()
+    // A marked instance can follow an unpainted copy of the same source.
+    let painted=Set.new<u64>()
+    for p in plan.parts {
+        if has_support_paint(p.item) {let _=painted.insert(p.item.source*2+p.item.filament-1)}
+    }
+    let stamps=Vec.new<PaintSource>()
     let history=Vec.new<CleanupHistory>()
     let shell_counts=Vec.new<u64>()
     let separated=false
@@ -112,7 +120,8 @@ fn project_zip(board: Board, plan: Plan, job: Job, sliced_plate: bool) -> zip.Ar
             let count=board.assets[src].shell_ends.len()
             shell_counts.push(count)
             if count>0 {separated=true}
-            write_object(mut xml_text,board.assets[src],id+1,item.name)
+            if painted.contains(key) {stamps.push(paint_source(board.assets[src],id+1))}
+            write_object(mut xml_text,board.assets[src],id+1,item.name,painted.contains(key))
         }
         item.source = mapping.get(key) ?? 0
         if plan.tools.preview_only {
@@ -154,6 +163,7 @@ fn project_zip(board: Board, plan: Plan, job: Job, sliced_plate: bool) -> zip.Ar
     if job.finish_opening.is_empty() {data=data.replace(r#","finish_opening":"","#,",")}
     if !job.finish.crossings {data=data.replace(r#","crossings":false}"#,"}")}
     if job.finish.radius_mm==0 {data=data.replace(r#","x_mm":0,"y_mm":0,"radius_mm":0}"#,"}")}
+    if !stamps.is_empty() {archive.put(paint_entry(),std.json.encode(stamps),.Deflated)?}
     if separated {archive.put("Metadata/positive-shells.json",std.json.encode(shell_counts),.Deflated)?}
     archive.put(project_metadata(),if job.limit_flow {move data} else {data.replace(",\"limit_flow\":false,",",")},.Deflated)?
     move archive
@@ -203,13 +213,13 @@ fn paired_source(mesh:Mesh) -> bool {
     true
 }
 
-fn write_object(mut xml_text: str, mesh: Mesh,id: u64,name: str) {
+fn write_object(mut xml_text: str, mesh: Mesh,id: u64,name: str,painted:bool) {
     xml_text.push("<object id=\"$id\" type=\"model\" name=\"${safe(name)}\"><mesh><vertices>")
     let ids = Map.with_capacity<Key,u64>(mesh.faces.len()/2+8)
     let triangles = std.bytes.Bytes.new()
     let next=0u64
     let shell=0u64
-    let precise= !mesh.shell_ends.is_empty() || !mesh.cleanup.is_empty() || closed_source(mesh)
+    let precise=painted || !mesh.shell_ends.is_empty() || !mesh.cleanup.is_empty() || closed_source(mesh)
     let count=mesh.faces.len()+(if precise {mesh.fine.len()} else {0u64})
     for n in 0..count {
         if shell<mesh.shell_ends.len() && mesh.shell_ends[shell]==n {
@@ -249,6 +259,9 @@ fn project_info(archive: zip.Archive) -> Project needs { std.sys.Stdio } fails {
     if !valid_support_settings(project.settings) {reject("Invalid saved support settings")?}
     let excluded=excluded_count(project.items)
     let expected=piece_version(project.items)
+    if (expected==4)!=archive.find(paint_entry()).is_some() || paint_mark_count(project.items)>24576 {
+        reject("Invalid support painting metadata")?
+    }
     if project.version!=expected || excluded==project.items.len() || project.items.is_empty() || project.items.len() > 64 { reject("Unsupported project version or object count")? }
     for p in project.items {
         if !p.selection_group.is_empty() && !valid_object_name(p.selection_group) {reject("Invalid selection group name")?}
@@ -308,6 +321,7 @@ fn decode_board_control(path: str,bytes: Vec<u8>,signal:Option<std.sync.Shared<s
                 if entry.resource==0 || entry.resource>assets.len() {reject("Cleanup history has no matching model resource.")?}
                 restore_cleanup(mut assets[entry.resource-1],entry.report)?
             }
+            if project.version==4 {verify_paint_sources(archive,project.items,assets)?}
             return Board { assets: move assets, items: move project.items }
         }
         let slots = object_slots_control(archive,signal)?

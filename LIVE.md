@@ -261,6 +261,7 @@ A processed request does not imply that project checks passed.
 | angle-limit | Show the limiting extrusion after applying a rotation and rechecking. Use a source ID from `angle_limits`. |
 | nearby-angles-start, wider-angles-start, check-angle-start, check-angles-start | Queue the corresponding action and return immediately. Use `compare-cancel` to cancel. |
 | apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
+| paint-support | In Prepare with support enabled, send `block,45`, `enforce,33` or `erase,46` using a one-based source face on the selected object. Use `manual`, `auto` or `clear` for that instance. |
 | list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
 | highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
 | lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
@@ -416,6 +417,18 @@ Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_l
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Include `--measure-paths true` or MCP `measure_paths: true` to obtain current contact. The geometric screen leaves candidate contacts null. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 
 Headless `compare_opening` accepts a relative editable `model`, an integer `opening`, a `rotation` such as `x,90` and optional `expect_sha256` from the original `check_project` program. It uses the saved settings, reevaluates a single X or Y rotation up to 90° and writes no files. Read `measured`, `trial.openings`, `trial.available`, `trial.message` and `trial.program_sha256`. Use the [CLI example](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) to compare the same trial.
+
+## Paint support
+
+Bind the target and revision after inspecting Prepare. Verify the selected part, its print and lock status and the current orientation. A surface measurement reports a part and source face number. Close the measurement and inspect again before editing. Check `objects[]` for `support_manual`, `support_blocked_faces`, `support_enforced_faces` and `support_paint`. The list is capped at 64 entries in ascending source order. The counts cover all triangles. An open manual painting tool owns the draft and blocks AI edits.
+
+```json
+{"action":"paint-support","value":"block,45"}
+```
+
+One edit fills the connected coplanar underside of the selected object. Painting the same patch again in a different mode replaces its previous marks. One Undo restores the previous set. Erase removes the selected patch. Clear also returns to automatic mode and works while support is disabled. Manual uses enforcers only. On the [bracket](validation/everyday218/README.md#keep-a-bore-clear), use `manual` then `enforce,33` for the ledge alone. Slice and check anew. A mark does not guarantee an extrusion.
+
+The offline MCP argument `support_paint` and CLI option `--support-paint` use a single string such as `1:manual;1:enforce,33`. Object numbers are one-based after layout edits and before excluding disabled rows. Invalid sequences fail as a unit. The limits are 256 edits per request, 8,192 characters, 8,192 marked faces per object and 24,576 per plate. Keep painted projects separate from Studio reference comparisons.
 
 ## Choose a contact face
 

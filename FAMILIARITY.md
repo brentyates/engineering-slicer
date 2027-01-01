@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 278 coverage
+## Build 279 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -32,7 +32,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
-| Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing | Normal support on standard single-spool SuperTack PLA | Support painting, bottom interface and pattern controls |
+| Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result | Review holds, unknowns and warnings including support starts, recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and seven finding IDs with Process links | Per-span navigation, comparisons across sessions and all experimental screens |
@@ -188,6 +188,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Adjust support and inspect the gap
+
+Build 279 puts **Support painting** on the Prepare toolbar and in **Process → Global → Support**. On the [bracket](validation/everyday218/README.md#keep-a-bore-clear), select the part and enable support. Use Fit part, Front and a short upward drag to see both undersides. In a 1440 × 900 pt Mac window, clicking the bore ceiling marked its two triangles red. Enforcing the ledge marked two more green. Done returned to Prepare. Two live Undo steps restored the exact original input. Repeat on a curved bore and check how easy it is to identify the separate patches.
 
 Build 278 adds **Top interface layers** and **Top interface spacing** after **Base pattern spacing**. On the [supported ledge](validation/everyday218/README.md#inspect-the-top-support-interface), set two layers and slice. In **Slicing Result**, choose **Show L158** beside the teal swatch. **Next L159** should turn the lines through 90°. Select move 5 on layer 158 and check the feature label. A simulated click, live navigation and Undo were verified in a light 1440 × 900 pt Mac window. Editing the last row was also tested at 1120 × 720. A human walkthrough remains open.
 

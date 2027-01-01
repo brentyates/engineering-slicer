@@ -1,0 +1,123 @@
+namespace engineering_slicer
+
+// One-based indices refer to the immutable source, never the build-space
+// triangle ordering of a slice. Two instances can have opposite marks.
+const MAX_PAINT_FACES:u64=8192
+@derive(Copy,Eq,std.Json)
+struct PaintMark {face:u64,block:bool}
+
+fn has_support_paint(p:Piece) -> bool {p.support_manual || !p.support_paint.is_empty()}
+
+fn valid_support_paint(p:Piece,mesh:Mesh) -> bool {
+    if p.support_paint.len()>MAX_PAINT_FACES {return false}
+    let last=0u64
+    for mark in p.support_paint {
+        if mark.face<=last || mark.face>mesh.faces.len() {return false}
+        last=mark.face
+    }
+    true
+}
+
+fn valid_paint_command(value:str) -> bool {
+    if among(["clear","manual","auto"],value) {return true}
+    if value.len()>24 || value.ends_with(",") {return false}
+    let fields=value.split(",")
+    if fields.len()!=2 || !among(["block","enforce","erase"],fields[0]) {return false}
+    let face=std.num.parse_u64(fields[1]) ?? 0
+    face>0 && face<=4000000 && fields[1]=="$face"
+}
+
+// Flood only across shared edges in the same solid. Two distinct flat
+// undersides on one plane must remain independently selectable.
+fn paint_patch(mesh:Mesh,face:u64) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed} {
+    let seed=mesh.faces[face-1]
+    let normal=row_unit(cross(sub(seed.b,seed.a),sub(seed.c,seed.a)))?
+    let start=0u64
+    let stop=mesh.faces.len()
+    for end in mesh.shell_ends {
+        if end>=face {stop=end;break}
+        start=end
+    }
+    let ids=Map.new<Key,u64>()
+    let links=Map.new<u64,u64>()
+    let parents=Vec.new<u64>()
+    let faces=Vec.new<u64>()
+    let hit=0u64
+    for i in start..stop {
+        let t=mesh.faces[i]
+        if i+1!=face && (contact_projection(t,seed.a,normal,0.00001)==0.0 ||
+            tilt_dot(cross(sub(t.b,t.a),sub(t.c,t.a)),normal)<=0.0) {continue}
+        let index=parents.len()
+        parents.push(index)
+        faces.push(i+1)
+        if i+1==face {hit=index}
+        let key=facet_key(t,mut ids)
+        let vs=[key.a,key.b,key.c]
+        for k in 0..3u64 {
+            let a=vs[k]
+            let b=vs[(k+1)%3]
+            if links.lookup(b*4294967296+a) is .Some(other) {
+                let x=shell_root(mut parents,other)
+                let y=shell_root(mut parents,index)
+                if x!=y {parents[std.num.max(x,y)]=std.num.min(x,y)}
+            } else {links.insert(a*4294967296+b,index)}
+        }
+    }
+    let result=Vec.new<u64>()
+    let root=shell_root(mut parents,hit)
+    for i in 0..faces.len() {
+        if shell_root(mut parents,i)==root {result.push(faces[i])}
+    }
+    move result
+}
+
+fn edit_support_paint(mut item:Piece,mesh:Mesh,p:Placement,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if item.edit_locked {reject("Unlock the object before painting support")?}
+    if !valid_paint_command(value) {reject("Expected block, enforce or erase with a face number, or clear, manual or auto")?}
+    if value=="clear" {
+        if !has_support_paint(item) {return false}
+        item.support_paint.clear()
+        item.support_manual=false
+        return true
+    }
+    if value=="manual" || value=="auto" {
+        if item.support_manual==(value=="manual") {return false}
+        item.support_manual=value=="manual"
+        return true
+    }
+    let fields=value.split(",")
+    let face=std.num.parse_u64(fields[1]) ?? 0
+    if face==0 || face>mesh.faces.len() {reject("Face is outside this object")?}
+    let t=mesh.faces[face-1]
+    let n=rotate(cross(sub(t.b,t.a),sub(t.c,t.a)),p.axis)
+    if fields[0]!="erase" && n.z>= -1e-9*length(n) {reject("Choose a downward-facing surface to paint support")?}
+    let patch=paint_patch(mesh,face)?
+    let marks=Vec.new<PaintMark>()
+    let j=0u64
+    for id in patch {
+        while j<item.support_paint.len() && item.support_paint[j].face<id {
+            marks.push(item.support_paint[j])
+            j+=1
+        }
+        if j<item.support_paint.len() && item.support_paint[j].face==id {j+=1}
+        if fields[0]!="erase" {marks.push(PaintMark{face:id,block:fields[0]=="block"})}
+    }
+    while j<item.support_paint.len() {marks.push(item.support_paint[j]);j+=1}
+    if marks.len()>MAX_PAINT_FACES {reject("Limit support painting to 8192 triangles per object")?}
+    if marks==item.support_paint {return false}
+    item.support_paint=move marks
+    true
+}
+
+fn paint_support(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let i=d.active
+    if i>=d.board.items.len() || i>=d.plan.parts.len() {reject("Select an object to paint")?}
+    if value!="clear" && (!ordinary_grid_job(d.job) || !d.job.support || d.plan.tools.preview_only) {
+        reject("Enable standard single-spool X1C PLA support on SuperTack before painting")?
+    }
+    let state=snapshot(d)
+    let src=state.items[i].source
+    if !edit_support_paint(mut state.items[i],d.board.assets[src],d.plan.parts[i],value)? {return false}
+    apply_change(mut d,move state,"Support painting · Object ${i+1} · $value",false,true)?
+    true
+}
