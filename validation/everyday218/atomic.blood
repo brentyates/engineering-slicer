@@ -1,0 +1,101 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeAtomic {
+    failed_step:u64, completed_on_failure:u64, completed:u64, undo_steps:u64
+    original_revision:u64, committed_revision:u64, stale_rejected:bool
+    original_input_sha256:str, committed_input_sha256:str, restored_input_sha256:str
+    original_program_sha256:str, committed_program_sha256:str, restored_program_sha256:str
+    preserved_layer:u64, preserved_deposit:u64
+}
+
+// Reject a collision at the end of a proposed group in a checked preview.
+// The same group without the collision must succeed at the original revision.
+fn check_native_atomic(app:str,dir:str,editable:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let steps=rail_steps()
+    let control=std.path.join(dir,"atomic-control.3mf")
+    outcome.reason="Could not prepare independent controls for the atomic edit."
+    if !ready(rails_export(app,control,steps)?) {return}
+    let before=run(app,["check-project",editable.clone(),"--plate","supertack"])?
+    let after=run(app,["check-project",control,"--plate","supertack"])?
+    if !ready(before) || !exact(before.value) || !ready(after) || !exact(after.value) ||
+        text(before.value,"program_sha256")==text(after.value,"program_sha256") {return}
+    outcome.reason="The starting two-rail preview did not match the CLI review."
+    let base=replay_40_layers(peer,initial,mut outcome)
+    if !yes(inspect_cli_match(peer,base,before.value),"ok") {return}
+    let rows=field(field(before.value,"review"),"findings")
+    let page=focus_checked(peer,base,warning(rows,"walls"),rows)
+    let original=field(page,"state")
+    let revision=count(original,"revision")
+    let layer=count(original,"layer")
+    let deposit=count(original,"deposit")
+    if !yes(page,"ok") || revision==0 || deposit==0 {return}
+
+    outcome.reason="The final colliding placement did not report zero completed edits."
+    let conflict=steps.clone()
+    // Object 2 would occupy the exact center assigned to object 1 in step 2.
+    conflict.push(RailStep{action:"place",value:steps[1].value.clone()})
+    let rejected=edit(peer,original,"atomic",std.json.encode(conflict))
+    if field(rejected,"ok").as_bool()!=.Some(false) || !yes(rejected,"atomic") ||
+        field(rejected,"completed").as_u64()!=.Some(0) || count(rejected,"failed_step")!=conflict.len() ||
+        text(rejected,"error").is_empty() {return}
+    outcome.reason="The rejected edit changed the existing check, selected move, plate or history."
+    let kept=edit(peer,original,"inspect","1")
+    let current=field(kept,"state")
+    if !yes(kept,"ok") || !same_review(original,current,revision,layer,deposit) {return}
+    for key in ["selected","layer_floor","review_focus","process_change_count","zoom","yaw","tilt","pan_x","pan_y"] {
+        if field(original,key).encode()!=field(current,key).encode() {return}
+    }
+    for key in ["timeline","objects","adhesion","review","deposit_detail","file_check","activity"] {
+        if field(kept,key).encode()!=field(page,key).encode() {return}
+    }
+
+    outcome.reason="The accepted atomic group did not produce one new unchecked Prepare revision."
+    let result=edit(peer,current,"atomic",std.json.encode(steps))
+    let state=field(result,"state")
+    if !yes(result,"ok") || !yes(result,"atomic") || count(result,"completed")!=steps.len() ||
+        count(result,"revision")!=revision+1 || !yes(state,"ok") || !unchecked(state) ||
+        count(state,"revision")!=revision+1 || text(state,"target")!=text(original,"target") ||
+        count(state,"content_revision")!=count(original,"content_revision")+1 ||
+        text(state,"mode")!="prepare" || !yes(state,"dirty") || count(state,"undo")!=1 ||
+        field(state,"redo").as_u64()!=.Some(0) || count(state,"selected")!=2 ||
+        text(state,"input_sha256").len()!=64 || text(state,"input_sha256")==text(original,"input_sha256") {return}
+
+    outcome.reason="The committed group accepted an edit at the previous revision."
+    let stale=edit(peer,original,"atomic",r#"[{"action":"rename-object","value":"Obsolete"}]"#)
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") {return}
+    outcome.reason="The group did not retain the seven action labels, plate settings or the previous check."
+    let pending=edit(peer,state,"inspect","1")
+    let timeline=field(field(pending,"timeline"),"steps")
+    let mark=timeline.at(1) ?? .Null
+    let labels=field(mark,"edits")
+    let delta=field(pending,"review_delta")
+    if !yes(pending,"ok") || !rail_settings(pending) || timeline.len()!=2 ||
+        count(mark,"number")!=count(state,"content_revision") || !labels.is_array() || labels.len()!=steps.len() ||
+        text(delta,"status")!="unchecked" || text(field(delta,"before"),"program_sha256")!=text(original,"program_sha256") {return}
+    for i in 0..labels.len() {
+        if ((labels.at(i) ?? .Null).as_str() ?? "").is_empty() {return}
+    }
+    let reviewed=rail_preview(peer,state,after.value,mut outcome)
+    if !yes(reviewed,"ok") {return}
+    let checked=field(reviewed,"state")
+    outcome.reason="A single undo did not restore the clean original input and invalidate the new check."
+    let undo=edit(peer,checked,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || text(undo,"mode")!="prepare" ||
+        text(undo,"target")!=text(original,"target") || text(undo,"input_sha256")!=text(original,"input_sha256") ||
+        field(undo,"dirty").as_bool()!=.Some(false) || field(undo,"undo").as_u64()!=.Some(0) ||
+        count(undo,"redo")!=1 || count(undo,"content_revision")!=count(original,"content_revision") {return}
+    outcome.reason="Replaying the original input after undo failed to reproduce its program and findings."
+    let restored=replay_40_layers(peer,undo,mut outcome)
+    if !yes(inspect_cli_match(peer,restored,before.value),"ok") {return}
+    outcome.program_sha256=text(checked,"program_sha256")
+    outcome.atomic=.Some(NativeAtomic{failed_step:count(rejected,"failed_step"),completed_on_failure:count(rejected,"completed"),
+        completed:count(result,"completed"),undo_steps:count(checked,"undo"),original_revision:revision,
+        committed_revision:count(state,"revision"),stale_rejected:true,preserved_layer:layer,preserved_deposit:deposit,
+        original_input_sha256:text(original,"input_sha256"),committed_input_sha256:text(state,"input_sha256"),
+        restored_input_sha256:text(restored,"input_sha256"),original_program_sha256:text(original,"program_sha256"),
+        committed_program_sha256:text(checked,"program_sha256"),restored_program_sha256:text(restored,"program_sha256")})
+    outcome.status="passed"
+    outcome.reason=""
+}

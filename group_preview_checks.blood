@@ -1,0 +1,181 @@
+namespace engineering_slicer
+
+fn proposal_test_plate() -> Workbench needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let path="examples/bolt-rail.obj"
+    let args=arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+        "--copies","2","--limit-flow","true","--limit-wipes","true"])?
+    let s=Workbench{session_id:"0123456789abcdef0123456789abcdef",d:workspace_for(path,args)?}
+    capture_process(mut s,"Opened plate")
+    move s
+}
+
+fn proposal_test_request(s:Workbench) -> LiveAction {
+    let value=r#"{"label":"Reposition rails","steps":[{"action":"select","value":"1"},{"action":"place","value":"86.25,92.75"},{"action":"select","value":"2"},{"action":"place","value":"158.25,146.75"},{"action":"rename-object","value":"Drive rail"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"adhesion","value":"skirts=1,distance=3"}]}"#
+    LiveAction{action:"propose-group",value,target:live_target(s),revision:s.revision}
+}
+
+test "group preview compares both plates without changing the active document until human approval" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let request=proposal_test_request(s)
+        let initial=input_identity(s.d)
+        let original=std.json.encode(snapshot(s.d))
+        let before=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let staged=std.json.Value.parse(atomic_reply(mut s,request))?
+        assert staged.get("ok")?.as_bool()==.Some(true) && staged.get("pending")?.as_bool()==.Some(true)
+        assert staged.get("completed")?.as_u64()==.Some(0)
+        let rev=s.revision
+        assert rev==request.revision+1 && live_target(s)==request.target
+        let .Some(g)=s.pending_group else {assert false;return}
+        assert g.title=="Reposition rails" && g.labels.len()==7 && !g.original && !g.top
+        assert g.state.active==1 && g.state.items[1].name=="Drive rail" && g.state.items[1].walls==4
+        assert g.plan.parts[0].center_x==86.25 && g.plan.parts[1].center_y==146.75 && g.state.job.skirts==1
+        let expected=std.json.encode(g.plan.parts)
+        let labels=std.json.encode(g.labels)
+        let info=live_summary(s)
+        assert info.input_sha256==initial && !info.dirty && info.undo==0 && info.selected==1
+        let .Some(visible)=info.group_preview else {assert false;return}
+        assert visible.title==g.title && std.json.encode(visible.labels)==labels && visible.parts==2 && visible.selected==2
+        assert std.json.encode(visible.analysis)==std.json.encode(g.analysis)
+        for action in ["group-current","group-top","group-proposed","group-iso"] {
+            window_command(mut s,LiveAction{action:action.clone()})
+            let .Some(view)=s.pending_group else {assert false;return}
+            assert view.original==(action=="group-current" || action=="group-top")
+            assert view.top==(action=="group-top" || action=="group-proposed")
+            assert s.revision==rev && std.json.encode(snapshot(s.d))==original
+            assert model_archive(s.d.board,s.d.plan,s.d.job)?==before && !s.dirty && s.d.undo.is_empty()
+        }
+        // Neither a new AI action nor a checkpoint may adopt the preview.
+        for op in ["undo","duplicate","group-apply","group-dismiss"] {
+            let attempt=LiveAction{action:op.clone(),target:request.target.clone(),revision:rev}
+            assert !desktop_action(mut s,attempt,true)?
+        }
+        let second=proposal_test_request(s)
+        assert !live_ok(atomic_reply(mut s,second))
+        let immediate=atomic_test_request(s,r#"[{"action":"rename-object","value":"Other name"}]"#)
+        assert !live_ok(atomic_reply(mut s,immediate))
+        assert s.revision==rev && s.pending_group.is_some() && input_identity(s.d)==initial
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let clean=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(clean)==initial && clean.undo.is_empty() && clean.mark.edits.is_empty()
+
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.pending_group.is_none() && live_summary(s).group_preview.is_none() && s.revision==rev+1
+        assert s.dirty && s.d.undo.len()==1 && s.d.mark.number==1 && s.d.active==1 && !s.d.preview
+        assert std.json.encode(s.d.plan.parts)==expected && std.json.encode(s.d.mark.edits)==labels
+        let approved=input_identity(s.d)
+        assert approved!=initial && s.d.job.skirts==1 && !live_summary(s).checked_export_available
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.d.undo.len()==1 && input_identity(s.d)==approved
+        let .Some(saved)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(saved)?)?
+        assert input_identity(restored)==approved && std.json.encode(restored.mark.edits)==labels
+        history(mut restored,true)?
+        assert input_identity(restored)==initial
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==initial && !s.dirty && s.d.redo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==approved && std.json.encode(s.d.mark.edits)==labels
+    }
+}
+
+test "group preview dismissal keeps checked bytes selection camera and redo history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Redo branch"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"review-focus",value:"walls"},false)?
+        let prior=live_summary(s)
+        let earlier=std.json.encode(s.d.redo)
+        let bytes=checked_plate(checked_download(s.d,prior.program_sha256,"supertack")?)?
+        let request=proposal_test_request(s)
+        assert prior.checked_export_available && prior.redo==1 && prior.deposit>0
+        assert live_ok(atomic_reply(mut s,request))
+        window_command(mut s,LiveAction{action:"group-top"})
+        window_command(mut s,LiveAction{action:"group-dismiss"})
+        let after=live_summary(s)
+        assert s.pending_group.is_none() && after.revision>prior.revision && prior.target==after.target
+        assert after.input_sha256==prior.input_sha256 && after.content_revision==prior.content_revision
+        assert after.undo==prior.undo && after.dirty==prior.dirty && std.json.encode(s.d.redo)==earlier
+        assert after.mode=="preview" && after.selected==prior.selected && after.review_focus=="walls"
+        assert after.layer==prior.layer && after.layer_floor==prior.layer_floor && after.deposit==prior.deposit
+        assert after.yaw==prior.yaw && after.tilt==prior.tilt && after.zoom==prior.zoom
+        assert after.pan_x==prior.pan_x && after.pan_y==prior.pan_y && after.checked_export_available
+        assert after.program_sha256==prior.program_sha256 && checked_plate(checked_download(s.d,after.program_sha256,"supertack")?)?==bytes
+        assert !live_ok(atomic_reply(mut s,request)) && s.pending_group.is_none()
+    }
+}
+
+test "group preview guards private drafts pause and stale approvals" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        for reason in ["pause","revision","target","disconnected"] {
+            let s=proposal_test_plate()?
+            let request=proposal_test_request(s)
+            let initial=input_identity(s.d)
+            s.name_pending=true
+            s.name_text="Private object draft"
+            let refusal=atomic_reply(mut s,request)
+            assert !live_ok(refusal) && !refusal.contains(s.name_text) && s.pending_group.is_none()
+            assert s.name_pending && s.name_text=="Private object draft" && s.revision==request.revision
+            s.name_pending=false
+            s.name_text=""
+            assert live_ok(atomic_reply(mut s,request)) && s.pending_group.is_some()
+            if reason=="pause" {
+                window_command(mut s,LiveAction{action:"pause"})
+                assert !s.connected && s.pending_group.is_none()
+                window_command(mut s,LiveAction{action:"pause"})
+                assert s.connected && s.pending_group.is_none()
+            } else if reason=="revision" {s.revision+=1}
+            else if reason=="target" {s.document_number+=1}
+            else {s.connected=false}
+            window_command(mut s,LiveAction{action:"group-apply"})
+            assert s.pending_group.is_none()
+            assert input_identity(s.d)==initial && s.d.serial==0 && s.d.undo.is_empty() && !s.dirty
+        }
+    }
+}
+
+test "group preview analysis discards a superseded job and never approves a program" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        let initial=input_identity(s.d)
+        let first=proposal_test_request(s)
+        assert live_ok(atomic_reply(mut s,first))
+        let worker=poll_group(mut s,.None)
+        assert group_phase(s)=="running"
+        window_command(mut s,LiveAction{action:"group-dismiss"})
+        let next=proposal_test_request(s)
+        next.value=r#"{"label":"Flip second rail","steps":[{"action":"select","value":"2"},{"action":"flip-object"}]}"#
+        assert live_ok(atomic_reply(mut s,next))
+        let rev=s.revision
+        let timer=std.time.Timer.start()
+        while worker.is_some() && timer.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_group(mut s,move worker)
+        }
+        close_group(move worker)
+        let info=live_summary(s)
+        let .Some(g)=info.group_preview else {assert false;return}
+        assert g.title=="Flip second rail" && g.analysis.phase=="complete"
+        let .Some(estimate)=g.analysis.estimate else {assert false;return}
+        assert estimate.seconds>0.0 && estimate.pla_grams>0.0
+        assert info.revision==rev && info.input_sha256==initial && !info.dirty && info.undo==0
+        assert !info.checked_export_available && s.d.layers.is_empty() && !s.d.preview
+    }
+}
+
+test "group preview MCP options cannot fall back to direct edits on malformed arguments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for flags in [r#""preview":true"#,r#""atomic":false,"preview":true,"label":"Try""#,
+            r#""atomic":"true""#,r#""atomic":true,"preview":"true""#,r#""atomic":true,"label":"Try""#,
+            r#""atomic":true,"preview":true"#,r#""atomic":true,"preview":true,"label":" ""#] {
+            let body=std.text.join([r#"{"target":"0123456789abcdef0123456789abcdef.1.1","revision":1,"steps":[{"action":"turn"}],"#,flags.clone(),"}"],"")
+            let invalid:Option<str>=try run_live_tool("slicer_batch",std.json.Value.parse(body)?)
+            assert invalid.is_none()
+        }
+    }
+}

@@ -1,0 +1,159 @@
+namespace engineering_slicer
+
+// Only synchronous document edits which read the immutable mesh pool.
+// Never put an action here that can add an asset, publish a file, run a
+// worker, change the active document, or depend on a prior review.
+fn atomic_actions() -> Vec<str> {
+    ["select","place","transform","rename-object","reset-object-name","object-process",
+        "flip-object","flip-linked","set","reset-setting","motion-limit","spool-color",
+        "build-plate","adhesion","fit-adhesion","layout","grid","clone-near","auto-arrange",
+        "shift-inside","duplicate","remove","arrange","turn"]
+}
+
+@derive(std.Json)
+struct AtomicFailure {
+    ok:bool=false,atomic:bool=true,completed:u64=0,failed_step:u64=0,error:str
+}
+
+fn atomic_error(message:str,step:u64=0) -> str {
+    std.json.encode(AtomicFailure{failed_step:step,error:message.clone()})
+}
+
+fn atomic_step(value:std.json.Value,rev:u64) -> LiveAction fails {std.Malformed,std.json.Bad} {
+    if !only_fields(value,["action","value"])? {fail std.Malformed{at:0}}
+    let a=parse_live_step(value,rev)?
+    if !among(atomic_actions(),a.action) || !recovery_label_ok(a.value) {fail std.Malformed{at:0}}
+    move a
+}
+
+fn atomic_label(a:LiveAction,number:u64) -> str {
+    let name=match a.action {
+        "select"=>"Select #$number"
+        "place"=>"Move #$number to ${a.value} mm"
+        "transform"=>"Transform #$number · ${a.value}"
+        "rename-object"=>"Name #$number · ${a.value}"
+        "reset-object-name"=>"Restore name #$number"
+        "object-process"=>"#$number · ${a.value}"
+        "flip-object"=>"Flip #$number"
+        "flip-linked"=>"Flip copies of #$number"
+        "set"=>"Global · ${a.value}"
+        "reset-setting"=>"Reset · ${a.value}"
+        "adhesion"=>"Adhesion · ${a.value}"
+        "fit-adhesion"=>"Fit adhesion · ${a.value}"
+        "motion-limit"=>"Limits · ${a.value}"
+        "spool-color"=>"Filament · ${a.value}"
+        "build-plate"=>"Plate · ${a.value}"
+        "remove"=>"Remove #$number"
+        "turn"=>"Turn #$number"
+        "duplicate"=>"Copy #$number"
+        "clone-near"=>"Copy near #$number"
+        "grid"=>"Grid #$number · ${a.value}"
+        "layout"=>"Layout · ${a.value}"
+        "auto-arrange"=>"Auto arrange · ${a.value}"
+        "shift-inside"=>"Move inside bed"
+        _=>"Arrange plate"
+    }
+    ellipsis(name,80)
+}
+
+fn atomic_step_error(d:Desk,a:LiveAction) -> str {
+    if a.action=="place" {
+        let reason=placement_error(d,a.value)
+        if !reason.is_empty() {return reason}
+    }
+    if a.action=="transform" {
+        let reason=transform_error(d,a.value)
+        if !reason.is_empty() {return reason}
+    }
+    if a.action=="select" {return "Part ${a.value} is unavailable. The plate has ${d.board.items.len()} objects."}
+    if a.action=="adhesion" {return "Adhesion unchanged or unavailable. Check the plate margins."}
+    if a.action=="flip-linked" {return "Choose linked copies with the same up axis."}
+    if a.action=="remove" {return "Keep at least one object on the plate."}
+    if a.action=="reset-object-name" {return "No source label available for this copy."}
+    if a.action=="rename-object" {return "Choose a different name for this copy."}
+    "Cannot apply ${a.action} to part ${d.active+1}. Check for an unchanged value, unsupported setting or collision."
+}
+
+fn atomic_reply(mut s:Workbench,a:LiveAction) -> str needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let preview=a.action=="propose-group"
+    if (!preview && a.action!="atomic") || !target_valid(a.target) || a.revision==0 {return atomic_error("Read status and supply the current target and revision.")}
+    let refusal=live_refusal(s,a)
+    if !refusal.is_empty() {
+        let r=std.json.Value.parse(refusal) ?? .Null
+        return atomic_error((r.get("error") ?? .Null).as_str() ?? "Inspect the window again.")
+    }
+    if recovery_prompt(s) || !s.d.choice.bytes.is_empty() || !s.confirm.is_empty() ||
+        jumping(s) || document_draft(s) || s.layer_grab.active || cut_preview_visible(s.d) ||
+        !s.busy.is_empty() || slice_active(s) || s.proposed {
+        return atomic_error("Finish the current edit, prompt or running job first.")
+    }
+    if multi(s) {return atomic_error("Select one object before editing a group of steps.")}
+    if !standard_model_edit(s.d) || s.d.detail.passed || s.d.plan.tools.preview_only ||
+        !s.d.change_script.is_empty() || !s.d.studio_config.is_empty() || !s.d.job.ams_profile.is_empty() {
+        return atomic_error("Use a standard single-spool plate for grouped edits.")
+    }
+    if a.value.len()>4608 {return atomic_error("Use at most 4096 bytes of steps.")}
+    let body=std.json.Value.parse(a.value) ?? .Null
+    if preview && !(only_fields(body,["label","steps"]) ?? false) {return atomic_error("Supply a proposal label and steps.")}
+    let label=if preview {(body.get("label") ?? .Null).as_str() ?? ""} else {""}
+    if preview && (!valid_object_name(label) || label.len()>48) {return atomic_error("Use a short proposal name (1–48 UTF-8 bytes).")}
+    let steps=if preview {body.get("steps") ?? .Null} else {move body}
+    if steps.encode().len()>4096 {return atomic_error("Use at most 4096 bytes of steps.")}
+    if !steps.is_array() || steps.len()<1 || steps.len()>12 {return atomic_error("Supply 1 to 12 ordered plate edits.")}
+    let actions=Vec.new<LiveAction>()
+    for i in 0..steps.len() {
+        let value=steps.at(i) ?? .Null
+        let op=(value.get("action") ?? .Null).as_str() ?? ""
+        if !among(atomic_actions(),op) {return atomic_error("Unsupported group action. Use plate edits only.",i+1)}
+        let parsed:Option<LiveAction>=try atomic_step(value,1)
+        let .Some(step)=move parsed else {return atomic_error("Invalid fields or value for $op.",i+1)}
+        actions.push(move step)
+    }
+
+    // The window thread owns the document for the entire request. Stage
+    // just the editing fields. No cloning of meshes, histories or toolpaths.
+    let draft=Desk{job:s.d.job.clone(),board:Board{items:s.d.board.items.clone(),assets:[]},
+        active:s.d.active,plan:s.d.plan.clone(),machine:s.d.machine.clone(),model:s.d.model.clone(),
+        camera:if s.d.preview {Camera{orbit:true,whole:true}} else {s.d.camera.clone()},
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    let trial=Workbench{d:move draft,number_base:s.number_base.clone()}
+    let labels=Vec.new<str>()
+    let failed=""
+    // No early exits or propagated errors while the pool is lent to trial.
+    trial.d.board.assets=move s.d.board.assets
+    s.d.board.assets=[]
+    for i in 0..actions.len() {
+        let step=actions[i].clone()
+        step.revision=trial.revision
+        let active=trial.d.active
+        if !(desktop_action(mut trial,step,true) ?? false) {
+            failed=atomic_step_error(trial.d,step)
+            break
+        }
+        let number=if step.action=="select" {trial.d.active+1} else {active+1}
+        labels.push(atomic_label(step,number))
+        trial.d.undo.clear()
+    }
+    s.d.board.assets=move trial.d.board.assets
+    trial.d.board.assets=[]
+    if !failed.is_empty() {return atomic_error(failed,labels.len()+1)}
+    if std.json.encode(s.d.board.items)==std.json.encode(trial.d.board.items) &&
+        std.json.encode(s.d.job)==std.json.encode(trial.d.job) {
+        return atomic_error("No net change to plate geometry or settings.",actions.len())
+    }
+
+    // Each accepted edit ran the normal planner. Publish that final plan
+    // once, preserving the real serial, history and prior review baseline.
+    let state=snapshot(trial.d)
+    let count=labels.len()
+    let title=if preview {label.clone()} else {"Edit group · $count steps"}
+    let group=GroupPreview{id:s.revision+1,target:a.target.clone(),title:move title,labels:move labels,
+        state:move state,plan:move trial.d.plan,camera:move trial.d.camera}
+    if preview {
+        s.pending_group=.Some(move group)
+        s.revision+=1
+        return "{\"ok\":true,\"atomic\":true,\"pending\":true,\"target\":${std.json.encode(a.target)},\"revision\":${s.revision},\"completed\":0,\"state\":${live_state(s)}}"
+    }
+    publish_group(mut s,move group,true)
+    "{\"ok\":true,\"atomic\":true,\"target\":${std.json.encode(a.target)},\"revision\":${s.revision},\"completed\":$count,\"state\":${live_state(s)}}"
+}

@@ -1,6 +1,6 @@
 namespace engineering_slicer
 
-const DESKTOP_BUILD:u64=233
+const DESKTOP_BUILD:u64=234
 
 // A private, single-owner socket per installed build. The UI thread applies each request between frames.
 fn live_path() -> str needs {std.sys.Env} {
@@ -94,10 +94,15 @@ fn wait_live_slice(a:LiveAction,first:str) -> str needs {std.sys.Unix,std.sys.Ne
 }
 
 fn live_client(mut s:Workbench,fd:std.os.Fd,mut w:ui.Scene<WindowAction>,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
-    let line=live_read(fd,4096,120)?
+    let line=live_read(fd,16384,120)?
     if line.is_empty() {return}
     let a=std.json.decode<LiveAction>(line)?
     if a.action.starts_with("v2/") {a.action=a.action[3..].clone()}
+    if a.action=="atomic" || a.action=="propose-group" {
+        let result=atomic_reply(mut s,a)
+        live_reply(fd,result)?
+        return
+    }
     if recovery_prompt(s) && a.action!="status" {live_reply(fd,r#"{"ok":false,"error":"Resolve recovery in the window first."}"#)?;return}
     let refusal=live_refusal(s,a)
     if !refusal.is_empty() {live_reply(fd,refusal)?;return}
@@ -158,11 +163,12 @@ fn live_tools() -> str {
     let fields="\"action\":{\"type\":\"string\",\"enum\":$choices},\"value\":{\"type\":\"string\",\"maxLength\":192}"
     let rev=r#""revision":{"type":"integer","minimum":1},"target":{"type":"string","minLength":36,"maxLength":55,"description":"Copy the target exactly from the intended window's latest status or inspection."}"#
     let step="{\"type\":\"object\",\"required\":[\"action\"],\"additionalProperties\":false,\"properties\":{$fields}}"
+    let grouped=std.text.join(atomic_actions(),", ")
     let tools:Vec<str> = [
         "{\"name\":\"slicer_live\",\"description\":\"Read status or change the visible plate. Use slicer_find_commands to discover values. Read status first. Pass its target and latest revision for every non-status action. No file or printer control.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"additionalProperties\":false,\"properties\":{$fields,$rev}}}",
         r#"{"name":"slicer_inspect","description":"Inspect the open plate, objects, dimensions, material, time, orientation estimates, reference comparison, measured openings, review results and activity. Read-only. Objects and openings are paged 32 at a time.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"page":{"type":"integer","minimum":1},"target":{"type":"string","minLength":36,"maxLength":55},"revision":{"type":"integer","minimum":1}}}}"#,
         r#"{"name":"slicer_find_commands","description":"Search live commands by words and list accepted values. Empty query lists all commands. No document access.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","maxLength":128}}}}"#,
-        "{\"name\":\"slicer_batch\",\"description\":\"Run up to 12 visible steps, checking the same target and latest revision before each. Stops at first failure or intervening edit. Completed steps remain. Inspect after review before choosing an axis.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\",\"revision\",\"steps\"],\"additionalProperties\":false,\"properties\":{$rev,\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":12,\"items\":$step}}}}"
+        "{\"name\":\"slicer_batch\",\"description\":\"Run 1–12 visible steps. By default check the latest revision before each, retaining earlier successes. With atomic=true apply one undoable group on a standard single-spool plate or leave it untouched. Use preview=true with atomic=true and a short label to stage a group for human approval. Atomic supports $grouped.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"target\",\"revision\",\"steps\"],\"additionalProperties\":false,\"properties\":{$rev,\"atomic\":{\"type\":\"boolean\",\"default\":false},\"preview\":{\"type\":\"boolean\",\"default\":false},\"label\":{\"type\":\"string\",\"maxLength\":48},\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":12,\"items\":$step}}}}"
     ]
     "{\"tools\":[${std.text.join(tools,",")}]}"
 }
@@ -285,8 +291,29 @@ fn run_live_tool(name:str,args:std.json.Value) -> str needs {std.sys.Unix,std.sy
         if q.len()>128 {fail std.Malformed{at:0}}
         return find_live(q)
     }
-    if name=="slicer_batch" && only_fields(args,["steps","revision","target"])? {
-        return live_batch(args.get("steps") ?? .Null,revision,target)?
+    if name=="slicer_batch" && only_fields(args,["steps","revision","target","atomic","preview","label"])? {
+        let steps=args.get("steps") ?? .Null
+        if has_live_field(args,"atomic") {
+            let .Some(grouped)=(args.get("atomic") ?? .Null).as_bool() else {fail std.Malformed{at:0}}
+            if grouped {
+                if !target_valid(target) || revision==0 || !steps.is_array() || steps.len()<1 || steps.len()>12 {fail std.Malformed{at:0}}
+                let value=steps.encode()
+                if value.len()>4096 {fail std.Malformed{at:0}}
+                if has_live_field(args,"preview") {
+                    let .Some(preview)=(args.get("preview") ?? .Null).as_bool() else {fail std.Malformed{at:0}}
+                    if preview {
+                        let label=(args.get("label") ?? .Null).as_str() ?? ""
+                        if !valid_object_name(label) || label.len()>48 {fail std.Malformed{at:0}}
+                        let body="{\"label\":${std.json.encode(label)},\"steps\":$value}"
+                        return live_call(LiveAction{action:"propose-group",value:move body,revision,target:target.clone()})
+                    }
+                }
+                if has_live_field(args,"label") {fail std.Malformed{at:0}}
+                return live_call(LiveAction{action:"atomic",value:move value,revision,target:target.clone()})
+            }
+        }
+        if has_live_field(args,"label") || (has_live_field(args,"preview") && (args.get("preview") ?? .Null).as_bool()!=.Some(false)) {fail std.Malformed{at:0}}
+        return live_batch(steps,revision,target)?
     }
     fail std.Malformed{at:0}
 }

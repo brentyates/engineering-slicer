@@ -1,0 +1,157 @@
+namespace engineering_slicer
+
+fn atomic_test_request(s:Workbench,steps:str) -> LiveAction {
+    LiveAction{action:"atomic",target:live_target(s),revision:s.revision,value:steps.clone()}
+}
+
+test "atomic plate preserves a checked preview on collision and commits one reversible revision" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let args=arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+            "--copies","2","--limit-flow","true","--limit-wipes","true"])?
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,args)?}
+        capture_process(mut s,"Opened plate")
+        assert desktop_action(mut s,LiveAction{action:"place",value:"86.25,92.75"},false)?
+        // Leave history on both sides of the current edit. A failed proposal
+        // must not consume serial numbers, evict undo or discard a redo branch.
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Previous branch"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"review-focus",value:"walls"},false)?
+        cache_input(mut s.d)
+        let before=live_summary(s)
+        let page=inspect_live(s,1)
+        let prior=std.json.encode(snapshot(s.d))
+        let undo=std.json.encode(s.d.undo)
+        let redo=std.json.encode(s.d.redo)
+        let serial=s.d.serial
+        let panel=s.page
+        let program=checked_plate(checked_download(s.d,before.program_sha256,"supertack")?)?
+        assert before.dirty && before.undo==1 && before.redo==1 && before.checked_export_available
+        assert before.deposit>0 && before.review_focus=="walls" && before.layer==21
+        assert hex_digest(std.crypto.sha256(program))==before.program_sha256
+
+        let steps=r#"[{"action":"select","value":"2"},{"action":"rename-object","value":"Drive rail & guide"},{"action":"place","value":"158.25,146.75"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"adhesion","value":"skirts=1,distance=3"}]"#
+        let collision=steps[..steps.len()-1].clone()
+        collision.push(r#",{"action":"place","value":"86.25,92.75"}]"#)
+        let bad=atomic_test_request(s,collision)
+        let failed=std.json.Value.parse(atomic_reply(mut s,bad))?
+        assert failed.get("ok")?.as_bool()==.Some(false) && failed.get("completed")?.as_u64()==.Some(0)
+        assert failed.get("failed_step")?.as_u64()==.Some(6) && failed.get("atomic")?.as_bool()==.Some(true)
+        assert inspect_live(s,1)==page && s.page==panel && s.d.preview && s.d.serial==serial
+        assert std.json.encode(snapshot(s.d))==prior && std.json.encode(s.d.undo)==undo && std.json.encode(s.d.redo)==redo
+        assert input_identity(s.d)==before.input_sha256
+        assert checked_plate(checked_download(s.d,before.program_sha256,"supertack")?)?==program
+
+        // Independent control through the CLI plate-action implementation.
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let plan=arrange(board.assets,board.items,job)?
+        let bytes=model_archive(board,plan,job)?
+        let control=Workbench{d:workspace_for(path,args)?}
+        load_document(mut control.d,Upload{name:"control.3mf",bytes:bytes.clone()},false,false,false)?
+        assert desktop_action(mut control,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut control,LiveAction{action:"check-project"},false)?
+        let hash=control.d.project_check.program_sha256.clone()
+        let expected=checked_plate(checked_download(control.d,hash,"supertack")?)?
+        assert hash!=before.program_sha256 && hash.len()==64
+
+        let request=atomic_test_request(s,steps)
+        let reply=std.json.Value.parse(atomic_reply(mut s,request))?
+        assert reply.get("ok")?.as_bool()==.Some(true) && reply.get("completed")?.as_u64()==.Some(5)
+        assert reply.get("revision")?.as_u64()==.Some(before.revision+1)
+        let after=live_summary(s)
+        assert reply.get("state")?.get("input_sha256")?.as_str()==.Some(after.input_sha256.clone())
+        assert after.target==before.target && after.revision==before.revision+1 && after.undo==2 && after.redo==0
+        assert after.content_revision==serial+1 && s.d.serial==serial+1 && s.d.mark.edits.len()==5
+        assert s.page==4 && s.d.mark.edits[1].contains("Drive rail & guide") && s.d.mark.edits[3].contains("32.5")
+        assert after.dirty && after.selected==2 && after.part=="Drive rail & guide" && after.mode=="prepare"
+        assert !after.checked_export_available && after.program_sha256.is_empty() && after.layers==0
+        assert after.input_sha256==input_identity(control.d) && model_archive(s.d.board,s.d.plan,s.d.job)?==bytes
+        assert !live_ok(atomic_reply(mut s,request)) && s.revision==after.revision
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.program_sha256==hash && checked_plate(checked_download(s.d,hash,"supertack")?)?==expected
+
+        let mark=std.json.encode(s.d.mark)
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert std.json.encode(snapshot(s.d))==prior && std.json.encode(s.d.undo)==undo && s.d.redo.len()==1
+        assert input_identity(s.d)==before.input_sha256 && !live_summary(s).checked_export_available
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        history(mut restored,false)?
+        assert input_identity(restored)==after.input_sha256 && std.json.encode(restored.mark)==mark
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==after.input_sha256 && std.json.encode(s.d.mark)==mark
+    }
+}
+
+test "atomic plate rejects stale clients active edits unsupported commands and net no-ops" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),
+            "--machine","x1c","--orientation","z","--plate","supertack","--copies","2"])?)?}
+        let change=r#"[{"action":"rename-object","value":"Drive rail"}]"#
+        let request=atomic_test_request(s,change)
+        let before=inspect_live(s,1)
+        let stale=request.clone()
+        stale.revision+=1
+        assert !live_ok(atomic_reply(mut s,stale))
+        let foreign=request.clone()
+        foreign.target="${s.session_id}.2.1"
+        assert !live_ok(atomic_reply(mut s,foreign))
+        s.connected=false
+        assert !live_ok(atomic_reply(mut s,request))
+        s.connected=true
+        s.name_pending=true
+        s.name_text="Private draft"
+        let pending=atomic_reply(mut s,request)
+        assert !live_ok(pending) && !pending.contains("Private draft") && s.name_pending && s.name_text=="Private draft"
+        s.name_pending=false
+        s.name_text=""
+        s.confirm="close"
+        assert !live_ok(atomic_reply(mut s,request)) && s.confirm=="close"
+        s.confirm=""
+        assert inspect_live(s,1)==before
+        for invalid in ["[]","not json",r#"[{"action":"select","value":"2"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary"},{"action":"reset-object-name"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary"},{"action":"undo"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary"},{"action":"slice"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary"},{"action":"save"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary"},{"action":"open","value":"examples/Post.obj"}]"#,
+            r#"[{"action":"rename-object","value":"Temporary","revision":2}]"#] {
+            let bad=atomic_test_request(s,invalid)
+            assert !live_ok(atomic_reply(mut s,bad)) && inspect_live(s,1)==before
+        }
+        assert queue_slice(mut s,false)
+        let busy=inspect_live(s,1)
+        let during=atomic_test_request(s,change)
+        assert !live_ok(atomic_reply(mut s,during)) && inspect_live(s,1)==busy
+    }
+}
+
+test "atomic plate bounds each group and evicts only one predecessor at the undo limit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),
+            "--machine","x1c","--orientation","z","--plate","supertack"])?)?}
+        for i in 0..48u64 {
+            assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Post $i"},false)?
+        }
+        let items=Vec.new<str>()
+        for i in 0..12u64 {items.push("{\"action\":\"rename-object\",\"value\":\"Pin $i\"}")}
+        let full=atomic_test_request(s,"[${std.text.join(items,",")}]")
+        items.push(r#"{"action":"rename-object","value":"Excess"}"#)
+        let excess=atomic_test_request(s,"[${std.text.join(items,",")}]")
+        let page=inspect_live(s,1)
+        assert !live_ok(atomic_reply(mut s,excess)) && inspect_live(s,1)==page
+        assert s.d.undo.len()==48 && s.d.undo[0].mark.number==0
+        let id=input_identity(s.d)
+        assert live_ok(atomic_reply(mut s,full))
+        assert s.d.undo.len()==48 && s.d.undo[0].mark.number==1 && s.d.mark.number==49
+        assert s.d.mark.edits.len()==12 && s.d.board.items[0].name=="Pin 11"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==id && s.d.undo.len()==47 && s.d.redo.len()==1
+    }
+}

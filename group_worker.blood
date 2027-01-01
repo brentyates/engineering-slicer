@@ -1,0 +1,109 @@
+namespace engineering_slicer
+
+// A proposal borrows the current plate's source indices. Only the meshes
+// referenced by the proposed pieces cross the thread boundary.
+struct GroupRequest {
+    d:Desk,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource
+}
+struct GroupWorker {
+    id:u64,target:str,thread:std.sys.Thread<GroupAnalysis>,cancel:std.tasks.CancelSource
+}
+
+fn group_snapshot(assets:Vec<Mesh>,g:GroupPreview) -> Desk {
+    let sources=Set.new<u64>()
+    for item in g.state.items {let _=sources.insert(item.source)}
+    let copy=Vec.with_capacity<Mesh>(assets.len())
+    for i in 0..assets.len() {
+        copy.push(if sources.contains(i) {assets[i].clone()}
+            else {Mesh{skipped:0,faces:[],lo:origin3(),hi:origin3()}})
+    }
+    Desk{
+        board:Board{assets:move copy,items:g.state.items.clone()},active:g.state.active,
+        job:g.state.job.clone(),plan:g.plan.clone(),
+        change_script:g.state.change_script.clone(),studio_config:g.state.studio_config.clone(),
+        camera:Camera{},model:"",machine:g.state.job.machine.clone(),layers:[],stats:Stats{},spool:std.bytes.Bytes.new()
+    }
+}
+
+fn run_group_worker(move req:GroupRequest) -> GroupAnalysis needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let GroupRequest{d,scripts,cancel}=move req
+    defer std.tasks.CancelSource.close(move cancel)
+    let progress=std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move progress)
+    if cancel.is_cancelled() || !(worker_slice_progress(mut d,cancel,progress) ?? false) || cancel.is_cancelled() {
+        return GroupAnalysis{phase:"failed"}
+    }
+    if scripts is .Some(profile) {estimate_snapshot(mut d,profile)}
+    if cancel.is_cancelled() || !worker_review(mut d,scripts,cancel,progress) || cancel.is_cancelled() {
+        return GroupAnalysis{phase:"failed"}
+    }
+    // Keep the findings even if replay was blocked. The sliced draft and
+    // its toolpaths are dropped here and can never become the live preview.
+    GroupAnalysis{phase:"complete",estimate:full_estimate(d.stats),review:d.project_check.review.clone()}
+}
+
+fn spawn_group(assets:Vec<Mesh>,mut g:GroupPreview) -> Option<GroupWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks} {
+    let cancel=std.tasks.CancelSource.new()
+    let copy=group_snapshot(assets,g)
+    let scripts=preview_scripts(copy)
+    let request=GroupRequest{d:move copy,scripts:move scripts,cancel:cancel.share()}
+    let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some("Review edits")},{move arg => run_group_worker(move arg)})
+    match move started {
+        .Ok(thread)=>{
+            g.analysis.phase="running"
+            .Some(GroupWorker{id:g.id,target:g.target.clone(),thread:move thread,cancel:move cancel})
+        }
+        .Err(err)=>{
+            let std.sys.Thread.SpawnError{arg,..}=move err
+            let GroupRequest{cancel:other,..}=move arg
+            std.tasks.CancelSource.close(move other)
+            std.tasks.CancelSource.close(move cancel)
+            g.analysis=GroupAnalysis{phase:"failed"}
+            .None
+        }
+    }
+}
+
+fn reap_group(move worker:GroupWorker) -> GroupAnalysis {
+    let GroupWorker{thread,cancel,..}=move worker
+    std.tasks.CancelSource.close(move cancel)
+    std.sys.Thread.join(move thread)
+}
+
+fn poll_group(mut s:Workbench,move pending:Option<GroupWorker>) -> Option<GroupWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks} {
+    let active=if s.pending_group is .Some(g) {
+        s.connected && !s.d.quit && g.id==s.revision && g.target==live_target(s)
+    } else {false}
+    if move pending is .Some(worker) {
+        let same=if s.pending_group is .Some(g) {g.id==worker.id && g.target==worker.target && g.analysis.phase=="running"} else {false}
+        if !active || !same {worker.cancel.cancel()}
+        if !worker.thread.is_finished() {return .Some(move worker)}
+        let cancelled=worker.cancel.is_cancelled()
+        let result=reap_group(move worker)
+        if same {
+            let current=move s.pending_group
+            s.pending_group=.None
+            if move current is .Some(group) {
+                group.analysis=if cancelled {GroupAnalysis{phase:"failed"}} else {move result}
+                s.pending_group=.Some(move group)
+            }
+        }
+    }
+    if active && group_phase(s)=="queued" {
+        let current=move s.pending_group
+        s.pending_group=.None
+        if move current is .Some(group) {
+            let next=spawn_group(s.d.board.assets,mut group)
+            s.pending_group=.Some(move group)
+            return move next
+        }
+    }
+    .None
+}
+
+fn close_group(move pending:Option<GroupWorker>) {
+    if move pending is .Some(worker) {
+        worker.cancel.cancel()
+        let _=reap_group(move worker)
+    }
+}

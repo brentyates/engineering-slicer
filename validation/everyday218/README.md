@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 233 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 234 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v8`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v9`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,13 +39,21 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening five isolated native windows in sequence with the compiled slicer from Build 233 or later.
+On a logged-in Mac, opt in to opening six isolated native windows in sequence with the compiled slicer from Build 234 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all five scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all six scenarios as skipped. No native scenario writes a printer archive.
+
+### Commit a group of AI edits
+
+The **native atomic edits and rollback** case starts with the same two rails and seven steps as the next case. First it slices and checks the untouched plate, compares it with the CLI and selects the isolated wall. It sends the entire group with an eighth step that would place rail 2 at the exact center of rail 1. The reply must report failure at step 8 and zero completed steps. The original revision, checked preview, selected extrusion, camera, object settings and history must remain intact.
+
+Retrying the seven valid steps at that revision must produce one Prepare revision and one history entry with all seven action labels. The prior check becomes historical. A stale rename at the old revision must fail. A fresh slice and check must match an independent CLI export of the seven edits, including the selected extrusion on rail 2. One Undo restores the clean starting input and invalidates the edited check. A third slice and check must match the original control.
+
+Inspect `atomic` for the revisions, counts, preserved layer and move, and all three input and program digests. This case exercises the grouped command on the private live socket. The next case sends individual commands.
 
 ### Edit and reopen two rails
 
@@ -128,4 +136,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 11 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and five skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 12 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and six skipped windows. Neither failed plan should carry an archive digest.

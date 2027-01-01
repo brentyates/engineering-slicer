@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 233 coverage
+## Build 234 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -24,6 +24,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| History and AI review | Step list, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | Groups cover single-spool plate edits | Revise individual steps during review |
 | Upper right | Slice, check, cancel, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -46,6 +47,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 234 opens a [named proposal](LIVE.md#review-a-group-of-edits) over the checked mixed plate. In the light Mac window, switching to Current and Top changed only the comparison. Pause returned to the isolated wall at layer 21, move 93. After Resume, applying a fresh proposal showed Select #2 and Flip #2 in one History entry. Undo group and a fresh slice recovered the original program digest. The controls use the same left list, central bed, right result, top right actions and footer as the everyday workspace.
 
 Build 233 [revises a three-part plate](mixed_revision_checks.blood). In the light Mac window, replacing Datum block detached one copy and left the other two parts in place. The save panel proposed one extension and corrected an intentionally doubled one. On reopen, Show selected the same inner wall on Rear rail at L21, move 93. Flip part #2 returned to Prepare in a single undoable edit. Check project cleared the warning and the comparison showed +55 s and +0.07 g PLA. A second pass through live MCP reproduced those values and Undo restored the old input. A real printer and a human familiarity walkthrough are still outstanding.
 

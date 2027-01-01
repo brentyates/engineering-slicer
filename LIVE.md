@@ -300,13 +300,45 @@ For headless MCP use `plan` with `plate_actions` and `compare_process`. Read `cl
 
 In a live Preview, use **S** for a single layer, **F** to set the first visible layer and **A** for the full stack. Home and End jump to the first and last layers. The selected layer is rendered in full detail. Lower layers provide sampled context. These controls preserve the checked program.
 
+## Review a group of edits
+
+Use a **preview** to ask for a decision in the native window. This example flips the second rail in the [mixed plate walkthrough](validation/everyday218/README.md#revise-one-part-of-a-mixed-plate). Read status first and substitute the current target and revision in these `slicer_batch` arguments.
+
+```json
+{
+  "target": "0123456789abcdef0123456789abcdef.1.1",
+  "revision": 6,
+  "atomic": true,
+  "preview": true,
+  "label": "Recess up",
+  "steps": [
+    {"action": "select", "value": "2"},
+    {"action": "flip-object"}
+  ]
+}
+```
+
+The equivalent CLI request uses the same label and steps.
+
+```sh
+build/engineering-slicer live propose-group '{"label":"Recess up","steps":[{"action":"select","value":"2"},{"action":"flip-object"}]}' "$revision" "$target"
+```
+
+1. Expect `pending: true` and `completed: 0`. The live revision advances once. The content revision, undo stack, selection and prior slice are unchanged. Read `group_preview` in status or `state.group_preview` in inspection. A background copy moves from queued to running to complete or failed. Wait for `analysis.phase` to reach complete before interpreting estimates or findings. A missing estimate means unavailable. The analysis can change without a revision change.
+2. In the window switch between **Current** and **Proposed**, then **Top** and **Isometric**. The steps and estimates describe the proposal in either view. Only the window can choose **Apply group** or **Dismiss**. Escape dismisses. **Pause** also dismisses and suspends live access. During review the agent can read the plate and cannot change it.
+3. Applying records a single edit in History. **Undo group** reverses it. Applying while analysis is pending is allowed. Slice and check the changed plate again before export. Dismissing preserves the original checked program. To revise a proposal, dismiss it and send updated steps with fresh status. Unaccepted proposals are excluded from recovery.
+
+For **immediate** atomic edits use `"atomic":true` without preview or label, or run `build/engineering-slicer live atomic '[{"action":"select","value":"2"},{"action":"flip-object"}]' "$revision" "$target"`. This commits all valid steps at once without a confirmation prompt. Any step failure leaves zero edits and reports a one-based `failed_step` and `error`. A request-level refusal uses step zero. Refresh status before retrying.
+
+Groups support 1–12 [plate and process edits](atomic_plate.blood) on standard single-spool plates. Select one object first. Use at most 4096 bytes of encoded steps and a proposal name of 1–48 UTF-8 bytes. Each intermediate step must be valid and the overall group must change the plate or settings. File operations, mesh replacement, slicing, checking, undo, exports and experimental modes are excluded. **Preview** requires **atomic** and a label. Use ordinary batches for sequential work such as slicing and checking.
+
 ## MCP
 
 Use `live-mcp` for the visible document. The stdio adapter provides four tools.
 
 * `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
 * `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages.
-* `slicer_batch` runs 1–12 steps on the visible document. Each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
+* `slicer_batch` runs 1–12 steps on the visible document. By default each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. For one reversible edit or a human decision, use [group review](#review-a-group-of-edits). Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
 * `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}` using the actual returned revision and target. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
 
 For a fresh sample at revision 1, substitute the target returned by status. This batch checks the slice and compares all six axes.
