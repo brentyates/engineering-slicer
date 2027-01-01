@@ -23,22 +23,67 @@ fn file_review(r:ProjectCheck) -> FileReview {
     }
 }
 
+// Preserve the spelling of the stem and the first suffix. Only trim
+// recognized repeats at the very end of a name, never directory names.
+fn one_extension(name:str,ext:str) -> str {
+    let value=name.clone()
+    if !std.text.lower(value).ends_with(ext) {return "$name$ext"}
+    while std.text.lower(value).ends_with("$ext$ext") {
+        value=value[..value.len()-ext.len()].clone()
+    }
+    move value
+}
+
+fn window_save_name(op:str,name:str) -> str {
+    if op=="viewer" {return one_extension(name,".gcode")}
+    let project=one_extension(name,".3mf")
+    let stem=project[..project.len()-4].clone()
+    if op=="export" {
+        let program=one_extension(stem,".gcode")
+        return one_extension("$program${project[project.len()-4..]}",".gcode.3mf")
+    }
+    if std.text.lower(stem).ends_with(".gcode") {return "$stem-edit.3mf"}
+    move project
+}
+
 fn project_filename(s:Workbench) -> str {
-    if !s.project_name.is_empty() {return s.project_name.clone()}
+    if !s.project_name.is_empty() {return window_save_name("save",s.project_name)}
     let name=leaf_name(s.d.model)
     if name.is_empty() {return "plate.3mf"}
-    let stem=std.path.with_extension(name,"3mf") ?? "plate.3mf"
+    let stem=one_extension(std.path.with_extension(name,"3mf") ?? "plate.3mf",".3mf")
     if std.text.lower(name).ends_with(".3mf") {return "${stem[0..stem.len()-4]}-edit.3mf"}
-    move stem
+    window_save_name("save",stem)
+}
+
+// Changing a path after the macOS panel would bypass its Replace prompt.
+// Offer the corrected name once in the same folder, then respect Cancel.
+fn window_save_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {ui.desktop.Error,std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let name=if op=="viewer" {"review.gcode"} else if op=="export" {"plate.gcode.3mf"} else {project_filename(s)}
+    let types:Vec<str>=if op=="viewer" {["gcode"]} else {["3mf"]}
+    let opts=ui.desktop.SaveFileOptions{default_name:.Some(name),allowed_extensions:move types}
+    let suffix=if op=="viewer" {".gcode"} else if op=="export" {".gcode.3mf"} else {".3mf"}
+    for _ in 0..2u64 {
+        let .Some(path)=ui.desktop.save_file(opts.clone())? else {return}
+        let leaf=leaf_name(path)
+        let proposed=window_save_name(op,leaf)
+        if proposed==leaf {save_window_file(mut s,op,path)?;return}
+        opts.default_name=.Some(move proposed)
+        opts.directory=.Some(std.path.parent(path) ?? ".")
+        opts.title=.Some("Confirm the filename with one $suffix extension")
+    }
+    s.notice="No file written. Use one $suffix extension."
 }
 
 // Only invoked after the user chooses a destination in the native dialog.
 // Keep an unsaved editable plate dirty when exporting a printer or viewer file.
 fn save_window_file(mut s:Workbench,op:str,path:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
     if op!="save" && slice_active(s) {reject("Wait for the current job before exporting.")?}
+    let leaf=leaf_name(path)
+    if leaf!=window_save_name(op,leaf) {reject("Check the file extension")?}
+    if op!="save" && !s.project_path.is_empty() && same_save_destination(s.project_path,path)? {
+        reject("Choose a destination separate from the open project.")?
+    }
     if op=="save" {
-        let lower=std.text.lower(path)
-        if !lower.ends_with(".3mf") || lower.ends_with(".gcode.3mf") {reject("Choose an editable project name")?}
         let data=model_archive(s.d.board,s.d.plan,s.d.job)?
         let expected=if !s.project_sha256.is_empty() && same_save_destination(s.project_path,path)? {s.project_sha256.clone()} else {""}
         let saved=write_editable_save(path,data,expected)?

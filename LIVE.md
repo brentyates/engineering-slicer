@@ -14,6 +14,8 @@ build/engineering-slicer live find orientation
 
 After slicing, send `layer-view` with `range=5,10` and the latest target and revision. Status includes `layer_floor`, `layer` and `layer_single`. Both endpoints are positive, one-based integers. A range with equal endpoints keeps both handles available. Only `single` locks them together. Set `deposit` to a move number. Changing just the lower bound retains this marker. A different top layer clears it. During a user drag, read status and wait until the gesture ends before editing. Refresh the revision.
 
+The user can jump to a layer or interval with G, a height with Z or a move with M. Status reports `jump_mode` as `layer`, `z` or `move` while that field is open. Typed text is private to the window. Status and inspection remain available. Wait until `jump_mode` is empty, then read the current target, revision and selection before editing. The equivalent live commands are `layer`, `layer-view` with `range=110,290` or `z=43.1`, and `deposit`.
+
 Inspection includes `feature_seconds` for the entire estimated X1C program. Each row has a feature name and unrounded seconds. An empty array means no breakdown is available. Compare with `stats.feature_seconds` from the CLI estimate. These timings do not measure hardware performance.
 
 The offline `viewer_copy` tool verifies a raw machine program against the saved archive. Inspect it as text only. Bambu Studio 02.08.02.61 quit while opening a verified test copy on macOS.

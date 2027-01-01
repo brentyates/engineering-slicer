@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 227 coverage
+## Build 228 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -22,7 +22,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds | Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
-| Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Direct number entry for a layer and physical trackpad comparison |
+| Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and a unified warning list |
 | Upper right | Slice, check, cancel, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -44,6 +44,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 228 places **Go to…** above the right slider and makes the move count under the plate clickable. The [scene test](preview_jump_checks.blood) covers focus at compact and standard sizes. In a native Mac window, the [320-layer housing](validation/everyday218/README.md#reproduce-the-curved-housing) retained its checked program when jumping forward and back, typing an invalid layer and switching to Single. Test the first place a person looks for a jump control, and whether the result at a height between layers is clear.
 
 In Build 227, a Mac window running in light mode accepted R, a Shift drag to 75° around Z, Return, S and a Shift drag to 130%. The dimensions and preview changed before each commit. Two undos restored the original input. Escape dismissed separate scale and rotation proposals from live MCP without changing the part. These were synthesized mouse and key events. A walkthrough with a person using both a mouse and a trackpad remains open.
 

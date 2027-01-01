@@ -1,7 +1,58 @@
 namespace engineering_slicer
 
+test "window save names preserve unusual stems and distinguish project, printer and raw files" {
+    assert window_save_name("save","軸.v2.3MF.3mf.3MF")=="軸.v2.3MF"
+    assert window_save_name("save","gear.3mf.v2.3mf")=="gear.3mf.v2.3mf"
+    assert window_save_name("save","gear.gcode.3mf.3mf")=="gear.gcode-edit.3mf"
+    assert window_save_name("export","軸.3MF")=="軸.gcode.3MF"
+    assert window_save_name("export","gear.gcode.3mf.3mf")=="gear.gcode.3mf"
+    assert window_save_name("export","gear.GCODE.3MF.gcode.3mf")=="gear.GCODE.3MF"
+    assert window_save_name("viewer","gear.3mf.gcode.GCODE")=="gear.3mf.gcode"
+}
+
+test "window save dialog confirms the actual destination after a repeated extension" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("name-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.join(tmp.path(),"folder.3mf.3mf")
+        std.sys.Fs.create_dir(root)?
+        let model="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack"])?)?}
+        s.d.model="test.3mf.3mf"
+        assert project_filename(s)=="test-edit.3mf"
+        s.d.model="test.3mf.stl"
+        assert project_filename(s)=="test.3mf"
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        let revision=s.revision
+        let original=std.path.join(root,"test.3mf")
+        let doubled=std.path.join(root,"test.3mf.3mf")
+        let selected=std.path.join(root,"elsewhere.3MF")
+        std.sys.Fs.write_atomic(original,"unchanged")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        file_dialog(mut s,"save")?
+        let calls=ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len()==2 && calls[1].directory==.Some(root.clone()) && calls[1].default_name==.Some("test.3mf")
+        assert s.dirty && s.revision==revision && s.project_path.is_empty()
+        assert !std.sys.Fs.exists(doubled)? && std.sys.Fs.read_text(original)?=="unchanged"
+
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        file_dialog(mut s,"save")?
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len()==4 && s.notice.contains("No file written")
+        assert s.dirty && s.revision==revision && !std.sys.Fs.exists(doubled)?
+
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(selected.clone()))
+        file_dialog(mut s,"save")?
+        assert !s.dirty && s.revision==revision+1 && project_filename(s)=="elsewhere.3MF"
+        assert s.project_path==selected && s.project_sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(selected)?))
+        assert !std.sys.Fs.exists(doubled)? && std.sys.Fs.read_text(original)?=="unchanged"
+    }
+}
+
 test "native exports require review, preserve dirty state and withhold viewer on failed disk check" {
-    provide {std.sys.Host,std.tasks.PoolTasks} {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
         if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
         let tmp=std.r#test.TempDir.with_prefix("receipt")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -17,11 +68,27 @@ test "native exports require review, preserve dirty state and withhold viewer on
         assert desktop_action(mut s,LiveAction{action:"apply-motion-limits"},true)?
         assert s.dirty && s.d.project_check.checked_export_available
         let before=s.revision
-        save_window_file(mut s,"export",path)?
+        // An imported editable project can already have a printer suffix.
+        let imported=std.path.join(tmp.path(),"mistaken.gcode.3mf")
+        std.sys.Fs.write_atomic(imported,"source project")?
+        s.project_path=imported.clone()
+        let collision:Option<()> = try save_window_file(mut s,"export",imported)
+        assert collision.is_none() && std.sys.Fs.read_text(imported)?=="source project"
+        assert s.dirty && s.revision==before && s.d.project_check.checked_export_available
+        let project=std.path.join(tmp.path(),"private-output.3mf")
+        std.sys.Fs.write_atomic(project,"keep")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(project.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+        file_dialog(mut s,"export")?
+        assert std.sys.Fs.read_text(project)?=="keep"
+        assert ui.desktop.MemoryDesktopCtrl.save_calls()[1].default_name==.Some("private-output.gcode.3mf")
         let f=file_review(s.d.project_check)
         assert f.status=="archive" && !f.viewer_verified && s.dirty && s.revision==before+1
         assert f.archive_sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(path)?))
-        save_window_file(mut s,"viewer",view)?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("$view.gcode"))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(view.clone()))
+        file_dialog(mut s,"viewer")?
+        assert !std.sys.Fs.exists("$view.gcode")?
         assert file_review(s.d.project_check).viewer_verified && s.dirty
         assert std.bytes.eq(std.sys.Fs.read(view)?,checked_plate(std.sys.Fs.read(path)?)?)
         let response=inspect_live(s,1)

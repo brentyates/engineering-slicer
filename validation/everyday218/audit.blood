@@ -1,0 +1,104 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct Replay {
+    layers:u64,top_mm:f64,moves:u64,arcs:u64
+    wall_warning_layer:u64,isolated_mm:f64
+}
+
+@derive(std.Json)
+struct Audit {
+    wall_seams:u64,max_arc_error_mm:f64
+    support_planes:u64,first_support_layer:u64,last_support_layer:u64
+    support_moves:u64,support_miss_mm:f64,last_support_mm:f64
+}
+
+fn measure(v:std.json.Value,key:str) -> f64 {field(v,key).as_f64() ?? -1.0}
+
+fn replay_record(check:std.json.Value) -> Replay {
+    let walls=field(check,"walls")
+    Replay{layers:count(check,"layers"),top_mm:measure(check,"top_mm"),
+        moves:count(check,"moves"),arcs:count(check,"arcs"),
+        wall_warning_layer:count(walls,"layer"),isolated_mm:measure(walls,"isolated_mm")}
+}
+
+// Compare X1C instructions in the checked archive to both the reopened
+// editable project and the per-feature estimate. An archive digest alone
+// cannot prove that these paths contain the intended features.
+fn audit_record(stats:std.json.Value,report:std.json.Value) -> Audit {
+    let support=field(report,"support_audit")
+    let motion=field(field(report,"x1c_audit"),"motion")
+    Audit{wall_seams:count(stats,"wall_seams"),max_arc_error_mm:measure(stats,"max_arc_error_mm"),
+        support_planes:count(support,"planes"),first_support_layer:count(stats,"first_support_layer"),
+        last_support_layer:count(stats,"last_support_layer"),
+        support_moves:count(field(motion,"support_feed"),"checked"),support_miss_mm:measure(support,"miss_mm"),
+        last_support_mm:measure(field(support,"focus"),"length_mm")}
+}
+
+fn motion_matches(report:std.json.Value,r:Replay,hash:str,layers:u64) -> bool {
+    let x=field(report,"x1c_audit")
+    let motion=field(x,"motion")
+    yes(report,"checksum_verified") && yes(x,"checked") && text(x,"program_sha256")==hash &&
+        text(x,"plate")=="supertack" && count(x,"bed_c")==45 && count(x,"nozzle_c")==220 &&
+        measure(x,"layer_mm")==0.2 && yes(field(x,"cycle"),"checked") && yes(field(x,"footprint"),"checked") &&
+        count(x,"layer_changes")==layers && count(x,"scheduled_layers")==layers &&
+        count(motion,"checked_layers")==layers && count(report,"outer_layers")==layers &&
+        count(report,"layers")==layers && r.layers==layers && r.top_mm==layers.to_f64()*0.2 &&
+        measure(report,"top_z")==r.top_mm && r.moves>0 && count(report,"extrusion_moves")==r.moves &&
+        count(motion,"deposited_moves")==r.moves && count(motion,"arc_moves")==r.arcs && r.isolated_mm>=0.0
+}
+
+fn audited_plate(app:str,dir:str,ledge:bool,mut outcome:Case) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let name=if ledge {"ledge"} else {"housing"}
+    let layers=if ledge {180u64} else {320u64}
+    let model=if ledge {"examples/ledge.obj"} else {std.path.join(dir,"housing.obj")}
+    if !ledge {std.sys.Fs.write_atomic(model,housing_obj())?}
+    let project=std.path.join(dir,"$name.3mf")
+    let archive=std.path.join(dir,"$name.gcode.3mf")
+    let args=options("export",model)
+    if ledge {args.push("--support")}
+    args.push("-o")
+    args.push(project.clone())
+    outcome.reason="Could not save an editable $name."
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="Unexpected mesh, support choice or layer count after reopening the $name."
+    let est=run(app,["estimate",project.clone(),"--plate","supertack"])?
+    let plan=field(est.value,"plan")
+    let settings=field(est.value,"settings")
+    if !ready(est) || count(plan,"layers")!=layers || count(plan,"triangles")!=if ledge {20u64} else {3584u64} ||
+        field(settings,"support").as_bool()!=.Some(ledge) {return}
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Independent X1C motion audit did not match $name replay."
+    let .Some(r)=outcome.replay else {return}
+    let inspect:Vec<str>=["inspect",archive,"--x1c-audit","true","--support-audit","true"]
+    if ledge {inspect.push("--support-z");inspect.push("31.8")}
+    let inspected=run(app,move inspect)?
+    let report=inspected.value
+    if !ready(inspected) || !motion_matches(report,r,outcome.program_sha256,layers) {return}
+    let stats=field(est.value,"stats")
+    let a=audit_record(stats,report)
+    outcome.audit=.Some(a.clone())
+    if ledge {
+        outcome.reason="The ledge lost support, its one-layer gap or its bridge paths."
+        // The underside is at 32 mm. With 0.2 mm layers the first shelf
+        // paths are on 161, layer 160 is the air gap, and 159 ends support.
+        let support=field(report,"support_audit")
+        let last=field(support,"focus")
+        if !yes(support,"checked") || a.first_support_layer!=1 || a.last_support_layer!=159 ||
+            count(stats,"support_layers")!=159 || a.support_planes!=159 || count(support,"pairs")!=158 ||
+            count(last,"layer")!=159 || measure(last,"z_mm")!=31.8 || a.last_support_mm<=0.0 ||
+            measure(last,"miss_mm")!=0.0 || measure(last,"near_mm")<a.last_support_mm-0.01 ||
+            a.support_moves==0 || a.support_miss_mm<0.0 || measure(support,"bed_mm")<=0.0 ||
+            count(field(report,"first_layer"),"support_moves")==0 || count(report,"bridge_layers")==0 {return}
+    } else {
+        outcome.reason="The housing lost fitted arcs, exceeded the arc tolerance or gained supports."
+        if !yes(settings,"arc_fitting") || measure(settings,"arc_tolerance")!=0.012 ||
+            a.wall_seams<layers || r.arcs<layers || count(stats,"arc_moves")!=r.arcs ||
+            a.max_arc_error_mm<=0.0 || a.max_arc_error_mm>0.012 || a.support_moves!=0 ||
+            a.support_planes!=0 || count(stats,"support_layers")!=0 {return}
+    }
+    outcome.status="passed"
+    outcome.reason=""
+}
