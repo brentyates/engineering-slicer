@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+test "cut part accepts one literal side and micron-grid bed height" {
+    for value in ["lower,7.8","upper,3.2","lower,15","upper,0.001","lower,249.999","upper,3.200"] {
+        assert parse_cut(value).is_some()
+    }
+    for value in ["","7.8","lower,","left,2","Upper,3","upper,0","lower,-1","lower,250","upper,01",
+        "upper,NaN","lower,1e1","upper,+2","lower,.3","upper,1.","lower,3.1234","lower, 1",
+        "upper,1 ","lower,1,2","lower,2..3","lower,1,"] {
+        assert parse_cut(value).is_none()
+    }
+}
+
+test "cut part bakes one scaled copy without recentering an asymmetric retained piece" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--copies","2","--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?
+        assert transform_part(mut d,"percent=50,rotate=90,x=80,y=95")?
+        assert set_object_process(mut d,"walls=4,infill=32.5")?
+        let peer=d.plan.parts[1].clone()
+        let mark=d.undo.len()
+        let before=model_archive(d.board,d.plan,d.job)?
+        assert can_cut(d) && d.board.assets.len()==1
+        assert cut_part(mut d,"lower,1.4")?
+        assert d.undo.len()==mark+1 && d.board.assets.len()==2 && d.active==0
+        let p=d.plan.parts[0]
+        assert p.item.source!=peer.item.source && p.item.turns==0 && p.item.scale==1.0 && p.axis==0 && p.item.axis==0
+        assert p.item.walls==4 && p.item.density==0.325 && d.job.limit_flow && d.job.limit_wipes
+        // Y covered 91–99 before the cut. Its lower rectangle retains 91–96.
+        assert p.center_x==80.0 && p.center_y==93.5 && p.size.x==4.0 && p.size.y==5.0 && (p.size.z-1.4).abs()<1e-6
+        assert d.plan.parts[1].center_x==peer.center_x && d.plan.parts[1].center_y==peer.center_y
+        assert d.plan.parts[1].item.source==peer.item.source && d.plan.parts[1].size.z==9.0
+        let after=model_archive(d.board,d.plan,d.job)?
+        history(mut d,true)?
+        assert d.undo.len()==mark && model_archive(d.board,d.plan,d.job)?==before
+        history(mut d,false)?
+        assert model_archive(d.board,d.plan,d.job)?==after
+        load_document(mut d,Upload{name:"cut.3mf",bytes:move after},false,false,false)?
+        assert d.board.assets.len()==2 && d.plan.parts[0].center_y==93.5 && d.plan.parts[0].item.walls==4
+        assert (d.plan.parts[0].size.z-1.4).abs()<1e-6 && d.plan.parts[1].size.z==9.0
+        assert d.plan.parts[1].center_x==peer.center_x && d.plan.parts[1].center_y==peer.center_y
+    }
+}
+
+test "cut part protects preview on failure and seats the upper piece on the bed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","-z","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        assert d.preview && can_cut(d)
+        let original=model_archive(d.board,d.plan,d.job)?
+        let count=d.layers.len()
+        for bad in ["upper,9","upper,8.95","lower,0.01","lower,40","lower,-1"] {
+            assert !cut_part(mut d,bad)?
+        }
+        assert d.preview && count==d.layers.len() && d.undo.is_empty() && d.board.assets.len()==1
+        assert model_archive(d.board,d.plan,d.job)?==original
+        assert cut_part(mut d,"upper,3.25")?
+        let p=d.plan.parts[0]
+        let m=d.board.assets[p.item.source]
+        assert p.axis==0 && p.size.z==5.75 && p.size.x==10.0 && p.center_x==125.0 && p.center_y==128.0
+        assert locate(m.lo,p).z==0.0 && locate(m.hi,p).z==5.75
+        assert !d.preview && d.layers.is_empty() && d.undo.len()==1 && !d.project_check.checked_export_available
+        d.job.experimental=true
+        assert !can_cut(d) && !cut_part(mut d,"lower,2")? && d.undo.len()==1
+    }
+}
+
+test "cut part is a headless plate edit only and validates side before changing the plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let steps=r#"[{"action":"place","value":"75,80"},{"action":"cut-part","value":"lower,3.2"}]"#
+        let o=arguments(["plan","examples/step.obj","--machine","x1c","--plate","supertack","--orientation","z","--plate-actions",steps])?
+        let r=execute("plan",o,"")?
+        let p=r.plan.parts[0]
+        assert p.center_x==72.0 && p.center_y==80.0 && p.size.x==10.0 && (p.size.z-3.2).abs()<1e-6
+        let direct:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"cut-part","value":"lower,3.2"}"#)?,1)
+        assert direct.is_none()
+        for bad in [r#"[{"action":"cut-part","value":3}]"#,r#"[{"action":"cut-part"}]"#,
+            r#"[{"action":"cut-part","value":"lower,3","path":"x"}]"#,r#"[{"action":"cut-part","value":"both,3"}]"#,
+            r#"[{"action":"cut-part","value":"upper,15"}]"#] {
+            let invalid=o.clone()
+            invalid.data.insert("plate_actions",bad.clone())
+            let failed:Option<Report>=try execute("plan",invalid,"")
+            assert failed.is_none()
+        }
+    }
+}

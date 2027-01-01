@@ -46,6 +46,10 @@ In Prepare, select a part and choose **Lay on face / Rotate** on the right. Clic
 
 Both commands keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
 
+To remove one end of a part, select **Horizontal cut** in Prepare. Enter the plane height above the bed and pick the side to keep. Red shows what will be removed. **Check cut** slices a separate copy. Review its dimensions and warnings before applying. Keeping the upper piece places its newly cut face on the bed. Apply changes only the selected copy. Undo restores the original while the edit remains in history. Save to a new project if you want both versions.
+
+When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
+
 For mixed parts, try **Objects → Auto arrange**. Select a minimum gap with fixed rotations or allow quarter turns. The search fits rectangular footprints, checks the X1C boundaries and preserves object settings. It may miss a feasible layout. Undo restores every previous position.
 
 Use **+ Add** to import several models and arrange the whole plate in one step. To keep placement when a CAD model changes, choose **Objects → Replace mesh**. Select one revised STL or OBJ for the selected part or all linked copies. The up axis, rotation, scale, center, filament and local process settings stay with each instance. Undo restores the previous geometry.

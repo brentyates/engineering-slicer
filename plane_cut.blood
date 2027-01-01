@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+fn lid_same(a:V,b:V) -> bool {a.x==b.x && a.y==b.y}
+
+fn plane_lid_area(points:Vec<V>) -> f64 {
+    let sum=0.0f64
+    for i in 1..points.len()-1 {sum+=lid_turn(points[0],points[i],points[i+1])}
+    0.5*sum
+}
+
+// A bridge must remain in material and touch the boundary only at
+// its two endpoints. Collinear contacts and previously used endpoints
+// are deliberately excluded, even when a triangulation might exist.
+fn clear_lid_link(a:V,b:V,points:Vec<V>) -> bool {
+    let p=points[points.len()-1]
+    let uses=0u64
+    for q in points {
+        if lid_same(q,a) || lid_same(q,b) {uses+=1}
+        if lid_same(p,a) || lid_same(p,b) {
+            if lid_turn(a,b,q).abs()<1e-12 {return false}
+        } else if lid_same(q,a) || lid_same(q,b) {
+            if lid_turn(a,b,p).abs()<1e-12 {return false}
+        } else if gap_between(lid_xy(a),lid_xy(b),lid_xy(p),lid_xy(q))<=1e-9 {return false}
+        p=q
+    }
+    uses<=1
+}
+
+fn plane_bridge(contour:Vec<V>,hole:Vec<V>,rings:Vec<Vec<V>>,mut budget:u64) -> Vec<V> needs {std.sys.Stdio} fails {std.Malformed} {
+    let start=0u64
+    for k in 1..hole.len() {
+        if hole[k].x<hole[start].x || (hole[k].x==hole[start].x && hole[k].y<hole[start].y) {start=k}
+    }
+    let target=hole[start]
+    let index=contour.len()
+    let nearest=1e20f64
+    for k in 0..contour.len() {
+        let p=contour[k]
+        let length_mm=dist(lid_xy(p),lid_xy(target))
+        if length_mm>=nearest {continue}
+        if budget<contour.len() {reject("Too many cap boundary tests")?}
+        budget-=contour.len()
+        if !clear_lid_link(p,target,contour) {continue}
+        let middle=V{x:(p.x+target.x)*0.5,y:(p.y+target.y)*0.5,z:target.z}
+        let visible=true
+        let depth=0u64
+        for ring in rings {
+            if budget<ring.len() {reject("Too many cap visibility tests")?}
+            budget-=ring.len()
+            if !clear_lid_link(p,target,ring) {visible=false;break}
+            if lid_inside(middle,ring) {depth+=1}
+        }
+        if !visible || depth!=1 {continue}
+        index=k
+        nearest=length_mm
+    }
+    if index==contour.len() {reject("Cannot bridge the opening at this cut. Try another height.")?}
+    let joined=Vec.with_capacity<V>(contour.len()+hole.len()+2)
+    for k in 0..=index {joined.push(contour[k])}
+    for k in 0..=hole.len() {joined.push(hole[(k+start)%hole.len()])}
+    for k in index..contour.len() {joined.push(contour[k])}
+    move joined
+}
+
+// check_lids has already rejected intersections and touching rings.
+// Accept only one level of strictly enclosed, oppositely wound holes.
+fn plane_lids(mut bytes:std.bytes.Bytes,rings:Vec<Vec<V>>,mut budget:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let owner=Vec.filled<u64>(rings.len(),rings.len())
+    let area=0.0f64
+    for i in 0..rings.len() {
+        let signed=plane_lid_area(rings[i])
+        for j in 0..rings.len() {
+            if i==j || !lid_inside(rings[i][0],rings[j]) {continue}
+            if owner[i]!=rings.len() {reject("Cut crosses nested shells")?}
+            owner[i]=j
+        }
+        if signed.abs()<=1e-8 || (signed>0.0)!=(owner[i]==rings.len()) {reject("Inconsistent cap winding")?}
+        area+=signed
+    }
+    let closed=0.0f64
+    for i in 0..rings.len() {
+        if owner[i]!=rings.len() {continue}
+        let contour=rings[i].clone()
+        for j in 0..rings.len() {
+            if owner[j]==i {contour=plane_bridge(contour,rings[j],rings,mut budget)?}
+        }
+        closed+=close_lid(mut bytes,contour,mut budget,contour.len()!=rings[i].len())?
+    }
+    if area<=0.0 || (area-closed).abs()>1e-7*area.max(1.0) {reject("Cut cap area mismatch")?}
+    closed
+}
+
+// For the upper piece use a proper half turn about X through the cut,
+// never a reflection. Subtract before storage so a short remnant keeps
+// its true height. The section goes through the shared lower clipper.
+fn plane_vertex(v:V,p:Placement,z:f64,upper:bool) -> V {
+    let q=locate(v,p)
+    if upper {V{x:q.x,y: -q.y,z:z-q.z}} else {q}
+}
+
+fn plane_restore(t:Tri) -> Tri {
+    Tri{a:rotate(t.a,1),b:rotate(t.b,1),c:rotate(t.c,1)}
+}
+
+fn cut_mesh(mesh:Mesh,p:Placement,z:f64,upper:bool) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(z>0.0 && z<p.size.z) || p.axis<0 || p.axis>5 || p.item.turns>3 || !mesh.shell_ends.is_empty() {
+        reject("Choose an interior height on a single closed mesh.")?
+    }
+    let placed=Mesh{lo:V{x:1e9,y:1e9,z:1e9},hi:V{x: -1e9,y: -1e9,z: -1e9},
+        faces:Vec.with_capacity<Tri>(mesh.faces.len()),fine:[],skipped:mesh.skipped}
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let f=joint_face(mesh,i)
+        let q=Tri{a:plane_vertex(f.a,p,z,upper),b:plane_vertex(f.b,p,z,upper),c:plane_vertex(f.c,p,z,upper)}
+        if i>=mesh.faces.len() {placed.fine.push(q);continue}
+        placed.lo=tilt_lo(placed.lo,tilt_lo(q.a,tilt_lo(q.b,q.c)))
+        placed.hi=tilt_hi(placed.hi,tilt_hi(q.a,tilt_hi(q.b,q.c)))
+        placed.faces.push(q)
+    }
+    let result=clip_below(placed,if upper {0.0} else {z},true,true)?
+    let out=read_mesh(result.stl)?
+    if upper {
+        for i in 0..out.faces.len() {out.faces[i]=plane_restore(out.faces[i])}
+        for i in 0..out.fine.len() {out.fine[i]=plane_restore(out.fine[i])}
+        let a=rotate(out.lo,1)
+        let b=rotate(out.hi,1)
+        out.lo=tilt_lo(a,b)
+        out.hi=tilt_hi(a,b)
+    }
+    let expected=if upper {p.size.z-z} else {z}
+    if out.lo.z.abs()>1e-6 || (out.hi.z-expected).abs()>0.00005 {reject("Cut changed the requested height")?}
+    validate(out)?
+    move out
+}

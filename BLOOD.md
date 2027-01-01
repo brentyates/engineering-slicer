@@ -2,6 +2,23 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 216 development batch
+
+The [horizontal cut exercise](validation/cut216/README.md) used parallel work on cap triangulation, part placement and native preview. Integration added the isolated slice and replay, shared revision handling, CLI and MCP checks. The mesh clipper reused the sample cutter. The original sample path still rejects holes. The part editor can bridge simple enclosed holes and checks the summed cap area, winding, volume and paired mesh edges. A focused rail test initially assumed the wide counterbores faced upward. The actual mesh places them on the bottom. Tests now check both cut heights against their respective areas and exclude every bore center.
+
+The final uncached native suite ran 919 tests in 30.61 s with four workers. The release rebuild in the same checkout took 9.60 s. The two runs overlapped. The fixed X1C preflight retained its 7,096 moves and original digest. Full project checks below ran as concurrent jobs with three Blood threads each. Durations are individual observations including replay. They exclude package readback and Studio.
+
+| Plate | Retained piece | Check ms | Moves | Arcs | Reopened G-code bytes |
+|---|---|---:|---:|---:|---:|
+| Wedge | Lower 7.8 mm | 16.5 | 4,084 | 0 | 253,901 |
+| Rail | Above 3.8 mm | 29.5 | 3,294 | 123 | 285,498 |
+| Pose A | Lower 99.4 mm | 6,532 | 247,884 | 13,400 | 11,657,727 |
+| Pose B | Lower 99.0 mm | 2,442 | 308,047 | 16,120 | 16,417,938 |
+
+All four cut programs reproduced every byte on local replay and readback. The native trial, checked headless project and applied document matched for both private poses. Undo, slice and recheck restored the original program digest and narrow-tip hold for each. No uncropped input was approved through a warning override. These cuts remove roughly 0.189 and 0.406 mm of real height. Only use a cut where the missing material is acceptable.
+
+Studio 02.08.02.61 sliced each cut three times. All twelve comparisons aligned on non-bed model intervals and differed at byte 24 and on first-layer extrusion. The maximum span differences were zero within tolerance on the two public models, 0.360 mm on pose A and 0.475 mm on pose B. The private Studio references varied in bytes across repeats. The cut poses retained 150 and 89 outline warnings and 111 and 74 skipped wall loops respectively. Wall isolation and actual print quality remain unresolved. No printer test was performed.
+
 ## Build 215 development batch
 
 The [shoulder exercise](validation/island215/README.md) compares an isolated wall failure with three identical Studio references. Separate agents checked the underlying mesh, reviewed the smaller bead for overfill and exercised the native endpoint marker. A review found that a long 0.40 mm sliver could pass a source area cap but take two almost coincident passes. The new recovery also bounds path length and deposited volume and requires clearance on the preceding section. The existing whole-layer terminal fallback is unchanged.

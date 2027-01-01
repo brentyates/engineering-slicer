@@ -1,0 +1,82 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct CutTrial {
+    attempted:bool=false, available:bool=false, value:str="", part:u64=0
+    side:str="", z_mm:f64=0.0, removed_mm:f64=0.0, original_height_mm:f64=0.0
+    size_mm:V=V{x:0.0,y:0.0,z:0.0}, center_mm:XY=XY{x:0.0,y:0.0}
+    layers:u64=0, omitted:u64=0, missing_planes:u64=0, short_mm:f64=0.0, isolated_mm:f64=0.0
+    seconds:f64=0.0, grams_pla:f64=0.0, opening_attention:bool=false
+    program_sha256:str="", message:str=""
+}
+
+// Only offer an automatic plane for a recorded omission on this copy.
+// Use deposited Z, not the center of the missing section.
+fn cut_tip_value(d:Desk) -> str {
+    if !d.preview || !can_cut(d) {return ""}
+    for t in d.tips.planes {
+        if t.info.part==d.active+1 && t.info.last_layer>0 && t.info.last_z_mm>0.0 &&
+           t.info.last_z_mm<d.plan.parts[d.active].size.z {
+            return "lower,${mm3dp(t.info.last_z_mm)}"
+        }
+    }
+    ""
+}
+
+fn evaluate_cut(d:Desk,mut row:CutTrial) needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let trial=Desk{board:d.board.clone(),plan:d.plan.clone(),job:d.job.clone(),active:d.active,
+        machine:d.machine.clone(),model:d.model.clone(),studio_config:d.studio_config.clone(),
+        change_script:d.change_script.clone(),camera:Camera{},layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    if row.original_height_mm-row.removed_mm+1e-6<d.job.initial_height {
+        row.message="Keep at least one full first layer."
+        return
+    }
+    row.message="Cannot close or place this piece. Try shifting the cut away from a vertex."
+    if !cut_part(mut trial,row.value)? {return}
+    let p=trial.plan.parts[trial.active]
+    row.size_mm=p.size
+    row.center_mm=XY{x:p.center_x,y:p.center_y}
+    row.removed_mm=row.original_height_mm-p.size.z
+    row.message="The cut plate could not be sliced."
+    slice_for_review(mut trial)?
+    row.layers=trial.layers.len()
+    row.omitted=trial.tips.planes.len()
+    row.missing_planes=trial.stats.outline.missing_planes
+    row.short_mm=trial.stats.outline.short_mm
+    if row.omitted>0 {row.message="Skipped top sections remain on this plate.";return}
+    editor_check(mut trial,0.03)
+    let r=trial.project_check
+    row.isolated_mm=r.walls.isolated_mm
+    row.opening_attention=r.bores.attention
+    row.seconds=if trial.stats.estimated_total_seconds>0.0 {trial.stats.estimated_total_seconds} else {trial.stats.motion_minutes*60.0}
+    row.grams_pla=if trial.stats.estimated_grams_pla>0.0 {trial.stats.estimated_grams_pla} else {trial.stats.grams_pla}
+    row.available=r.passed && r.checked_export_available && r.exact && r.replay_checked &&
+        !r.program_sha256.is_empty() && r.program_sha256==r.reopened_sha256
+    row.program_sha256=r.program_sha256.clone()
+    row.message=if !r.passed {r.message.clone()} else {r.export_note.clone()}
+}
+
+fn check_cut(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
+    if !can_cut(d) {return false}
+    let .Some(parsed)=parse_cut(value) else {return false}
+    let (side,z)=parsed
+    let height=d.plan.parts[d.active].size.z
+    if z>=height {return false}
+    let row=CutTrial{attempted:true,part:d.active+1,value:value.clone(),side:side.clone(),z_mm:z,
+        original_height_mm:height,removed_mm:if side=="upper" {z} else {height-z}}
+    evaluate_cut(d,mut row) catch {std.Malformed=>{},_=>?}
+    d.status=if row.available {"Cut checked. Review the removed height before applying."} else {"Kept current plate   /   ${row.message}"}
+    d.cut=move row
+    true
+}
+
+fn apply_cut(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=d.cut.clone()
+    if !r.attempted || !r.available || r.omitted>0 || r.program_sha256.is_empty() ||
+       r.part!=d.active+1 || r.value!=value || !can_cut(d) {return false}
+    if !cut_part(mut d,value)? {return false}
+    d.gauge_sha256=r.program_sha256.clone()
+    d.camera=Camera{orbit:true}
+    d.status="Kept ${r.side} piece of part ${r.part}. Slice and check the new plate."
+    true
+}

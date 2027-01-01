@@ -50,6 +50,9 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | tip | Focus a skipped plane in Preview. Use the first ID in `tips.parts` or 0 to hide it. |
+| check-cut | Try `lower,7.8` or `upper,3.8` on a copy. Read `cut_review` before editing. |
+| apply-cut | Use the exact checked `cut_review.value` with the latest revision. Discards the opposite end of this copy. |
+| dismiss-cut | Leave the original geometry intact and clear the trial. |
 | nearby-angles | Screen the current part. Read `angle_review.candidates`. |
 | check-angle | Supply a one-based candidate number. A completed check can report `available=false`. Read the candidate's message. |
 | apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
@@ -120,6 +123,14 @@ For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Se
 Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
 
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
+
+## Cut one copy horizontally
+
+In `live inspect`, check `can_cut` and the selected part. When `cut_pending` is true, let the user finish entering the height. The plane is an absolute height in mm above the plate. Use plain decimal notation with up to three fractional digits. The value names the side to keep. Keeping the upper end moves it down to the bed. Both options preserve the retained geometry's XY position. A cut makes a new mesh with orientation and scale baked in. Linked copies stay unchanged.
+
+A nonempty `cut_tip` on a sliced plate suggests a lower cut at the last deposited layer of the selected part. A suggestion can fail. The cut may cross a vertex, the remaining model may be too thin, or another part may have skipped sections. Run `check-cut` and inspect `cut_review.available`, `removed_mm`, `size_mm`, `omitted`, `missing_planes`, `short_mm`, `isolated_mm`, `opening_attention` and `message`. The original plate and paths remain active. Only use `apply-cut` if the user wants that geometry removed. Then slice and check again. Confirm the program matches the trial digest. Neither step writes a project or sends a job to the printer.
+
+For headless plan or editable export, use `{"action":"cut-part","value":"upper,3.8"}` inside `plate_actions`. This changes the working copy directly and has no access to the live document. Check the resulting project separately. [Run the examples](validation/cut216/README.md).
 
 ## Inspect a missing tip
 
