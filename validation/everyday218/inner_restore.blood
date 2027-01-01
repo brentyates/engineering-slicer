@@ -1,0 +1,88 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct InnerRestoreRun {
+    finding:str, layer:u64, wall:u64, prior_mm2:f64, recovered_mm2:f64
+    probe_identical:bool, mcp_identical:bool, native_focus_layer:Option<u64>=.None
+}
+
+fn inner_restore_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"BevelPlate.obj")
+    let project=std.path.join(dir,"bevel.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/BevelPlate.obj")?)?
+    outcome.reason="The bevel plate needs two Classic walls on the 0.20 mm X1C process."
+    let args=options("export",input)
+    args.push("-o")
+    args.push(project.clone())
+    let exported=run(app,move args)?
+    let settings=field(exported.value,"settings")
+    if !ready(exported) || text(settings,"machine")!="x1c" || text(settings,"build_plate")!="supertack" ||
+        measure(settings,"nozzle_mm")!=0.4 || measure(settings,"layer")!=0.2 || count(settings,"walls")!=2 ||
+        !yes(settings,"classic_walls") || field(settings,"experimental").as_bool()!=.Some(false) ||
+        !yes(settings,"stock_pla") || !yes(settings,"limit_flow") || !yes(settings,"limit_wipes") {return}
+    outcome.reason="The MCP bevel plate differed from the CLI project bytes."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"BevelPlate.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"output":"bevel-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"bevel-mcp.3mf"))? {return}
+
+    outcome.reason="Expected exactly one inner wall recovery at layer 2 of the ten-layer bevel plate."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let checks=field(cli.value,"wall_checks")
+    let records=field(checks,"inner_restored")
+    let row=records.at(0) ?? .Null
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=10 || count(cli.value,"moves")!=913 ||
+        !records.is_array() || records.len()!=1 || field(checks,"unresolved").encode()!="[]" ||
+        count(row,"part")!=1 || count(row,"layer")!=2 || count(row,"wall")!=2 ||
+        (measure(row,"prior_mm2")+27.081616).abs()>0.00001 ||
+        (measure(row,"recovered_mm2")-74.318654).abs()>0.00001 {return}
+
+    outcome.reason="The wall probes must agree with the full repair on layer 2 and leave layer 3 alone."
+    let probe=run(app,["probe-walls",project.clone(),"--layers","2,3"])?
+    let cuts=field(probe.value,"layers")
+    let affected=cuts.at(0) ?? .Null
+    let control=cuts.at(1) ?? .Null
+    if !ready(probe) || cuts.len()!=2 || count(affected,"layer")!=2 || !yes(affected,"inner_checked") ||
+        field(affected,"inner_restored").encode()!=records.encode() || count(control,"layer")!=3 ||
+        !yes(control,"inner_checked") || field(control,"inner_restored").encode()!="[]" {return}
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_walls","arguments":{"model":"bevel-mcp.3mf","layers":"2,3"}}}"#)?
+    if field(remote,"layers").encode()!=cuts.encode() {return}
+
+    outcome.reason="Review must identify the restored inner wall on the correct object and layer."
+    let review=field(cli.value,"review")
+    let finding=warning(field(review,"findings"),"inner-1-2")
+    if text(review,"status")!="warning" || count(review,"warnings")!=1 || count(finding,"layer")!=2 ||
+        count(finding,"part")!=1 || count(finding,"count")!=1 || measure(finding,"measured")!=measure(row,"recovered_mm2") {return}
+    outcome.reason="The MCP program, repair record or warning differed from the CLI."
+    let check=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"bevel-mcp.3mf","plate":"supertack"}}}"#)?
+    if !exact(check) || text(check,"program_sha256")!=text(cli.value,"program_sha256") ||
+        field(check,"wall_checks").encode()!=checks.encode() || field(check,"review").encode()!=review.encode() {return}
+    checked(app,project,std.path.join(dir,"bevel.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The archived bevel plate differed from the original replay."
+    if outcome.program_sha256!=text(cli.value,"program_sha256") {return}
+    outcome.inner_restore=.Some(InnerRestoreRun{finding:text(finding,"id"),layer:count(row,"layer"),wall:count(row,"wall"),
+        prior_mm2:measure(row,"prior_mm2"),recovered_mm2:measure(row,"recovered_mm2"),probe_identical:true,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"inner-restore")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_inner_restore(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.inner_restore.clone() else {return}
+    outcome.reason="The native bevel program and review must match the CLI."
+    let base=replay_layers(peer,initial,10,mut outcome)
+    if text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"checked_export_available") {return}
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || !yes(inspect_cli_match(peer,base,cli.value),"ok") {return}
+    outcome.reason="The inner wall warning must focus layer 2 without changing the checked plate."
+    let focused=edit(peer,base,"review-focus",report.finding)
+    if !same_review(base,focused,count(base,"revision")+1,2,0) || !yes(focused,"layer_single") ||
+        count(focused,"selected")!=1 || text(focused,"review_focus")!=report.finding || text(focused,"review_status")!="warning" {return}
+    report.native_focus_layer=.Some(count(focused,"layer"))
+    outcome.inner_restore=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}
