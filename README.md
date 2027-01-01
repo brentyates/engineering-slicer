@@ -32,6 +32,10 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 
 The native workspace defaults to light mode. The [everyday coverage table](FAMILIARITY.md) lists the controls available in each area and the gaps that remain.
 
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** compares the 19 numeric settings with the plate as opened or the last preset or settings import you applied. **Reset** restores one number and can be undone. Saving keeps this comparison until you reopen the plate. Object overrides stay separate.
+
+**Speed** groups first-layer and other speeds. The X1C profile fixes the outer wall target at 200 mm/s. Flow and cooling can reduce actual speeds. Run **Check project** after slicing to verify output eligibility.
+
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move** switches to a top view for positioning.
 2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths in the background. Orbit or zoom while the footer tracks progress. **Cancel slice** keeps the plate intact. Editing the plate discards the outdated result. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.

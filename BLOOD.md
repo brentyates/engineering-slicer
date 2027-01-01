@@ -193,3 +193,19 @@ With Blood 0.0.28 and four workers, the uncached native suite passed 959 of 959 
 The [native workspace](studio_workspace.blood) uses a light window, familiar process categories, a full-bed starting view and independent layer and move controls. The [scene test](studio_workspace_checks.blood) draws at 1120 × 720, 1440 × 900 and 2560 × 900 points. It dispatches pointer events to the process tabs, object list selector and sliders, checks the endpoints and verifies that the upper-right action fits. The native Mac window was also visually inspected with the rail in Prepare and at layer 21 in Preview. The [everyday walkthrough](FAMILIARITY.md) tracks remaining gaps.
 
 The first UI pass changed one frozen archive hash because export reused desktop model shading for thumbnails. The printer program still matched. Moving the fixed lighting and palette into [thumbnail generation](sliced_plate.blood) restored the archived bytes without changing the fixtures. All seven frozen archive and viewer pairs passed. The public rail and mixed-plate archive digests matched Build 220. With Blood 0.0.28 and four workers, 961 uncached native tests passed in 36.61 s with local prerequisites. All five public cases passed with the isolated window enabled. This evidence covers software behavior. Physical printing and user familiarity remain unverified.
+
+## Build 222 process controls
+
+A single Blood table describes 19 numeric fields for the native editor, search and live inspection. A [headless scene test](number_editor_checks.blood) sent character and pointer events through the real sidebar, including the Changed view. Separate [rate checks](process_numbers_checks.blood) exercise five independent extrusion targets and the profile wall target. The macOS integration run exposed a live client assumption that the success field came first in JSON. The client now reads the root Boolean regardless of field order.
+
+In an isolated window, start with the original two-wall bolt rail at 15% infill. Use the same target and refresh the revision after each batch. Slice and check each state. Compare the program SHA-256 reported by the app.
+
+| Global edits through live MCP | Checked program SHA-256 |
+|---|---|
+| Four walls, 32.5% infill, first layer 35, first fill 65, inner wall 60, internal solid 50 and top 45 mm/s | `50E45BF76EAD6F47C82B6717EABEF974A615893322E41F57B2D47776ACB905C7` |
+| Reset walls and infill, retaining the five speed changes | `4BD752B4654802045B9DE0C7A0F7DD8EB9A38C18FBC13D3D44B600062C1D583D` |
+| Reset the five speeds, then separately repeat from history step zero | `81AA0EABC6522B5E3EC359C36A44681638087FD10E1C0704109C0E34AF59991F` |
+
+Both restored states matched the opening input digest. Resetting left 14 undo entries and zero numeric differences. Returning to step zero restored the clean save position. This is an internal replay check. Studio comparisons and hardware qualification remain separate.
+
+The uncached native suite passed 972 tests with local fixtures and four workers in 45.42 seconds during concurrent development. The public runner passed all five cases including cancel, supersede and complete in an isolated window. The 24-part CLI and desktop checks agreed on `4D045C07DBFF9C42E1245E32F1C123B6ED205D84ABDC41A47896F1A5B600AB67`. These are single-run observations.

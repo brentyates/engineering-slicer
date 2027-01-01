@@ -73,7 +73,8 @@ A processed request does not imply that project checks passed.
 | deposit | One-based extrusion move in this preview layer. Use the current revision. |
 | deposit-prev, deposit-next | Step one extrusion backward or forward. From the full layer, next starts at the first move and prev backs up from the end. |
 | full-layer | Remove the move marker and restore every path on this layer. |
-| set | One assignment such as walls=3, infill=25 (percent), height=0.20 (mm), top-shell=4, bottom-shell=3 or speed-limit=60 |
+| set | One numeric assignment in the displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. See process_fields in inspect. |
+| reset-setting | One changed numeric key such as walls. Restores that value from the captured reference and adds an undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
@@ -195,6 +196,14 @@ For headless MCP use `plan` with `compare_heights: true` and the same settings. 
 Read `comparison_height.choices`. Check `measured` and `reason` before using a row. Each measured row contains an `estimate` with program hash, time, material and warning, plus a `parts` list. A positive `residual_mm` means the final planned layer sits above the model top. This value excludes real-world shrinkage and printer error.
 
 With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respectively. At 0.24 mm the last plane is at 7.88 mm. The result keeps five top and three bottom layers by default. The separate [Studio study](validation/height212/README.md) varies the shell counts too. To change the live plate, use `apply-height`, then `slice` and `check-project` with successive revisions. Compare `state.program_sha256` to the chosen estimate and review warnings. One undo restores the previous height.
+
+## Edit numeric process settings
+
+Inspect the intended window. `process_fields` contains 19 numbers with ranges and six choices. Only numeric fields accept `set`. Use `process_reference` and `number_changes` for the current comparison. Opening a plate, applying a local preset or importing settings captures a new reference. Save and undo leave the reference in place. A reset needs a valid value and must pass the usual placement checks.
+
+For speeds use `first-speed`, `first-fill`, `inner-speed`, `speed-limit` (sparse infill), `solid-speed`, `top-speed` and `bridge-speed`. Values are mm/s. The live sparse infill ceiling is now 270 mm/s to match the X1C output limit. A number in range can still be ineligible for checked output.
+
+When status shows `number_pending`, wait for the person to apply or cancel the draft. Read the current revision again. The UI keeps unfinished text local. Actual changes invalidate earlier review results.
 
 ## Compare process settings
 
