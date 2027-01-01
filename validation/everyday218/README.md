@@ -17,6 +17,16 @@ The runner reports one JSON record. Per-case elapsed time includes launching the
 | Tapered wedge | Check and package commands both report a narrow-tip hold. No checked printer archive is written. |
 | Mixed plate | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. The saved program passes exact replay and archive readback. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The run is offline.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses only the offline CLI.
 
-Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. The runner reports the native interruption scenario as skipped since that check requires exercising cancellation and stale completions in an isolated window. This run covers one support-matrix row and does not qualify hardware.
+Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
+
+## Native interruption
+
+On a logged-in Mac, opt in to opening an isolated native window with the compiled slicer from Build 219 or later.
+
+```sh
+BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
+```
+
+The runner launches a 24-copy rail plate with its own temporary home and verifies the private socket's peer PID before sending live commands. It orbits during the first slice and cancels it, changes wall count during the second, verifies rejection of an edit from the old revision, and checks that zooming during the third slice survives installation of the edited preview. The report includes terminal job IDs, worker elapsed times and input digests. Cleanup terminates and reaps only the spawned child. Ordinary runs list this scenario as skipped.

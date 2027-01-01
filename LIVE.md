@@ -1,6 +1,6 @@
 # Work in the open Engineering Slicer window
 
-Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Slice and review run synchronously. The footer identifies the operation while the engine is busy.
+Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Fresh slices run in a background worker. The footer shows the job, input step, stage and elapsed time. Checks, comparisons and imports still run on the window thread.
 
 From the checkout, inspect the current document first.
 
@@ -12,7 +12,7 @@ build/engineering-slicer live find orientation
 
 ## Bind a command to the intended plate
 
-Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window and one editable plate per document.
+Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and one editable plate per document.
 
 * `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
 * `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
@@ -35,6 +35,12 @@ revision=$(printf '%s' "$state" | jq -er .revision)
 
 For a restart check, copy the target at revision 1, close the clean window, then reopen the same file. An edit with the old target and revision 1 must fail. Read status and confirm the new session is still clean at revision 1. Repeat after opening the same file in that window, using its new revision with the prior target. Confirm both attempts leave the timeline unchanged.
 
+## Follow a background slice
+
+Build 219 adds `desktop_build` and `slice_job` to live status. For interactive use, send `slice-start` with the current revision and target. Poll `live status` and follow the same target and job ID. A job moves from `queued` to `running`. Check `stage`, `elapsed_ms` and `input_sha256`. Orbit and zoom can change the window revision without changing the input. To cancel, verify the active job and pass the current revision and target to `slice-cancel`. Wait for `cancelled` after `cancelling`. An edit can leave the job `superseded`. Pause invalidates work started by an agent. After `failed` or a changed target, inspect the document again. Only `completed` installs the new preview.
+
+For ordered CLI and MCP batches, `slice` still waits for the preview or returns a cached one. The client stops the batch if another interaction changes the revision during the wait. A 180-second client timeout leaves the window in control. Inspect status before retrying.
+
 A processed request does not imply that project checks passed.
 
 | Action | Value or behavior |
@@ -42,6 +48,8 @@ A processed request does not imply that project checks passed.
 | status | Read the current state without changing the revision |
 | inspect | Optional page number starting at 1. Shows object dimensions, estimated material and time, review findings, openings and any orientation comparison. |
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
+| slice-start | Queue a fresh slice and return its job ID immediately. |
+| slice-cancel | Request cooperative cancellation of the current job. |
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |
 | auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Skirts or brims can require larger gaps. |
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
@@ -221,6 +229,6 @@ args = ["live-mcp"]
 tool_timeout_sec = 300
 ```
 
-The [OpenCode example](examples/opencode.json) assumes an installation in Applications. The MCP client supplies the AI. No model or account is embedded in the app. Live access starts enabled. The session listens only on the owning user's socket at `~/Library/Caches/engineering-slicer.sock` with mode 0600. Local programs running as that user can access it. Pause blocks reads and changes until resumed. Closing the app ends the session. Save edits before quitting.
+The [OpenCode example](examples/opencode.json) assumes an installation in Applications. The MCP client supplies the AI. No model or account is embedded in the app. Live access starts enabled. The session listens only on the owning user's socket at `~/Library/Caches/engineering-slicer-<build>.sock` with mode 0600. Local programs running as that user can access it. Pause blocks reads and changes until resumed. Closing the app ends the session. Save edits before quitting.
 
 Advanced experimental studies remain available through the headless tools. The window does not expose every research parameter.

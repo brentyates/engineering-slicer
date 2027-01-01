@@ -33,16 +33,16 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 217
+## Evidence at Build 219
 
 | Demonstrated offline | What is still open |
 |---|---|
-| [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 in-memory history transitions, explicit save and close protection | Responsive long jobs, crash recovery, document identity across reconnect and atomic multi-edit proposals |
+| [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 in-memory history transitions, verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Background checks, comparison and import, crash recovery and atomic multi-edit proposals |
 | [Mixed objects](validation/plate206/README.md), [object overrides](validation/process207/README.md), [face placement](validation/face213/README.md), [checked cuts and flips](validation/split217/README.md) | Round-trip whole workspaces, scoped edits, import transparency, more reliable nesting and complex-model recovery |
 | [Layer and move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Unified review, full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
 | [Checked project replay](project_check_checks.blood) and independent Studio comparisons. Four rail cases replayed exactly internally. All twelve Studio exports differed from us on layer 1. | General Studio byte parity is unproven. Hardware qualification has not started. |
 | [Two-slot rehearsal](ams_rehearsal_checks.blood), [feature intent](intent.blood), [joint probes](joint_probe.blood), [tuning](tuning.blood) | Checked multicolor output and measured engineering improvements remain open. |
-| [Blood evaluation](BLOOD.md) records 936 passing native tests in 35.41 s with local fixtures, a 7,096-move preflight and a 218 ms median for four rail orientations. | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
+| [Blood evaluation](BLOOD.md) records 953 passing native tests in 51.77 s with local fixtures during concurrent development, a 7,096-move preflight and four successful [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
 
 ## Next four changes
 
@@ -50,12 +50,12 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Native slice worker (A2) | Move the expensive slice off the window thread. Orbit and zoom remain responsive. Install a successful result only for the correct target and slice inputs. |
-| 2 | Cancellation, shutdown and supersession (A3) | Cancel one job, edit the plate during the next and close during a third. No obsolete preview, lost user edit or leaked worker. |
-| 3 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
-| 4 | Interruption and public coverage (E1, K1, L1) | Replace the explicit interruption skip in the [public runner](validation/everyday218/README.md) with measured cancellation, stale-reply and successful retry evidence. |
+| 1 | Background project checks (A2–A3) | Orbit and cancel during replay. Reject stale receipts after a process edit. Confirm the same program digest and export decision as the CLI. |
+| 2 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
+| 3 | Background comparison and import (A2–A3) | Cancel a trial and a large file open. Keep the current plate, selection, history and last valid preview intact. Discard results if another document opens. |
+| 4 | Repeated interruption and public coverage (A3, E1, K1, L1) | Automate close and reopen mid-job, measure memory and input latency, and extend the [public runner](validation/everyday218/README.md) to a curved housing and a supported ledge. |
 
-Build 218 established the [live document binding](LIVE.md#bind-a-command-to-the-intended-plate), verified staged saves and the first public runner. Integrate the slice worker before expanding to check, compare and import. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
+Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-intended-plate) and verified staged saves. [Build 219](BLOOD.md#build-219-background-slicing) added the slice worker, cooperative cancellation and a measured native interruption case. A2 and A3 stay open until the other jobs and lifecycle tests pass. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
 
 ## A · A Mac app that can own real work
 

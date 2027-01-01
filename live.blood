@@ -1,9 +1,11 @@
 namespace engineering_slicer
 
-// A private, single-owner socket. The UI thread applies each request between frames.
+const DESKTOP_BUILD:u64=219
+
+// A private, single-owner socket per installed build. The UI thread applies each request between frames.
 fn live_path() -> str needs {std.sys.Env} {
     let home=std.sys.Env.var("HOME") ?? ""
-    "$home/Library/Caches/engineering-slicer.sock"
+    "$home/Library/Caches/engineering-slicer-$DESKTOP_BUILD.sock"
 }
 
 fn live_read(fd:std.os.Fd,limit:u64,timeout:u64) -> str needs {std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
@@ -58,7 +60,32 @@ fn live_call(a:LiveAction) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,
     }
     let reply=live_request(a) ?? ""
     if reply.is_empty() {return r#"{"ok":false,"error":"No response. Open Engineering Slicer and check status before retrying."}"#}
+    if a.action=="slice" && reply.starts_with("{\"ok\":true") {return wait_live_slice(a,reply)}
     move reply
+}
+
+// Keep the CLI/MCP "slice" contract synchronous for callers. Only this
+// client waits. An intervening view change or edit must stop a live batch.
+fn wait_live_slice(a:LiveAction,first:str) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env} {
+    let initial=std.json.Value.parse(first) ?? .Null
+    let job=initial.get("slice_job") ?? .Null
+    if (job.get("phase") ?? .Null).as_str()!=.Some("queued") {return first.clone()}
+    let id=(job.get("id") ?? .Null).as_u64() ?? 0
+    let rev=(initial.get("revision") ?? .Null).as_u64() ?? 0
+    let timer=std.time.Timer.start()
+    while timer.elapsed_ms()<180000 {
+        std.sys.Clock.sleep(std.time.millis(24))
+        let raw=live_request(LiveAction{action:"status",target:a.target.clone()}) ?? ""
+        let state=std.json.Value.parse(raw) ?? .Null
+        if (state.get("ok") ?? .Null).as_bool()!=.Some(true) {break}
+        let current=state.get("slice_job") ?? .Null
+        let phase=(current.get("phase") ?? .Null).as_str() ?? ""
+        let revision=(state.get("revision") ?? .Null).as_u64() ?? 0
+        if (current.get("id") ?? .Null).as_u64()!=.Some(id) {break}
+        if phase=="completed" && revision==rev+1 {return move raw}
+        if revision!=rev || !among(["queued","running"],phase) {break}
+    }
+    r#"{"ok":false,"error":"Slice interrupted, changed or incomplete. Inspect status and slice_job before continuing."}"#
 }
 
 fn live_client(mut s:Workbench,fd:std.os.Fd,mut w:ui.Scene<WindowAction>,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
@@ -69,6 +96,7 @@ fn live_client(mut s:Workbench,fd:std.os.Fd,mut w:ui.Scene<WindowAction>,mut sh:
     let refusal=live_refusal(s,a)
     if !refusal.is_empty() {live_reply(fd,refusal)?;return}
     let editing=s.cut_form.pending || s.faces.manual || s.grid.pending || !s.recipes.pending.is_empty() || s.transform.pending || s.draft.pending || s.editing_xy || s.drag.number>0
+    if a.action=="slice" && s.d.layers.is_empty() {a.action="slice-start"}
     if !editing && !live_read_only(a.action) {announce(mut s,mut w,mut sh,"AI",a.action)}
     let answer=if a.action=="inspect" {cache_input(mut s.d);inspect_live(s,if a.value.is_empty() {1u64} else {std.num.parse_u64(a.value) ?? 0})}
         else if !s.confirm.is_empty() && a.action!="status" {r#"{"ok":false,"error":"Finish the confirmation in the window first."}"#}

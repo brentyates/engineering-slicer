@@ -171,3 +171,13 @@ Follow the [two-rail procedure](validation/process207/README.md) with fresh outp
 * The first manual trial exposed stale camera focus after switching parts. The signed build was retested through live MCP. A regression test now checks projected centers on both instances.
 * Summing the extrusion volume while emitting each layer provided material estimates by part even as order reversed. The control and edited runs produced identical measurements for rail 1. This avoids a second pass through the geometry.
 * The native tests, local execution and archive readback support further engineering work in Blood. They do not demonstrate hardware reliability, long-session stability, feature parity, physical strength or multicolor readiness.
+
+## Build 219 background slicing
+
+The window owns the thread handle and the editable document. The worker receives [active assets and effective inputs](slice_snapshot.blood) and returns an owned result. Blood's thread boundary required resolving the machine scripts before launch because the environment capability cannot move to the worker. A shared atomic reports progress and a cancellation source signals the worker. The event loop handles pending edits before it checks completion. Explicit ownership requires joining on exit and releasing both shared handles on spawn refusal. [Worker tests](slice_worker_checks.blood) exercise those paths.
+
+With Blood 0.0.28 and four workers, the uncached native suite passed 953 of 953 in 51.77 s with local profiles and fixtures. Release compilation took 4.09 s during the run. Other work ran concurrently, so these times should not be used for a compiler speed comparison. Preflight retained 7,096 moves and program SHA-256 `17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24`.
+
+Four consecutive [native acceptance runs](validation/everyday218/README.md#native-interruption) passed all five cases. On 24 rail instances the first job reached cancelled in 55–57 ms, the second was superseded in 18–19 ms and the edited retry completed in 205–213 ms. These times start at queueing and include UI polling. They do not measure cancellation latency from the click. Orbit worked during the first job and zoom survived the retry. In a separate isolated window the live MCP batch `slice` then `check-project` reached revision 4 from 1 and offered checked export without dirtying the rail.
+
+Snapshot creation, input hashing on a cache miss and script resolution still use the window thread. Cancellation is cooperative at part, layer and stage boundaries. Support planning and estimation can delay shutdown. Checks, comparisons and imports remain synchronous. Frame latency on large meshes, repeated window teardown, recovery and physical X1C behavior remain unmeasured.

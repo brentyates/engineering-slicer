@@ -1,0 +1,81 @@
+namespace engineering_slicer
+
+test "background slice ignores completed work on cancel, pause or document replacement" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        let result=slice_snapshot(s.d)
+        slice_for_review(mut result)?
+        for reason in ["cancel","pause","reopen","edit"] {
+            s.connected=true
+            assert queue_slice(mut s,true)
+            let id=s.slice_job.id
+            s.slice_job.phase="running"
+            if reason=="cancel" {assert cancel_slice(mut s,false)}
+            if reason=="pause" {s.connected=false}
+            if reason=="reopen" {opened_project(mut s)}
+            if reason=="edit" {assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?}
+            complete_slice(mut s,id,.Some(result.clone()))
+            assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else {"superseded"})
+            assert !s.d.preview && s.d.layers.is_empty() && s.d.spool.is_empty()
+        }
+        assert s.d.job.walls==4 && s.dirty && s.d.undo.len()==1
+        assert queue_slice(mut s,false)
+        let stale=s.slice_job.id-1
+        complete_slice(mut s,stale,.Some(move result))
+        assert s.slice_job.phase=="queued" && s.d.layers.is_empty()
+        let id=s.slice_job.id
+        complete_slice(mut s,id,.None)
+        assert s.slice_job.phase=="failed" && s.d.job.walls==4
+    }
+}
+
+test "native slice worker honors view changes, preserves a previous preview and shuts down mid-job" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let f="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--copies","2",
+            "--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert queue_slice(mut s,false)
+        let worker=poll_slice(mut s,.None)
+        assert worker.is_some()
+        s.d.camera.yaw=0.34
+        s.d.camera.zoom=1.32
+        s.d.active=1
+        let timer=std.time.Timer.start()
+        while worker.is_some() && timer.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_slice(mut s,move worker)
+        }
+        close_slice(move worker)
+        assert s.slice_job.phase=="completed" && s.d.preview && !s.d.layers.is_empty()
+        assert s.d.camera.yaw==0.34 && s.d.camera.zoom==1.32 && s.d.active==1
+        assert s.d.undo.is_empty() && !s.dirty && s.d.mark.number==0
+        let hash=hex_digest(std.crypto.sha256(s.d.spool))
+        let layers=s.d.layers.len()
+        assert queue_slice(mut s,false)
+        let retry=poll_slice(mut s,.None)
+        assert cancel_slice(mut s,false)
+        while retry.is_some() && timer.elapsed_ms()<30000 {
+            retry=poll_slice(mut s,move retry)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        close_slice(move retry)
+        assert s.slice_job.phase=="cancelled" && s.d.preview && s.d.layers.len()==layers
+        assert hex_digest(std.crypto.sha256(s.d.spool))==hash
+        assert queue_slice(mut s,false)
+        let final_job=poll_slice(mut s,.None)
+        close_slice(move final_job)
+        assert s.d.layers.len()==layers && s.d.undo.is_empty()
+    }
+}
+
+test "background slice handles thread allocation refusal without touching the plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Denied} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone()])?)?}
+        assert queue_slice(mut s,false)
+        let worker=poll_slice(mut s,.None)
+        close_slice(move worker)
+        assert s.slice_job.phase=="failed" && !s.dirty && s.d.layers.is_empty()
+    }
+}

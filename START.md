@@ -15,7 +15,9 @@ codesign --verify --strict "$app"
 open "$app"
 ```
 
-Only one window owns the live session. Close any earlier window after saving your project. A terminal environment variable may be unavailable when you start the app from Finder. Launch its executable from the terminal if you need a custom Studio path.
+For fast iteration, run the compiled executable directly. To install a selected release in `~/Applications`, run `packaging/install-local.sh build/engineering-slicer` on your Mac. This optional step stages and signs the bundle, checks the build number and runs preflight. It backs up an older app before replacing it and uses a versioned name if the installed app is running. Repeating an installed build number leaves that copy unchanged.
+
+From Build 219 each build has its own live socket. Run one live window per build and use the matching executable for `live` and `live-mcp`. Verify the title and the `desktop_build` value from `live status`. A terminal environment variable may be unavailable when you start the app from Finder. Launch its executable from the terminal if you need a custom Studio path.
 
 ## Check two parts
 
