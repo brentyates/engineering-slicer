@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 229 coverage
+## Build 232 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -16,7 +16,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
-| Process → Objects | Effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
+| Process → Objects | Rename a copy, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
@@ -37,6 +37,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
+| Name a copy | Prepare → Process → Objects → select one → Rename | Confirm the other name survives. Reopen, check names and try Undo before a mesh replacement. |
 | Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |
 | Arrange and resize | Toolbar over the bed, then object settings | Command-click two parts, use Move handles and keyboard nudges, try a collision and undo. Verify keyboard behavior and toolbar icons against Studio. Try grabbing a ring edge-on and scaling a small part. Check Shift snapping and Escape. |
 | Inspect a slice | Slice plate at upper right, Preview tab, Slicing Result and line-type colors on the right | Verify camera gestures, color and time breakdowns, layer-range handles, travel and seam visibility. Test bottom, top and one interior layer. |
@@ -45,6 +46,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 232 opens in light mode. The [compact scene](object_name_checks.blood) exercises Rename, typing, Apply, Cancel and exclusion of concurrent edits. In a 1440 × 900 pt Mac window the [two-rail exercise](validation/everyday218/README.md#edit-and-reopen-two-rails) showed both names and the selected copy's overrides in Objects. Save project opened the macOS panel. Saving to a new name produced the same bytes as the CLI control. On reopening, Changed reset to zero and Review located the same inner wall on rail 2 at layer 21, move 145. The [dialog test](everyday_plate_checks.blood) also covers export and verification using simulated dialog answers and real temporary files. Human mouse and trackpad comparisons remain open.
 
 Build 231 adds [Changed](changed_settings.blood) beside Global and Objects. The [compact test](changed_settings_checks.blood) switches comparison references, resets one motion switch and opens the object with an explicit 0% infill. The [public coupon test](validation/everyday218/changes.blood) checks all eight choices and one number against the input after every edit. Ask a person to find a global value that a copy overrides, restore inheritance for only that field and explain why the document can still be unsaved after Changed reaches zero.
 

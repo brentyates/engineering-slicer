@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 231 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 232 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v6`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v7`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,13 +39,32 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening four isolated native windows in sequence with the compiled slicer from Build 231 or later.
+On a logged-in Mac, opt in to opening five isolated native windows in sequence with the compiled slicer from Build 232 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all four scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all five scenarios as skipped. No native scenario writes a printer archive.
+
+### Edit and reopen two rails
+
+The runner opens an editable plate with two copies of `examples/bolt-rail.obj`. It moves the first to 86.25, 92.75 mm. It names the second **Drive rail & guide**, moves it to 158.25, 146.75 mm and sets four walls and 32.5% infill for that copy. The first must still inherit two walls and 15% infill. The plate gets one skirt loop at a 3 mm gap. Selection leaves history unchanged. The five edits each take one undo step.
+
+An independent CLI import receives the same steps via `--plate-actions`. The native slice and check must match the CLI control’s program digest, ordered findings and export decision. The wall warning must select an inner wall extrusion on the second rail at layer 21. The runner uses the deposit number from the checked control.
+
+After returning to step zero, the original input digest, clean state and absence of approval are required before the runner can open the CLI control in the same window. The old target must fail even at the new revision. The reopened document starts with empty history, a new process reference and the same slice input digest as the live edits. A fresh slice and check must reproduce the names, centers, overrides, skirt settings, program, findings and selected extrusion. See `rails` on the `native two-rail edits and reopen` case. This exercises live edits and opening a CLI-generated file. Saving the edited window through the Mac save panel remains a separate manual check.
+
+To reproduce the start and control files from the source root, use a fresh directory.
+
+```sh
+out=$(mktemp -d)
+steps='[{"action":"select","value":"1"},{"action":"place","value":"86.25,92.75"},{"action":"select","value":"2"},{"action":"rename-object","value":"Drive rail & guide"},{"action":"place","value":"158.25,146.75"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"adhesion","value":"skirts=1,distance=3"}]'
+build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 2 -o "$out/rails-start.3mf"
+build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 2 --plate-actions "$steps" -o "$out/rails.3mf"
+build/engineering-slicer check-project "$out/rails.3mf" --plate supertack
+build/engineering-slicer studio "$out/rails-start.3mf"
+```
 
 ### Compare process settings and reset one at a time
 

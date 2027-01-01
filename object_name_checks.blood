@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "object name is a bounded single line in UTF-8" {
+    for bad in [""," ",".","..","a/b","a\\b","\n","a\tb"," plate","plate "," plate","plate　","first second"] {
+        assert !valid_object_name(bad)
+    }
+    assert valid_object_name("Équerre <L> & \"ø\" '三'")
+    let full=""
+    for _ in 0..48 {full.push("é")}
+    assert full.len()==96 && valid_object_name(full)
+    assert !valid_object_name("${full}!")
+}
+
+test "object name edits one instance, invalidates review, undoes and reopens" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--copies","2"])?)?}
+        let first="Équerre <L> & \"ø\" '三'"
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:first.clone()},false)?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=0"},false)?
+        slice_for_review(mut s.d)?
+        assert s.d.preview && !s.d.layers.is_empty()
+        assert !rename_object(mut s.d,"new")?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        let before=live_summary(s)
+        let original=s.d.plan.parts[1].clone()
+        let name="右側 & <R>"
+        for value in [original.item.name.clone()," bad","bad/path"] {
+            assert !desktop_action(mut s,LiveAction{action:"rename-object",value:value.clone()},false)?
+        }
+        assert !desktop_action(mut s,LiveAction{action:"rename-object",value:name.clone()},true)?
+        assert s.d.undo.len()==before.undo && s.revision==before.revision && !s.d.layers.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:name.clone(),revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"rename-object",value:"late",revision:before.revision},true)?
+        let after=live_summary(s)
+        assert after.part==name && after.selected==2 && after.undo==before.undo+1
+        assert after.input_sha256!=before.input_sha256 && after.dirty && s.d.layers.is_empty()
+        assert s.d.board.items[0].name==first && s.d.board.items[1].name==name
+        let placed=s.d.plan.parts[1]
+        assert placed.center_x==original.center_x && placed.center_y==original.center_y
+        assert placed.item.name==name && placed.item.source==original.item.source
+        assert placed.item.walls==4 && placed.item.density==0.0
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let archive=zip.Archive.from_bytes(bytes)?
+        let xml=std.text.from_utf8(archive.bytes("3D/3dmodel.model",zip.Options.default())?)?
+        assert xml.contains(safe(first))
+        let board=checked_board("reopen.3mf",bytes,false)?
+        assert board.assets.len()==1 && board.items.len()==2
+        assert board.items[0].name==first && board.items[1].name==name
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert live_summary(s).input_sha256==before.input_sha256
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert live_summary(s).input_sha256==after.input_sha256
+    }
+}
+
+test "object name compact editor takes focus and commits only on apply" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?,page:2}
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=ui.Id.root().child("root").child("work").child("settings")
+        for cancel in [true,false] {
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(hit)=scene.rect_of(panel.child("-name-start-")) else {assert false;return}
+            assert hit.y>0.0 && hit.y+hit.h<=720.0
+            scene.input(mut s,.Down{x:hit.x+5.0,y:hit.y+5.0})
+            scene.input(mut s,.Up{x:hit.x+5.0,y:hit.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="name-start"
+            let start=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,start)
+            assert s.name_pending && s.name_text=="coupon.stl"
+            assert !desktop_action(mut s,LiveAction{action:"rename-object",value:"remote",revision:s.revision},true)?
+            window_command(mut s,LiveAction{action:"name-input",value:"bad/path"})
+            window_command(mut s,LiveAction{action:"name-apply"})
+            assert s.name_pending && s.d.undo.is_empty()
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            focus_name(mut s,mut scene)
+            assert !s.name_focus && scene.rect_of(panel.child("name-warning")).is_some()
+            scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+            scene.input(mut s,.Key{key:.Char{ch:'K'}})
+            assert s.events.len()==1 && s.events[0].action=="name-input"
+            let input=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,input)
+            assert s.name_text=="K" && s.d.board.items[0].name=="coupon.stl"
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(box)=scene.rect_of(panel.child("name-actions").child("-name-apply-")) else {assert false;return}
+            assert box.x>=0.0 && box.x+box.w<=366.0 && box.y>0.0 && box.y+box.h<=720.0
+            if cancel {scene.input(mut s,.Key{key:.Escape})} else {scene.input(mut s,.Key{key:.Enter})}
+            assert s.events.len()==1
+            let done=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,done)
+            assert !s.name_pending && s.name_text.is_empty()
+            if cancel {assert s.d.undo.is_empty() && s.d.board.items[0].name=="coupon.stl"}
+            else {assert s.d.undo.len()==1 && s.d.board.items[0].name=="K"}
+        }
+    }
+}

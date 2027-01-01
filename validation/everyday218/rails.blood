@@ -1,0 +1,143 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct RailStep {action:str,value:str}
+
+@derive(std.Json)
+struct NativeRails {
+    steps:Vec<RailStep>,undo_steps:u64,restored_input_sha256:str
+    edited_input_sha256:str,reopened_input_sha256:str
+    edited_program_sha256:str,reopened_program_sha256:str
+    first_name:str,second_name:str,second_walls:u64,second_infill_percent:f64
+    skirts:u64,distance_mm:f64,findings:u64,layer:u64,deposit:u64,part:u64,feature:str
+    stale_target_rejected:bool
+}
+
+fn rails_export(app:str,path:str,steps:Vec<RailStep>) -> Reply needs {std.sys.Process} fails {std.sys.IoError} {
+    let args=options("export","examples/bolt-rail.obj")
+    args.push("--copies")
+    args.push("2")
+    if !steps.is_empty() {
+        args.push("--plate-actions")
+        args.push(std.json.encode(steps))
+    }
+    args.push("-o")
+    args.push(path.clone())
+    run(app,move args)?
+}
+
+fn rail_settings(page:std.json.Value) -> bool {
+    let objects=field(page,"objects")
+    let a=objects.at(0) ?? .Null
+    let b=objects.at(1) ?? .Null
+    let p=field(a,"process")
+    let q=field(b,"process")
+    let skirt=field(page,"adhesion")
+    objects.len()==2 && count(a,"number")==1 && count(b,"number")==2 &&
+        text(a,"name")=="bolt-rail.obj" && text(b,"name")=="Drive rail & guide" &&
+        measure(a,"center_x_mm")==86.25 && measure(a,"center_y_mm")==92.75 &&
+        measure(b,"center_x_mm")==158.25 && measure(b,"center_y_mm")==146.75 &&
+        count(page,"wall_overrides")==1 && count(page,"infill_overrides")==1 &&
+        field(p,"custom_walls").as_bool()==.Some(false) && field(p,"custom_infill").as_bool()==.Some(false) &&
+        count(p,"walls")==2 && measure(p,"infill_percent")==15.0 &&
+        yes(q,"custom_walls") && yes(q,"custom_infill") && count(q,"walls")==4 && measure(q,"infill_percent")==32.5 &&
+        count(skirt,"skirts")==1 && measure(skirt,"distance_mm")==3.0
+}
+
+fn rail_preview(peer:NativePeer,start:std.json.Value,cli:std.json.Value,mut outcome:Case) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let model=text(start,"model")
+    outcome.reason="The checked $model program, approval or ordered review differed from the CLI."
+    let base=replay_40_layers(peer,start,mut outcome)
+    let page=inspect_cli_match(peer,base,cli)
+    if !yes(page,"ok") {return .Null}
+    outcome.reason="The names, positions, process overrides or skirt settings changed in $model."
+    if !rail_settings(page) {return .Null}
+    outcome.reason="The wall warning in $model did not select the matching extrusion on rail 2."
+    let rows=field(field(cli,"review"),"findings")
+    let wall=warning(rows,"walls")
+    let view=focus_checked(peer,base,wall,rows)
+    let detail=field(view,"deposit_detail")
+    if count(wall,"part")!=2 || count(wall,"layer")!=21 || count(wall,"deposit")==0 ||
+        count(detail,"number")!=count(wall,"deposit") || count(detail,"part")!=2 ||
+        text(detail,"feature")!="Inner wall" || text(detail,"feature")!=text(wall,"feature") ||
+        measure(detail,"length_mm")<=0.0 || measure(detail,"width_mm")<=0.0 {return .Null}
+    move view
+}
+
+fn check_native_rails(app:str,dir:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let steps:Vec<RailStep>=[RailStep{action:"select",value:"1"},RailStep{action:"place",value:"86.25,92.75"},
+        RailStep{action:"select",value:"2"},RailStep{action:"rename-object",value:"Drive rail & guide"},
+        RailStep{action:"place",value:"158.25,146.75"},RailStep{action:"object-process",value:"walls=4,infill=32.5"},
+        RailStep{action:"adhesion",value:"skirts=1,distance=3"}]
+    let path=std.path.join(dir,"rails.3mf")
+    outcome.reason="Could not generate the two-rail control from the independent CLI import."
+    if !ready(rails_export(app,path,steps)?) {return}
+    outcome.reason="The two-rail control did not pass exact checked replay."
+    let cli=run(app,["check-project",path.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=40 {return}
+    outcome.program_sha256=text(cli.value,"program_sha256")
+    let current=initial.clone()
+    for step in steps {
+        outcome.reason="The two-rail window rejected ${step.action} ${step.value} or recorded the wrong history."
+        if step.action=="select" {
+            let selected=edit(peer,current,step.action,step.value)
+            if !yes(selected,"ok") || count(selected,"revision")!=count(current,"revision")+1 ||
+                "${count(selected,"selected")}"!=step.value {return}
+            for key in ["target","undo","redo","dirty","input_sha256","content_revision"] {
+                if field(selected,key).encode()!=field(current,key).encode() {return}
+            }
+            current=move selected
+        } else {
+            current=process_edit(peer,current,step.action,step.value,if step.action=="adhesion" {2} else {0})
+            if !yes(current,"ok") {return}
+        }
+    }
+    let edited=rail_preview(peer,current,cli.value,mut outcome)
+    if !yes(edited,"ok") {return}
+    let checked=field(edited,"state")
+    outcome.reason="Returning to step zero did not restore the clean, unchecked two-rail input."
+    let restored=edit(peer,checked,"history-jump","0")
+    if !yes(restored,"ok") || !unchecked(restored) || text(restored,"mode")!="prepare" ||
+        text(restored,"target")!=text(initial,"target") || text(restored,"input_sha256")!=text(initial,"input_sha256") ||
+        field(restored,"dirty").as_bool()!=.Some(false) || field(restored,"undo").as_u64()!=.Some(0) ||
+        count(restored,"redo")!=5 || field(restored,"process_change_count").as_u64()!=.Some(0) {return}
+
+    // Only replace a clean document. Bind the open to the original target and
+    // check that even the new revision cannot authorize use of the old target.
+    outcome.reason="Opening the CLI control did not produce a fresh, unchecked document in the same window."
+    let opened=edit(peer,restored,"open",path)
+    if !yes(opened,"ok") || !unchecked(opened) || text(opened,"mode")!="prepare" || text(opened,"model")!="rails.3mf" ||
+        text(opened,"target").is_empty() || text(opened,"target")==text(initial,"target") ||
+        text(opened,"session_id")!=text(initial,"session_id") || text(opened,"document_id")==text(initial,"document_id") ||
+        count(opened,"parts")!=2 || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || field(opened,"redo").as_u64()!=.Some(0) ||
+        field(opened,"process_change_count").as_u64()!=.Some(0) {return}
+    outcome.reason="The CLI control reopened with a different slice input from the live edits."
+    if text(opened,"input_sha256")!=text(checked,"input_sha256") {return}
+    outcome.reason="The reopened rail control did not reject the old document target."
+    let stale=native_request(peer,NativeAction{action:"v2/select",value:"2",target:text(initial,"target"),revision:count(opened,"revision")})?
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("window or document changed") {return}
+    let replay=rail_preview(peer,opened,cli.value,mut outcome)
+    if !yes(replay,"ok") {return}
+    outcome.reason="Reopening the two-rail control changed the inspected extrusion."
+    let detail=field(replay,"deposit_detail")
+    if detail.encode()!=field(edited,"deposit_detail").encode() {return}
+    let state=field(replay,"state")
+    let objects=field(replay,"objects")
+    let first=objects.at(0) ?? .Null
+    let second=objects.at(1) ?? .Null
+    let process=field(second,"process")
+    let skirt=field(replay,"adhesion")
+    outcome.rails=.Some(NativeRails{steps:move steps,undo_steps:count(checked,"undo"),
+        restored_input_sha256:text(restored,"input_sha256"),edited_input_sha256:text(checked,"input_sha256"),
+        reopened_input_sha256:text(state,"input_sha256"),edited_program_sha256:text(checked,"program_sha256"),
+        reopened_program_sha256:text(state,"program_sha256"),first_name:text(first,"name"),second_name:text(second,"name"),
+        second_walls:count(process,"walls"),second_infill_percent:measure(process,"infill_percent"),
+        skirts:count(skirt,"skirts"),distance_mm:measure(skirt,"distance_mm"),findings:count(state,"review_count"),
+        layer:count(state,"layer"),deposit:count(detail,"number"),part:count(detail,"part"),
+        feature:text(detail,"feature"),stale_target_rejected:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

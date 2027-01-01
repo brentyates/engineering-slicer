@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+test "everyday two rails keep names placement process and checked X1C moves through native dialogs" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("everyday-plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project=std.path.join(tmp.path(),"rails.3mf")
+        let archive=std.path.join(tmp.path(),"rails.gcode.3mf")
+        let f="examples/bolt-rail.obj"
+        let s=Workbench{session_id:new_session_id()?,
+            d:workspace_for(f,arguments(["studio",f.clone(),"--machine","x1c","--orientation","z",
+                "--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        capture_process(mut s,"Opened plate")
+        assert s.d.board.items[0].name=="bolt-rail.obj"
+        assert desktop_action(mut s,LiveAction{action:"duplicate"},false)?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"1"},false)?
+        assert desktop_action(mut s,LiveAction{action:"place",value:"86.25,92.75",revision:s.revision},false)?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"place",value:"158.25,146.75",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Rear rail",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=32.5",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=20",revision:s.revision},false)?
+        assert desktop_action(mut s,LiveAction{action:"adhesion",value:"skirts=1,distance=3,first-speed=35,first-fill=50",revision:s.revision},false)?
+        assert desktop_action(mut s,LiveAction{action:"process-changes",value:"show",revision:s.revision},true)?
+        assert comparison_visible(s) && global_change_count(s)>=3 && override_count(s.d,"walls")==1 && override_count(s.d,"infill")==1
+        let input=live_summary(s).input_sha256
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let hash=s.d.project_check.program_sha256.clone()
+        let review=std.json.encode(s.d.project_check.review)
+        assert hash.len()==64 && s.d.layers.len()==40
+        assert s.d.project_check.passed && s.d.project_check.checked_export_available && s.d.project_check.walls.attention
+        assert s.d.project_check.review.warnings==1 && s.d.project_check.review.status=="warning" && s.d.project_check.reopened_sha256==hash
+        assert desktop_action(mut s,LiveAction{action:"review-focus",value:"walls",revision:s.revision},true)?
+        let .Some(wall)=deposit_info(s.d) else {assert false;return}
+        assert current_review(s)=="walls" && s.d.current+1==21 && wall.part==2 && wall.feature=="Inner wall"
+
+        // Navigate away from the warning to a known sparse extrusion on the edited rail.
+        assert desktop_action(mut s,LiveAction{action:"show-infill"},true)?
+        let layer=s.d.current+1
+        assert layer==24 && layer==s.d.stats.objects[1].peak_sparse_layer
+        let picked=41u64
+        assert desktop_action(mut s,LiveAction{action:"deposit",value:"$picked",revision:s.revision},true)?
+        let .Some(info)=deposit_info(s.d) else {assert false;return}
+        assert info.number==picked && info.part==2 && info.feature=="Sparse infill" && info.length_mm>0.0 && s.dirty
+
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(project.clone()))
+        file_dialog(mut s,"save")?
+        let project_hash=hex_digest(std.crypto.sha256(std.sys.Fs.read(project)?))
+        assert !s.dirty && s.project_path==project && s.project_sha256==project_hash
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(archive.clone()))
+        file_dialog(mut s,"export")?
+        let receipt=file_review(s.d.project_check)
+        let bytes=std.sys.Fs.read(archive)?
+        assert receipt.status=="archive" && receipt.archive_sha256==hex_digest(std.crypto.sha256(bytes))
+        let program=checked_plate(bytes)?
+        assert receipt.program_sha256==hash && hex_digest(std.crypto.sha256(program))==hash
+
+        // The same inputs in a fresh document do not inherit review or accept stale edits.
+        let old=live_target(s)
+        let revision=s.revision
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([project.clone()]))
+        file_dialog(mut s,"open")?
+        assert old!=live_target(s) && !s.dirty && !s.d.preview && s.d.undo.is_empty() && s.project_sha256==project_hash
+        assert !live_summary(s).checked_export_available && file_review(s.d.project_check).status.is_empty() && global_change_count(s)==0
+        assert live_refusal(s,LiveAction{action:"set",value:"walls=7",target:old.clone(),revision:s.revision}).contains("document changed")
+        assert !desktop_action(mut s,LiveAction{action:"set",value:"walls=7",target:live_target(s),revision},true)?
+        assert input.len()==64 && live_summary(s).input_sha256==input
+        assert s.d.job.machine=="x1c" && s.d.job.build_plate=="supertack" && s.d.job.nozzle_mm==0.4
+        assert s.d.job.initial_speed==35.0 && s.d.job.first_fill_speed==50.0
+        assert s.d.plan.parts.len()==2 && s.d.board.items[0].name=="bolt-rail.obj" && s.d.board.items[1].name=="Rear rail"
+        assert s.d.plan.parts[0].center_x==86.25 && s.d.plan.parts[0].center_y==92.75
+        assert s.d.plan.parts[1].center_x==158.25 && s.d.plan.parts[1].center_y==146.75
+        for part in s.d.plan.parts {assert part.size.x==54.0 && part.size.y==18.0 && part.size.z==8.0}
+        assert s.d.job.skirts==1 && s.d.job.skirt_distance==3.0 && s.d.job.limit_flow && s.d.job.limit_wipes
+        let a=instance_process(s.d,0)
+        let b=instance_process(s.d,1)
+        assert !a.custom_walls && !a.custom_infill && a.walls==2 && a.infill_percent==20.0
+        assert b.custom_walls && b.custom_infill && b.walls==4 && b.infill_percent==32.5
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.checked_export_available && std.json.encode(s.d.project_check.review)==review
+        assert s.d.project_check.program_sha256==hash && s.d.project_check.reopened_sha256==hash
+        // Rechecking the project alone cannot certify a previously saved file.
+        assert file_review(s.d.project_check).status.is_empty()
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([archive.clone()]))
+        file_dialog(mut s,"match")?
+        let matched=file_review(s.d.project_check)
+        assert matched.status=="program" && matched.archive_sha256==receipt.archive_sha256 && matched.program_sha256==hash
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"$layer",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"deposit",value:"$picked",revision:s.revision},true)?
+        let .Some(again)=deposit_info(s.d) else {assert false;return}
+        assert std.json.encode(again)==std.json.encode(info) && !s.dirty
+    }
+}
