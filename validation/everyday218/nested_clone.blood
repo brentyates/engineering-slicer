@@ -1,0 +1,79 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NestedCloneRun {
+    dx_mm:f64,dy_mm:f64,mcp_identical:bool,clone_near_identical:bool
+    projected_pairs:u64=0,undo_redo:bool=false,live_verified:bool=false
+}
+
+fn elbow_pair(rows:std.json.Value,live:bool) -> bool {
+    if rows.len()!=2 {return false}
+    for i in 0..2u64 {
+        let row=rows.at(i) ?? .Null
+        let center=if i==0 {128.0f64} else {162.0f64}
+        if measure(row,if live {"center_x_mm"} else {"center_x"})!=center ||
+            measure(row,if live {"center_y_mm"} else {"center_y"})!=center {return false}
+        if live {
+            if count(row,"source_instances")!=2 {return false}
+        } else if field(field(row,"item"),"source").as_u64()!=.Some(0u64) {return false}
+    }
+    true
+}
+
+fn nested_clone_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"elbow.3mf")
+    let pair=std.path.join(dir,"elbows.3mf")
+    let near=std.path.join(dir,"near.3mf")
+    let remote=std.path.join(dir,"elbows-mcp.3mf")
+    outcome.reason="Could not prepare the 160 mm elbow."
+    let args=options("export","examples/NestingElbow.obj")
+    args.push("-o")
+    args.push(start.clone())
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="The elbow did not nest with a 2 mm gap, or the original moved."
+    let steps=r#"[{"action":"clone-selection","value":"1"}]"#
+    if !ready(turn_export(app,start,steps,pair)?) || !elbow_pair(pin_rows(app,pair)?,false) {return}
+    outcome.reason="Clone and Clone selection produced different projects."
+    if !ready(turn_export(app,start,r#"[{"action":"clone-near"}]"#,near)?) ||
+        std.sys.Fs.read(pair)?!=std.sys.Fs.read(near)? {return}
+    outcome.reason="MCP and CLI produced different nested projects."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"elbow.3mf","plate_actions":STEPS,"output":"elbows-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request.replace("STEPS",steps))?.is_object() ||
+        std.sys.Fs.read(pair)?!=std.sys.Fs.read(remote)? {return}
+    checked(app,pair,std.path.join(dir,"elbows.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.nested_clone=.Some(NestedCloneRun{dx_mm:34.0,dy_mm:34.0,mcp_identical:true,clone_near_identical:true})
+    if native {
+        outcome.status="failed"
+        outcome.reason="Could not open the original elbow in Prepare."
+        spawn_native(app,mut outcome,start,"nested-clone")?
+    }
+}
+
+fn check_native_nested_clone(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.nested_clone.clone() else {return}
+    outcome.reason="The live clone changed an original, lost the source link or omitted the clearance warning."
+    let more=edit(peer,initial,"clone-selection","1")
+    if !yes(more,"ok") || count(more,"parts")!=2 || count(more,"mesh_sources")!=1 {return}
+    let page=edit(peer,more,"inspect","1")
+    let report=field(page,"clearance")
+    if !elbow_pair(field(page,"objects"),true) || !yes(report,"inside") || count(report,"projected_pairs")!=1 {return}
+    result.projected_pairs=count(report,"projected_pairs")
+    outcome.reason="Undo or redo changed the nested plate."
+    let back=edit(peer,more,"undo")
+    if !yes(back,"ok") || text(back,"input_sha256")!=text(initial,"input_sha256") {return}
+    let again=edit(peer,back,"redo")
+    if !yes(again,"ok") || text(again,"input_sha256")!=text(more,"input_sha256") {return}
+    result.undo_redo=true
+    outcome.reason="The live nested plate did not reproduce the checked CLI program."
+    let verified=replay_layers(peer,again,15,mut outcome)
+    if !yes(verified,"check_passed") || !yes(verified,"checked_export_available") ||
+        text(verified,"program_sha256")!=outcome.program_sha256 {return}
+    result.live_verified=true
+    outcome.nested_clone=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

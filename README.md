@@ -106,11 +106,11 @@ Object overrides appear separately below the global changes. Select an object to
 
 ### Clone or delete a selection
 
-In Prepare, ⌘-click the parts you want together and press **⌘D**. You can also choose **Clone selection** in the right-click menu or under **Process → Objects** for a multi-selection. The new copies are selected in the same order. They move together to the closest space found by the rectangle search. Originals stay put. Press **M** to adjust the new set or **⇧Z** to frame it.
+In Prepare, ⌘-click the parts you want together and press **⌘D**. You can also choose **Clone selection** in the right-click menu or under **Process → Objects** for a multi-selection. The new copies are selected in the same order. The slicer tries free rectangular space first. If that fails on an eligible plate, it checks whether the actual shapes fit together. The copies move as a group. Originals stay put. Press **M** to adjust the new set or **⇧Z** to frame it.
 
 Copies share the original meshes and inherit names, process overrides, support markings and print status. They start unlocked and unpinned. If you copy a whole named group, the copies get a new group name such as “Fixture (2)”. A partial group copies as ungrouped parts.
 
-To remove several objects at once, choose **Delete selection** in Objects or the right-click menu. All selected objects must be unlocked and at least one printable object must remain. Each clone or deletion takes one undo step. On a standard single-spool X1C plate the limit is 64 objects. The search can miss interlocking arrangements. If the copies cannot fit, try **Copy to new plate** for a subset.
+To remove several objects at once, choose **Delete selection** in Objects or the right-click menu. All selected objects must be unlocked and at least one printable object must remain. Each clone or deletion takes one undo step. On a standard single-spool X1C plate the limit is 64 objects. The search has a work limit and can miss a fit. If the copies cannot fit, try **Arrange** or **Copy to new plate** for a subset.
 
 ### Navigate the bed
 
@@ -264,7 +264,7 @@ The report includes the workspace digest, plate settings for the build surface, 
 
 In **Prepare**, select the parts on the bed or under **Objects**. Choose **Plates → Transfer…**, check the destination name and use the arrows to change it. **Copy here** leaves the originals in place. **Move here** requires at least one part to stay on the source plate. Escape cancels.
 
-The app keeps the selected parts together. It tries their original XY centers, then looks for a free spot without moving other objects or changing orientation. Parts retain names, scale, per-object settings and links within the transferred set. The destination supplies global settings. Check the result and slice each changed plate again. If the group cannot fit, try making room or selecting fewer parts. This search can miss tightly interlocking layouts. Plates with feature-specific engineering instructions are excluded.
+The app keeps the selected parts together. It tries their original XY centers, then looks for a free spot without moving other objects or changing orientation. Parts retain names, scale, per-object settings and links within the transferred set. The destination supplies global settings. Check the result and slice each changed plate again. If the group cannot fit, try making room or selecting fewer parts. On eligible plates the same [nesting check](#clone-or-delete-a-selection) applies to each incoming part. Plates with feature-specific engineering instructions are excluded.
 
 **Undo both** and **Redo both** work from either plate after a move. If the other plate has later edits, undo those first. Step across a move one action at a time. Editing after undo drops the affected redo branch on both plates. The 48-step history limit can also retire a shared move on both sides. A copy has an ordinary destination-only undo.
 
@@ -450,6 +450,8 @@ In **Prepare**, right-click a part on the bed or its row in **Objects** and choo
 A pin applies to automatic layout on a standard single-spool X1C plate. You can still explicitly move or turn a pinned part, shift the plate inside limits or delete the object. Save a project or workspace to retain pins. Pin changes appear in Undo and require a fresh check before export. [Try the linked posts](validation/everyday218/README.md#pin-one-linked-post).
 
 For mixed parts, try **Objects → Auto arrange**. Pick a minimum gap and keep rotations fixed or allow turns in multiples of 90°. If rectangles cannot fit, the standard single-spool SuperTack workflow can nest projected shapes with Auto or no brim, supports off and no skirt. Add, Copy + fit and Arrange also try nesting with rotations fixed if ordinary rows fail. Undo restores the previous layout.
+
+To keep the original centered, open [NestingElbow.obj](examples/NestingElbow.obj) with Z up and press **⌘D**. The copy shifts 34 mm along each axis, leaving 2 mm between the arms. In Top view, check the overlapping outlines and the **Nested parts** note. Slice and review the first layer before export. **Clone**, **Clone selection** and transfers between plates use this search without rotating objects. The same support, skirt and brim limits apply.
 
 Try [NestingElbow.obj](examples/NestingElbow.obj) with Z up. Use **Copy + fit**, then choose **4 mm** under **Allow 90° turns**. The second elbow turns 180°. The two 160 mm shapes share a 160 × 196 mm area with 4 mm between the arms. Slice to check the actual brim and toolpaths.
 

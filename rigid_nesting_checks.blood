@@ -1,0 +1,112 @@
+namespace engineering_slicer
+
+fn rigid_plate(post:f64=0.0) -> Workbench needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let file="examples/NestingElbow.obj"
+    let args:Vec<str>=["studio",file.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+        "--limit-flow","true","--limit-wipes","true"]
+    if post!=0.0 {args.push("--add");args.push("examples/Post.obj")}
+    let d=workspace_for(file,arguments(args)?)?
+    if post!=0.0 {
+        let parts=d.plan.parts.clone()
+        parts[0].center_x=128.0
+        parts[0].center_y=128.0
+        parts[1].center_x=post
+        parts[1].center_y=post
+        let items=d.board.items.clone()
+        rebase_centers(d,mut items,parts)?
+        d.board.items=move items
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+    }
+    let s=Workbench{session_id:"0123456789abcdef0123456789abcdef",d:move d}
+    capture_process(mut s,"Opened plate")
+    move s
+}
+
+test "rigid nesting of a pinned elbow keeps the original and verifies the entire two millimeter gap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for op in ["clone-selection","clone-near"] {
+            let s=rigid_plate()?
+            assert set_arrange_pin(mut s.d,"on:1")?
+            let before=input_identity(s.d)
+            assert move_fixture(mut s,op,if op=="clone-near" {""} else {"1"})?
+            assert s.d.undo.len()==2 && s.d.active==1 && source_count(s.d,0)==2
+            let a=s.d.plan.parts[0]
+            let b=s.d.plan.parts[1]
+            assert a.center_x==128.0 && a.center_y==128.0 && a.item.arrange_fixed
+            assert b.center_x==162.0 && b.center_y==162.0 && !b.item.arrange_fixed && b.axis==a.axis
+            let mesh=s.d.board.assets[0]
+            assert mesh_gap_clear(mesh,b,mesh,a,b.center_x,b.center_y,2.0)
+            assert !mesh_gap_clear(mesh,b,mesh,a,b.center_x,b.center_y,2.001)
+            let report=plate_clearance(s.d)
+            assert report.inside && report.projected_pairs==1
+            let after=input_identity(s.d)
+            assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+            assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+            let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+            let recovered=decode_checkpoint(encode_checkpoint(copy)?)?
+            assert input_identity(recovered)==after && plate_clearance(recovered).projected_pairs==1
+        }
+    }
+}
+
+test "rigid nesting moves all assembly members by the same offset and tests stationary obstacles" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=rigid_plate(150.0)?
+        assert move_fixture(mut s,"select-parts","1,2")?
+        assert move_fixture(mut s,"clone-selection","1,2")?
+        assert s.group==[3u64,4u64] && s.d.board.assets.len()==2
+        for i in 0..2u64 {
+            let a=s.d.plan.parts[i]
+            let b=s.d.plan.parts[i+2]
+            assert a.item.source==b.item.source && b.center_x-a.center_x==34.0 && b.center_y-a.center_y==34.0
+        }
+        // In the original elbow's opening, this post blocks the new arm.
+        let blocked=rigid_plate(100.0)?
+        assert move_fixture(mut blocked,"select","1")?
+        let before=input_identity(blocked.d)
+        assert !move_fixture(mut blocked,"clone-selection","1")?
+        assert input_identity(blocked.d)==before && blocked.d.undo.is_empty()
+    }
+}
+
+test "rigid nesting transfers to another plate and undoes both ends of a move" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for op in ["plate-send","plate-move"] {
+            let s=rigid_plate(150.0)?
+            let before=input_identity(s.d)
+            assert move_fixture(mut s,"plate-copy")?
+            assert move_fixture(mut s,"select","1")?
+            assert move_fixture(mut s,op,"1:1")?
+            assert s.d.plan.parts.len()==3 && s.d.plan.parts[2].center_x==162.0 && s.d.plan.parts[2].center_y==162.0
+            assert s.plates.parked[0].d.plan.parts.len()==(if op=="plate-send" {2u64} else {1u64})
+            assert move_fixture(mut s,"undo")?
+            assert input_identity(s.d)==before && input_identity(s.plates.parked[0].d)==before
+        }
+    }
+}
+
+test "rigid nesting refuses unsupported footprints and incomplete mesh searches" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=rigid_plate()?
+        let parts=s.d.plan.parts.clone()
+        parts.push(s.d.plan.parts[0].clone())
+        for setting in ["supports","skirts","brim","slot"] {
+            let job=s.d.job.clone()
+            let trial=parts.clone()
+            if setting=="supports" {job.support=true}
+            if setting=="skirts" {job.skirts=1}
+            if setting=="brim" {job.brim_type="outer_only"}
+            if setting=="slot" {trial[1].item.filament=2}
+            assert transfer_offset(s.d.board.assets,trial,1,job).is_none()
+        }
+        let bed=pack_area(s.d.job,2.0,0.0)
+        let low=XY{x: -44.0,y: -26.0}
+        let high=XY{x:42.0,y:41.0}
+        for limit in [NestBudget{candidates:0},NestBudget{faces:1},NestBudget{visits:1}] {
+            let budget=limit
+            assert rigid_nest(s.d.board.assets,parts,1,bed,low,high,mut budget).is_none()
+        }
+        let budget=NestBudget{}
+        assert rigid_nest(s.d.board.assets,parts,1,bed,low,high,mut budget).is_some()
+    }
+}

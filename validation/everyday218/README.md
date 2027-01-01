@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 298 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 299 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v63`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-six fixture cases. With `--headless`, twenty-six additional cases run for a total of 63.
+The runner reports one JSON record with corpus version `everyday218/v64`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-seven fixture cases. With `--headless`, twenty-six additional cases run for a total of 64.
 
 | Case | Pass condition |
 |---|---|
@@ -22,6 +22,7 @@ The runner reports one JSON record with corpus version `everyday218/v63`. Per-ca
 | Curved housing | Reopen the 3,584-triangle housing. Check 320 layers, fitted arcs within 0.012 mm, wall seams and absence of support. Match the estimated arc count to the checked program and archive. |
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
+| [Nested clone](nested_clone.blood) | Keep the original centered, add a linked elbow without rotating and compare the two clone commands and MCP. |
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
 | Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
 | Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. Locate one contact patch in each transformed footprint. |
@@ -842,6 +843,10 @@ The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is
 
 Read `cases[62].copies`. The five-part archive must replay exactly. Deleting the two copies must restore the three-part program digest. With `--headless`, a live selection in reverse order must be rejected without a new revision. Undoing the deletion once must restore the five-part input. Slicing and checking that revision must produce the same program as the CLI. The live fields stay false in CLI-only runs.
 
+### Nest a linked copy
+
+[Case 64](nested_clone.blood) starts with a single 160 mm Z-up elbow at (128, 128) mm. The second copy must fit at (162, 162) mm. The 32 mm arms leave a 2 mm gap. Compare the editable bytes from `clone-near`, `clone-selection` and a separate MCP export, then reopen and check the packaged program. In `--headless`, inspect the linked source count and one projected pair. Undo and redo must restore the original and copied input hashes. Check the live 15-layer program against the CLI digest. Read `cases[63].nested_clone` for the result. Live checks stay false and the pair count stays zero in a CLI-only run.
+
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 63 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-five passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 64 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-six passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.
