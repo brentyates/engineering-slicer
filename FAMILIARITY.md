@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 237 coverage
+## Build 238 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -25,7 +25,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Openings | Browse by part, inspect the smallest diameter and its layer, compare model-only clearance, fit the plate again | Vertical round regions with wall evidence | Actual fit, support removal and arbitrary hole axes |
-| History and AI review | Step list, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | Groups cover single-spool plate edits | Revise individual steps during review |
+| History and AI review | Step list with actor, before and after values and retained mesh counts, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | One representative change per step. Groups cover single-spool plate edits | Revise individual steps during review |
 | Upper right | Slice, check, cancel a slice, comparison or check, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 238 keeps **History** in the top bar. The left panel shows the current step, Undo and Redo destinations, the last saved or initial step when retained, and how many meshes the prior and future steps still need. In a Mac window, two linked instances changed from 9 to 12 mm high without a filename change. The panel identified both copies and showed the height change. A history jump restored 9 mm and **Shift-Command-Z** restored both 12 mm parts. A new wall setting at step 3 dropped the later geometry and reduced three retained meshes to one. A separate [hundred-edit run](validation/everyday218/README.md#replace-linked-meshes-and-branch-from-retained-history) exercised both ends of the 48-step history.
 
 Build 237 keeps the selected warning and layer visible during import. The light workspace shows the filename and progress under Process, **Cancel import** in the usual upper-right job position and elapsed time in the footer. In a Mac window with three parts on the plate, cancelling a seven-file Add restored **Export 3MF** with the wall warning still focused on layer 21, move 93. The [native retry case](validation/everyday218/imports.blood) also zooms during Open and checks that an invalid file preserves the last checked result.
 

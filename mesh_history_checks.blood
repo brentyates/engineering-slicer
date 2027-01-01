@@ -1,0 +1,176 @@
+namespace engineering_slicer
+
+fn linked_history_source(d:Desk,id:u64) -> bool {
+    if d.board.items.len()!=2 || d.plan.parts.len()!=2 || id>=d.board.assets.len() {return false}
+    for i in 0..2u64 {
+        if d.board.items[i].source!=id || d.plan.parts[i].item.source!=id {return false}
+    }
+    true
+}
+
+test "mesh history rolls through a hundred linked replacements and recovers all 48 retained transitions" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let step=std.sys.Fs.read("examples/step.obj")?
+        let post=std.sys.Fs.read("examples/Post.obj")?
+        let ids=Vec.new<str>()
+        ids.push(input_identity(s.d))
+        for i in 1..101u64 {
+            let file=if i%2==1 {Upload{name:"part-$i.obj",bytes:step.clone()}}
+                else {Upload{name:"part-$i.obj",bytes:post.clone()}}
+            replace_model(mut s.d,move file,true)?
+            let n=std.num.min(i,48u64)
+            assert s.d.mark.number==i && s.d.undo.len()==n && s.d.redo.is_empty()
+            assert s.d.board.assets.len()==n+1 && linked_history_source(s.d,n)
+            ids.push(input_identity(s.d))
+        }
+        // Replay both sides of the cursor. Recovery stores the current
+        // source first, so the recovered source indices need not match.
+        history(mut s.d,true,17)?
+        assert s.d.mark.number==83 && linked_history_source(s.d,31) && input_identity(s.d)==ids[83]
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.asset_count==49 && copy.header.undo.len()==31 && copy.header.redo.len()==17
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        history(mut restored,true,31)?
+        assert restored.undo.is_empty() && restored.redo.len()==48
+        for i in 52..101u64 {
+            if i>52 {history(mut restored,false)?}
+            assert restored.mark.number==i && input_identity(restored)==ids[i]
+            assert linked_history_source(restored,restored.board.items[0].source)
+        }
+        assert restored.redo.is_empty()
+    }
+}
+
+test "mesh history keeps both sides of a loaned AI edit until the user accepts a branch" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let rail=input_identity(s.d)
+        let step=std.path.resolve("examples/step.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        assert desktop_action(mut s,LiveAction{action:"replace-source",value:step},false)?
+        let prior=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"replace-source",value:post},false)?
+        let future=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert linked_history_source(s.d,1) && s.d.board.assets.len()==3
+        let bad=atomic_test_request(s,r#"[{"action":"rename-object","value":"Partial"},{"action":"place","value":"900,900"}]"#)
+        assert !live_ok(atomic_reply(mut s,bad)) && input_identity(s.d)==prior
+        assert s.d.board.assets.len()==3 && s.d.undo.len()==1 && s.d.redo.len()==1
+        let proposal=proposal_test_request(s)
+        assert live_ok(atomic_reply(mut s,proposal)) && s.pending_group.is_some()
+        assert s.d.board.assets.len()==3 && linked_history_source(s.d,1)
+        window_command(mut s,LiveAction{action:"group-dismiss"})
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==future && linked_history_source(s.d,2)
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        let retry=proposal_test_request(s)
+        assert live_ok(atomic_reply(mut s,retry))
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.d.mark.number==3 && s.d.board.assets.len()==2 && linked_history_source(s.d,1)
+        assert s.d.redo.is_empty() && s.d.undo.len()==2 && s.d.board.items[1].name=="Drive rail"
+        let branch=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==prior
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==rail && !s.dirty
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"3"},false)?
+        assert input_identity(s.d)==branch && s.dirty
+    }
+}
+
+test "mesh history removes a discarded redo mesh during background replacement without redirecting linked copies" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        let original=input_identity(s.d)
+        let step=std.path.resolve("examples/step.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        assert desktop_action(mut s,LiveAction{action:"replace-source",value:step.clone()},false)?
+        let prior=input_identity(s.d)
+        // Detach one copy, retaining an independent source even though
+        // the file and geometry match the other copy.
+        assert desktop_action(mut s,LiveAction{action:"replace",value:step.clone()},false)?
+        assert s.d.board.assets.len()==3 && s.d.board.items[0].source!=s.d.board.items[1].source
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert linked_history_source(s.d,1) && s.d.redo.len()==1
+        assert queue_import(mut s,[post.clone()],"replace-source",true)
+        assert finish_test_trial(mut s)
+        assert s.d.board.assets.len()==3 && linked_history_source(s.d,2)
+        assert s.d.undo.len()==2 && s.d.redo.is_empty() && s.d.serial==3
+        let clean=proposal_test_plate()?
+        import_models(mut clean.d,[step],"replace-source")?
+        import_models(mut clean.d,[post],"replace-source")?
+        let expected=input_identity(clean.d)
+        assert expected==input_identity(s.d) && s.d.input_sha256==expected
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==model_archive(clean.d.board,clean.d.plan,clean.d.job)?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        history(mut restored,true)?
+        assert input_identity(restored)==prior
+        history(mut restored,true)?
+        assert input_identity(restored)==original
+        history(mut restored,false,2)?
+        assert input_identity(restored)==expected && restored.mark.number==3
+    }
+}
+
+test "mesh history reclaims an interior source on a name edit while preserving two active placements" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let step=std.path.resolve("examples/step.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        assert desktop_action(mut s,LiveAction{action:"replace",value:step},false)?
+        assert desktop_action(mut s,LiveAction{action:"replace",value:post.clone()},false)?
+        let before=input_identity(s.d)
+        // The untouched second rail still uses source zero. Only step 1
+        // refers to source one. Evict it by changing names, never meshes.
+        for i in 1..48u64 {
+            assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Bracket $i"},false)?
+        }
+        assert s.d.undo[0].mark.number==1 && s.d.board.assets.len()==3
+        assert s.d.board.items[0].source==2 && s.d.board.items[1].source==0
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Datum insert"},false)?
+        assert s.d.undo[0].mark.number==2 && s.d.board.assets.len()==2
+        for i in 0..2u64 {
+            assert s.d.board.items[i].source==1-i && s.d.plan.parts[i].item.source==1-i
+        }
+        let clean=proposal_test_plate()?
+        assert desktop_action(mut clean,LiveAction{action:"replace",value:post},false)?
+        assert desktop_action(mut clean,LiveAction{action:"rename-object",value:"Datum insert"},false)?
+        assert input_identity(s.d)==input_identity(clean.d)
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==model_archive(clean.d.board,clean.d.plan,clean.d.job)?
+        history(mut s.d,true,48)?
+        assert input_identity(s.d)==before && s.d.board.assets.len()==2
+    }
+}
+
+test "mesh history budgets the pending edit with staged assets and preserves the redo branch on refusal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let step=std.path.resolve("examples/step.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        let rail=mesh_usage(s.d).retained_faces
+        import_models(mut s.d,[step],"replace-source")?
+        let part=s.d.board.assets[1].faces.len()
+        import_models(mut s.d,[post],"replace")?
+        history(mut s.d,true)?
+        // The current step and both linked copies are required. Only the
+        // detached replacement in the discarded future may be discounted.
+        let key=input_identity(s.d)
+        let redo=std.json.encode(s.d.redo)
+        assert fits_mesh_budget(s.d,10,rail+part+10)
+        assert !fits_mesh_budget(s.d,11,rail+part+10)
+        let pending=snapshot(s.d)
+        stage_model(mut s.d,mut pending,Upload{name:"Next.obj",bytes:std.sys.Fs.read("examples/Post.obj")?})?
+        let limit=rail+part+s.d.board.assets[3].faces.len()
+        assert fits_mesh_budget(s.d,0,limit) && !fits_mesh_budget(s.d,1,limit)
+        s.d.board.assets.truncate(3)
+        assert input_identity(s.d)==key && std.json.encode(s.d.redo)==redo
+        // An old mesh shared with a newer step must stay charged even
+        // when the oldest retained entry is about to fall off.
+        history(mut s.d,true)?
+        for i in 1..49u64 {assert rename_object(mut s.d,"Left rail $i")?}
+        assert s.d.undo.len()==48 && s.d.board.assets.len()==1
+        assert !fits_mesh_budget(s.d,1,rail)
+    }
+}

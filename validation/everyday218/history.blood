@@ -1,0 +1,132 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeHistory {
+    replacements:u64, replacements_ms:f64, oldest_step:u64, recent_step:u64
+    mesh_sources:u64, retained_faces:u64, oldest_input_sha256:str, recent_input_sha256:str
+    branch_parent:u64, branch_step:u64, branch_sources:u64, branch_faces:u64
+    branch_input_sha256:str, recovery:str
+}
+
+// The filename, footprint and triangle count stay constant. Each revision
+// has a different Z dimension so a stale asset cannot pass the readback.
+fn revision_box(step:u64) -> str {
+    let z=step+4
+    let model="v 0 0 0\nv 8 0 0\nv 8 8 0\nv 0 8 0\nv 0 0 $z\nv 8 0 $z\nv 8 8 $z\nv 0 8 $z\n"
+    model.push("f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\n")
+    model.push("f 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n")
+    move model
+}
+
+fn replace_pair(path:str,peer:NativePeer,v:std.json.Value,step:u64) -> std.json.Value
+    needs {std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(path,revision_box(step))?
+    let start=edit(peer,v,"replace-source",path)
+    let id=count(job(start),"id")
+    if !yes(start,"ok") || !busy_job(start) || text(job(start),"kind")!="replace-source" ||
+        id<=count(job(v),"id") || text(start,"target")!=text(v,"target") ||
+        text(start,"input_sha256")!=text(v,"input_sha256") || count(start,"revision")!=count(v,"revision")+1 {return .Null}
+    let done=wait_job(peer,text(v,"target"),id)
+    if text(job(done),"phase")!="completed" || count(done,"revision")!=count(v,"revision")+2 ||
+        text(done,"input_sha256")==text(v,"input_sha256") || text(done,"input_sha256").len()!=64 {return .Null}
+    move done
+}
+
+fn history_state(v:std.json.Value,target:str,step:u64,undo:u64,redo:u64,faces:u64) -> bool {
+    yes(v,"ok") && text(v,"target")==target && count(v,"content_revision")==step &&
+        text(v,"mode")=="prepare" && yes(v,"dirty") && unchecked(v) && count(v,"parts")==2 &&
+        field(v,"undo").as_u64()==.Some(undo) && field(v,"redo").as_u64()==.Some(redo) &&
+        count(v,"active_sources")==1 && count(v,"mesh_sources")==undo+redo+1 && count(v,"retained_faces")==faces
+}
+
+fn inspect_history(peer:NativePeer,v:std.json.Value,branch:bool=false) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let page=edit(peer,v,"inspect","1")
+    let timeline=field(page,"timeline")
+    let steps=field(timeline,"steps")
+    let changes=field(timeline,"changes")
+    let objects=field(page,"objects")
+    let step=count(v,"content_revision")
+    if !yes(page,"ok") || text(page,"target")!=text(v,"target") || count(page,"revision")!=count(v,"revision") ||
+        objects.len()!=2 || count(timeline,"current")!=step || steps.len()!=count(v,"mesh_sources") {return false}
+    for i in 0..steps.len() {
+        let expected=if branch && i+1==steps.len() {101u64} else {52+i}
+        let change=changes.at(i) ?? .Null
+        if count(steps.at(i) ?? .Null,"number")!=expected || changes.len()!=steps.len() ||
+            count(change,"number")!=expected || (i==0)!=text(change,"summary").is_empty() {return false}
+        if i>0 {
+            let last=count(steps.at(i-1) ?? .Null,"number")
+            if text(change,"summary")!="2 linked   ·   Mesh Z  ${last+4} → ${expected+4} mm" {return false}
+        }
+    }
+    for i in 0..objects.len() {
+        let part=objects.at(i) ?? .Null
+        if count(part,"source_instances")!=2 || count(part,"triangles")!=12 ||
+            text(part,"name")!="Spacer.obj" || measure(field(part,"size_mm"),"z")!=(step+4).to_f64() {return false}
+    }
+    true
+}
+
+fn protected_history(peer:NativePeer,v:std.json.Value) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let timer=std.time.Timer.start()
+    while timer.elapsed_ms()<10000 {
+        let state=status(peer)
+        if !yes(state,"ok") || text(state,"target")!=text(v,"target") || count(state,"revision")!=count(v,"revision") ||
+            text(state,"input_sha256")!=text(v,"input_sha256") {return false}
+        if text(state,"recovery")=="protected" {return true}
+        if text(state,"recovery")!="saving" {return false}
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    false
+}
+
+fn check_native_history(dir:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The two rails did not start as one linked source."
+    let target=text(initial,"target")
+    let rail_faces=count(initial,"retained_faces")
+    if count(initial,"mesh_sources")!=1 || count(initial,"active_sources")!=1 || rail_faces==0 {return}
+    let path=std.path.join(dir,"Spacer.obj")
+    let inputs=Vec.new<str>()
+    inputs.push(text(initial,"input_sha256"))
+    let v=initial.clone()
+    let timer=std.time.Timer.start()
+    for step in 1..101u64 {
+        outcome.reason="Linked replacement $step failed or exceeded the 60 second run budget."
+        if timer.elapsed_ms()>=60000 {return}
+        v=replace_pair(path,peer,v,step)?
+        let faces=if step<49 {rail_faces+12*step} else {588u64}
+        if !history_state(v,target,step,std.num.min(step,48u64),0,faces) {return}
+        inputs.push(text(v,"input_sha256"))
+    }
+    let elapsed=timer.elapsed_ns().to_f64()/1e6
+    outcome.reason="Step 100 did not retain 49 linked revisions or finish recovery."
+    if !inspect_history(peer,v) || !protected_history(peer,v) {return}
+    outcome.reason="An evicted step was still reachable or undo did not recover step 52."
+    if field(edit(peer,v,"history-jump","51"),"ok").as_bool()!=.Some(false) {return}
+    let oldest=edit(peer,v,"history-jump","52")
+    if !history_state(oldest,target,52,0,48,588) || text(oldest,"input_sha256")!=inputs[52] || !inspect_history(peer,oldest) {return}
+    outcome.reason="Redo from the oldest step did not recover the original mesh identities."
+    let next=edit(peer,oldest,"redo")
+    if !history_state(next,target,53,1,47,588) || text(next,"input_sha256")!=inputs[53] {return}
+    let recent=edit(peer,next,"history-jump","100")
+    if !history_state(recent,target,100,48,0,588) || text(recent,"input_sha256")!=inputs[100] || !inspect_history(peer,recent) {return}
+    outcome.reason="Branching from step 73 did not release exactly the discarded redo meshes."
+    let parent=edit(peer,recent,"history-jump","73")
+    if !history_state(parent,target,73,21,27,588) || text(parent,"input_sha256")!=inputs[73] {return}
+    let branch=replace_pair(path,peer,parent,101)?
+    if !history_state(branch,target,101,22,0,276) || !inspect_history(peer,branch,true) ||
+        field(edit(peer,branch,"history-jump","100"),"ok").as_bool()!=.Some(false) {return}
+    outcome.reason="The new branch did not survive undo, redo and checkpointing."
+    let undo=edit(peer,branch,"undo")
+    if !history_state(undo,target,73,21,1,276) || text(undo,"input_sha256")!=inputs[73] || !inspect_history(peer,undo,true) {return}
+    let redo=edit(peer,undo,"redo")
+    if !history_state(redo,target,101,22,0,276) || text(redo,"input_sha256")!=text(branch,"input_sha256") ||
+        !inspect_history(peer,redo,true) || !protected_history(peer,redo) {return}
+    outcome.history=.Some(NativeHistory{replacements:100,replacements_ms:elapsed,oldest_step:52,recent_step:100,
+        mesh_sources:count(v,"mesh_sources"),retained_faces:count(v,"retained_faces"),
+        oldest_input_sha256:inputs[52].clone(),recent_input_sha256:inputs[100].clone(),
+        branch_parent:73,branch_step:101,branch_sources:count(redo,"mesh_sources"),branch_faces:count(redo,"retained_faces"),
+        branch_input_sha256:text(redo,"input_sha256"),recovery:"protected"})
+    outcome.status="passed"
+    outcome.reason=""
+}

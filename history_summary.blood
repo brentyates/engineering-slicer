@@ -1,0 +1,142 @@
+namespace engineering_slicer
+
+// Describe the transition into a step, even when viewing it from the redo
+// stack. Compute this on demand from retained state. The checkpoint format
+// and the labels attached to the original edits remain unchanged.
+@derive(std.Json)
+struct HistoryChange {number:u64,summary:str}
+
+fn history_source(p:Piece) -> str {
+    let label=if p.custom_name {p.source_label.clone()} else {p.name.clone()}
+    if valid_object_name(label) {ellipsis(label,14)} else {"Mesh"}
+}
+
+fn history_mm(n:f64) -> str {
+    if n< -0.0005 {"−${mm3dp(-n)}"} else {mm3dp(n.abs())}
+}
+
+fn history_axis(p:Piece,j:Job) -> str {
+    let axis=if p.axis== -2 {j.orientation} else {p.axis}
+    if axis<0 {"Auto"} else {std.text.upper(up_axis(axis.to_u64()))}
+}
+
+fn history_piece(a:Piece,b:Piece,prior:Job,next:Job) -> str {
+    if a.name!=b.name && valid_object_name(a.name) && valid_object_name(b.name) {
+        return "${ellipsis(a.name,14)} → ${ellipsis(b.name,14)}"
+    }
+    if a.walls!=b.walls {
+        let was=if a.walls==0 {"Global"} else {"${a.walls}"}
+        let now=if b.walls==0 {"Global"} else {"${b.walls}"}
+        return "Wall loops  $was → $now"
+    }
+    if a.density!=b.density {
+        let was=if a.density<0.0 {"Global"} else {"${mm3dp(a.density*100.0)}%"}
+        let now=if b.density<0.0 {"Global"} else {"${mm3dp(b.density*100.0)}%"}
+        return "Infill  $was → $now"
+    }
+    if a.scale!=b.scale {return "Scale  ${mm3dp(a.scale*100.0)} → ${mm3dp(b.scale*100.0)}%"}
+    if a.turns!=b.turns {return "Turn  ${a.turns*90}° → ${b.turns*90}°"}
+    if a.axis!=b.axis || prior.orientation!=next.orientation {
+        let was=history_axis(a,prior)
+        let now=history_axis(b,next)
+        if was!=now {return "Up  $was → $now"}
+    }
+    // A saved Piece stores offsets relative to the arranged or imported
+    // position. Absolute bed coordinates would require replanning.
+    if (a.dx-b.dx).abs()>0.0005 || (a.dy-b.dy).abs()>0.0005 {
+        return "Offset  ${history_mm(a.dx)}, ${history_mm(a.dy)} → ${history_mm(b.dx)}, ${history_mm(b.dy)} mm"
+    }
+    ""
+}
+
+// Raw mesh bounds describe the revised source file, independent of the
+// instance scale and plate orientation. Never rescan triangles while drawing.
+fn history_geometry(a:Mesh,b:Mesh) -> str {
+    let was=[a.hi.x-a.lo.x,a.hi.y-a.lo.y,a.hi.z-a.lo.z]
+    let now=[b.hi.x-b.lo.x,b.hi.y-b.lo.y,b.hi.z-b.lo.z]
+    let axes=["X","Y","Z"]
+    let prior=""
+    let next=""
+    let labels=""
+    for i in 0..3u64 {
+        let x=mm3dp(was[i])
+        let y=mm3dp(now[i])
+        if x==y {continue}
+        if !labels.is_empty() {prior.push(" × ");next.push(" × ")}
+        labels.push(axes[i])
+        prior.push(x)
+        next.push(y)
+    }
+    if !labels.is_empty() {return "Mesh $labels  $prior → $next mm"}
+    if a.faces.len()!=b.faces.len() {return "Faces  ${a.faces.len()} → ${b.faces.len()}"}
+    ""
+}
+
+fn history_summary(assets:Vec<Mesh>,before:Vec<Piece>,prior:Job,after:Vec<Piece>,next:Job) -> str {
+    if before.len()!=after.len() {return "Objects  ${before.len()} → ${after.len()}"}
+    for i in 0..after.len() {
+        let a=before[i]
+        let b=after[i]
+        if a.source==b.source {continue}
+        let linked=0u64
+        for k in 0..after.len() {
+            if before[k].source==a.source && after[k].source==b.source {linked+=1}
+        }
+        let prefix=if linked==1 {"#${i+1}"} else {"$linked linked"}
+        let was=history_source(a)
+        let now=history_source(b)
+        if was==now {
+            let geometry=history_geometry(assets[a.source],assets[b.source])
+            if !geometry.is_empty() {return "$prefix   ·   $geometry"}
+            return "$prefix   ·   New mesh   ·   $now"
+        }
+        return "$prefix   ·   $was → $now"
+    }
+    if prior.build_plate!=next.build_plate {
+        return "${setup_plate_label(prior.build_plate)} → ${setup_plate_label(next.build_plate)}"
+    }
+    for key in number_keys() {
+        let was=process_number_value(prior,key)
+        let now=process_number_value(next,key)
+        if (was-now).abs()<1e-9 {continue}
+        let unit=number_unit(key)
+        let suffix=if unit=="" || unit=="%" {unit.clone()} else {" $unit"}
+        return "${number_label(key)}  ${history_mm(was)} → ${history_mm(now)}$suffix"
+    }
+    for key in choice_keys() {
+        if !choice_differs(next,prior,key) {continue}
+        let .Some(was)=choice_hit(prior,key) else {continue}
+        let .Some(now)=choice_hit(next,key) else {continue}
+        return "${now.label}  ${was.value} → ${now.value}"
+    }
+    let was=if prior.palette.colours.is_empty() {"#335BEC"} else {prior.palette.colours[0].clone()}
+    let now=if next.palette.colours.is_empty() {"#335BEC"} else {next.palette.colours[0].clone()}
+    if was!=now {return "Color  ${ellipsis(was,9)} → ${ellipsis(now,9)}"}
+    for i in 0..after.len() {
+        let detail=history_piece(before[i],after[i],prior,next)
+        if !detail.is_empty() {return "#${i+1}   ·   $detail"}
+    }
+    ""
+}
+
+fn history_changes(d:Desk) -> Vec<HistoryChange> {
+    let changes=Vec.new<HistoryChange>()
+    for i in 0..d.undo.len() {
+        let r=d.undo[i]
+        let text=if i==0 {""} else {history_summary(d.board.assets,d.undo[i-1].items,d.undo[i-1].job,r.items,r.job)}
+        changes.push(HistoryChange{number:r.mark.number,summary:move text})
+    }
+    let current=if d.undo.is_empty() {""} else {
+        let prior=d.undo[d.undo.len()-1]
+        history_summary(d.board.assets,prior.items,prior.job,d.board.items,d.job)
+    }
+    changes.push(HistoryChange{number:d.mark.number,summary:move current})
+    for k in 0..d.redo.len() {
+        let i=d.redo.len()-k-1
+        let r=d.redo[i]
+        let text=if k==0 {history_summary(d.board.assets,d.board.items,d.job,r.items,r.job)}
+            else {history_summary(d.board.assets,d.redo[i+1].items,d.redo[i+1].job,r.items,r.job)}
+        changes.push(HistoryChange{number:r.mark.number,summary:move text})
+    }
+    move changes
+}

@@ -236,6 +236,10 @@ For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Se
 
 Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
 
+Live status includes `active_sources` for distinct meshes used by the current plate, `mesh_sources` for the entire retained pool including the current plate, and `retained_faces` for the total faces in that pool. Two linked parts use the same mesh. Undo keeps sources that a redo could need. A committed branch releases any source that no retained step can reach. Use the input digest for identity. Source positions within the pool can change.
+
+In `inspect`, pair `timeline.changes` with `timeline.steps` by step number. Each summary describes one representative difference from its retained predecessor. An empty summary means there is no predecessor or no supported difference. Use the step label for authorship and the edits list for groups. A mesh dimension refers to the source bounding box in millimetres. Instance scale, rotation and bed placement are separate. XY offsets refer to the arranged or imported position.
+
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
 
 ## Cut one copy horizontally
