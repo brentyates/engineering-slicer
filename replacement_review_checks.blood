@@ -1,0 +1,152 @@
+namespace engineering_slicer
+
+test "replacement review applies the inspected linked mesh once and keeps names, settings and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("replacement-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"step.obj")
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/step.obj")?)?
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Clamp.STL"},false)?
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=32.5"},false)?
+        let original=input_identity(s.d)
+        let steps=s.d.undo.len()
+        let target=live_target(s)
+        let request=LiveAction{action:"preview-replace-source-start",value:path.clone(),revision:s.revision,target:target.clone()}
+        assert live_refusal(s,request).is_empty() && desktop_action(mut s,request,true)?
+        assert finish_test_trial(mut s)
+        assert s.replacement.pending && s.replacement.candidate && s.replacement.diff.copies==2
+        assert input_identity(s.d)==original && s.d.board.assets.len()==1 && s.d.undo.len()==steps
+        assert live_target(s)==target && s.dirty && !inspect_live(s,1).contains(path)
+        let rev=s.revision
+        for op in ["replacement-before","replacement-after","apply-replacement","cancel-replacement","undo","remove"] {
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),revision:rev,target:target.clone()},true)?
+        }
+        assert s.revision==rev && s.replacement.pending && s.replacement.candidate
+        let group=proposal_test_request(s)
+        assert !live_ok(atomic_reply(mut s,group))
+        assert desktop_action(mut s,LiveAction{action:"replacement-before"},false)?
+        assert !s.replacement.candidate && input_identity(s.d)==original
+        assert desktop_action(mut s,LiveAction{action:"replacement-after"},false)?
+        assert s.replacement.candidate && input_identity(s.d)==original
+        // A later save from CAD cannot change the geometry being approved.
+        std.sys.Fs.write_atomic(path,"unusable revision")?
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert !s.replacement.pending && s.d.undo.len()==steps+1 && s.dirty && live_target(s)==target
+        assert source_count(s.d,s.d.board.items[0].source)==2 && s.d.board.assets.len()==2
+        assert s.d.board.items[0].custom_name && s.d.board.items[0].name=="Clamp.STL"
+        assert object_source_label(s.d.board.items[0])=="step.obj" && s.d.board.items[1].name=="step.obj"
+        assert s.d.board.items[0].walls==4 && s.d.board.items[1].walls==0
+        let revised=input_identity(s.d)
+        assert revised!=original && !desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==original && s.d.redo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==revised && s.d.redo.is_empty()
+    }
+}
+
+test "replacement review cancels a single replacement without consuming redo and detaches on retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Keep redo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        let original=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        let layers=s.d.layers.len()
+        assert layers>0
+        let redo=std.json.encode(s.d.redo)
+        let path=std.path.resolve("examples/step.obj")?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+        file_dialog(mut s,"preview-replace")?
+        assert finish_test_trial(mut s) && s.replacement.pending && s.replacement.diff.copies==1
+        assert !queue_import(mut s,[path.clone()],"replace-source",false)
+        assert !desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"cancel-replacement"},false)?
+        assert !s.replacement.pending && !s.dirty && s.d.board.assets.len()==1 && s.d.layers.len()==layers
+        assert input_identity(s.d)==original && s.d.undo.is_empty() && std.json.encode(s.d.redo)==redo
+        assert queue_import(mut s,[path],"preview-replace",false) && finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert s.dirty && s.d.undo.len()==1 && s.d.redo.is_empty() && s.d.layers.is_empty()
+        assert s.d.board.items[0].name=="step.obj" && s.d.board.items[1].name=="bolt-rail.obj"
+        assert s.d.board.items[0].source!=s.d.board.items[1].source
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==original && !s.dirty
+    }
+}
+
+test "replacement review drops late AI results after a selection change, Pause or cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let path=std.path.resolve("examples/step.obj")?
+        for reason in ["select","pause","cancel"] {
+            let s=proposal_test_plate()?
+            let original=input_identity(s.d)
+            let op="preview-replace-start"
+            let target=live_target(s)
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:path.clone(),revision:s.revision+1,target:target.clone()},true)?
+            assert !live_refusal(s,LiveAction{action:op.clone(),value:path.clone(),revision:s.revision,target:"wrong"}).is_empty()
+            assert desktop_action(mut s,LiveAction{action:op.clone(),value:path.clone(),revision:s.revision,target:target.clone()},true)?
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && s.slice_job.phase=="running"
+            if reason=="select" {window_command(mut s,LiveAction{action:"select",value:"2"})}
+            if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            if reason=="cancel" {assert cancel_slice(mut s,false)}
+            drain_test_import(mut s,move worker)
+            let phase=if reason=="cancel" {"cancelled"} else {"superseded"}
+            assert s.slice_job.phase==phase && live_target(s)==target
+            assert !s.replacement.pending && !s.dirty && input_identity(s.d)==original
+            assert s.d.board.assets.len()==1 && s.d.undo.is_empty()
+        }
+    }
+}
+
+test "replacement review refuses a linked collision before offering Apply" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert layout_part(mut s.d,"grid","2,1,6")?
+        let original=input_identity(s.d)
+        assert queue_import(mut s,[std.path.resolve("examples/coupon.stl")?],"preview-replace-source",false)
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="failed"
+        assert !s.replacement.pending && !desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert input_identity(s.d)==original && s.d.board.assets.len()==1 && s.d.undo.len()==1
+    }
+}
+
+test "replacement review keeps native decision controls visible and drops AI review on Pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let s=proposal_test_plate()?
+        let initial=input_identity(s.d)
+        assert queue_import(mut s,[std.path.resolve("examples/step.obj")?],"preview-replace-source",true)
+        assert finish_test_trial(mut s) && s.replacement.pending
+        for width in [1120.0f32,1440.0f32] {
+            let shell=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(840,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let root=ui.Id.root().child("root")
+            let bar=root.child("navigation")
+            let .Some(apply)=scene.rect_of(bar.child("nav-apply-replacement-")) else {assert false;return}
+            let .Some(cancel)=scene.rect_of(bar.child("nav-cancel-replacement-")) else {assert false;return}
+            let views=root.child("work").child("stage").child("views")
+            let .Some(bottom)=scene.rect_of(views.child("-replacement-bottom-")) else {assert false;return}
+            assert cancel.x+cancel.w<=apply.x && apply.x+apply.w<=width && bottom.y>apply.y
+            scene.input(mut s,.Down{x:bottom.x+6.0,y:bottom.y+6.0})
+            scene.input(mut s,.Up{x:bottom.x+6.0,y:bottom.y+6.0})
+            assert s.events.len()==1
+            let command=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,command)
+            assert s.replacement_camera.tilt< -1.56
+            let c=desktop_frame(s,true)
+            assert c.width==720 && c.height==540
+            window_command(mut s,LiveAction{action:"replacement-top"})
+            assert s.replacement_camera.tilt>1.56
+        }
+        window_command(mut s,LiveAction{action:"pause"})
+        assert !s.connected && !s.replacement.pending && s.replacement_plan.is_none()
+        assert input_identity(s.d)==initial && !s.dirty && s.d.undo.is_empty()
+    }
+}

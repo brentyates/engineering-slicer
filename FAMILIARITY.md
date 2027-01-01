@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 258 coverage
+## Build 259 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -21,7 +21,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
-| Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
+| Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
@@ -48,6 +48,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
 | Keep a pair aligned | ⌘-click the two posts → Objects → Merge objects → Split to objects | Check the [three centers](validation/everyday218/README.md#merge-and-split-disconnected-objects) after reopening, then undo both edits in the original session. |
+| Check a CAD revision | Prepare → Process → Objects → select one → Review mesh or Review all | Compare Before and After on a revised bore. Cancel, repeat and apply. Confirm both placements, check the slice and undo once. |
 | Name a copy | Prepare → Process → Objects → select one → Rename | Confirm the other name survives. Reopen, check names and try Undo before a mesh replacement. |
 | Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |
 | Arrange and resize | Toolbar over the bed, then object settings | Command-click two parts, use Move handles and keyboard nudges, try a collision and undo. Verify keyboard behavior and toolbar icons against Studio. Try grabbing a ring edge-on and scaling a small part. Check Shift snapping and Escape. |
@@ -57,6 +58,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 259 keeps the direct replacement controls in **Objects** and places [review](README.md#review-a-replacement-mesh) next to them. The light window frames both linked rails and starts below the bed for the enlarged center recess. The [native checks](replacement_review_checks.blood) exercise the decision controls at 1120 and 1440 points. An experienced user's walkthrough remains open.
 
 Build 258 adds **Measure** next to Cut. The [native toolbar check](measure_ui_checks.blood) picks three rims across the 1120 and 1440 pt layouts. Try [the rail walkthrough](README.md#measure-a-model), orbit between picks, check **Remove last**, and close with Escape. Zoom or change view if a lip hides a rim. Check that a selected shoulder's model diameter is easy to distinguish from the opening in the generated paths.
 

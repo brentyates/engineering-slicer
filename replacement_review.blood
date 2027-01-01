@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+// The worker owns these masks. Only small, path-free counts enter live status.
+struct ReplacementFaces {
+    diff:ReplacementDiff=ReplacementDiff{},removed:Vec<bool>=[],added:Vec<bool>=[]
+}
+
+@derive(std.Json)
+struct ReplacementInfo {
+    pending:bool=false,candidate:bool=false,ai:bool=false,part:u64=0,
+    file:str="",diff:ReplacementDiff=ReplacementDiff{}
+}
+
+fn stage_replacement(mut s:Workbench,move result:Desk) {
+    let diff=result.replacement_faces.diff
+    if diff.copies==0 || result.board.assets.len()!=s.import_source.base+1 {
+        finish_slice(mut s,"failed","Cannot compare this part. Previous plate kept.")
+        return
+    }
+    s.replacement=ReplacementInfo{pending:true,candidate:true,ai:s.slice_job.ai,part:s.d.active+1,
+        file:s.slice_job.value.clone(),diff}
+    s.replacement_camera=Camera{orbit:true}
+    if diff.from_below {s.replacement_camera.tilt= -s.replacement_camera.tilt}
+    s.replacement_plan=.Some(move result)
+    s.button=0
+    finish_slice(mut s,"completed","Review the replacement in Prepare")
+}
+
+// View changes are local to the comparison. Reuse the validated worker
+// result on Apply, even if a CAD tool has overwritten the source file.
+fn replacement_decision(mut s:Workbench,a:LiveAction) -> bool {
+    let op=a.action
+    if !s.replacement.pending || (a.revision!=0 && a.revision!=s.revision) {return false}
+    if among(["orbit","pan","zoom"],op) {
+        gesture(mut s.replacement_camera,a)
+    } else if op=="replacement-before" || op=="replacement-after" {
+        s.replacement.candidate=op=="replacement-after"
+    } else if op=="replacement-fit" || op=="replacement-plate" || op=="replacement-top" || op=="replacement-bottom" {
+        s.replacement_camera=Camera{orbit:true,whole:op=="replacement-plate"}
+        if op=="replacement-top" {s.replacement_camera=standard_camera("top")}
+        if op=="replacement-bottom" {s.replacement_camera=standard_camera("bottom")}
+        if op=="replacement-fit" && s.replacement.diff.from_below {s.replacement_camera.tilt= -s.replacement_camera.tilt}
+    } else if op=="apply-replacement" || op=="cancel-replacement" || op=="pause" {
+        if op=="pause" {s.connected= !s.connected}
+        if op=="pause" && !s.replacement.ai {s.revision+=1;return true}
+        let pending=move s.replacement_plan
+        s.replacement_plan=.None
+        s.replacement=ReplacementInfo{}
+        s.button=0
+        if op!="apply-replacement" {
+            s.notice=if op=="pause" {"AI paused. Kept original plate."} else {"Kept original plate"}
+        } else {
+            if move pending is .Some(result) {
+                let base=s.import_source.base
+                if review_mesh(s.slice_job.kind) && s.slice_job.phase=="completed" && slice_matches(s) &&
+                    result.board.assets.len()==base+1 && fits_mesh_budget(s.d,result.board.assets[base].faces.len()) {
+                    install_model_edit(mut s,move result,base,"replace")
+                    finish_model_edit(mut s,false,if s.slice_job.ai {"Accepted AI mesh replacement"} else {"Replaced mesh"})
+                    return true
+                }
+            }
+            s.notice="Plate changed. Review the mesh again."
+            s.revision+=1
+            return false
+        }
+    } else {return false}
+    s.revision+=1
+    true
+}
+
+// Use the same projection for both versions. Frame the union of the
+// affected objects' bounds so a size change stays visible at Fit.
+fn replacement_canvas(s:Workbench,p:Desk,moving:bool) -> Canvas {
+    let r=s.replacement
+    let w=if moving {720i64} else {1440i64}
+    let h=if moving {540i64} else {1080i64}
+    let n=(w*h).to_u64()
+    let c=Canvas{width:w,height:h,pixels:Vec.filled<u32>(n,0xeaeaea),depth:Vec.filled<f64>(n,-1e9)}
+    let active=s.d.active
+    let first=s.d.plan.parts[active]
+    let a=first.size
+    let b=p.plan.parts[active].size
+    let frame=Plan{selected:s.d.plan.selected,choices:[],skipped_degenerate:0,triangles:0,layers:0,first:0.0,step:0.0,
+        center:XY{x:first.center_x,y:first.center_y}}
+    frame.selected.size=V{x:a.x.max(b.x),y:a.y.max(b.y),z:a.z.max(b.z)}
+    if r.diff.copies>1 && !s.replacement_camera.whole {
+        let left=first.center_x
+        let right=left
+        let low=first.center_y
+        let high=low
+        for i in 0..p.plan.parts.len() {
+            let revised=p.plan.parts[i]
+            if revised.item.source!=p.plan.parts[active].item.source {continue}
+            let prior=s.d.plan.parts[i]
+            let w=0.5*prior.size.x.max(revised.size.x)
+            let h2=0.5*prior.size.y.max(revised.size.y)
+            left=left.min(prior.center_x-w)
+            right=right.max(prior.center_x+w)
+            low=low.min(prior.center_y-h2)
+            high=high.max(prior.center_y+h2)
+            frame.selected.size.z=frame.selected.size.z.max(prior.size.z).max(revised.size.z)
+        }
+        frame.selected.size.x=right-left
+        frame.selected.size.y=high-low
+        frame.center=XY{x:(left+right)*0.5,y:(low+high)*0.5}
+    }
+    let cam=projection(s.replacement_camera,s.d.job,frame,false)
+    if moving {cam.cx*=0.5;cam.cy*=0.5;cam.scale*=0.5}
+    draw_bed(mut c,cam,s.d.job.machine)
+    for i in 0..p.plan.parts.len() {
+        let part=if r.candidate {p.plan.parts[i]} else {s.d.plan.parts[i]}
+        let mesh=p.board.assets[part.item.source]
+        if p.plan.parts[i].item.source==s.d.plan.parts[i].item.source {
+            view_model(mut c,mesh,part,cam,false,.Some(0xabb5bf))
+            continue
+        }
+        let flags=if r.candidate {p.replacement_faces.added} else {p.replacement_faces.removed}
+        let mark=if r.candidate {0x12bb7bu32} else {0xff8242u32}
+        for j in 0..mesh.faces.len() {
+            let face=mesh.faces[j]
+            let color=if !r.diff.compared {0x5484d4u32} else if j<flags.len() && flags[j] {mark} else {0x96aaceu32}
+            model_facet(mut c,locate(face.a,part),locate(face.b,part),locate(face.c,part),cam,i==active,.Some(color),CutTint{},false)
+        }
+    }
+    orientation_marker(mut c,cam)
+    move c
+}

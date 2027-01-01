@@ -92,6 +92,16 @@ For an isolated wall, use **Show** and inspect where the gap starts. On ordinary
 
 Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 
+## Review a replacement mesh
+
+In **Prepare → Process → Objects**, select one part. Choose **Review mesh…** for that instance or **Review all…** for every linked copy on this plate. Pick the revised STL or OBJ. **Replace mesh…** and **All copies…** still apply directly.
+
+Switch between **Before** and **After** without changing the view. Orange marks triangles missing from the revision, green marks new triangles and blue marks matches. Counts refer to the selected instance. The list shows which objects would change and their wall and infill settings. Use **Bottom** to see a recess facing the bed. Drag to orbit, right-drag to pan or scroll to zoom.
+
+**Apply** uses the geometry you reviewed, even if the CAD export changed on disk. Recheck the plate after applying. **Undo** restores the whole edit. **Cancel** or Escape keeps the original and any redo steps. Only the person in the window can accept a staged proposal.
+
+This compares placed triangles on a 0.001 mm grid. A new tessellation can change the colors without changing the solid. Above four million combined triangles the review shows dimensions and both meshes without face highlighting. Use an ordinary plate without experimental feature references.
+
 ## Protect your work
 
 **Open**, **+ Add** and mesh replacement load in the background in an open window. The left panel shows the current file and stage. Use **Cancel import** at the upper right to keep the existing plate. You can still orbit or zoom while waiting. Export pauses during the import. If a file fails, the last checked preview stays available. Adding several files creates one undo step once the whole group fits.

@@ -1,0 +1,128 @@
+namespace engineering_slicer
+
+// Counts refer to the active copy only. The remaining linked instances
+// replace the same source, possibly with different transforms.
+@derive(Copy,std.Json)
+struct ReplacementDiff {
+    copies:u64=0, before:V=V{x:0.0,y:0.0,z:0.0}, after:V=V{x:0.0,y:0.0,z:0.0}
+    from_below:bool=false,compared:bool=false, removed:u64=0, added:u64=0, matched:u64=0
+}
+
+@derive(Copy)
+struct ReplacementFacet {a:u64,b:u64,c:u64,index:u64}
+
+// Exact key on the slicer's micron grid, including the part's actual
+// placement. Each signed coordinate takes 21 bits. Reject overflow instead
+// of letting distant vertices alias. No digest or tolerance search.
+fn replacement_vertex(p:V) -> u64 fails {std.Malformed} {
+    let x=micron(p.x)+1048576
+    let y=micron(p.y)+1048576
+    let z=micron(p.z)+1048576
+    if x<0 || x>=2097152 || y<0 || y>=2097152 || z<0 || z>=2097152 {fail std.Malformed{at:0}}
+    (x.to_u64()<<42) | (y.to_u64()<<21) | z.to_u64()
+}
+
+fn replacement_less(a:ReplacementFacet,b:ReplacementFacet) -> bool {
+    if a.a!=b.a {return a.a<b.a}
+    if a.b!=b.b {return a.b<b.b}
+    a.c<b.c
+}
+
+fn replacement_sift(mut keys:Vec<ReplacementFacet>,start:u64,end:u64) {
+    let item=keys[start]
+    let i=start
+    while 2*i+1<end {
+        let k=2*i+1
+        if k+1<end && replacement_less(keys[k],keys[k+1]) {k+=1}
+        if !replacement_less(item,keys[k]) {break}
+        keys[i]=keys[k]
+        i=k
+    }
+    keys[i]=item
+}
+
+fn replacement_keys(mesh:Mesh,part:Placement,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Vec<ReplacementFacet> fails {std.Malformed} {
+    let n=mesh.faces.len()
+    let keys=Vec.with_capacity<ReplacementFacet>(n)
+    for i in 0..n {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        let face=mesh.faces[i]
+        let a=replacement_vertex(locate(face.a,part))?
+        let b=replacement_vertex(locate(face.b,part))?
+        let c=replacement_vertex(locate(face.c,part))?
+        if a>b {let t=a;a=b;b=t}
+        if b>c {let t=b;b=c;c=t}
+        if a>b {let t=a;a=b;b=t}
+        keys.push(ReplacementFacet{a,b,c,index:i})
+    }
+    // In-place heap sort keeps the worst case bounded, with cancellation
+    // even during the sort on large CAD exports.
+    let k=n/2
+    while k>0 {
+        k-=1
+        if k%1024==0 {check_worker_cancel(signal)?}
+        replacement_sift(mut keys,k,n)
+    }
+    k=n
+    while k>1 {
+        k-=1
+        if k%1024==0 {check_worker_cancel(signal)?}
+        let top=keys[0]
+        keys[0]=keys[k]
+        keys[k]=top
+        replacement_sift(mut keys,0,k)
+    }
+    move keys
+}
+
+// Called on the import worker's validated candidate. The old mesh remains
+// in its original slot for undo. Compare regular faces (not exchange-only
+// fine facets) as a multiset: order and winding do not matter, duplicates
+// do. A different tessellation can change these counts on the same solid.
+fn compare_replacement_part(old:Placement,d:Desk,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> (ReplacementDiff,Vec<bool>,Vec<bool>) fails {std.Malformed} {
+    check_worker_cancel(signal)?
+    if d.active>=d.plan.parts.len() {fail std.Malformed{at:d.active}}
+    let next=d.plan.parts[d.active]
+    if old.item.source>=d.board.assets.len() || next.item.source>=d.board.assets.len() {fail std.Malformed{at:d.active}}
+    let left=d.board.assets[old.item.source]
+    let right=d.board.assets[next.item.source]
+    let diff=ReplacementDiff{copies:source_count(d,next.item.source),before:old.size,after:next.size}
+    if left.faces.is_empty() || right.faces.is_empty() || left.faces.len()+right.faces.len()>4000000 {
+        return (diff,[],[])
+    }
+    let a=replacement_keys(left,old,signal)?
+    let b=replacement_keys(right,next,signal)?
+    let removed=Vec.filled<bool>(a.len(),true)
+    let added=Vec.filled<bool>(b.len(),true)
+    let i=0u64
+    let j=0u64
+    while i<a.len() && j<b.len() {
+        if (i+j)%1024<2 {check_worker_cancel(signal)?}
+        if replacement_less(a[i],b[j]) {i+=1}
+        else if replacement_less(b[j],a[i]) {j+=1}
+        else {
+            removed[a[i].index]=false
+            added[b[j].index]=false
+            diff.matched+=1
+            i+=1
+            j+=1
+        }
+    }
+    check_worker_cancel(signal)?
+    // A recessed feature at the bed can be completely hidden from above.
+    // Use a low mean vertex height to choose the initial review camera only.
+    let z=0i64
+    let count=0u64
+    for k in 0..b.len() {
+        if k%1024==0 {check_worker_cancel(signal)?}
+        let key=b[k]
+        if !added[key.index] {continue}
+        z+=((key.a & 2097151)+(key.b & 2097151)+(key.c & 2097151)).to_i64()-3145728
+        count+=3
+    }
+    diff.from_below=count>0 && z.to_f64()<400.0*count.to_f64()*next.size.z
+    diff.compared=true
+    diff.removed=a.len()-diff.matched
+    diff.added=b.len()-diff.matched
+    (diff,move removed,move added)
+}
