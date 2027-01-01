@@ -864,6 +864,22 @@ Require the line beginning `Recovered after running` in the output. Without both
 
 The test makes an isolated home and starts an app process there. The two-plate workspace has linked rails with a seven-field group and eight posts. The test changes the posts to four walls, then five, undoes once and waits for recovery protection. It aborts only its own process after the worker reports a running stage. A second headless process in the same home must find the intact copy and refuse remote inspection, restore, delete and slicing. The test reopens that same checkpoint in the native test scene to exercise the local decision. Redo must recover five walls, Undo must return to four. Saving to a new workspace must preserve the original bytes. Compare the rail program with the original and the post program with a separate four-wall editable project.
 
+### Interrupt a recovery write
+
+The [staging checks](../../recovery_staging_checks.blood) use the same isolated setup as the slice interruption test, plus a large generated housing. Build the current app and the everyday runner as described above. Set the profile directory and run from the checkout.
+
+```sh
+build/everyday-acceptance --history-obj > build/recovery-housing.obj
+ENGINEERING_SLICER_TEST_EXECUTABLE="$PWD/build/engineering-slicer" \
+ENGINEERING_SLICER_HISTORY_OBJ="$PWD/build/recovery-housing.obj" \
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=4 blood test --engine native --frozen \
+  --show-output --timeout 360 -k 'recovery staging'
+```
+
+Require the `Recovery write interrupted` line. The real process case returns early without all three environment settings. The four-plate fixture contains a linked rail pair, two posts and two plates of linked housing geometry. The test waits for the four-wall checkpoint to finish, sets five walls, observes a temporary file belonging to its child and terminates that child before publication. It records the staged length and whether the trailer was present. The verified file must stay byte-identical. On relaunch, the pending window must report the interruption and remove the orphan. Restore must reproduce the earlier input digest and linked geometry while leaving the original workspace unchanged.
+
+Other checks use a private home and memory-backed UI to revisit the deferred copy with unsaved work, cancel deletion, return to the current document and save before restoring. A second path confirms discard, then verifies recovery resumes on the current edit.
+
 ### Check failure reporting
 
 Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 64 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-six passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.

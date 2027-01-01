@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 301 coverage
+## Build 302 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -14,7 +14,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Device | Current plate, Slice, Check, Export, embedded thumbnail, read-only inspection of a saved file, program comparison and whole-file verification of a local copy | Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
 | Prepare and file controls | [New and empty bed](README.md#start-with-an-empty-plate), background Open, [Recent and Paste from Finder](README.md#open-recent-files-and-paste-from-finder), Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Finder double-click, drag and drop, empty tabs in saved workspaces |
 | Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Starts with PLA 1 and fresh settings. Review up to 23 global settings and apply selected changes | Object overrides, full profiles, painted regions and modifiers |
-| [Local recovery](README.md#review-a-recovery-copy) | Previous and Next above the preview, Inspect history, plate names and Show changes. Restore copy (⌘R), Keep for later and Discard… | Whole workspace, one active tab, unsaved edits with retained history. Recheck before export. | Selective recovery of individual plates |
+| [Local recovery](README.md#review-a-recovery-copy) | Previous and Next above the preview, Inspect history, plate names and Show changes. Restore copy (⌘R), Keep for later, Review recovery in the footer and Discard… | Whole workspace, one active tab, unsaved edits with retained history. Recheck before export. | Selective recovery of individual plates |
 | Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
 | Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
@@ -65,6 +65,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
+| Return to a kept copy | Choose Keep for later. Edit the open plate and click Review recovery. Return to current work and save. | Inspect is available with unsaved edits. Restore becomes available after saving. Discard requires a second decision. |
 | Inspect a recovery copy | Preview the other plate and compare its latest change. Restore the workspace. | Preview leaves the originally active tab and histories intact. Check the restored plates before export. |
 | Nest a copy | Open the [large elbow](examples/NestingElbow.obj) with Z up. Press ⌘D and choose Top. | Original centered, second center at (162, 162) mm, 2 mm between arms. Check the nested-parts note and undo once. |
 | Review an AI group | Open History and choose Show changes. Read both rails' centers and the second rail's overrides. Undo once and inspect the redo step. | Same values in both directions. Next and Back leave the document untouched. |

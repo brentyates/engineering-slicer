@@ -1,0 +1,221 @@
+namespace engineering_slicer
+
+test "recovery staging recognizes the actual Blood temporary filename" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-staging")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        write_recovery(dir,"old")?
+        let name={
+            let pending=std.sys.AtomicFile.create("$dir/document.recovery",384u32)?
+            defer std.sys.AtomicFile.abort(move pending)
+            std.sys.AtomicFile.temp_path(pending).to_str()?
+        }
+        assert leaf_name(name).starts_with(".document.recovery.blood-tmp-")
+        std.sys.Fs.write_atomic(name,"incomplete")?
+        assert std.bytes.eq(read_recovery(dir)?,"old")
+        assert !std.sys.Fs.exists(name)?
+    }
+}
+
+struct SavedBeforeCut {input:str,next:str,bytes:Vec<u8>,orphan:str}
+
+// Watch the real private directory instead of sleeping for a chosen time.
+// Abort only the exact child we own after its next atomic file appears.
+fn stop_recovery_writer(app:str,home:str,dir:str,file:str,profiles:str) -> SavedBeforeCut
+    needs {std.sys.Fs,std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let cmd=std.sys.command(app)
+    cmd.args=["headless-studio",file.clone()]
+    cmd.env=.Some(["HOME=$home","ENGINEERING_SLICER_TEST_HOME=$home","BLOOD_THREADS=2","ENGINEERING_SLICER_X1C_PROFILES=$profiles"])
+    let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions{stdin:.Null,stdout:.Null,stderr:.Null,own_group:false,reset_sigpipe:false})?
+    defer std.sys.IoChild.abort(move child)
+    let peer=InterruptedPeer{socket:"$home/Library/Caches/engineering-slicer-$DESKTOP_BUILD.sock",pid:std.sys.IoChild.pid(child)}
+    let initial=interrupt_state(peer)?
+    if initial.plates.len()!=4 || initial.plate_number!=2 || initial.dirty {fail std.Malformed{at:20}}
+    let saved=interrupt_edit(peer,initial,"set","walls=4")?
+    let timer=std.time.Timer.start()
+    let state=interrupt_state(peer)?
+    while state.recovery=="saving" && timer.elapsed_ms()<30000 {
+        std.sys.Clock.sleep(std.time.millis(8))
+        state=interrupt_state(peer)?
+    }
+    if state.recovery!="protected" || state.input_sha256!=saved.input_sha256 || state.walls!=4 {fail std.Malformed{at:21}}
+    let bytes=std.sys.Fs.read("$dir/document.recovery")?
+    let newer=interrupt_edit(peer,state,"set","walls=5")?
+    if newer.walls!=5 || newer.input_sha256==saved.input_sha256 {fail std.Malformed{at:22}}
+    let watch=std.time.Timer.start()
+    let prefix=".document.recovery.blood-tmp-${peer.pid}-"
+    while watch.elapsed_ms()<30000 {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind is .File && entry.name.starts_with(prefix) {
+                return SavedBeforeCut{input:saved.input_sha256.clone(),next:newer.input_sha256.clone(),
+                    bytes:move bytes,orphan:std.path.join(dir,entry.name)}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail std.Malformed{at:23}
+}
+
+test "recovery staging aborts a live workspace writer before publication and reopens the prior verified edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(app)=std.sys.Env.var("ENGINEERING_SLICER_TEST_EXECUTABLE") else {return}
+        let .Some(profiles)=std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES") else {return}
+        let .Some(model)=std.sys.Env.var("ENGINEERING_SLICER_HISTORY_OBJ") else {return}
+        let timer=std.time.Timer.start()
+        let tmp=std.r#test.TempDir.new_in("/tmp","es-writing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.create_dir("$home/Library")?
+        std.sys.Fs.create_dir("$home/Library/Caches")?
+        let dir="$home/Library/Application Support/Engineering Slicer/Recovery"
+        let file="$home/Linked housing.esplates"
+        let work=recovery_pair(2)?
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--copies","2","--machine","x1c",
+            "--plate","supertack","--orientation","z","--limit-flow","true","--limit-wipes","true"])?)?
+        let .Some(housing)=workspace_copy(d) else {assert false;return}
+        work.copies.push(housing.clone())
+        work.copies.push(move housing)
+        work.names.push("Housings A")
+        work.names.push("Housings B")
+        let original=encode_plates(work)?
+        std.sys.Fs.write_atomic(file,original)?
+        let cut=stop_recovery_writer(app,home,dir,file,profiles)?
+        let residue=std.sys.Fs.read(cut.orphan)?
+        let trailer=residue.len()>=8 && std.bytes.eq(residue.view_of()[residue.len()-8..],"ESRCV001")
+        assert cut.bytes.len()>10000000 && std.sys.Fs.read("$dir/document.recovery")?==cut.bytes
+        let pending=interrupt_session(app,home,file,profiles,true)?
+        assert pending.recovery_interrupted && pending.recovery=="pending"
+        assert !std.sys.Fs.exists(cut.orphan)? && std.sys.Fs.read("$dir/document.recovery")?==cut.bytes
+        let s=blank_test_plate()?
+        start_recovery(mut s,dir)
+        recovery_command(mut s,"recover-restore")
+        assert current_plate(s)==2 && plate_count(s)==4 && s.dirty && s.d.job.walls==4
+        assert input_identity(s.d)==cut.input && input_identity(s.d)!=cut.next
+        assert move_fixture(mut s,"plate-select","4")? && source_count(s.d,0)==2 && input_identity(s.d)==input_identity(d)
+        assert std.sys.Fs.read(file)?==original
+        std.sys.Stdio.eprintln("Recovery write interrupted · ${cut.bytes.len()} published · ${residue.len()} staged · trailer=$trailer · ${timer.elapsed_ms()} ms · ${cut.input} · ${cut.next}")
+    }
+}
+
+test "recovery staging lets a local user revisit a deferred workspace without overwriting the open plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("revisit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let old=encode_plates(recovery_pair()?)?
+        write_recovery(dir,old)?
+        let orphan="$dir/.document.recovery.blood-tmp-124-839"
+        std.sys.Fs.write_atomic(orphan,"unfinished")?
+        let s=proposal_test_plate()?
+        let orig=live_target(s)
+        start_recovery(mut s,dir)
+        assert recovery_prompt(s) && s.recovery.interrupted && !std.sys.Fs.exists(orphan)?
+        let scene=ui.Scene.open<WindowAction>(1006,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let prompt=ui.Id.root().child("recover").child("recover-actions")
+        let footer=workspace_root().child("footer").child("live")
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        assert scene.rect_of(prompt.child("interrupted")).is_some()
+        window_command(mut s,LiveAction{action:"recover-later"})
+        assert move_fixture(mut s,"set","walls=3")?
+        let edited=input_identity(s.d)
+        let rev=s.revision
+        close_recovery(poll_recovery(mut s,.None))
+        assert s.dirty && recovery_status(s)=="deferred" && read_recovery(dir)?==old
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(button)=scene.rect_of(footer.child("-review-recovery-")) else {assert false;return}
+        assert button.x>0.0 && button.x+button.w<1120.0 && button.y+button.h<=720.0
+        scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+        scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+        assert s.events.len()==1 && s.events[0].action=="review-recovery"
+        let event=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,event)
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        assert s.revision>rev && recovery_prompt(s) && s.recovery.interrupted
+        assert scene.rect_of(prompt.child("save-required")).is_some()
+        assert scene.rect_of(prompt.child("restore-group").child("-recover-restore-")).is_none()
+        window_command(mut s,LiveAction{action:"recover-restore"})
+        assert s.dirty && recovery_prompt(s) && input_identity(s.d)==edited && live_target(s)==orig
+        window_command(mut s,LiveAction{action:"request-close"})
+        assert !s.d.quit && s.confirm=="close" && s.recovery.phase=="deferred"
+        window_command(mut s,LiveAction{action:"cancel"})
+        assert s.confirm.is_empty() && s.dirty && read_recovery(dir)?==old
+        let file="$root/Other project.3mf"
+        save_window_file(mut s,"save",file)?
+        let saved=std.sys.Fs.read(file)?
+        assert !s.dirty && s.recovery.phase=="deferred"
+        s.connected=false
+        s.reverse_zoom=true
+        s.navigation_dir="local"
+        s.slice_job.id=55
+        s.history_focus="previous"
+        window_command(mut s,event)
+        assert recovery_prompt(s) && s.recovery.interrupted
+        window_command(mut s,LiveAction{action:"recover-restore"})
+        assert !s.connected && s.reverse_zoom && s.navigation_dir=="local" && s.slice_job.id==55
+        assert s.history_focus.is_empty() && s.project_path.is_empty() && s.dirty && live_target(s)!=orig
+        assert recovery_status(s)=="protected" && !s.recovery.interrupted && current_plate(s)==2
+        assert std.sys.Fs.read(file)?==saved && read_recovery(dir)?==old
+    }
+}
+
+test "recovery staging keeps deferred data during drafts and replaces it only after local discard confirmation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("deferred-confirm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        let s=proposal_test_plate()?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let bytes=encode_checkpoint(copy)?
+        write_recovery(dir,bytes)?
+        start_recovery(mut s,dir)
+        recovery_command(mut s,"recover-later")
+        assert move_fixture(mut s,"set","infill=32")?
+        let hash=input_identity(s.d)
+        let rev=s.revision
+        s.number_key="walls"
+        review_kept_copy(mut s)
+        s.number_key=""
+        s.slice_job.phase="running"
+        review_kept_copy(mut s)
+        s.slice_job.phase="idle"
+        assert recovery_status(s)=="deferred" && s.revision==rev
+        review_kept_copy(mut s)
+        recovery_command(mut s,"recover-discard")
+        recovery_command(mut s,"recover-cancel")
+        assert recovery_prompt(s) && read_recovery(dir)?==bytes
+        recovery_command(mut s,"recover-discard")
+        recovery_command(mut s,"recover-delete")
+        assert s.dirty && input_identity(s.d)==hash && read_recovery(dir)?.is_empty()
+        close_recovery(poll_recovery(mut s,.None))
+        assert input_identity(decode_checkpoint(read_recovery(dir)?)?)==hash
+    }
+}
+
+test "recovery staging ignores unrelated names and warns when a first save never published" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("first-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        prepare_recovery_directory(dir)?
+        let candidate="$dir/.document.recovery.blood-tmp-17-1"
+        let unrelated="$dir/.document.recovery.blood-tmp-17-001"
+        let link="$dir/.document.recovery.blood-tmp-17-2"
+        std.sys.Fs.write_atomic(unrelated,"preserve")?
+        std.sys.Fs.symlink(unrelated,link)?
+        let s=blank_test_plate()?
+        start_recovery(mut s,dir)
+        assert !s.recovery.interrupted
+        std.sys.Fs.write_atomic(candidate,"first")?
+        start_recovery(mut s,dir)
+        assert s.recovery.interrupted && !recovery_prompt(s) && s.notice.contains("interrupted")
+        assert !std.sys.Fs.exists(candidate)? && std.sys.Fs.exists(link)? && std.sys.Fs.exists(unrelated)?
+    }
+}
