@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 274 coverage
+## Build 275 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -19,7 +19,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and custom mirror planes |
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
-| Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Global | Five categories, local presets, search and individual resets for 23 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups and group spacing constraints during Arrange |
@@ -32,7 +32,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
-| Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
+| Support | Enable support, threshold angle, top Z distance with rounded layer count, support/object XY distance and base pattern spacing | Normal support on standard single-spool SuperTack PLA | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result | Review holds, unknowns and warnings including recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
@@ -53,7 +53,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
-| Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
+| Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Repeat the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) with one and two layers of top clearance. Check that a rejected brim width preserves object placement. |
 | Keep a pair aligned | ⌘-click the two posts → Objects → Merge objects → Split to objects | Check the [three centers](validation/everyday218/README.md#merge-and-split-disconnected-objects) after reopening, then undo both edits in the original session. |
 | Separate a linked copy | Right-click a part → Make independent | Check each source count, settings, names and center. Undo and redo. Reopen and replace only the other linked copies. |
 | Reload a CAD export | Prepare → Process → Objects → Reload from disk (⌘R) or Reload all | Save to the same file in CAD, check the revised diameter and inspect both sides. Cancel and retry. Apply once, then undo. |
@@ -186,6 +186,12 @@ Build 262 exercised the [import report](README.md#review-a-studio-import) in the
 From the checked Slicing Result, select Show and follow the highlighted cross with Next. Verify the [inner and outer examples](validation/everyday218/README.md#compare-skipped-inner-and-outer-loops). A pink cross marks a discarded centerline vertex. It does not by itself indicate a hole in the model.
 
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
+
+## Adjust support and inspect the gap
+
+Choose **Support** in the Global process tabs. On the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge), try 0.31 mm for **Top Z distance** on a 0.20 mm plate. The caption should show two layers at 0.40 mm. Check the paths on layers 158 and 159. In **Changed** select the field and reset it. A live grouped edit of all four settings should appear once in History. Undo and check again.
+
+Build 275 verified these controls in a light 1440 × 900 pt Mac window. Typing into the field prevented an AI edit. On an eight-object plate a draft of 0.41 mm showed three layers at 0.60 mm. Cancel kept the previous value. **Support gaps → Show** focused part 4 on layer 45, move 292 after the revised slice.
 
 ## Inspect a recovered wall
 

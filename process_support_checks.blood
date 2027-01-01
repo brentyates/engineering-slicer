@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+test "support process search, bounds, changed values and automatic gaps follow the plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let original=s.d.job.clone()
+        s.number_key="support-top-gap"
+        s.number_text="0.31"
+        assert proposed_gap_caption(s)=="Top gap   ·   2 layers   ·   0.4 mm"
+        assert s.d.job.support_top_gap==0.0 && s.d.undo.is_empty()
+        s.number_text="1.25"
+        assert proposed_gap_caption(s).starts_with("Enter")
+        s.number_key=""
+        s.number_text=""
+        let keys=["support-angle","support-top-gap","support-xy-gap","support-spacing"]
+        let terms=["overhang slope","vertical gap","horizontal clearance","support density"]
+        let values=["65","0.23","0.5","1.25"]
+        let bad=["45.1","0.07","0.1","5.01"]
+        for i in 0..keys.len() {
+            let key=keys[i]
+            let hits=process_results(s.d.job,terms[i])
+            assert hits.len()==1 && hits[0].key==key && hits[0].tab==3
+            assert hits[0].value=="0" && hits[0].range.contains("0 for Auto")
+            assert number_error(key,"0").is_empty() && !number_error(key,bad[i]).is_empty()
+            assert !set_number(mut s.d,key,bad[i])?
+            assert desktop_action(mut s,LiveAction{action:"set",value:"$key=${values[i]}",revision:s.revision},true)?
+            assert s.process_tab==3 && s.reveal_key==key
+        }
+        assert inspect_live(s,1).contains("support-xy-gap")
+        assert s.d.undo.len()==4 && changed_numbers(s).len()==4 && global_change_count(s)==4
+        assert s.d.job.support==original.support && support_gap_caption(s.d.job)=="Top gap   ·   2 layers   ·   0.4 mm"
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"support-top-gap",revision:s.revision},true)?
+        assert s.d.job.support_top_gap==0.0 && support_gap_layers(s.d.job)==1
+        assert set_number(mut s.d,"height","0.16")?
+        assert support_default_value(s.d.job,"support-top-gap")=="0.16"
+        assert set_number(mut s.d,"support-angle","0")? && support_threshold(s.d.job)==45.0
+        assert !number_error("support-angle","81").is_empty()
+        assert !number_error("support-angle","4").is_empty()
+        s.d.job=original.clone()
+        s.d.job.experimental=true
+        assert !set_number(mut s.d,"support-xy-gap","0.3")?
+        assert process_results(s.d.job,"horizontal clearance").is_empty()
+    }
+}
+
+test "support panel exposes the four editable fields in a compact light window" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        window_command(mut s,LiveAction{action:"process-pick",value:"support-angle"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        for key in ["support-angle","support-top-gap","support-xy-gap","support-spacing"] {
+            let row=panel.child("row-$key")
+            let .Some(b)=scene.rect_of(row.child("value-$key")) else {assert false;return}
+            assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+        }
+        let field=panel.child("row-support-angle").child("value-support-angle")
+        scene.input(mut s,.Focus{id:field})
+        scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+        scene.input(mut s,.Key{key:.Char{ch:'8'}})
+        assert s.events.len()==1 && s.events[0].value=="8"
+        let change=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,change)
+        assert s.number_key=="support-angle" && s.d.job.support_angle==0.0
+        window_command(mut s,LiveAction{action:"number-apply"})
+        assert s.d.job.support_angle==8.0 && s.d.undo.len()==1
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(reset)=scene.rect_of(panel.child("row-support-angle").child("-reset-setting-support-angle")) else {assert false;return}
+        scene.input(mut s,.Down{x:reset.x+5.0,y:reset.y+5.0})
+        scene.input(mut s,.Up{x:reset.x+5.0,y:reset.y+5.0})
+        assert s.events.len()==1
+        let back=s.events[0].clone()
+        window_command(mut s,back)
+        assert s.d.job.support_angle==0.0 && s.d.undo.len()==2 && global_change_count(s)==0
+    }
+}
+
+test "support preset migration, validation and undo preserve explicit and automatic gaps" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("support-recipes")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let file=std.path.join(root.path(),"process-presets.json")
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        let legacy=r#"{"version":1,"entries":[{"slot":1,"layer_mm":0.2,"walls":2,"density":0.15,"pattern":"grid","top":4,"bottom":3,"supports":true}]}"#
+        std.sys.Fs.write_atomic(file,legacy)?
+        let shelf=read_recipes(root.path())?
+        assert !tuned_recipe(shelf.entries[0]) && std.sys.Fs.read_text(file)?==legacy
+        let tuned=d.job.clone()
+        tuned.support_angle=55.0
+        tuned.support_top_gap=0.35
+        tuned.support_xy_gap=0.4
+        tuned.support_spacing=1.8
+        assert change_recipes(mut shelf,root.path(),tuned,2,false)?
+        let saved=read_recipes(root.path())?
+        assert saved.entries.len()==2 && !tuned_recipe(saved.entries[0])
+        assert apply_recipe(mut d,saved,"2")?
+        assert d.job.support_angle==55.0 && d.job.support_top_gap==0.35 && d.job.support_xy_gap==0.4 && d.job.support_spacing==1.8
+        assert apply_recipe(mut d,saved,"1")? && !tuned_recipe(recipe_current(d.job,1))
+        history(mut d,true,1)?
+        assert d.job.support_angle==55.0 && d.job.support_spacing==1.8
+        let bad=saved.entries[1].clone()
+        bad.support_angle=55.1
+        assert !recipe_valid(bad)
+        std.sys.Fs.write_atomic(file,legacy.replace(r#""version":1"#,r#""version":2"#))?
+        let rejected:Option<RecipeShelf>=try read_recipes(root.path())
+        assert rejected.is_none()
+    }
+}

@@ -419,7 +419,7 @@ fn generate_normal(job: Job, plan: Plan, part: u64, sections: Vec<Section>, supp
         let first=lines.len()
         let inset = if job.preserve_support {offset(sections[i].ordinary_support,-0.5*support_width)} else {offset(support,-0.5*support_width)}
         perimeter(mut lines,inset,.Support,mut arcs,if i==0 && job.brim_type=="anchor" {0.0} else {tol})
-        hatch_grid(mut lines,offset(inset,-support_width),90.0,support_width*4.0,.Support,0.0,false,i>0 && job.support_base=="column")
+        hatch_grid(mut lines,offset(inset,-support_width),90.0,normal_support_pitch(job,support_width),.Support,0.0,false,job.support_spacing>0.0 || (i>0 && job.support_base=="column"))
         if job.preserve_support {omit_bolt_support(mut lines,first,plan.counterbores,i)}
     }
     if sections[i].foot is .Some(foot) {
@@ -740,7 +740,7 @@ fn generate_normal(job: Job, plan: Plan, part: u64, sections: Vec<Section>, supp
     Layer { part, wipes:move wipes, lines: move lines, arcs: move arcs, angle, lost, solid_width, solid_core, fine_inset, trimmed_corners,wall_check:move wall_check,folded_walls,skin_repair,bridge_repair }
 }
 
-// Carry overhangs downwards, with a one-layer release gap and XY clearance.
+// Carry overhangs downwards, with a release gap and XY clearance.
 struct Supports { root_study:RootStudy=RootStudy{}, low_targets:Vec<Vec<RoofStrip>> = [], canopy:CanopyReport=CanopyReport{}, hybrid:Vec<HybridLayer> = [], report:HybridReport=HybridReport{}, folds:Vec<Vec<WallMark>> = [], targets:Vec<Vec<RoofStrip>> = [], masks: Vec<Vec<i64>>, overhangs: Vec<u64> }
 struct Clearance { source:Vec<RoofStrip> = [], need: Vec<i64>, keepout: Vec<i64> }
 
@@ -756,7 +756,7 @@ fn clearance(sections: [Section], job: Job, step: f64, i: u64) -> Clearance {
         // the dilation from growing into neighboring voids.
         let restored=diff(inside(offset(need,step),sections[i+1].paths),sections[i].paths)
         if !restored.is_empty() {need=move restored}
-        keepout = offset(sections[i].paths,job.width)
+        keepout = offset(sections[i].paths,support_xy_distance(job))
     }
     if !sections[i].seats.is_empty() {subtract_windows(mut need,sections[i].seats)}
     Clearance { need: move need, keepout: move keepout }
@@ -771,7 +771,9 @@ fn routed_pillars(sections:[Section],job:Job,step:f64,axes:Vec<PinAudit>) -> Sup
     for _ in sections { masks.push([]) }
     let carry = Vec.new<i64>()
     let overhangs = Vec.new<u64>()
-    let checks = std.tasks.par_map_dynamic(sections,2) { s => clearance(sections,job,step,s.index) }
+    let reach=support_reach_xy(job,step)
+    let gap=support_gap_layers(job)
+    let checks = std.tasks.par_map_dynamic(sections,2) { s => clearance(sections,job,reach,s.index) }
     if job.support && rib_base(job.support_base) {return support_ribs(sections,checks,job)}
     if job.support && job.support_base=="canopy" {
         for p in job.roof_pins {
@@ -799,16 +801,28 @@ fn routed_pillars(sections:[Section],job:Job,step:f64,axes:Vec<PinAudit>) -> Sup
             // clearance where support actually prints, on layer i.
             // Trimming against j's keepout early fragments steep slopes
             // into separated strips too narrow for a single bead.
-            let added = !checks[j].need.is_empty()
+            let added = i+gap<checks.len() && !checks[i+gap].need.is_empty()
             let fine=job.support_base=="column"
             if added {
-                carry=if fine {union_of(carry,support_grid(checks[j].need))} else {union_of(carry,checks[j].need)}
+                carry=if gap>1 {union_of(carry,delayed_roof(sections,checks,i,gap))}
+                    else if fine {union_of(carry,support_grid(checks[j].need))}
+                    else {union_of(carry,checks[j].need)}
             }
-            if !carry.is_empty() {
+            if !carry.is_empty() && (job.support_angle>0.0 || job.support_xy_gap>0.0) {
+                // The XY gap can exceed two layers of horizontal growth on
+                // a slope. Material stops a projection, but the clearance
+                // band only withholds deposits at the current plane.
+                if added || sections[i].paths!=sections[j].paths {
+                    let block=if checks[i].keepout.is_empty() {offset(sections[i].paths,support_xy_distance(job))}
+                        else {checks[i].keepout.clone()}
+                    masks[i]=diff(carry,block)
+                    carry=diff(carry,sections[i].paths)
+                } else {masks[i]=masks[j].clone()}
+            } else if !carry.is_empty() {
                 if !checks[i].keepout.is_empty() {
                     carry=if fine {diff(carry,support_grid(checks[i].keepout))} else {diff(carry,checks[i].keepout)}
                 } else if added || sections[i].paths != sections[j].paths {
-                    let block=offset(sections[i].paths,job.width)
+                    let block=offset(sections[i].paths,support_xy_distance(job))
                     carry=if fine {diff(carry,support_grid(block))} else {diff(carry,block)}
                 }
                 masks[i] = if fine {support_rounded(carry)} else if job.support_base=="release" && i>0 && sections[i-1].paths!=sections[i].paths {

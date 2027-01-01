@@ -1,0 +1,162 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct LedgeSupport {
+    last_layer:u64=0, moves:u64=0, left_x_mm:f64=0.0, pitch_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct SupportSettingsRun {
+    baseline_sha256:str, before:LedgeSupport, after:LedgeSupport
+    mcp_identical:bool, native_undo_sha256:Option<str>=.None
+}
+
+// The ledge stem ends at X115. Its support perimeter comes first,
+// followed by parallel lines at Y114.63 and Y137.37 on the last plane.
+// Ignore retractions, priming without XY motion and travel.
+fn ledge_support(path:str) -> LedgeSupport needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let result=LedgeSupport{}
+    let layer=0u64
+    let active=false
+    let previous=0.0f64
+    for line in code.lines() {
+        if line.starts_with("; layer num/total_layer_count: ") {
+            active=false
+            layer+=1
+        }
+        if line.starts_with("; FEATURE: ") {active=line.trim()=="; FEATURE: support"}
+        if !active || !line.starts_with("G1 X") {continue}
+        let words=line.split(" ")
+        if words.len()<4 || !words[2].starts_with("Y") || !words[3].starts_with("E") ||
+            (std.num.parse_f64(words[3][1..]) ?? 0.0)<=0.0 {continue}
+        let x=std.num.parse_f64(words[1][1..]) ?? -1.0
+        let y=std.num.parse_f64(words[2][1..]) ?? -1.0
+        if x<115.0 || x>151.0 || y<114.0 || y>138.0 {return LedgeSupport{}}
+        if layer!=result.last_layer {
+            result.last_layer=layer
+            result.left_x_mm=x
+            result.pitch_mm=0.0
+            previous=0.0
+        }
+        result.moves+=1
+        result.left_x_mm=result.left_x_mm.min(x)
+        if y==114.63 || y==137.37 {
+            if previous!=0.0 {
+                let step=(x-previous).abs()
+                if result.pitch_mm!=0.0 && (result.pitch_mm-step).abs()>0.001 {return LedgeSupport{}}
+                result.pitch_mm=step
+            }
+            previous=x
+        }
+    }
+    result.pitch_mm=(result.pitch_mm*1000.0).round()/1000.0
+    move result
+}
+
+fn support_settings_case(app:str,dir:str,native:bool,ledge:Case,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let .Some(audit)=ledge.audit else {outcome.reason="Missing supported ledge audit.";return}
+    outcome.reason="The original support paths must stop one plane below the underside with automatic spacing and clearance."
+    let before=ledge_support(std.path.join(dir,"ledge.gcode.3mf"))?
+    if before.last_layer!=159 || before.moves!=3972 || before.moves!=audit.support_moves ||
+       (before.left_x_mm-115.63).abs()>0.001 || (before.pitch_mm-1.68).abs()>0.001 {return}
+
+    let input=std.path.join(dir,"ledge.obj")
+    let project=std.path.join(dir,"support-settings.3mf")
+    let archive=std.path.join(dir,"support-settings.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/ledge.obj")?)?
+    outcome.reason="The normal support settings did not survive a saved ledge project."
+    let args=options("export",input)
+    for word in ["--support","--support-angle","50","--support-top-gap","0.4","--support-xy-gap","0.6","--support-spacing","2.5","-o"] {
+        args.push(word.clone())
+    }
+    args.push(project.clone())
+    if !ready(run(app,move args)?) {return}
+    let reopened=run(app,["estimate",project.clone(),"--plate","supertack"])?
+    let settings=field(reopened.value,"settings")
+    if !ready(reopened) || !yes(settings,"support") || measure(settings,"layer")!=0.2 ||
+       !yes(settings,"limit_flow") || !yes(settings,"limit_wipes") || yes(settings,"experimental") ||
+       measure(settings,"support_angle")!=50.0 || measure(settings,"support_top_gap")!=0.4 ||
+       measure(settings,"support_xy_gap")!=0.6 || measure(settings,"support_spacing")!=2.5 {return}
+
+    outcome.reason="The MCP and CLI support projects differed."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"ledge.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"support":true,"support_angle":50,"support_top_gap":0.4,"support_xy_gap":0.6,"support_spacing":2.5,"output":"support-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"support-mcp.3mf"))? {return}
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The revised support program did not change or failed MCP replay."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"support-mcp.3mf","plate":"supertack"}}}"#)?
+    if outcome.program_sha256==ledge.program_sha256 || !exact(remote) ||
+        text(remote,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="The revised archive must stop two planes below the ledge, keep 0.6 mm XY clearance and use 2.92 mm pitch."
+    let .Some(replay)=outcome.replay else {return}
+    let after=ledge_support(archive)?
+    let inspect=run(app,["inspect",archive.clone(),"--x1c-audit","true","--support-audit","true","--support-z","31.6"])?
+    if !ready(inspect) || !motion_matches(inspect.value,replay,outcome.program_sha256,180) {return}
+    let revised=audit_record(field(reopened.value,"stats"),inspect.value)
+    if after.last_layer!=158 || after.moves!=2528 || after.moves>=before.moves || after.moves!=revised.support_moves ||
+        revised.first_support_layer!=1 || revised.last_support_layer!=158 || revised.support_planes!=158 ||
+        audit.support_miss_mm<=0.0 || revised.support_miss_mm!=0.0 || revised.last_support_mm<=0.0 || count(inspect.value,"bridge_layers")==0 ||
+        (after.left_x_mm-115.81).abs()>0.001 || (after.pitch_mm-2.92).abs()>0.001 {return}
+    outcome.audit=.Some(move revised)
+    outcome.support_settings=.Some(SupportSettingsRun{baseline_sha256:ledge.program_sha256.clone(),before,after,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"ledge.3mf"),"support-settings")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_support_settings(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.support_settings.clone() else {return}
+    outcome.reason="The initial native ledge did not match its checked support program."
+    let prior=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let base=replay_layers(peer,initial,180,mut outcome)
+    if !ready(prior) || !exact(prior.value) || text(base,"program_sha256")!=report.baseline_sha256 ||
+        !yes(inspect_cli_match(peer,base,prior.value),"ok") {return}
+    outcome.reason="Editing all four support fields must invalidate the existing check in one step."
+    let steps=Vec.new<RailStep>()
+    for value in ["support-angle=50","support-top-gap=0.4","support-xy-gap=0.6","support-spacing=2.5"] {
+        steps.push(RailStep{action:"set",value:value.clone()})
+    }
+    let change=edit(peer,base,"atomic",std.json.encode(steps))
+    let state=field(change,"state")
+    if !yes(change,"ok") || !yes(change,"atomic") || count(change,"completed")!=4 ||
+        !unchecked(state) || count(state,"undo")!=1 || !yes(state,"dirty") ||
+        text(state,"target")!=text(initial,"target") || count(state,"revision")!=count(base,"revision")+1 ||
+        text(state,"input_sha256")==text(initial,"input_sha256") {return}
+    outcome.reason="Changed must show the four new support values in the Support tab."
+    let page=process_page(peer,state,4)
+    let rows=field(page,"number_changes")
+    if !yes(page,"ok") || rows.len()!=4 {return}
+    for step in steps {
+        let found=false
+        for i in 0..rows.len() {
+            let row=rows.at(i) ?? .Null
+            let key=text(row,"key")
+            let value=text(row,"after")
+            if count(row,"tab")==3 && "$key=$value"==step.value {found=true}
+        }
+        if !found {return}
+    }
+    outcome.reason="The live support edits did not reproduce the CLI archive and review."
+    let changed=std.path.join(std.path.parent(project) ?? "","support-settings.3mf")
+    let cli=run(app,["check-project",changed,"--plate","supertack"])?
+    let current=replay_layers(peer,state,180,mut outcome)
+    if !ready(cli) || !exact(cli.value) || text(current,"program_sha256")!=outcome.program_sha256 ||
+        !yes(inspect_cli_match(peer,current,cli.value),"ok") {return}
+    outcome.reason="One Undo must restore the original settings and reproduce the checked ledge."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || field(undo,"dirty").as_bool()!=.Some(false) ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || count(undo,"redo")!=1 ||
+        !yes(process_page(peer,undo,0),"ok") {return}
+    let restored=replay_layers(peer,undo,180,mut outcome)
+    if !yes(inspect_cli_match(peer,restored,prior.value),"ok") {return}
+    report.native_undo_sha256=.Some(text(restored,"program_sha256"))
+    outcome.support_settings=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

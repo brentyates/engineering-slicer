@@ -508,7 +508,18 @@ Use `spool-color` on ordinary editable single-spool projects. Protected imports 
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` contains 19 numbers with ranges and seven choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` contains 23 numbers with ranges and seven choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+
+For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for availability, enabled state, effective angle, actual gap in layers and mm, XY clearance and line pitches. The raw numeric fields in `process_fields` use zero for Auto. An inactive support setting is retained. To enable support use `adhesion` with `supports=on` on a compatible plate. Use the current revision and target for every edit. For one undoable change send a `slicer_batch` with `atomic` set to true and four `set` steps.
+
+| Live value example | CLI option | Headless MCP field |
+|---|---|---|
+| `support-angle=50` | `--support-angle 50` | `support_angle` |
+| `support-top-gap=0.4` | `--support-top-gap 0.4` | `support_top_gap` |
+| `support-xy-gap=0.6` | `--support-xy-gap 0.6` | `support_xy_gap` |
+| `support-spacing=2.5` | `--support-spacing 2.5` | `support_spacing` |
+
+Read [ranges and units](README.md#adjust-normal-support). Repeat the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) to verify the archive. Studio reference comparison requires the original Auto settings.
 
 For speeds use `first-speed`, `first-fill`, `inner-speed`, `speed-limit` (sparse infill), `solid-speed`, `top-speed` and `bridge-speed`. Values are mm/s. The live sparse infill ceiling is now 270 mm/s to match the X1C output limit. A number in range can still be ineligible for checked output.
 
