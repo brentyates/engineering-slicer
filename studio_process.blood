@@ -1,0 +1,130 @@
+namespace engineering_slicer
+
+// Only project-level settings with a matching process control are candidates.
+// The value is canonical control input (infill in percentage points). A refused
+// field keeps the known names and a fixed explanation, never the file value.
+@derive(std.Json)
+struct StudioProcessField {
+    source:str,key:str,value:str="",problem:str=""
+}
+
+fn studio_process_key(source:str) -> str {
+    match source {
+        "layer_height"=>"height"
+        "wall_sequence"=>"wall-order"
+        "wall_loops"=>"walls"
+        "top_shell_layers"=>"top-shell"
+        "bottom_shell_layers"=>"bottom-shell"
+        "top_shell_thickness"=>"top-thickness"
+        "bottom_shell_thickness"=>"bottom-thickness"
+        "sparse_infill_density"=>"infill"
+        "sparse_infill_pattern"=>"pattern"
+        "infill_direction"=>"infill-direction"
+        "enable_support"=>"supports"
+        "support_on_build_plate_only"=>"support-plate-only"
+        "support_threshold_angle"=>"support-angle"
+        "support_top_z_distance"=>"support-top-gap"
+        "support_object_xy_distance"=>"support-xy-gap"
+        "support_base_pattern_spacing"=>"support-spacing"
+        "support_interface_top_layers"=>"support-interface-layers"
+        "support_interface_spacing"=>"support-interface-spacing"
+        "outer_wall_speed"=>"outer-speed"
+        "gap_infill_speed"=>"gap-speed"
+        "support_speed"=>"support-base-speed"
+        "support_interface_speed"=>"support-interface-speed"
+        "travel_speed"=>"travel-speed"
+        _=>""
+    }
+}
+
+// Studio versions store speeds either directly or per extruder. Never
+// silently take the first extruder of a multi-value array.
+fn studio_process_scalar(key:str,raw:str) -> str {
+    if raw.len()>128 {return ""}
+    if raw.starts_with("[") && recipe_speed_key(key) {
+        let values=std.json.decode<Vec<str>>(raw) ?? []
+        if values.len()==1 {return values[0].clone()}
+        return ""
+    }
+    if raw.starts_with("\"") {return std.json.decode<str>(raw) ?? ""}
+    raw.clone()
+}
+
+fn studio_process_field(source:str,key:str,raw:str) -> StudioProcessField {
+    let row=StudioProcessField{source:source.clone(),key:key.clone()}
+    let input=studio_process_scalar(key,raw)
+    if key=="supports" || key=="support-plate-only" {
+        if input=="1" || input=="0" {row.value=move input}
+        else {row.problem="Expected 0 or 1."}
+    } else if key=="wall-order" {
+        if among(["inner wall/outer wall","outer wall/inner wall"],input) {row.value=move input}
+        else {row.problem="Unsupported wall order."}
+    } else if key=="pattern" {
+        if among(infill_patterns(false),input) {row.value=move input}
+        else {row.problem="Unsupported sparse pattern."}
+    } else {
+        if key=="infill" {
+            if !input.ends_with("%") {row.problem="Expected a percentage.";return move row}
+            input=input[..input.len()-1].clone()
+        }
+        // Limit the input to short decimals. In particular, a tiny exponent
+        // must never round to a special value like 0 (Off).
+        if input.len()>14 || input.contains("e") || input.contains("E") || !number_error(key,input).is_empty() {
+            row.problem="Expected ${number_range(key)} in the control's units."
+            return move row
+        }
+        let n=std.num.parse_f64(input) ?? 0.0
+        // This review never opts a user into experimental machine output.
+        if key=="height" && !everyday_height(n) {
+            row.problem=if n==0.12 {"0.12 mm requires experimental mode."} else {"X1C accepts 0.16, 0.20 or 0.24 mm."}
+            return move row
+        }
+        // Zero for Studio clearances can mean contact. Our Auto sentinel
+        // would substitute a positive distance. Never translate implicitly.
+        if n==0.0 && process_number(key).auto {
+            row.problem="Studio zero cannot be mapped to Auto."
+            return move row
+        }
+        row.value=if n==n.round() {"${n.to_i64()}"} else {std.json.encode(n)}
+    }
+    move row
+}
+
+fn studio_process_candidate(j:Job,settings:StudioSettingsInventory) -> ProcessPreset {
+    let r=recipe_current(j,1)
+    let speeds=recipe_speeds(j)
+    let has_speed=false
+    for field in settings.process {
+        if !field.problem.is_empty() || field.value.is_empty() {continue}
+        let n=std.num.parse_f64(field.value) ?? 0.0
+        match field.key {
+            "height"=>r.layer_mm=n
+            "wall-order"=>r.inner_first=.Some(field.value=="inner wall/outer wall")
+            "walls"=>r.walls=n.to_u64()
+            "top-shell"=>r.top=n.to_u64()
+            "bottom-shell"=>r.bottom=n.to_u64()
+            "top-thickness"=>r.top_thickness=.Some(n)
+            "bottom-thickness"=>r.bottom_thickness=.Some(n)
+            "infill"=>r.density=n/100.0
+            "pattern"=>r.pattern=field.value.clone()
+            "infill-direction"=>r.direction=.Some(n)
+            "supports"=>r.supports=field.value=="1"
+            "support-plate-only"=>r.support_plate_only=field.value=="1"
+            "support-angle"=>r.support_angle=n
+            "support-top-gap"=>r.support_top_gap=n
+            "support-xy-gap"=>r.support_xy_gap=n
+            "support-spacing"=>r.support_spacing=n
+            "support-interface-layers"=>r.support_interface_layers=n.to_u64()
+            "support-interface-spacing"=>r.support_interface_spacing=n
+            "outer-speed"=>speeds.outer_speed=n
+            "gap-speed"=>speeds.gap_speed=n
+            "support-base-speed"=>speeds.support_base_speed=n
+            "support-interface-speed"=>speeds.support_interface_speed=n
+            "travel-speed"=>speeds.travel_speed=n
+            _=>continue
+        }
+        if recipe_speed_key(field.key) {has_speed=true}
+    }
+    if has_speed {r.speeds=.Some(move speeds)}
+    move r
+}

@@ -48,7 +48,7 @@ After saving, return to **Device → Verify copy** to compare a transferred file
 
 Bambu documents [remote authorization and SD-card starts](https://blog.bambulab.com/firmware-update-introducing-new-authorization-control-system-2/) and [Bambu Connect and optional LAN Developer Mode](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/). Possible manual routes are opening the sliced file separately in Bambu Connect or reviewing a copy on microSD. Neither has been qualified with this app on an X1C. Engineering Slicer performs no printer discovery, transfer, control or print start. No firmware change or account is needed for the offline checks.
 
-[Panda Breath Auto Mode](https://global.bttwiki.com/Panda_Breath.html) follows the printer’s bed temperature setting. That can confirm status monitoring. To identify the available print routes, check LAN Only and Developer Mode separately on the X1C. Neither can be inferred from the accessory. The Device page never reads pairing credentials.
+[Panda Breath Auto Mode](https://neo.bttwiki.com/en/docs/panda-series/module/panda-breath/) follows the printer’s bed temperature setting. That can confirm status monitoring. To identify the available print routes, check LAN Only and Developer Mode separately on the X1C. Neither can be inferred from the accessory. The Device page never reads pairing credentials.
 
 ### Check a sliced file offline
 
@@ -234,11 +234,33 @@ Choose **Open** in Prepare and select a Studio 3MF. The plate below the chooser 
 
 The chooser covers multi-plate files and a single plate with listed instances using one source slot, including one model in a later slot. It also catches conflicting volumes and unsupported part types. Existing Engineering Slicer projects and the separate assigned-material profile loader use their own paths. This report applies to Open and Add plate. It does not cover every Add, Replace or command-line slicing path.
 
-- **Skipped settings** counts top-level project fields and object or part metadata entries. These are inventory counts. They can include defaults. A short list names recognizable settings, such as layer height, wall loops and supports. A profile that cannot be inventoried is marked unreadable. Geometry conversion always uses fresh settings.
+- **Skipped settings** counts top-level project fields and object or part metadata entries. These are inventory counts. They can include defaults. A short list names recognizable settings, such as layer height, wall loops and supports. A profile that cannot be inventoried is marked unreadable. The native chooser starts with fresh settings. [Review global process values](#review-studio-project-settings) after conversion.
 - **Marked faces** counts source triangles carrying each supported diagnostic, before expanding copies. A face can have more than one mark. The current decoder reads every model file, so paint, face material properties, disabled build items or incompatible units can block the entire project.
 - **Volumes with conflicting slots** and unsupported part types affect the objects that use them. Other plates and items can remain available when Open all is blocked. A matching count alone cannot validate geometry, membership, placement or fit. Conversion and slice checks still have to pass.
 
 [Try a blocked and a convertible project](validation/everyday218/README.md#check-studio-import-diagnostics) or inspect the [CLI and MCP fields](LIVE.md#studio-import-inventory).
+
+## Review Studio project settings
+
+Open a Studio project with the native chooser. Select a plate or item. In **Process → Global → Presets**, choose **Review Studio project settings…**. Whole plates also have this button under **Objects**. It appears when the project contains recognized process fields. Opening the geometry leaves the X1C defaults in place.
+
+1. Compare the current and proposed values. All available differences start selected. Clear any you want to keep as they are.
+2. Review the skipped fields, then choose **Apply selected**. **Cancel** leaves the plate alone. **Undo** reverses the entire edit.
+3. Repeat for any other tabs you want to change. Slice and inspect each plate. Save a new project to retain the applied values. The original review is available only during the import session.
+
+The [reader](studio_process.blood) recognizes 23 global fields across layer height, wall order and count, shells, infill, support and speed. Ordinary layer heights are 0.16, 0.20 and 0.24 mm, with a 0.20 mm first layer. A 0.12 mm source stays outside this workflow. A tree support request cannot turn on normal supports. A speed above the target limit is skipped without rounding it down. The review leaves out unrecognized fields, printer and material settings, scripts, object and part overrides and existing toolpaths. Check the geometry and the resliced toolpaths independently.
+
+For a scripted conversion, list the archive first and choose only keys available in that file. The [CLI and MCP guide](LIVE.md#select-studio-process-values) covers single items, plates and workspaces.
+
+```sh
+app=build/engineering-slicer
+"$app" studio-parts assembly.3mf > review.json
+jq '{process: .settings.process, process_changes}' review.json
+"$app" studio-parts assembly.3mf --source-plate 2 --whole-plate true \
+  --source-sha256 "$(jq -r .source_sha256 review.json)" --studio-settings walls \
+  -o reviewed.3mf
+"$app" check-project reviewed.3mf --plate supertack
+```
 
 ## Open all Studio plates
 
@@ -260,7 +282,7 @@ Use **Open** in the running app. For a Studio archive with multiple plates, choo
 
 If parts overlap or sit outside the printable area, try **Open & arrange** in the same chooser. It can shift the group, move individual parts or turn them in 90° steps around Z. It preserves scale, the face on the bed and links between copies. **Objects** shows how many parts moved or turned. If the search fails, you can still open one item or cancel.
 
-The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. It skips Studio process settings and G-code. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
+The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. By default it skips Studio process settings and G-code. [Review global process values](#review-studio-project-settings) separately. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
 
 ```sh
 build/engineering-slicer studio-parts assembly.3mf

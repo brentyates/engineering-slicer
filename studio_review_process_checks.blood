@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "studio process review on a converted plate requires an explicit revision and keeps its receipt through undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let raw=reviewed_single_studio("normal_part","","1")?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        let s=Workbench{page:2,d:studio_plate(archive,index,1)?}
+        let before=std.json.encode(s.d.job)
+        let open=parse_live_step(std.json.Value.parse(r#"{"action":"studio-process","value":"review"}"#)?,s.revision)?
+        assert live_tools().contains("studio-process") && find_live("studio-process").contains("toggle-KEY")
+        assert !desktop_action(mut s,LiveAction{action:"studio-process",value:"review"},true)?
+        s.connected=false
+        assert !desktop_action(mut s,open,true)?
+        s.connected=true
+        assert desktop_action(mut s,open,true)? && !desktop_action(mut s,open,true)?
+        let .Some(view)=current_preset_review(s) else {assert false;return}
+        assert view.studio && !view.local && view.changes.len()==1 && view.changes[0].key=="walls"
+        assert view.problem.is_empty() && view.effective.walls==7 && view.effective.layer_mm==s.d.job.layer
+        let inspected=inspect_live(s,1)
+        assert inspected.contains("Studio project") && !inspected.contains("hidden-value")
+        assert !move_fixture(mut s,"studio-process","toggle-height")? && !move_fixture(mut s,"studio-process","review")?
+        let pick=parse_live_step(std.json.Value.parse(r#"{"action":"studio-process","value":"toggle-walls"}"#)?,s.revision)?
+        assert desktop_action(mut s,pick,true)? && !desktop_action(mut s,pick,true)?
+        assert !move_fixture(mut s,"recipe","reviewed")? && move_fixture(mut s,"studio-process","cancel")?
+        assert current_preset_review(s).is_none() && !s.dirty && s.d.undo.is_empty() && std.json.encode(s.d.job)==before
+        assert move_fixture(mut s,"studio-process","review")? && move_fixture(mut s,"recipe","reviewed")?
+        assert s.d.job.walls==7 && s.d.undo.len()==1 && s.number_source=="Studio project" && s.dirty && s.page==0
+        assert s.history[0].contains("AI") && s.history[0].contains("Studio project")
+        assert move_fixture(mut s,"undo")? && std.json.encode(s.d.job)==before
+        assert move_fixture(mut s,"studio-process","review")? && s.d.studio_import.source_sha256==index.source_sha256
+    }
+}
+
+test "studio process review native import and process buttons show skipped fields and let users apply a subset" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let density=s.d.job.density
+            let fields=studio_project_fields(r#"{"wall_loops":"5","sparse_infill_density":"37%","layer_height":"0.07","machine_start_gcode":"private"}"#)?
+            s.d.studio_import=StudioPlateReport{source_plate:1,instances:2,sources:1,source_slot:1,unit_mm:1.0,settings:move fields}
+            s.page=2
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(986,width,900.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            let review=workspace_root().child("work").child("preset-review")
+            let buttons=review.child("preset-review-actions")
+            for id in [panel.child("studio-import").child("-studio-process-review"),buttons.child("-preset-dismiss-"),
+                    panel.child("-studio-process-review"),review.child("pick-infill").child("-preset-toggle-infill"),
+                    buttons.child("-recipe-reviewed")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                if current_preset_review(s).is_some() {
+                    for key in ["studio-scope","studio-ignored","studio-counts","skip-height","reason-height"] {
+                        let .Some(line)=scene.rect_of(review.child(key)) else {assert false;return}
+                        assert line.x>=0.0 && line.x+line.w<=366.0
+                    }
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<876.0
+                scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                if event.action=="preset-dismiss" {
+                    assert s.d.undo.is_empty() && !s.dirty && s.page==6
+                    s.d.studio_import.instances=0
+                }
+            }
+            assert s.d.job.walls==5 && s.d.job.density==density && s.d.undo.len()==1
+            assert s.number_source=="Studio project (custom)" && s.preset_review.is_none()
+        }
+    }
+}
+
+test "studio process review rejects missing receipts, hidden controls, invalid toggles and other preset sources" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert !move_fixture(mut s,"studio-process","review")?
+        for value in ["","toggle-","toggle-speed-limit","toggle-not-a-field","toggle-height ","apply"] {
+            let args=std.json.Value.parse("{\"action\":\"studio-process\",\"value\":\"$value\"}")?
+            let invalid:Option<LiveAction>=try parse_live_step(args,s.revision)
+            assert invalid.is_none()
+        }
+        s.d.studio_import.settings=studio_project_fields(r#"{"wall_loops":"5"}"#)?
+        s.d.preview=true
+        assert !move_fixture(mut s,"studio-process","review")?
+        s.d.preview=false
+        stage_preset(mut s,PortableRecipe{name:"Studio project",preset:recipe_current(s.d.job,1)},false)
+        assert !move_fixture(mut s,"studio-process","review")? && !move_fixture(mut s,"studio-process","cancel")?
+        assert !move_fixture(mut s,"studio-process","toggle-walls")? && s.d.undo.is_empty() && !s.dirty
+    }
+}

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 290 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 291 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -29,7 +29,7 @@ The runner reports one JSON record with corpus version `everyday218/v60`. Per-ca
 | Mirrored elbows | Mirror just the second elbow on X. Preserve the centers, detach the copy and locate the long arms on opposite sides in the checked archive. Require identical CLI and MCP projects and matching replay. In the native window, preview a group reflection and reject edits until the user decides. |
 | Independent elbow dimensions | Narrow the second elbow to 50 mm and double its height. Check both outer wall spans and heights in the saved archive. Reopen and require the same reviewed program via CLI and MCP. |
 | Placed post measurements | Read a side, a 90° angle, the horizontal gap and the diagonal between two linked posts. Match CLI and MCP results. In the native window, verify the plane gap, camera behavior and unchanged edit history. |
-| Studio conversion diagnostics | List skipped settings and unsupported source features before import. Refuse the blocked archive without writing either output. Check the other conversion against the unmodified plate. |
+| Studio conversion diagnostics | List global changes and unsupported source features. Refuse the blocked archive. Check geometry-only import against the unmodified plate and compare a selective import with a manual wall edit. |
 | Second wall on a tapered spur | Distinguish five covered inner-wall markers from six gaps on the narrower control. Preserve both Build 262 program digests through the CLI and MCP. |
 | Pinned post | Keep one linked post in place while arranging the other two parts. Reject an impossible gap, allow explicit movement and reproduce the checked layout after reopening. |
 | Align and space | Align two free parts against a pinned post, then space the assembly. Match independent absolute placement, clearance, program, archive replay and MCP bytes. |
@@ -357,14 +357,26 @@ Generate two variants of the [linked Studio project](studio.blood). The [diagnos
 dir=$(mktemp -d)
 for variant in settings blocked; do
   build/everyday-acceptance "--$variant-fixture" "$dir/$variant.3mf"
-  build/engineering-slicer studio-parts "$dir/$variant.3mf" |
-    jq '{settings, attributes, bridge: .items[2].reason, all_plates_block}'
+  build/engineering-slicer studio-parts "$dir/$variant.3mf" > "$dir/$variant.json"
+  jq '{settings, process_changes, attributes, bridge: .items[2].reason, all_plates_block}' "$dir/$variant.json"
 done
 ```
 
 Both archives have two project settings, one object setting and one part setting. Each contains 24 source triangles, four transformed root items and one component transform. One centimeter in the file maps to 10 mm. The blocked archive adds a disabled fifth item, a modifier on the bridge, two faces with painted supports and two with painted seams. The runner compares the complete listings from CLI and MCP, checks that both refuse plate 2 without writing an output and requires the MCP refusal to match the reason in the listing.
 
-The other archive can be converted. The CLI and MCP must preserve the report, leave the source untouched and write identical editable projects. Despite the source's 0.12 mm layer height and wall and infill overrides, those bytes must also match the earlier plate 2 control with no process settings. Both reopened projects must reproduce the same 30-layer program with exact replay.
+The other archive can be converted. The review reports 0.12 mm as experimental and offers the global wall count. The CLI and MCP must preserve the report, leave the source untouched and write identical editable projects. Despite the source's 0.12 mm layer height and wall and infill overrides, those bytes must also match the earlier plate 2 control with no process settings. Both reopened projects must reproduce the same 30-layer program with exact replay.
+
+To carry over only the five global walls, use the digest of the file whose settings you reviewed.
+
+```sh
+digest=$(jq -r '.source_sha256' "$dir/settings.json")
+build/engineering-slicer studio-parts "$dir/settings.3mf" --source-plate 2 \
+  --whole-plate true --source-sha256 "$digest" --studio-settings walls \
+  -o "$dir/selected.3mf" | jq '{selected_settings, applied_changes}'
+build/engineering-slicer check-project "$dir/selected.3mf" --plate supertack
+```
+
+The runner compares the CLI and MCP projects with a manual five-wall edit of the control, byte for byte. It requires 30 layers at the original 0.20 mm height and exact replay of a changed program. Asking for `walls,infill` must fail on both interfaces without writing a file because the only infill value belongs to a part on the bridge.
 
 ## Measure two placed posts
 

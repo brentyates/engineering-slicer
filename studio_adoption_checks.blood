@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+fn studio_settings_plates() -> Vec<u8> fails {zip.Error} {
+    let source=zip.Archive.from_bytes(studio_layout_fixture()?)?
+    let file=zip.Archive.new()
+    for part in ["3D/3dmodel.model","Metadata/model_settings.config"] {
+        file.put(part,source.bytes(part,zip.Options.default())?,.Deflated)?
+    }
+    file.put("Metadata/project_settings.config",r#"{"layer_height":"0.16","wall_loops":"5","sparse_infill_density":"27%","outer_wall_speed":["84"],"support_type":"tree(auto)","enable_support":"1","machine_start_gcode":"private-skip"}"#,.Deflated)?
+    file.to_bytes()
+}
+
+test "studio adoption pins selected globals across linked plates without importing scripts or changing the source" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("adopt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"source.3mf")
+        let raw=studio_settings_plates()?
+        std.sys.Fs.write_atomic(path,raw)?
+        let o=arguments(["studio-parts","source.3mf"])?
+        let report=parts_command(o,tmp.path())?
+        assert report.process_changes.len()==4 && report.applied_changes.is_empty() && !report.selected
+        assert !std.json.encode(report).contains("private-skip")
+        let baseline=studio_geometry_job("source.3mf")?
+        let all=arguments(["studio-parts","source.3mf","--all-plates","true","--source-sha256",report.source_sha256.clone(),
+            "--studio-settings","infill,outer-speed,walls","-o","converted.esplates"])?
+        let chosen=parts_command(all,tmp.path())?
+        assert chosen.saved && chosen.selected_settings.len()==3 && chosen.applied_changes.len()==3
+        assert chosen.plate_imports.len()==2 && chosen.plate_imports[0].note.contains("Selected global")
+        let tabs=decode_plates(std.sys.Fs.read(std.path.join(tmp.path(),"converted.esplates"))?)?
+        assert tabs.desks.len()==2 && check_studio_layout(tabs.desks[0])
+        for d in tabs.desks {
+            assert d.job.walls==5 && d.job.density==0.27 && d.job.outer_speed==84.0
+            assert d.job.layer==baseline.layer && d.job.support==baseline.support && d.job.build_plate=="supertack"
+        }
+        assert std.sys.Fs.read(path)?==raw
+    }
+}
+
+test "studio adoption rejects unknown duplicate unsafe and stale selections before saving an item" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("adopt-item")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=studio_settings_plates()?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"source.3mf"),raw)?
+        let dest=std.path.join(tmp.path(),"item.3mf")
+        let o=arguments(["studio-parts","source.3mf","--source-plate","9","--item","1","--studio-settings","walls","-o","item.3mf"])?
+        let missing:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert missing.is_none() && !std.sys.Fs.exists(dest)?
+        o.data.insert("source_sha256","other")
+        let stale:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert stale.is_none() && !std.sys.Fs.exists(dest)?
+        o.data.insert("source_sha256",hex_digest(std.crypto.sha256(raw)))
+        for bad in ["","walls,,infill",",walls","walls,","walls,walls","top-shell","machine_start_gcode","walls,supports","all"] {
+            o.data.insert("studio_settings",bad.clone())
+            let invalid:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert invalid.is_none() && !std.sys.Fs.exists(dest)?
+        }
+        o.data.insert("studio_settings","walls")
+        let result=parts_command(o,tmp.path())?
+        assert result.saved && result.applied_changes.len()==1 && result.applied_changes[0].key=="walls"
+        let edited=workspace_for(dest,arguments(["studio",dest.clone()])?)?
+        assert edited.job.walls==5 && edited.job.outer_speed==200.0
+        let repeated:Option<Options>=try arguments(["studio-parts","a.3mf","--studio-settings","walls","--studio-settings=infill"])
+        assert repeated.is_none()
+    }
+}
+
+// Exercise central-directory bounds without allocating a large model.
+// Deliberately no valid geometry payload. Only the index can be opened.
+fn declared_studio_entry(path:str,size:u64,studio:bool,own:bool=false) -> Vec<u8> fails {zip.Error} {
+    let a=zip.Archive.new()
+    if studio {a.put("Metadata/model_settings.config","<config/>",.Stored)?}
+    if own {a.put(project_metadata(),"{}",.Stored)?}
+    a.put_entry(zip.Entry{path:path.clone(),method:.Deflated,crc32:0,uncompressed_size:size,raw_compressed:Vec.filled<u8>(160000,0)})?
+    a.to_bytes()
+}
+
+test "studio adoption only raises the per-model ZIP bound to the XML ceiling for Studio sources" {
+    provide {std.sys.Host} {
+        let model="3D/Objects/part.model"
+        let large=zip.DEFAULT_MAX_ENTRY_BYTES+1
+        let raw=declared_studio_entry(model,MODEL_XML_BYTES,true)?
+        let standard:Option<zip.Archive>=try zip.Archive.from_bytes(raw)
+        assert standard.is_none()
+        let accepted=studio_source_archive(raw)?
+        assert accepted.find(model).is_some()
+        assert model_xml_limits().max_inflated_bytes==zip.Options.default().max_inflated_bytes
+        for other in [declared_studio_entry(model,MODEL_XML_BYTES+1,true)?,
+            declared_studio_entry(model,large,false)?,declared_studio_entry(model,large,true,true)?,
+            declared_studio_entry("Metadata/project_settings.config",large,true)?] {
+            let refused:Option<zip.Archive>=try studio_source_archive(other)
+            assert refused.is_none()
+        }
+    }
+}

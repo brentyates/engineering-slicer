@@ -50,6 +50,59 @@ fn diagnostic_counts(index:std.json.Value,blocked:bool) -> bool {
         text(index,"all_plates_block").is_empty()!=blocked
 }
 
+// The project offers height and walls. Infill belongs only to the bridge's
+// part. Never treat it as a global value or silently apply part of a request.
+fn studio_settings_selection(app:str,dir:str,input:str,index:std.json.Value,mut outcome:Case) -> bool
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    outcome.reason="The Studio listing must skip experimental height and offer only global walls."
+    let rows=field(field(index,"settings"),"process")
+    let changes=field(index,"process_changes")
+    if rows.len()!=2 || changes.len()!=1 || text(rows.at(0) ?? .Null,"key")==text(rows.at(1) ?? .Null,"key") {return false}
+    for i in 0..2u64 {
+        let row=rows.at(i) ?? .Null
+        let height=text(row,"key")=="height"
+        if !height && text(row,"key")!="walls" {return false}
+        if height {
+            if text(row,"source")!="layer_height" || !text(row,"value").is_empty() ||
+                !text(row,"problem").contains("experimental") {return false}
+        } else if text(row,"source")!="wall_loops" || text(row,"value")!="5" ||
+            field(row,"problem").as_str()!=.Some("") {return false}
+    }
+    let walls=changes.at(0) ?? .Null
+    if text(walls,"key")!="walls" || text(walls,"before")!="2" || text(walls,"after")!="5" {return false}
+
+    let digest=text(index,"source_sha256")
+    let file=std.path.join(dir,"selected.3mf")
+    let other=std.path.join(dir,"selected-mcp.3mf")
+    let args:Vec<str>=["studio-parts",input.clone(),"--source-plate","2","--whole-plate","true","--source-sha256",digest.clone(),
+        "-o",file.clone(),"--studio-settings"]
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"Studio plates.3mf","source_plate":2,"whole_plate":true,"source_sha256":HASH,"studio_settings":"KEYS","output":"selected-mcp.3mf"}}}"#.replace("HASH",std.json.encode(digest))
+    outcome.reason="A request including part-only infill did not fail atomically."
+    let bad=args.clone()
+    bad.push("walls,infill")
+    let invalid=run(app,move bad)?
+    if invalid.code==0 || invalid.code>=254 || !plate_tool(app,dir,request.replace("KEYS","walls,infill"),true)?.is_object() ||
+        std.sys.Fs.exists(file)? || std.sys.Fs.exists(other)? {return false}
+
+    outcome.reason="Selecting only the project wall count must give matching CLI and MCP changes and bytes."
+    args.push("walls")
+    let cli=run(app,move args)?
+    let remote=plate_tool(app,dir,request.replace("KEYS","walls"))?
+    let applied=field(cli.value,"applied_changes")
+    if !ready(cli) || !yes(cli.value,"saved") || field(cli.value,"selected_settings").encode()!=r#"["walls"]"# ||
+        applied.len()!=1 || (applied.at(0) ?? .Null).encode()!=walls.encode() || remote.encode()!=cli.value.encode() ||
+        std.sys.Fs.read(file)?!=std.sys.Fs.read(other)? {return false}
+
+    outcome.reason="The selected project must match a manual five-wall edit of the geometry-only control."
+    let manual=std.path.join(dir,"manual.3mf")
+    let edited=run(app,["export",std.path.join(dir,"plate.3mf"),"--walls","5","-o",manual.clone()])?
+    if !ready(edited) || std.sys.Fs.read(manual)?!=std.sys.Fs.read(file)? {return false}
+    outcome.reason="Reopening the five-wall project must retain 30 layers and replay a changed program exactly."
+    let check=run(app,["check-project",file,"--plate","supertack"])?
+    ready(check) && exact(check.value) && count(check.value,"layers")==30 &&
+        text(check.value,"program_sha256")!=outcome.program_sha256
+}
+
 fn studio_diagnostics_case(app:str,root:str,mut outcome:Case)
     needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
     let rejected:std.json.Value=.Null
@@ -90,6 +143,9 @@ fn studio_diagnostics_case(app:str,root:str,mut outcome:Case)
         if !ready(base) || !exact(base.value) || !ready(current) || !exact(current.value) ||
             text(current.value,"program_sha256")!=text(base.value,"program_sha256") || count(current.value,"layers")!=30 {return}
         outcome.program_sha256=text(current.value,"program_sha256")
+        if !studio_settings_selection(app,dir,input,listing.value,mut outcome)? {return}
+        outcome.reason="Selective conversion modified the source Studio archive."
+        if std.sys.Fs.read(input)?!=bytes {return}
         let settings=field(rejected,"settings")
         let attrs=field(rejected,"attributes")
         outcome.studio_diagnostics=.Some(StudioDiagnosticsRun{blocked_source_sha256:blocked_digest,settings_source_sha256:digest,

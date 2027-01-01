@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 290 coverage
+## Build 291 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -13,7 +13,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Feature guide (⌘F) | Find settings and tools by location or availability. Search “support” to compare enabled settings, limited painting and missing tree supports. | The guide describes common desktop tasks and available process fields | Full Studio inventory and profile translation |
 | Device | Current plate, Slice, Check, Export, embedded thumbnail, read-only inspection of a saved file, program comparison and whole-file verification of a local copy | Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
 | Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Recent files |
-| Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Imports geometry, remaps each slot to PLA 1 and starts with fresh settings | Studio profile conversion, painted regions and modifiers |
+| Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Starts with PLA 1 and fresh settings. Review up to 23 global settings and apply selected changes | Object overrides, full profiles, painted regions and modifiers |
 | Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
 | Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
@@ -220,6 +220,8 @@ Build 251 opened the linked posts in a 1440 × 900 pt Mac window in light mode. 
 For a human comparison, start from the same three items in Studio. Compare where you look for Split and Merge, how the selection changes, and how easily you can identify the independent objects after reopening. The app still lacks a volume tree and a separate Split to parts command.
 
 ## Open a Studio project
+
+Build 291 adds [Review Studio project settings](README.md#review-studio-project-settings) in **Process → Global → Presets** and in the whole-plate receipt under **Objects**. The [native tests](studio_review_process_checks.blood) click through the selection and cancellation controls at 1120 and 1440 points in light mode. They also check that a live edit is visible and reversible. The [offline case](validation/everyday218/README.md#check-studio-import-diagnostics) compares a selective import with a manual wall edit. A physical mouse walkthrough of this new review remains open.
 
 Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio-plates). Check the project-wide buttons above the choices for one plate and one item. Open all plates, save and run Slice all. Check that tab 1 says Plate 2 and tab 2 says Plate 5. Repeat with the overlapping file. The previous document must stay visible after a failed import. Choose Arrange all and inspect the movement count on each tab.
 
