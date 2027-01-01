@@ -138,6 +138,8 @@ A processed request does not imply that project checks passed.
 | compare-walls, compare-walls-start | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
+| contact-map | Show estimated coverage for one part using its one-based number from outline.contacts. |
+| contact-patch | Fit the smallest measured contact patch for a numbered part. |
 | first-island | Focus a numbered missing first-layer contour and switch to layer one in Preview. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
 | difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
@@ -215,6 +217,12 @@ For a placement, inspect `objects` to verify the part number and current `center
 After **Compare wall contact**, read `wall_reference`. The two layer numbers can differ when support adds layers. Check `aligned` and `placement_warning` before interpreting lengths. Use `reference_visible` and `reference_segments` to confirm what the current layer shows. The overlay omits the bed plane and is unavailable above 500,000 reference wall segments. A pose warning disables the overlay and comparison jumps. A matching envelope cannot prove model identity. File selection stays outside live MCP.
 
 After a wall comparison, inspect `wall_reference.extent_layer` and `extent_reference_layer`. These layers cover the same Z interval. `max_extent_change_mm` compares total X or Y span. `extent_gap_mm` compares the two extrema on the more displaced side of that axis. `extent_side`, `extent_farther` and `extent_point` identify the outermost centerline endpoint in plate XY. The opposite path can be at a different transverse position. The view command `wall-extent` also enables the file overlay when available. A matching span can hide a missing internal feature.
+
+### Estimate first-layer coverage
+
+After slicing a standard single-spool X1C plate, read `outline.contacts` in live inspection or in the CLI and headless MCP project check. A complete row reports `source_mm2`, `model_mm2`, their intersection `covered_mm2`, and the two differences `missing_mm2` and `excess_mm2`. Divide the intersection by a positive source area for coverage. `patches` counts connected model deposits in the sampled footprint. The smallest has an area, a point on a sampled interval and bounds in plate coordinates. Patches belong to individual objects. No partial scan contributes a total.
+
+Send `contact-map` with value `"2"` for the second part. Check `contact_part` and `contact_patch`. Use `contact-patch` with the same number to fit the smallest patch. Pan and zoom stay in this view. Switching layers, selecting a move or choosing a path color scheme exits the map. The controls preserve the program, check, dirty state and undo history. `complete=false` means measurements are unavailable. `map_ready=false` leaves model paths alone in the viewport. The full report can still be available when the overlay exceeds its storage limit. After two comparable checked steps, compare the plate sums in `review_delta.before.contact` and `review_delta.after_contact` when present. Changing orientation can change the source itself.
 
 Use `contact` for the first-layer plan view on single-spool plates. Read `outline.island_total` and `outline.island_unchecked` from `inspect`. The scan checks positive source contours against individual model stroke bounds, padded by half the planned width. It omits dry moves, supports, brim and skirt. A missed contour can be inside the combined footprint. Intersecting boxes leave contact unresolved. At most 1,048,576 stroke visits per object are tested. The full count of detected misses can exceed `island_rows`, which is capped at 64.
 
@@ -414,7 +422,7 @@ Groups support 1–12 [plate and process edits](atomic_plate.blood) on standard 
 Use `live-mcp` for the visible document. The stdio adapter provides four tools.
 
 * `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
-* `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations, missing islands and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages. See [large opening reviews](#large-opening-reviews) for paged findings.
+* `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations, missing islands, contact measurements and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages. See [large opening reviews](#large-opening-reviews) for paged findings.
 * `slicer_batch` runs 1–12 steps on the visible document. By default each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. For one reversible edit or a human decision, use [group review](#review-a-group-of-edits). Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
 * `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}` using the actual returned revision and target. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
 

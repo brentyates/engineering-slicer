@@ -515,3 +515,23 @@ On a local 899-layer assembly, the same scan found two missing source triangles,
 A single worker checks at most 1,048,576 stroke visits per part on layer one. Any remaining untested contours are counted separately. A padded stroke box can contain empty space, so this check can miss gaps along diagonals or inside arcs. Area here describes a positive loop before removing holes. No claim about physical adhesion follows from the measurement.
 
 The first release build took 20.65 s and the final incremental compile took 5.05 s. The uncached native suite took 100.82 s with four workers, local fixtures and concurrent acceptance work. All 1,170 tests passed. The v20 runner passed 11 CLI and 13 native cases. The offline verifier passed 25 tests and a temporary signed bundle passed 31 local kit checks. These are single runs under load.
+
+## Build 247 sampled first-layer coverage
+
+[Scanline sampling](contact_sweep.blood) compares a part’s source section and its final planned model paths immediately before layer one is emitted. The section can already include slicing repairs. Positive winding accounts for holes. The model sweep uses declared widths and disk caps on straight segments. Fitted arcs use short chords targeting 0.001 mm sagitta before endpoint rounding. Each 0.04 mm row clips to the 256 mm square and merges overlapping intervals. [Connected components](contact_measure.blood) join model intervals with positive overlap in adjacent rows. An independent flood fill agreed for all 512 three-by-three binary patterns. Tangencies and features narrower than the pitch can change the measured patch count. The area represents neither measured plastic nor an adhesion prediction.
+
+The per-part budget of 1.5 million visits covers source edges, segment projections and their row visits. Exhaustion yields an incomplete measurement. A map retains up to 32,768 difference bands per part and 131,072 per plate. Beyond that limit the affected map drops its overlay and still reports complete area measurements if available. Only scalar readings, a representative point and bounds leave the local preview. No candidate settings depend on this measurement.
+
+On the [two tapered feet](validation/everyday218/README.md#measure-planned-first-layer-contact), the source area was 99.20 mm². The two planned patches totaled 87.42 mm² with 0.15 mm compensation. Setting it to zero in the running app increased contact to 95.78 mm². The two missing features persisted through both checks. Undo and recheck restored the original program digest and coverage values. On a three-part 899-layer assembly the two wings measured 10.75 and 10.78 mm² of model contact. The second wing covered 80.27% of its 13.36 mm² source and extended 0.05 mm² outside it. Rotating the group can change sampling phase and toolpaths. The third part retained 307.95 mm² of model contact in both poses.
+
+Run `check-project PROJECT.3mf --plate supertack` with four Blood workers, the pinned templates and release builds 246 and 247. Alternate which build runs first for six pairs. Discard the first pair and take the median of the five remaining `elapsed_ms` readings per build. Verify a single program digest per project across all twelve runs.
+
+| Plate | Moves | Build 246 | Build 247 |
+|---|---:|---:|---:|
+| Tapered feet | 1,679 | 11.19 ms | 11.76 ms |
+| Motion-limited coupon | 7,096 | 34.22 ms | 40.02 ms |
+| Three-part assembly | 210,355 | 1,310.15 ms | 1,312.81 ms |
+
+All 36 runs passed exact internal replay. These are whole-check measurements on one Mac. The assembly difference is within the observed variation. The 5.80 ms coupon increase merits tracking for repeated comparisons. The old and new builds use the same program version and machine profiles. Checks against Studio remain separate.
+
+An incremental release compile took 5.68 s. The uncached native suite took 85.61 s and passed all 1,181 tests with local fixtures. The v21 runner passed all 11 CLI and 13 native cases, including CLI, MCP and live contact comparisons. All 25 offline verifier tests and 31 temporary signed bundle checks passed. No physical test was run.

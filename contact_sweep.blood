@@ -1,0 +1,164 @@
+namespace engineering_slicer
+
+// Work in plate coordinates. Each XY is a disjoint interval [x,y] in mm.
+// Row k samples the horizontal line at (k+0.5)*CONTACT_PITCH.
+const CONTACT_PITCH:f64=0.04
+const CONTACT_ROWS:u64=6400
+struct SweepRow {source:Vec<XY>=[],model:Vec<XY>=[]}
+struct SweepRows {complete:bool=false,rows:Vec<SweepRow>=[]}
+
+// Source coordinates are integral micrometres. Half-open Y intervals
+// count a vertex on a sample line exactly once when an edge crosses it.
+fn sweep_start(y:i64) -> u64 {
+    (std.num.clamp(y,0i64,256000)+19).to_u64()/40
+}
+
+fn sweep_source(mut out:SweepRows,raw:Vec<i64>,mut left:u64) -> bool {
+    let i=0u64
+    while i<raw.len() {
+        if raw[i]<3 || raw[i].to_u64()>(raw.len()-i-1)/2 {return false}
+        let end=i+1+2*raw[i].to_u64()
+        let a=end-2
+        i+=1
+        while i<end {
+            let down=raw[a+1]>raw[i+1]
+            let lo=if down {i} else {a}
+            let hi=if down {a} else {i}
+            let first=sweep_start(raw[lo+1])
+            let last=sweep_start(raw[hi+1])
+            if left<1+last-first {return false}
+            left-=1+last-first
+            if first<last {
+                let x=raw[lo].to_f64()
+                let y=raw[lo+1].to_f64()
+                let slope=(raw[hi].to_f64()-x)/(raw[hi+1].to_f64()-y)
+                let step=if down {1.0f64} else {-1.0f64}
+                for k in first..last {
+                    let at=(x+((40*k+20).to_f64()-y)*slope)*0.001
+                    out.rows[k].source.push(XY{x:at,y:step})
+                }
+            }
+            a=i
+            i+=2
+        }
+    }
+    true
+}
+
+// The source uses positive winding. A clockwise hole removes its region,
+// overlapping positive contours add no extra area, and islands survive.
+fn sweep_crossings(mut hits:Vec<XY>) -> bool {
+    if hits.is_empty() {return true}
+    hits.sort_by {a,b=>a.x.cmp(b.x)}
+    let winding=0.0f64
+    let start=0.0f64
+    let write=0u64
+    let i=0u64
+    while i<hits.len() {
+        let x=hits[i].x
+        let before=winding
+        while i<hits.len() && hits[i].x==x {
+            winding+=hits[i].y
+            i+=1
+        }
+        if before<=0.0 && winding>0.0 {start=x.max(0.0)}
+        if before>0.0 && winding<=0.0 && x.min(256.0)>start {
+            hits[write]=XY{x:start,y:x.min(256.0)}
+            write+=1
+        }
+    }
+    hits.truncate(write)
+    winding==0.0
+}
+
+fn sweep_union(mut spans:Vec<XY>) {
+    if spans.len()<2 {return}
+    spans.sort_by {a,b=>a.x.cmp(b.x)}
+    let n=1u64
+    for i in 1..spans.len() {
+        let p=spans[i]
+        if p.x<=spans[n-1].y+1e-9 {
+            spans[n-1].y=spans[n-1].y.max(p.y)
+        } else {
+            spans[n]=p
+            n+=1
+        }
+    }
+    spans.truncate(n)
+}
+
+// A bead section is a line segment swept by a disk. For each side take
+// the extremum on the parallel offset, clamping its center to the finite
+// segment. Beyond the tangency this yields the endpoint disk instead.
+fn sweep_segment(mut out:SweepRows,p:XY,q:XY,r:f64,mut left:u64) -> bool {
+    if left==0 {return false}
+    left-=1
+    if p.x==q.x && p.y==q.y {return true}
+    let a=if p.y<=q.y {p} else {q}
+    let b=if p.y<=q.y {q} else {p}
+    let first=((a.y-r)/CONTACT_PITCH-0.5).ceil().clamp(0.0,6400.0).to_u64()
+    let last=((b.y+r)/CONTACT_PITCH-0.5).ceil().clamp(0.0,6400.0).to_u64()
+    if left<last-first {return false}
+    left-=last-first
+    let dy=b.y-a.y
+    let dx=b.x-a.x
+    let rr=r*r
+    let tangent=r*dx/dist(a,b)
+    for k in first..last {
+        let y=(k.to_f64()+0.5)*CONTACT_PITCH
+        let d=y-a.y
+        let x0=0.0f64
+        let x1=0.0f64
+        if dy<1e-10 {
+            let reach=(rr-d*d).max(0.0).sqrt()
+            x0=a.x.min(b.x)-reach
+            x1=a.x.max(b.x)+reach
+        } else {
+            let u=(d-tangent).clamp(0.0,dy)
+            let v=(d+tangent).clamp(0.0,dy)
+            x0=a.x+dx*(u/dy)-(rr-(d-u)*(d-u)).max(0.0).sqrt()
+            x1=a.x+dx*(v/dy)+(rr-(d-v)*(d-v)).max(0.0).sqrt()
+        }
+        if x1.min(256.0)>x0.max(0.0) {
+            out.rows[k].model.push(XY{x:x0.max(0.0),y:x1.min(256.0)})
+        }
+    }
+    true
+}
+
+fn sweep_rows(raw:Vec<i64>,obj:Layer,job:Job,layers:u64,budget:u64=1500000) -> SweepRows {
+    let out=SweepRows{}
+    let left=budget
+    if obj.lines.len()>budget || layers==0 {return out}
+    for _ in 0..CONTACT_ROWS {out.rows.push(SweepRow{})}
+    if !sweep_source(mut out,raw,mut left) {return SweepRows{}}
+    for line in obj.lines {
+        if line.dry || line.kind==.Support || line.kind==.Brim || line.kind==.Skirt {continue}
+        let r=stroke_width(job,line.kind,0,layers,path_width(line,obj.solid_width))*0.5
+        if !(r>0.0 && r.is_finite() && line.a.x.is_finite() && line.b.x.is_finite() &&
+             line.a.y.is_finite() && line.b.y.is_finite()) {return SweepRows{}}
+        if line.arc==0 {
+            if !sweep_segment(mut out,line.a,line.b,r,mut left) {return SweepRows{}}
+            continue
+        }
+        if line.arc.to_u64()>obj.arcs.len() {return SweepRows{}}
+        let arc=obj.arcs[line.arc.to_u64()-1]
+        if !(arc.radius>0.0 && arc.radius<=2000.0 && arc.sweep.abs()>0.0 && arc.sweep.abs()<=2.0*std.f64.PI &&
+             arc.offset.x.is_finite() && arc.offset.y.is_finite()) {return SweepRows{}}
+        // Chord sagitta <= R*angle²/8. Target 1 µm on the fitted circle,
+        // preserving the exact (possibly rounded) endpoint on the last chord.
+        let count=(arc.sweep.abs()*(arc.radius/0.008).sqrt()).ceil().max(2.0).to_u64()
+        let a=line.a
+        for k in 1..=count {
+            let b=if k==count {line.b} else {arc_point(line.a,arc,k.to_f64()/count.to_f64())}
+            if !sweep_segment(mut out,a,b,r,mut left) {return SweepRows{}}
+            a=b
+        }
+    }
+    for row in mut out.rows {
+        if !sweep_crossings(mut row.source) {return SweepRows{}}
+        sweep_union(mut row.model)
+    }
+    out.complete=true
+    move out
+}

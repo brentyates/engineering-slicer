@@ -1,0 +1,95 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ContactSample {
+    part:u64,pitch_mm:f64,source_mm2:f64,model_mm2:f64,covered_mm2:f64,missing_mm2:f64,excess_mm2:f64
+    patches:u64,smallest_mm2:f64,smallest_x_mm:f64,smallest_y_mm:f64
+}
+
+// The posts (20 × 12) and bridge (24 × 10) each occupy 240 mm² at
+// different locations. The feet fixture has 2 × (6 + 0.2) × 8 mm².
+fn sampled_contacts(v:std.json.Value,assembly:bool) -> Vec<ContactSample> {
+    let rows=field(field(v,"outline"),"contacts")
+    let samples=Vec.new<ContactSample>()
+    if !rows.is_array() || rows.len()!=(if assembly {3u64} else {1u64}) {return []}
+    for i in 0..rows.len() {
+        let r=rows.at(i) ?? .Null
+        let point=field(r,"smallest_at")
+        let s=ContactSample{part:count(r,"part"),pitch_mm:measure(r,"pitch_mm"),source_mm2:measure(r,"source_mm2"),
+            model_mm2:measure(r,"model_mm2"),covered_mm2:measure(r,"covered_mm2"),missing_mm2:measure(r,"missing_mm2"),
+            excess_mm2:measure(r,"excess_mm2"),patches:count(r,"patches"),smallest_mm2:measure(r,"smallest_mm2"),
+            smallest_x_mm:measure(point,"x"),smallest_y_mm:measure(point,"y")}
+        if !yes(r,"complete") || !yes(r,"map_ready") || s.part!=i+1 || s.pitch_mm!=0.04 ||
+            s.missing_mm2<=0.0 || s.excess_mm2<0.0 || s.smallest_mm2<=0.0 ||
+            (s.source_mm2-s.covered_mm2-s.missing_mm2).abs()>1e-6 ||
+            (s.model_mm2-s.covered_mm2-s.excess_mm2).abs()>1e-6 {return []}
+        if assembly {
+            let y=if i==0 {78.0f64} else if i==1 {138.0} else {153.0}
+            if (s.source_mm2-240.0).abs()>1e-6 || s.covered_mm2<210.0 || s.patches!=1 ||
+                (s.smallest_mm2-s.model_mm2).abs()>1e-6 ||
+                (s.smallest_x_mm-128.0).abs()>(if i==2 {12.0} else {10.0}) ||
+                (s.smallest_y_mm-y).abs()>(if i==2 {5.0} else {6.0}) {return []}
+        } else {
+            let x=(s.smallest_x_mm-128.0).abs()
+            if (s.source_mm2-99.2).abs()>1e-6 || s.covered_mm2<80.0 || s.missing_mm2<3.2 || s.patches!=2 ||
+                s.smallest_mm2<40.0 || s.smallest_mm2>48.0 || s.smallest_mm2*2.0>s.model_mm2+1e-6 ||
+                x<10.0 || x>16.0 || (s.smallest_y_mm-128.0).abs()>4.0 {return []}
+        }
+        samples.push(move s)
+    }
+    move samples
+}
+
+fn contact_control(app:str,dir:str,v:std.json.Value,assembly:bool,mut outcome:Case) -> bool
+    needs {std.sys.Process} fails {std.sys.IoError} {
+    let model=if assembly {"turned.3mf"} else {"feet.3mf"}
+    // Build 246, before collecting the area measurements.
+    let baseline=if assembly {"2A4257C26E2564CF5B0D04B30359A076F61AC08B6568E3079890C0CA901495D4"}
+        else {"4485A3E5C16904AF14EE3263825D349E9AC0AB5672A74730A638B5C195CED76B"}
+    outcome.reason="The checked $model program differs from Build 246."
+    if text(v,"program_sha256")!=baseline {return false}
+    outcome.reason="The $model contact areas, patch counts or plate locations disagree with the source geometry."
+    let samples=sampled_contacts(v,assembly)
+    if samples.is_empty() {return false}
+    let req=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"MODEL","plate":"supertack"}}}"#
+    outcome.reason="Headless MCP and CLI disagree on $model contact evidence or checked program."
+    let mcp=plate_tool(app,dir,req.replace("MODEL",model))?
+    if !exact(mcp) || text(mcp,"program_sha256")!=baseline ||
+        field(field(mcp,"outline"),"contacts").encode()!=field(field(v,"outline"),"contacts").encode() {return false}
+    outcome.contacts=move samples
+    outcome.reason=""
+    true
+}
+
+fn native_contacts(peer:NativePeer,base:std.json.Value,mut outcome:Case) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let expected=std.json.encode(outcome.contacts)
+    let assembly=outcome.contacts.len()==3
+    let current=base.clone()
+    let actions=if assembly {["contact-map","contact-map","contact-map","contact","layer"]}
+        else {["contact-map","contact-patch","contact","contact-map","layer"]}
+    let values=if assembly {["2","3","1","","2"]} else {["1","1","","1","2"]}
+    for i in 0..actions.len() {
+        let op=actions[i]
+        let value=values[i]
+        let part=if op=="contact-map" || op=="contact-patch" {std.num.parse_u64(value) ?? 0} else {0u64}
+        let layer=if op=="layer" {2u64} else {1u64}
+        outcome.reason="First-layer evidence, focus or checked state changed unexpectedly after $op $value."
+        let next=edit(peer,current,op,value)
+        if !same_review(base,next,count(current,"revision")+1,layer,0) || (part>0 && count(next,"selected")!=part) {return false}
+        let page=edit(peer,next,"inspect","1")
+        if !yes(page,"ok") || !same_review(base,field(page,"state"),count(next,"revision"),layer,0) ||
+            field(page,"contact_part").as_u64()!=.Some(part) || field(page,"contact_patch").as_bool()!=.Some(op=="contact-patch") ||
+            std.json.encode(sampled_contacts(page,assembly))!=expected {return false}
+        if i==0 {
+            outcome.reason="An invalid contact map request was accepted or changed the selected part."
+            let invalid=edit(peer,next,"contact-map",if assembly {"4"} else {"2"})
+            if field(invalid,"ok").as_bool()!=.Some(false) {return false}
+            let after=edit(peer,next,"inspect","1")
+            if !yes(after,"ok") || count(after,"contact_part")!=part ||
+                !same_review(base,field(after,"state"),count(next,"revision"),layer,0) {return false}
+        }
+        current=move next
+    }
+    true
+}

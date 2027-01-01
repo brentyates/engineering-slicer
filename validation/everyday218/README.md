@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 246 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 247 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v20`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v21`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -21,10 +21,10 @@ The runner reports one JSON record with corpus version `everyday218/v20`. Per-ca
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
 | Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
-| Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. |
-| Tapered feet | Locate both missing first-layer contacts between two broad piers. Match their coordinates, vertex, width and area. Check two outer wall loops at layer 1 and four at layer 2. |
+| Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. Locate one contact patch in each transformed footprint. |
+| Tapered feet | Locate both missing first-layer contacts between two broad piers. Match their coordinates, vertex, width and area. Check two outer wall loops at layer 1 and four at layer 2. Verify 99.20 mm² of source area and two separate planned contact patches. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the two Studio imports, linked group turn and nested elbow comparison.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the two Studio imports, linked group turn, tapered feet and nested elbow comparison.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
@@ -45,6 +45,12 @@ build/everyday-acceptance --feet-obj > "$out/feet.obj"
 ```
 
 Expect `missing_planes` to remain zero because the two piers set the overall bounds. Look for two entries in `outline.islands` centered at X 123 and 133 mm, Y 128 mm. Each covers 1.60 mm² in the source cross section. The `islands` warning points to layer 1. A separate isolated wall warning points to layer 2. This example tests the diagnostic. It makes no claim about physical adhesion.
+
+### Measure planned first-layer contact
+
+The [contact checks](contacts.blood) compare the CLI, headless MCP `check_project` and live `inspect`. Both projects must retain their Build 246 program digests under the pinned machine templates. Each entry in `outline.contacts` must have complete measurements at 0.04 mm row spacing and a map available. The source area must equal the covered area plus the missing area. The planned model footprint must equal the covered area plus the excess area. Brim, skirt and support deposits do not count toward this geometric estimate.
+
+On the tapered feet, the source area is 2 × (6 + 0.2) × 8 = 99.20 mm². The two broad piers must remain disconnected at layer one. At least 3.20 mm² must be missing. First-layer compensation can increase that difference. The smallest patch marker must land inside one of the two piers. On the turned assembly, all three footprints have 240 mm² of source area. Each must have exactly one patch and the marker must fall inside the corresponding transformed part.
 
 ## Reproduce the Studio plate
 
@@ -112,7 +118,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening thirteen isolated native windows in sequence with the compiled slicer from Build 246 or later.
+On a logged-in Mac, opt in to opening thirteen isolated native windows in sequence with the compiled slicer from Build 247 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -121,6 +127,8 @@ BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slice
 Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all thirteen scenarios as skipped. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
+
+The same case selects `contact-map 1` and `contact-patch 1` to focus on the smallest patch. The linked group turn case reopens the saved project, then visits parts 2, 3 and 1 with `contact-map`. Both cases reject an out-of-range map request, check that `contact` returns to the first-layer overview and verify that layer two has no active map. Each step must retain the CLI contact measurements, checked program and edit history.
 
 ### Replace linked meshes and branch from retained history
 

@@ -1,0 +1,131 @@
+namespace engineering_slicer
+
+// A sampled footprint of the planned model beads. Keep the difference
+// bands private to Preview. Reports and live summaries carry only totals.
+@derive(std.Json)
+struct ContactMeasure {
+    part:u64, complete:bool=false, pitch_mm:f64=CONTACT_PITCH
+    source_mm2:f64=0.0, model_mm2:f64=0.0, covered_mm2:f64=0.0
+    missing_mm2:f64=0.0, excess_mm2:f64=0.0
+    patches:u64=0, smallest_mm2:f64=0.0, smallest_at:Option<XY>=.None
+    smallest_bounds:Option<TowerBox>=.None, map_ready:bool=false
+}
+
+@derive(Copy)
+struct ContactBand { y:f64, x0:f64, x1:f64, excess:bool }
+
+struct ContactMap { report:ContactMeasure=ContactMeasure{part:0}, bands:Vec<ContactBand>=[] }
+
+fn contact_difference_band(mut m:ContactMap,y:f64,x0:f64,x1:f64,excess:bool) {
+    let area=(x1-x0)*CONTACT_PITCH
+    if excess {m.report.excess_mm2+=area} else {m.report.missing_mm2+=area}
+    if !m.report.map_ready {return}
+    if m.bands.len()>=32768 {
+        // Never display a partial map as a successful measurement.
+        m.bands=[]
+        m.report.map_ready=false
+        return
+    }
+    m.bands.push(ContactBand{y,x0,x1,excess})
+}
+
+// Subtract b from a in order. A single b interval can span many a intervals.
+fn contact_difference(mut m:ContactMap,a:Vec<XY>,b:Vec<XY>,y:f64,excess:bool) {
+    let j=0u64
+    for p in a {
+        let x=p.x
+        while j<b.len() && b[j].y<=x {j+=1}
+        while j<b.len() && b[j].x<p.y {
+            if x<b[j].x {contact_difference_band(mut m,y,x,b[j].x,excess)}
+            if !excess {m.report.covered_mm2+=(b[j].y.min(p.y)-x.max(b[j].x))*CONTACT_PITCH}
+            x=b[j].y
+            if x>=p.y {break}
+            j+=1
+        }
+        if x<p.y {contact_difference_band(mut m,y,x,p.y,excess)}
+    }
+}
+
+@derive(Copy)
+struct ContactPatch { bounds:TowerBox=TowerBox{}, area:f64=0.0, widest:f64=0.0, at:XY }
+
+struct ContactLabels {
+    parents:Vec<u64>=[], patches:Vec<ContactPatch>=[], prior:Vec<u64>=[]
+}
+
+// Each new interval joins every label it overlaps in the preceding row.
+// Split branches can therefore rejoin without counting either branch twice.
+// Touching at just one corner contributes no common width.
+fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,y:f64) {
+    let ids=Vec.with_capacity<u64>(now.len())
+    let j=0u64
+    for p in now {
+        while j<prev.len() && prev[j].y<=p.x {j+=1}
+        let id=labels.parents.len()
+        let k=j
+        while k<prev.len() && prev[k].x<p.y {
+            let root=grid_root(mut labels.parents,labels.prior[k])
+            if id==labels.parents.len() {id=root}
+            else if root!=id {
+                let old=std.num.max(root,id)
+                id=std.num.min(root,id)
+                labels.parents[old]=id
+                let joined=labels.patches[old]
+                labels.patches[id].area+=joined.area
+                tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmin,y:joined.bounds.ymin},0.0)
+                tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmax,y:joined.bounds.ymax},0.0)
+                if joined.widest>labels.patches[id].widest {
+                    labels.patches[id].widest=joined.widest
+                    labels.patches[id].at=joined.at
+                }
+            }
+            k+=1
+        }
+        let mid=XY{x:(p.x+p.y)*0.5,y}
+        if id==labels.parents.len() {
+            labels.parents.push(id)
+            labels.patches.push(ContactPatch{at:mid})
+        }
+        let width=p.y-p.x
+        tower_include(mut labels.patches[id].bounds,XY{x:p.x,y:y-CONTACT_PITCH*0.5},0.0)
+        tower_include(mut labels.patches[id].bounds,XY{x:p.y,y:y+CONTACT_PITCH*0.5},0.0)
+        labels.patches[id].area+=width*CONTACT_PITCH
+        // The midpoint of a real interval stays on the patch even for a ring.
+        if width>labels.patches[id].widest {
+            labels.patches[id].widest=width
+            labels.patches[id].at=mid
+        }
+        ids.push(id)
+    }
+    labels.prior=move ids
+}
+
+fn measure_contact_rows(rows:SweepRows,part:u64) -> ContactMap {
+    let m=ContactMap{report:ContactMeasure{part}}
+    if !rows.complete {return move m}
+    m.report.map_ready=true
+    let labels=ContactLabels{}
+    for i in 0..rows.rows.len() {
+        let row=rows.rows[i]
+        let y=(i.to_f64()+0.5)*CONTACT_PITCH
+        contact_difference(mut m,row.source,row.model,y,false)
+        contact_difference(mut m,row.model,row.source,y,true)
+        if row.model.is_empty() {labels.prior.clear()}
+        else if i==0 {contact_patches(mut labels,[],row.model,y)}
+        else {contact_patches(mut labels,rows.rows[i-1].model,row.model,y)}
+    }
+    for i in 0..labels.parents.len() {
+        if labels.parents[i]!=i {continue}
+        let p=labels.patches[i]
+        if m.report.patches==0 || p.area<m.report.smallest_mm2 {
+            m.report.smallest_mm2=p.area
+            m.report.smallest_at=.Some(p.at)
+            m.report.smallest_bounds=.Some(p.bounds)
+        }
+        m.report.patches+=1
+    }
+    m.report.source_mm2=m.report.covered_mm2+m.report.missing_mm2
+    m.report.model_mm2=m.report.covered_mm2+m.report.excess_mm2
+    m.report.complete=true
+    move m
+}

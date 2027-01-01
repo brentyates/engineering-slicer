@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+test "contact measurement separates covered, missing and excess across holes and split intervals" {
+    let row=SweepRow{source:[XY{x:0.0,y:2.0},XY{x:3.0,y:6.0},XY{x:8.0,y:11.0}],
+        model:[XY{x:1.0,y:5.0},XY{x:5.5,y:7.0},XY{x:8.0,y:9.0},XY{x:10.0,y:12.0}]}
+    let m=measure_contact_rows(SweepRows{complete:true,rows:[move row]},3)
+    let r=m.report
+    assert r.complete && r.part==3 && r.map_ready && r.pitch_mm==CONTACT_PITCH
+    assert (r.source_mm2-8.0*CONTACT_PITCH).abs()<1e-9 && (r.model_mm2-8.5*CONTACT_PITCH).abs()<1e-9
+    assert (r.covered_mm2-5.5*CONTACT_PITCH).abs()<1e-9 && (r.missing_mm2-2.5*CONTACT_PITCH).abs()<1e-9
+    assert (r.excess_mm2-3.0*CONTACT_PITCH).abs()<1e-9 && r.patches==4 && r.smallest_mm2==CONTACT_PITCH
+    let .Some(p)=r.smallest_at else {assert false;return}
+    assert p.x==8.5 && p.y==CONTACT_PITCH*0.5
+    assert m.bands.len()==6 && !m.bands[0].excess && m.bands[0].x0==0.0 && m.bands[0].x1==1.0
+    assert m.bands[1].x0==5.0 && m.bands[1].x1==5.5 && m.bands[2].x0==9.0 && m.bands[2].x1==10.0
+    assert m.bands[3].excess && m.bands[3].x0==2.0 && m.bands[3].x1==3.0 && m.bands[3].y==p.y
+    assert !std.json.encode(r).contains("bands")
+}
+
+test "contact measurement merges reconnecting model branches without bridging gaps or point touches" {
+    let a=XY{x:0.0,y:1.0}
+    let b=XY{x:2.0,y:3.0}
+    let c=XY{x:4.0,y:5.0}
+    let all=XY{x:0.0,y:5.0}
+    let rows=SweepRows{complete:true,rows:[
+        SweepRow{model:[a,b,c]},SweepRow{model:[XY{x:0.0,y:3.0},c]},SweepRow{model:[all]},
+        SweepRow{model:[a,c]},SweepRow{model:[all]}]}
+    let first=measure_contact_rows(rows,1)
+    assert first.report.patches==1 && (first.report.smallest_mm2-19.0*CONTACT_PITCH).abs()<1e-9
+    let .Some(p)=first.report.smallest_at else {assert false;return}
+    assert p.x==2.5 && p.y==2.5*CONTACT_PITCH
+    rows.rows.push(SweepRow{})
+    rows.rows.push(SweepRow{model:[a]})
+    rows.rows.push(SweepRow{model:[XY{x:1.0,y:3.0}]})
+    let extra=measure_contact_rows(rows,1)
+    assert extra.report.patches==3 && extra.report.smallest_mm2==CONTACT_PITCH
+    assert (extra.report.model_mm2-22.0*CONTACT_PITCH).abs()<1e-9 && extra.report.source_mm2==0.0
+}
+
+test "contact measurement distinguishes incomplete scans from absent model or identical coverage" {
+    let p=XY{x:0.0,y:1.0}
+    let rows=SweepRows{rows:[SweepRow{source:[p]}]}
+    let failed=measure_contact_rows(rows,1)
+    assert !failed.report.complete && !failed.report.map_ready && failed.bands.is_empty()
+    rows.complete=true
+    let empty=measure_contact_rows(rows,1)
+    assert empty.report.complete && empty.report.map_ready && empty.report.missing_mm2==CONTACT_PITCH
+    assert empty.report.patches==0 && empty.report.smallest_at.is_none() && empty.bands.len()==1
+    rows.rows[0].model.push(p)
+    let full=measure_contact_rows(rows,1)
+    assert full.report.patches==1 && full.bands.is_empty() && full.report.map_ready && full.report.covered_mm2==CONTACT_PITCH
+}
+
+test "contact measurement retains totals without presenting a truncated difference overlay" {
+    let row=SweepRow{}
+    for i in 0..512u64 {
+        let x=i.to_f64()*0.5
+        row.source.push(XY{x,y:x+0.25})
+    }
+    let rows=SweepRows{complete:true,rows:Vec.filled<SweepRow>(64,row)}
+    let at_limit=measure_contact_rows(rows,1)
+    assert at_limit.report.map_ready && at_limit.bands.len()==32768
+    rows.rows.push(SweepRow{source:[XY{x:0.0,y:0.25}]})
+    let too_many=measure_contact_rows(rows,1)
+    assert !too_many.report.map_ready && too_many.report.complete && too_many.bands.is_empty()
+    assert (too_many.report.missing_mm2-32769.0*0.25*CONTACT_PITCH).abs()<1e-8
+}
+
+// Compare interval merges against an independent four-neighbor flood fill
+// on all 3 × 3 masks, including diagonal contact, forks and a square ring.
+test "contact measurement agrees with every small raster topology" {
+    for mask in 0..512u64 {
+        let rows=SweepRows{complete:true}
+        for y in 0..3u64 {
+            let row=SweepRow{}
+            let x=0u64
+            while x<3 {
+                let start=x
+                while x<3 && (mask & (1u64<<(3*y+x)))!=0 {x+=1}
+                if x>start {row.model.push(XY{x:start.to_f64(),y:x.to_f64()})}
+                x+=1
+            }
+            rows.rows.push(move row)
+        }
+        let remaining=mask
+        let patches=0u64
+        let smallest=0u64
+        for i in 0..9u64 {
+            if (remaining & (1u64<<i))==0 {continue}
+            let count=0u64
+            let flood=1u64<<i
+            while (flood & remaining)!=0 {
+                let next=flood & remaining
+                remaining-=next
+                for j in 0..9u64 {
+                    if (next & (1u64<<j))==0 {continue}
+                    count+=1
+                    if j%3!=0 {flood|=1u64<<(j-1)}
+                    if j%3!=2 {flood|=1u64<<(j+1)}
+                    if j>=3 {flood|=1u64<<(j-3)}
+                    if j<6 {flood|=1u64<<(j+3)}
+                }
+            }
+            if patches==0 || count<smallest {smallest=count}
+            patches+=1
+        }
+        let result=measure_contact_rows(rows,1)
+        assert result.report.patches==patches
+        assert (result.report.smallest_mm2-smallest.to_f64()*CONTACT_PITCH).abs()<1e-9
+    }
+}
