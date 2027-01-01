@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+fn classic_tip(job:Job) -> bool {
+    job.machine=="x1c" && job.classic_walls && job.fixed_layers && !job.experimental && job.layer<=0.2
+}
+
+// PerimeterGenerator::process reduces width by half the 22% overlap
+// allowance for a short narrow external perimeter. Use the scaled spacing.
+fn tip_width(job:Job) -> f64 {
+    if !classic_tip(job) { return 0.20 }
+    let width = (job.outer_width.to_f32().to_f64()/0.00001).floor()
+    let spacing = ((job.outer_width.to_f32()-job.layer.to_f32()*(1.0-std.f64.PI/4.0).to_f32()).to_f64()/0.00001).floor()
+    ((width-0.11*spacing)*0.00001).to_f32().to_f64()
+}
+
+// A wall cannot fit if even the projection of the entire island onto
+// an edge normal is narrower than one reduced bead. Require clearance
+// for grid rounding. Leave ambiguous sections to the normal path checks.
+fn no_wall_space(p:Vec<i64>,width:f64,area_limit:f64) -> bool {
+    if p.is_empty() || p.len()!=1+2*p[0].to_u64() { return false }
+    let count = p[0].to_u64()
+    let a = point(p,p.len()-2)
+    let area = 0.0f64
+    let lo = a
+    let hi = a
+    for i in 0..count {
+        let b = point(p,1+i*2)
+        area += a.x*b.y-a.y*b.x
+        lo.x = lo.x.min(b.x)
+        lo.y = lo.y.min(b.y)
+        hi.x = hi.x.max(b.x)
+        hi.y = hi.y.max(b.y)
+        a = b
+    }
+    if area<=0.0 || area>=2.0*area_limit { return false }
+    if (hi.x-lo.x).min(hi.y-lo.y)+0.002<width { return true }
+    if count>128 { return false }
+    for i in 0..count {
+        let b = point(p,1+i*2)
+        let v = normal(a,b)
+        let min = 0.0f64
+        let max = 0.0f64
+        for j in 0..count {
+            let q = point(p,1+j*2)
+            let d = (q.x-a.x)*v.x+(q.y-a.y)*v.y
+            min = min.min(d)
+            max = max.max(d)
+            if max-min+0.002>=width { break }
+        }
+        if max-min+0.002<width { return true }
+        a = b
+    }
+    false
+}
+
+// An isolated tip at each end of a part can span a wide bounding box
+// while neither patch can fit a bead. Require a separate width proof for
+// every positive island, a combined area cap and two closed empty insets.
+fn empty_solid_tips(p:Vec<i64>,width:f64,outer:f64,limit:f64) -> bool {
+    if p.is_empty() || p.len()==1+2*p[0].to_u64() || skin_area_mm2(p)>=limit {return false}
+    let i=0u64
+    while i<p.len() {
+        let end=i+1+p[i].to_u64()*2
+        let island=Vec.new<i64>()
+        for k in i..end {island.push(p[k])}
+        if !no_wall_space(island,width,limit) {return false}
+        i=end
+    }
+    for w in [width,outer] {
+        let open=false
+        let inset=combine_checked(offset_boundary(p,-0.5*w),[],.Positive,false,mut open)
+        if open || !inset.is_empty() {return false}
+    }
+    true
+}
+
+fn empty_terminal_layers(sections:Vec<Section>,job:Job) -> u64 {
+    terminal_layers(sections,job,false)
+}
+
+fn terminal_layers(sections:Vec<Section>,job:Job,solids:bool) -> u64 {
+    // Experimental Classic paths can already deposit a 0.20 mm tip.
+    // Require BOTH a strict width proof and an empty reduced offset.
+    // Never give those paths the stock (larger) cutoff.
+    let fine=job.experimental && job.machine=="x1c" && job.classic_walls && job.fixed_layers && job.layer<=0.2
+    if (!fine && !classic_tip(job)) || sections.len()<2 { return 0 }
+    let spacing = job.outer_width-job.layer*(1.0-std.f64.PI/4.0)
+    let area_limit = 10.0*(job.outer_width+0.78*spacing)
+    let width = tip_width(job)
+    let count = 0u64
+    // Keep all physical slices for upper-surface classification. Only the
+    // final sequence with no extrusion is excluded from motion generation.
+    while count<3 && count+1<sections.len() {
+        let p = sections[sections.len()-1-count].paths
+        if !no_wall_space(p,width,area_limit) && !(solids && !fine && empty_solid_tips(p,width,job.outer_width,area_limit)) { break }
+        if fine && (!offset(p,-0.5*width).is_empty() || !offset(p,-0.5*job.outer_width).is_empty()) {break}
+        count+=1
+    }
+    count
+}
+
+test "Classic tip uses a reduced external width and only skips proven empty end sections" {
+    provide { std.sys.Host } {
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        let job = d.job.clone()
+        assert tip_width(job)>0.378 && tip_width(job)<0.379
+        let thin = Section { valid:true,index:1,paths:[4,0,0,250,0,250,900,0,900] }
+        let wide = Section { valid:true,index:0,paths:[4,0,0,400,0,400,900,0,900] }
+        let rotated = Section { valid:true,index:2,paths:[4,200,0,1200,1000,1000,1200,0,200] }
+        assert empty_terminal_layers([wide.clone(),thin.clone(),rotated],job)==2
+        assert empty_terminal_layers([wide.clone(),thin.clone(),wide.clone()],job)==0
+        assert empty_terminal_layers([thin.clone()],job)==0
+        job.classic_walls=false
+        assert empty_terminal_layers([wide,thin],job)==0
+    }
+}

@@ -1,0 +1,162 @@
+namespace engineering_slicer
+
+// Summaries come from the window's document. No mesh copies, file paths, or
+// G-code bytes travel through the live inspection channel.
+@derive(std.Json)
+struct LivePart {
+    process:ObjectProcess, usage:Option<ObjectUsage>
+    number:u64, name:str, up:str, center_x_mm:f64, center_y_mm:f64
+    size_mm:V, layers:u64, triangles:u64, turns:u64, scale:f64, filament:u64
+}
+
+@derive(std.Json)
+struct LiveAxis {
+    up:str, status:str, warning:str, layers:u64, seconds:f64, grams:f64
+    support_grams:f64, isolated_mm:f64, bore_zones:u64, program_sha256:str
+}
+
+@derive(std.Json)
+struct LiveInspection {
+    ok:bool=true, revision:u64, state:LiveState
+    focused_object:u64=0,process_pending:bool,placement_pending:bool
+    overlay_available:bool,reference_visible:bool,reference_segments:u64,wall_rows:u64, wall_reference:Option<WallComparison>=.None, outline_total:u64, outline_focus:u64
+    comparison:ReferenceReview, file_check:FileReview
+    objects:Vec<LivePart> = [], axes:Vec<LiveAxis> = []
+    estimated_seconds:f64, pla_grams:f64, layer_z_mm:f64, overhang_layers:u64
+    support_layers:u64, limit_flow:bool, limit_wipes:bool
+    review_message:str, export_note:str, walls:PlateWalls, outline:OutlineCheck
+    openings:Vec<BoreZone> = [], opening_note:str, openings_partial:bool
+    axes_apply_limits:bool, can_compare_axes:bool, can_apply_limits:bool
+    page:u64, more:bool, activity:Vec<str>
+}
+
+fn inspect_live(s:Workbench,page:u64) -> str {
+    let d=s.d
+    let r=d.project_check
+    let count=32u64
+    let outline=if r.outline.checked {r.outline.clone()} else {d.stats.outline.clone()}
+    let points=move outline.locations
+    outline.locations=[]
+    let wall_rows=0u64
+    if r.wall_reference is .Some(ref) {wall_rows=ref.warnings.len()}
+    let total=std.num.max(std.num.max(wall_rows,points.len()),std.num.max(d.plan.parts.len(),r.bores.zones.len()))
+    if page==0 || page>1+(total-1)/count {return r#"{"ok":false,"error":"Page is outside the plate."}"#}
+    let start=(page-1)*count
+    let out=LiveInspection{
+        focused_object:if d.camera.focus_object {d.active+1} else {0u64},process_pending:s.draft.pending,placement_pending:s.drag.number>0 || s.editing_xy,
+        overlay_available:overlay_available(d),reference_visible:d.show_reference && overlay_available(d),
+        reference_segments:if overlay_available(d) {d.wall_overlay[d.current].marks.len()} else {0u64},
+        wall_rows,revision:s.revision,state:live_summary(s),comparison:reference_review(d),file_check:file_review(r),
+        estimated_seconds:if d.stats.estimated_total_seconds>0.0 {d.stats.estimated_total_seconds} else {d.stats.motion_minutes*60.0},
+        pla_grams:if d.stats.estimated_grams_pla>0.0 {d.stats.estimated_grams_pla} else {d.stats.grams_pla},
+        layer_z_mm:if d.preview {layer_z(d.plan,d.current)} else {0.0},
+        overhang_layers:d.stats.overhang_layers,support_layers:d.stats.support_layers,
+        limit_flow:d.job.limit_flow,limit_wipes:d.job.limit_wipes,
+        review_message:r.message.clone(),export_note:r.export_note.clone(),
+        walls:r.walls.clone(),outline:move outline,outline_total:points.len(),outline_focus:current_location(d),
+        opening_note:r.bores.note.clone(),openings_partial:r.bores.partial,
+        axes_apply_limits:d.orientations.apply_limits,can_compare_axes:can_review_axes(d),
+        can_apply_limits:can_apply_limits(d),page,more:start+count<total,activity:s.history.clone()
+    }
+    if r.wall_reference is .Some(ref) {
+        let summary=ref.clone()
+        summary.warnings=[]
+        for i in start..std.num.min(start+count,wall_rows) {summary.warnings.push(ref.warnings[i].clone())}
+        out.wall_reference=.Some(move summary)
+    }
+    for i in start..std.num.min(start+count,points.len()) {
+        out.outline.locations.push(points[i].clone())
+    }
+    for i in start..std.num.min(start+count,d.plan.parts.len()) {
+        let p=d.plan.parts[i]
+        out.objects.push(LivePart{process:instance_process(d,i),usage:object_usage(d,i),number:i+1,name:ellipsis(leaf_name(p.item.name),160),up:up_axis(p.axis.to_u64()),
+            center_x_mm:p.center_x,center_y_mm:p.center_y,size_mm:p.size,layers:p.layers,
+            triangles:d.board.assets[p.item.source].faces.len(),turns:p.item.turns,scale:p.item.scale,filament:p.item.filament})
+    }
+    for i in start..std.num.min(start+count,r.bores.zones.len()) {
+        out.openings.push(r.bores.zones[i].clone())
+    }
+    if axis_review(d) {
+        for p in d.orientations.poses {
+            out.axes.push(LiveAxis{up:p.orientation.clone(),status:p.status.clone(),warning:preparation_reason(p),
+                layers:p.layers,seconds:p.seconds,grams:p.grams,support_grams:p.support_grams,
+                isolated_mm:p.walls.isolated_mm,bore_zones:p.bores.zones.len(),program_sha256:p.program_sha256.clone()})
+        }
+    }
+    std.json.encode(out)
+}
+
+fn live_actions() -> Vec<str> {
+    let actions:Vec<str> = ["status","prepare","slice","prepare-project","preflight","layer","select","place","object-process","fit-object","show-infill","set","bore","outline-point","increase","decrease","compare-axes","apply-axis"]
+    for list in [part_actions(),desktop_views(),preview_actions()] {
+        for action in list {actions.push(action.clone())}
+    }
+    move actions
+}
+
+@derive(std.Json)
+struct LiveHelp {action:str, value:str, description:str}
+
+fn live_help(action:str) -> LiveHelp {
+    let value=match action {
+        "layer" | "bore" | "select" | "outline-point"=>"one-based integer string"
+        "object-process"=>"walls=1..16,infill=0..100 (%). Use either field or both. Use plate for either value or to reset both."
+        "place"=>"absolute plate center X,Y in mm, for example 96.5,128"
+        "apply-axis"=>"z, -z, x, -x, y, -y"
+        "increase" | "decrease"=>std.text.join(desktop_settings(),", ")
+        "set"=>"walls=1..12, infill=0..100 (%), height=0.08..0.30 (mm), top-shell=0..30, bottom-shell=0..30, speed-limit=5..600 (mm/s)"
+        _=>""
+    }
+    let description=match action {
+        "status"=>"Read the current revision, selection, settings and view."
+        "object-process"=>"Change the selected instance only. Example walls=4,infill=25. A single undo restores both. Slice again and inspect objects[].usage."
+        "fit-object"=>"Center the top view on the selected instance without changing its placement."
+        "show-infill"=>"View the selected instance on the layer using its most sparse infill by volume. Requires a slice with sparse infill."
+        "set"=>"Change one plate process setting. Invalidates the slice and supports undo."
+        "increase" | "decrease"=>"Step a setting. Choices cycle and switches toggle."
+        "prepare"=>"Return to plate editing."
+        "slice"=>"Show the toolpath preview. Run before navigating layers."
+        "prepare-project"=>"Compare six axes with speed limits and apply a qualifying orientation if found. Inspect the returned state."
+        "preflight"=>"Check local X1C resources."
+        "compare-axes"=>"Estimate six orientations of one X1C part. Shows warnings and a suggested axis if qualified. Read details with slicer_inspect."
+        "apply-axis"=>"Apply an estimated orientation from compare-axes, slice and recheck. Review warnings first."
+        "orient"=>"Cycle the selected part orientation without a six-axis comparison."
+        "place"=>"In Prepare, move the selected part to X,Y on the plate. Check center_x_mm and center_y_mm with inspect. One undo step."
+        "select"=>"Select a plate object by number."
+        "bore"=>"Focus the narrowest layer of a measured opening after check-project."
+        "layer"=>"Move to a layer in the current preview."
+        "check-project"=>"Check replay against the editable plate. Inspect export limits, walls and bores."
+        "apply-motion-limits"=>"Limit excessive flow and wipe speeds and recheck when available."
+        "contact"=>"Inspect first layer bed contact."
+        "difference-layer"=>"Show the first differing deposit layer from the current G-code comparison."
+        "outline-point"=>"Zoom to an outline.locations number from inspect. Review the missing edge or skipped wall loop."
+        "outline-layer"=>"Focus the largest missing edge or first outline warning."
+        "reference-walls"=>"Toggle the compared wall centerlines in the preview when overlay_available is true."
+        "wall-extent"=>"Show the largest span change from the compared G-code."
+        "wall-increase"=>"Show the largest increase in isolated wall length against the reference."
+        "wall-layer"=>"Show isolated wall contact in preview."
+        "type" | "flow" | "speed"=>"Switch the preview toolpath coloring."
+        "seams" | "travel" | "retract"=>"Toggle the preview overlay."
+        "prev" | "next"=>"Step through preview layers."
+        "east" | "west" | "north" | "south"=>"Move the selected part 1 mm."
+        "turn"=>"Rotate the selected part 90 degrees on the bed."
+        "larger" | "smaller"=>"Change the selected part scale by five percentage points."
+        "undo" | "redo"=>"Step through shared plate edit history."
+        "zin" | "zout"=>"Zoom the camera in or out."
+        _=>if among(desktop_views(),action) {"Change the camera view."} else {"Edit the selected part or plate."}
+    }
+    LiveHelp{action:action.clone(),value:move value,description:move description}
+}
+
+fn find_live(query:str) -> str {
+    let found=Vec.new<LiveHelp>()
+    let words=std.text.lower(query).split(" ")
+    for action in live_actions() {
+        let help=live_help(action)
+        let content=std.text.lower("$action ${help.description} ${help.value}")
+        let matched=true
+        for word in words {if !word.is_empty() && !content.contains(word) {matched=false;break}}
+        if matched {found.push(move help)}
+    }
+    "{\"ok\":true,\"commands\":${std.json.encode(found)}}"
+}

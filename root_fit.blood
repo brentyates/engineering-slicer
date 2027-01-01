@@ -1,0 +1,95 @@
+namespace engineering_slicer
+
+// Intersect the actual tab segments with the fixed Strand lanes. The
+// 20 µm allowance matches the tab planner. Add 2 µm for endpoint rounding.
+// Keep the required combined edge margin in addition to both bead radii.
+fn tab_exclusions(lines:[Stroke],margin:f64) -> StrandSlice {
+    let pad=522i64+(margin*1000.0).ceil().to_i64()
+    let reserved=strand_slice()
+    for s in lines {
+        let p=Point{x:micron(s.a.x),y:micron(s.a.y)}
+        let q=Point{x:micron(s.b.x),y:micron(s.b.y)}
+        let a=if p.x<q.x {p} else {q}
+        let b=if p.x<q.x {q} else {p}
+        let slope=if a.x==b.x {0.0} else {(b.y-a.y).to_f64()/(b.x-a.x).to_f64()}
+        let tangent=pad.to_f64()*slope/(1.0+slope*slope).sqrt()
+        for k in strand_start(a.x-pad)..strand_start(b.x+pad+1) {
+            reserved.rows[k].push(lane_capsule(a,b,strand_x(k),pad,slope,tangent))
+        }
+    }
+    for row in mut reserved.rows {strand_sort(mut row)}
+    move reserved
+}
+
+// Restore the same open bed intervals used by trace_strands. Intersect
+// extensions with tab exclusions only after tracing, so the added contact
+// cannot change which columns reach the plate or seed any upper tips.
+fn fit_root_lines(roots:Vec<WallMark>,blocked:StrandSlice,tabs:StrandSlice,mut study:RootStudy) -> Vec<WallMark> needs {std.sys.Stdio} fails {std.Malformed} {
+    let rails=strand_slice()
+    for m in roots {
+        let x=micron(m.a.x)
+        let k=strand_start(x)
+        let r=StrandSpan{lo:micron(m.a.y),hi:micron(m.b.y)}
+        if k>=122 || strand_x(k)!=x || x!=micron(m.b.x) || r.lo>=r.hi {
+            reject("Expected upright bed supports on fixed Strand lanes.")?
+        }
+        rails.rows[k].push(r)
+    }
+    let lines=Vec.with_capacity<WallMark>(roots.len())
+    for k in 0..122u64 {
+        if rails.rows[k].is_empty() {continue}
+        let x=strand_x(k).to_f64()*0.001
+        let start=if strand_x(k)<18500 {30500i64} else {22500i64}
+        let open=strand_grow([StrandSpan{lo:start,hi:248250}],blocked.rows[k],start)
+        let row=rails.rows[k]
+        for j in 0..row.len() {
+            let r=row[j]
+            if j>0 && row[j-1].hi>r.lo {reject("Unexpected order of support roots on the same lane.")?}
+            let span=root_span(open,tabs.rows[k],row,j,study.target_mm.to_i64()*1000)
+            if span.lo>r.lo || span.hi<r.hi {reject("Tab fit would shorten an existing support root.")?}
+            record_root(mut study,r,span)
+            lines.push(WallMark{a:XY{x,y:span.lo.to_f64()*0.001},b:XY{x,y:span.hi.to_f64()*0.001}})
+        }
+    }
+    move lines
+}
+
+fn fit_bed_roots(mut layer:Layer,mut report:TabReport,roots:Vec<WallMark>,sections:Vec<Section>,job:Job,plan:Plan) -> RootStudy needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=report.strokes
+    let end=n+roots.len()
+    if n==0 || n>4096 || end>layer.lines.len() || n*roots.len()>40000000 {
+        reject("Cannot fit the fixed tabs to this set of support roots.")?
+    }
+    for j in 0..layer.lines.len() {
+        let s=layer.lines[j]
+        if (j<n && s.kind!=.Brim) || (j>=n && j<end && s.kind!=.Support) ||
+           (j>=end && s.kind==.Support) || (j<end && (s.dry || s.arc!=0 || s.wipe!=0)) {
+            reject("Expected straight tab and support strokes before the model.")?
+        }
+    }
+    let study=RootStudy{target_mm:job.root_target_mm}
+    if roots.is_empty() {return study}
+    let blocked=strand_room(sections.view_of(),0,0,false)
+    reserve_lanes(mut blocked,support_reservations(plan.pin_axes,job.pin_routes),0,job.layer,0)
+    let tabs=tab_exclusions(layer.lines.view_of()[..n],job.tab_margin_mm)
+    let fitted=fit_root_lines(roots,blocked,tabs,mut study)?
+    if job.intent.review.required && job.intent.review.support=="clear_bores" {
+        let bed=Supports{masks:[[]],overhangs:[],folds:[fitted.clone()]}
+        let conflict=bore_conflict(job.intent,plan.parts[0],bed)
+        if !conflict.is_empty() {reject(conflict)?}
+    }
+    // The previous minimum also covers layer two. Every new interval
+    // contains the original one, so the minimum can only decrease.
+    for i in 0..n {
+        let s=layer.lines[i]
+        report.support_center_gap_mm=report.support_center_gap_mm.min(tab_clearance(s.a,s.b,fitted))
+    }
+    if report.support_center_gap_mm<0.519 {reject("Tab fit lost support clearance.")?}
+    for i in 0..fitted.len() {
+        let m=fitted[i]
+        layer.lines[n+i]=Stroke{a:m.a,b:m.b,kind:.Support}
+    }
+    // Recompute travel and retraction costs before cooling and readback.
+    if job.support_route=="short" {layer.support_route=route_support(mut layer.lines,true)}
+    study
+}

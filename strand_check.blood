@@ -1,0 +1,212 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct StrandReport {
+    edge_planes:u64=0, edge_x_mm:f64=0.0, edge_y0_mm:f64=0.0, edge_y1_mm:f64=0.0
+    root_study:RootStudy=RootStudy{}
+    release_layers:u64=0, release_mm:f64=0.0, clearance_lines:u64=0
+    verified_planes:u64=0, verified_deposits:u64=0
+    checked:bool=false, bed_lines:u64=0, layers:u64=0, lines:u64=0, tips:u64=0
+    peak_layer:u64=0, peak_tips:u64=0, unsupported_layer:u64=0
+    bound_mm:f64=0.0, crowded_mm:f64=0.0, crowded_layer:u64=0, peak_crowded_mm:f64=0.0
+}
+
+// Check the full centerline at export precision. A radius of 340 microns
+// around a lower parallel stroke covers a closed interval on the upper
+// line. Find the connected union starting at its low endpoint. Endpoints
+// alone would miss a void between two disjoint lower strokes.
+fn strand_backed(upper:WallMark,lower:Vec<WallMark>) -> bool {
+    let x=micron(upper.a.x)
+    let low=micron(upper.a.y)
+    let high=micron(upper.b.y)
+    if x!=micron(upper.b.x) || low==high {return false}
+    let at=std.num.min(low,high)
+    let end=std.num.max(low,high)
+    while at<end {
+        let before=at
+        for line in lower {
+            let dx=(micron(line.a.x)-x).abs()
+            if dx>340 || micron(line.a.x)!=micron(line.b.x) {continue}
+            let extra=(115600-dx*dx).to_f64().sqrt().floor().to_i64()
+            let a=micron(line.a.y)
+            let b=micron(line.b.y)
+            if std.num.min(a,b)-extra<=at {at=std.num.max(at,std.num.max(a,b)+extra)}
+            if at>=end {return true}
+        }
+        if at==before {return false}
+    }
+    true
+}
+
+fn strand_verify(layers:Vec<Vec<WallMark>>) -> StrandReport {
+    verify_lanes(layers,LaneGrid{})
+}
+
+fn verify_lanes(layers:Vec<Vec<WallMark>>,stems:LaneGrid) -> StrandReport {
+    verify_with_slots(layers,stems,ObliqueReport{})
+}
+
+fn verify_with_slots(layers:Vec<Vec<WallMark>>,stems:LaneGrid,slots:ObliqueReport) -> StrandReport {
+    verify_canopy(layers,stems,slots,RingTip{})
+}
+
+fn verify_canopy(layers:Vec<Vec<WallMark>>,stems:LaneGrid,slots:ObliqueReport,ring:RingTip) -> StrandReport {
+    let report=StrandReport{checked:true,bound_mm:0.34}
+    if ring.first_layer>0 && (!slots.strokes.is_empty() || ring.last_layer>layers.len() ||
+       ring.last_layer<ring.first_layer || ring.last_layer-ring.first_layer>=32 ||
+       ring.segments!=32*(ring.last_layer-ring.first_layer+1)) {
+        report.unsupported_layer=1
+        return move report
+    }
+    if !slots.strokes.is_empty() && (slots.layer<4 || slots.layer-2>layers.len()) {
+        report.unsupported_layer=1
+        return move report
+    }
+    if !slots.split.is_empty() && (slots.strokes.len()!=1 || slots.split.len()!=2 ||
+       !split_backed(slots.strokes[0],slots.split[0]) || !split_backed(slots.strokes[0],slots.split[1])) {
+        report.unsupported_layer=1
+        return move report
+    }
+    let last=Vec.new<Vec<WallMark>>()
+    for i in 0..layers.len() {
+        let next=Vec.new<Vec<WallMark>>()
+        for _ in 0..stems.count {next.push([])}
+        let tips=0u64
+        let crowded=0i64
+        let width=if i==0 {500i64} else {420i64}
+        // The last plane alone may substitute a verified pair of tips.
+        let split=i+3==slots.layer && !slots.split.is_empty()
+        let count=if split {slots.split.len()} else if i+3<=slots.layer {slots.strokes.len()} else {0u64}
+        if count>layers[i].len() {report.unsupported_layer=i+1;return move report}
+        let end=layers[i].len()-count
+        if ring_plane(ring,i+1) {
+            if !ring_verified(layers,i) {report.unsupported_layer=i+1;return move report}
+            end-=32
+            tips+=32
+        }
+        for k in 0..count {
+            let m=layers[i][end+k]
+            let expected=if split {slots.split[k]} else {slots.strokes[k]}
+            if m.a.x!=expected.a.x || m.a.y!=expected.a.y || m.b.x!=expected.b.x || m.b.y!=expected.b.y ||
+               dist(m.a,m.b)<0.8 || !fold_clear(m.a.x,m.a.y) || !fold_clear(m.b.x,m.b.y) {
+                report.unsupported_layer=i+1
+                return move report
+            }
+            for j in 0..end+k {
+                let r=layers[i][j]
+                if gap_between(m.a,m.b,r.a,r.b)<width.to_f64()*0.001 {
+                    report.unsupported_layer=i+1
+                    return move report
+                }
+            }
+        }
+        for line in layers[i].view_of()[..end] {
+            let m=if stems.cross {WallMark{a:XY{x:line.a.y,y:line.a.x},b:XY{x:line.b.y,y:line.b.x}}} else {line}
+            let k=std.num.max(0i64,micron(m.a.x)-stems.origin+stems.pitch/2).to_u64()/stems.pitch.to_u64()
+            if k>=stems.count || m.a.x!=m.b.x || (m.a.y-m.b.y).abs()<0.79999 ||
+               !fold_clear(line.a.x,line.a.y) || !fold_clear(line.b.x,line.b.y) ||
+               (i>0 && !strand_backed(m,last[k])) {
+                report.unsupported_layer=i+1
+                return move report
+            }
+            if micron(m.a.x)!=lane_x(stems,k) {tips+=1}
+            // Midpoint lanes are reserved for one uninterrupted run.
+            if stems.pitch==560 && k%2==1 {
+                if report.edge_planes!=i || micron(m.b.y)-micron(m.a.y)<8000 ||
+                    (i>0 && (m.a.x!=report.edge_x_mm || m.a.y!=report.edge_y0_mm || m.b.y!=report.edge_y1_mm)) {
+                    report.unsupported_layer=i+1
+                    return move report
+                }
+                report.edge_planes=i+1
+                report.edge_x_mm=m.a.x
+                report.edge_y0_mm=m.a.y
+                report.edge_y1_mm=m.b.y
+            }
+            // Fitted tips can approach a neighboring group. Compare
+            // only against previously seen runs to count each pair once.
+            let left=if k==0 {0u64} else {k-1}
+            for j in left..std.num.min(stems.count,k+2) {
+                if j!=k && stems.pitch!=2500 {continue}
+                for n in next[j] {
+                    if (micron(n.a.x)-micron(m.a.x)).abs()>=width {continue}
+                    let lo=std.num.max(m.a.y.min(m.b.y),n.a.y.min(n.b.y))
+                    let hi=std.num.min(m.a.y.max(m.b.y),n.a.y.max(n.b.y))
+                    crowded+=std.num.max(0i64,micron(hi)-micron(lo))
+                }
+            }
+            next[k].push(m)
+        }
+        if i==0 {report.bed_lines=layers[i].len()}
+        if !layers[i].is_empty() {report.layers+=1}
+        if tips>report.peak_tips {report.peak_tips=tips;report.peak_layer=i+1}
+        let length=crowded.to_f64()*0.001
+        report.crowded_mm+=length
+        if length>report.peak_crowded_mm {report.peak_crowded_mm=length;report.crowded_layer=i+1}
+        report.tips+=tips
+        report.lines+=layers[i].len()
+        last=move next
+    }
+    move report
+}
+
+// Re-read emitted X1C motion on protected Canopy planes before the
+// buffer can be flushed. Check the post-routing order and both ends
+// of every positive-E support deposit at the actual release height.
+fn check_tip_motion(src:[u8],lines:Vec<Stroke>,number:u64,prior:bool) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    check_support_grid(src,lines,number,prior,0.20)?
+}
+
+fn check_support_grid(src:[u8],lines:Vec<Stroke>,number:u64,prior:bool,step:f64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    check_linear_grid(src,lines,number,prior,step,.Support,"support")?
+}
+
+fn check_linear_grid(src:[u8],lines:Vec<Stroke>,number:u64,prior:bool,step:f64,kind:Kind,label:str) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    check_linear_z(src,lines,number,prior,x1c_z(number,step),kind,label)?
+}
+
+fn check_linear_z(src:[u8],lines:Vec<Stroke>,number:u64,prior:bool,height:f64,kind:Kind,label:str) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let pos=0u64
+    let feed=0.0f64
+    let support=prior
+    let have=false
+    let x=0i64
+    let y=0i64
+    let z=0i64
+    let count=0u64
+    let index=0u64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..end]
+        pos=end+1
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            support=std.bytes.eq(row[11..],label)
+        }
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_f {feed=w.f.to_f64()}
+        if w.has_z {z=micron(w.z.to_f64())}
+        if !w.has_x && !w.has_y {continue}
+        let a=x
+        let b=y
+        if w.has_x {x=micron(w.x.to_f64())}
+        if w.has_y {y=micron(w.y.to_f64())+2000}
+        if support && w.e>0.0 {
+            while index<lines.len() && (lines[index].dry || lines[index].kind!=kind) {index+=1}
+            if !have || index>=lines.len() || row[1]!=49 || z!=micron(height) ||
+               a!=micron(lines[index].a.x) || b!=micron(lines[index].a.y) ||
+               x!=micron(lines[index].b.x) || y!=micron(lines[index].b.y) {
+                reject("Protected $label motion differs on layer $number.")?
+            }
+            if kind==.Support && lines[index].crossing_cap>0 && !(feed>0.0 && feed<=60.0*lines[index].crossing_cap.to_f64()+0.001) {
+                reject("Support speed exceeds the protected feed on layer $number.")?
+            }
+            count+=1
+            index+=1
+        }
+        if w.has_x && w.has_y {have=true}
+    }
+    for j in index..lines.len() {
+        if !lines[j].dry && lines[j].kind==kind {reject("Missing protected $label move on layer $number.")?}
+    }
+    count
+}

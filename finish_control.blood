@@ -1,0 +1,63 @@
+namespace engineering_slicer
+
+fn feed_program(path:str,move bytes:Vec<u8>) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    let set=parse_programs(path,move bytes)?
+    if set.names.len()!=1 {reject("Choose one experimental plate program per file")?}
+    let .Some(data)=set.data.remove(set.names[0]) else {fail std.Malformed{at:0}}
+    move data
+}
+
+fn check_feed_files(o:Options,root:str) -> FinishGuard needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    for key in o.data.keys_view() {
+        if !among(["model","reference","finish_speed","finish_start","finish_end","finish_x","finish_y","finish_radius","finish_opening","finish_crossings"],key) {reject("Unexpected wall feed comparison option")?}
+    }
+    let limit=wall_limit(o)?
+    if limit.speed==0 {reject("Supply --finish-speed in mm/s")?}
+    let a=scoped(root,opt(o,"reference",""))?
+    let b=scoped(root,opt(o,"model",""))?
+    let before=feed_program(a,std.sys.Fs.read(a)?)?
+    let bytes=std.sys.Fs.read(b)?
+    let opening=opt(o,"finish_opening","")
+    let axis=FinishAxis{}
+    if !opening.is_empty() {
+        // Recover the original mesh and process from the candidate. Never
+        // accept coordinates from a report or a path in the archive.
+        let project=project_info(zip.Archive.from_bytes(bytes.clone())?)?
+        let options=Options{data:Map.new<str,str>()}
+        project_settings(mut options,project.settings)?
+        let job=editor_project_job(mut options,"candidate.3mf",true)?
+        if job.finish_opening!=opening || std.json.encode(job.finish)!=std.json.encode(limit) {
+            reject_input("The requested pin finish does not match the sliced project.")?
+        }
+        let board=decode_board("candidate.3mf",bytes.clone())?
+        let plan=arrange(board.assets,board.items,job)?
+        reserve_axes(board,job,mut plan)?
+        axis=track_opening(job,plan)?
+    }
+    let after=feed_program(b,move bytes)?
+    compare_axis_feeds(before,after,limit,opening,axis)?
+}
+
+// Build the control from the same placement and resolved process. Recompute
+// paths and cooling independently so a regression in either can be detected.
+fn uncapped_program(board:Board,job:Job,scripts:MachineScripts) -> Vec<u8> needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let base=job.clone()
+    base.finish=WallLimit{}
+    base.finish_opening=""
+    base.mode="package"
+    base.output=""
+    let plan=arrange(board.assets,board.items,base)?
+    let spool=std.bytes.Bytes.new()
+    let timing=Timing{}
+    let (stats,_sections)=build_spool(board,base,mut plan,mut timing,mut spool,scripts)?
+    checked_plate(plate_archive(board,plan,base,scripts,spool,mut stats,"")?)?
+}
+
+fn finish_control(board:Board,job:Job,axis:FinishAxis,scripts:MachineScripts,source:str,payload:Vec<u8>) -> FinishGuard needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let automatic=source=="auto"
+    let before=if automatic {uncapped_program(board,job,scripts)?} else {feed_program(source,std.sys.Fs.read(source)?)?}
+    let after=checked_plate(payload.clone())?
+    let result=compare_axis_feeds(before,after,job.finish,job.finish_opening,axis)?
+    result.automatic=automatic
+    move result
+}

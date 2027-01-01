@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+test "head clearance separates three identical recesses and keeps nominal limits when turned" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--recipe","examples/bolt-fit.json"])?
+        let scan=arguments(["plan",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support"])?
+        let found=features(scan,"")?
+        assert found.counterbore_options.len()==3
+        for pair in found.counterbore_options {
+            assert pair.pocket.measured && pair.pocket.mesh_depth_mm==4.0 && pair.pocket.mesh_mm>8.38
+        }
+        for turn in [false,true] {
+            if turn {o.data.insert("edits",r#"[{"part":1,"rotate":90,"x":0,"y":0,"scale":1.0}]"#)}
+            let run=execute("plan",o,"")?
+            assert run.stats.passage_checks.len()==2 && run.stats.support_layers==19
+            for g in run.stats.passage_checks {
+                let h=g.head
+                assert g.required_mm==4.2 && h.required_mm==8.0 && h.required_depth_mm==3.9
+                assert h.clear_mm>8.0 && h.clear_mm<8.4 && h.path_mm>=h.clear_mm && h.depth_mm==4.0
+                assert h.tight_layer>0 && h.tight_layer<21 && !head_blocked(h)
+            }
+        }
+    }
+}
+
+test "head clearance detects either side of a layer boundary and hidden mesh intrusion" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--recipe","examples/bolt-fit.json"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        let p=d.plan.parts[0]
+        let seat=d.plan.counterbores[0]
+        let mesh=d.board.assets[0].clone()
+        for height in [3.95f64,4.05] {
+            for t in mut mesh.faces {
+                if (t.a.z-4.0).abs()<0.11 {t.a.z=height}
+                if (t.b.z-4.0).abs()<0.11 {t.b.z=height}
+                if (t.c.z-4.0).abs()<0.11 {t.c.z=height}
+            }
+            seat.pocket=head_pocket(mesh,p,seat,d.plan)
+            assert seat.pocket.measured && seat.pocket.sliced_depth_mm==4.0 && seat.pocket.mesh_depth_mm==height
+            let h=head_check(seat,d.job.intent)
+            assert h.depth_mm==height.min(4.0) && h.clear_mm>8.35
+            h.required_depth_mm=4.0
+            assert head_blocked(h)==(height<4.0)
+        }
+        // The tiny transverse ledge lies inside the head pocket, well
+        // outside the shaft. It cannot be found from sampled layers.
+        let x=seat.x-p.translation.x
+        let y=seat.y-p.translation.y
+        let z=1.01-p.translation.z
+        mesh.fine.push(Tri{a:V{x:x+3.5,y:y-0.5,z},b:V{x:x+3.5,y:y+0.5,z},c:V{x:x+4.5,y,z}})
+        seat.pocket=head_pocket(mesh,p,seat,d.plan)
+        assert seat.pocket.measured && seat.pocket.mesh_mm==7.0 && seat.pocket.sections_mm>8.35
+        assert head_blocked(head_check(seat,d.job.intent)) && seat_mesh_passage(mesh,p,XY{x:seat.x,y:seat.y})>4.38
+        // Two distinct horizontal shelves in the transition band are ambiguous.
+        mesh.fine.push(Tri{a:V{x:x+2.8,y:y-0.5,z:4.0},b:V{x:x+2.8,y:y+0.5,z:4.0},c:V{x:x+4.5,y,z:4.0}})
+        assert !head_pocket(mesh,p,seat,d.plan).measured
+    }
+}
+
+test "head clearance edits fail closed, undo, and survive project exchange" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["studio",path.clone(),"--experimental","--orientation","z","--support","--plate","supertack","--recipe","examples/bolt-fit.json"])?
+        let d=workspace_for(path,o)?
+        for form in ["id=1&diameter=6&depth=3","id=4&diameter=6&depth=3","id=2&diameter=7&depth=-1","id=2&diameter=15&depth=1","id=6&diameter=6","id=6&diameter=6&depth=3&depth=4"] {
+            let bad:Option<()> = try apply_head_fit(mut d,form)
+            assert bad.is_none() && d.undo.is_empty()
+        }
+        apply_head_fit(mut d,"id=6&diameter=8.4&depth=3.6")?
+        let project=project_info(zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?)?
+        assert project.settings.intent.features[5].min_head_mm==8.4 && project.settings.intent.features[5].min_head_depth_mm==3.6
+        slice_plate(mut d)?
+        assert passage_blocked(d.stats.passage_checks)
+        assert !head_blocked(d.stats.passage_checks[0].head) && head_blocked(d.stats.passage_checks[1].head)
+        command(mut d,"head-seat-2")?
+        assert d.camera.seat==2 && d.current+1==d.stats.passage_checks[1].head.tight_layer
+        let stats=Stats{}
+        let refused:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut stats)
+        assert refused.is_none()
+        command(mut d,"prepare")?
+        command(mut d,"part-undo")?
+        assert d.job.intent.features[5].min_head_mm==8.0
+        apply_head_fit(mut d,"id=2&diameter=8&depth=4.001")?
+        slice_plate(mut d)?
+        assert head_blocked(d.stats.passage_checks[0].head) && !head_blocked(d.stats.passage_checks[1].head)
+        command(mut d,"prepare")?
+        command(mut d,"purpose-plain1")?
+        assert d.job.intent.features[1].min_head_mm==0.0 && d.job.intent.features[1].min_head_depth_mm==0.0
+    }
+}
+
+test "head clearance rejects material below the shoulder even with clear shaft" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["studio",path.clone(),"--experimental","--orientation","z","--support","--plate","supertack","--recipe","examples/bolt-fit.json"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        let s=d.plan.counterbores[0]
+        d.layers[8].objects[0].lines.push(Stroke{kind:.Inner,a:XY{x:s.x-0.9,y:s.y+3.8},b:XY{x:s.x+0.9,y:s.y+3.8}})
+        let stats=Stats{}
+        let blocked:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut stats)
+        assert blocked.is_none()
+        assert stats.passage_checks[0].head.tight_layer==9 && stats.passage_checks[0].head.path_mm<7.6
+        assert stats.passage_checks[0].clear_mm>4.35
+    }
+}

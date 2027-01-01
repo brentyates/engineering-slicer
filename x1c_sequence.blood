@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+// Only for the fixed-layer X1C program emitted here. Consume the entire
+// conditional timelapse block so it cannot wrap unrelated print commands.
+struct Sequence {
+    band:MixedGrid=MixedGrid{}
+    notified:u64=0, cameras:u64=0, lifts:u64=0, heights:u64=0
+    step:f64=0.2, need_thickness:bool=false
+    transfers:u64=0, next_move:u64=0
+    plane:bool=false, recovery:bool=false, closed:bool=false
+}
+
+fn at_bytes(src:[u8],pos:u64,key:[u8]) -> bool {
+    pos<=src.len() && key.len()<=src.len()-pos && std.bytes.eq(src[pos..pos+key.len()],key)
+}
+
+fn sequence_row(mut seq:Sequence,body:[u8],pos:u64,end:u64,n:u64,layers:u64,scheduled:u64,scripts:MachineScripts) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let row=body[pos..end]
+    if seq.need_thickness {
+        let key="; LAYER_HEIGHT: "
+        if !at_bytes(row,0,key) || row.len()>32 {reject("Missing X1C layer thickness at $n")?}
+        let h=std.num.parse_f64(std.text.from_utf8_slice(row[key.len()..])?)?
+        let target=if n==1 {0.20f64} else if n>1 && fine_plane(seq.band,n-1) {0.12} else {seq.step}
+        // layer_tag rounds the difference between adjacent f32 Z values.
+        if !((h-target).abs()<=0.000017) {reject("X1C layer thickness mismatch at $n")?}
+        seq.need_thickness=false
+        return end+1
+    }
+    if row.len()==0 {return end+1}
+    if at_bytes(row,0,"; Z_HEIGHT: ") {
+        if n!=seq.heights+1 || !std.bytes.eq(row,"; Z_HEIGHT: ${mm3dp(replay_z(seq.band,n,seq.step))}") {
+            reject("X1C height tag disagrees with layer $n")?
+        }
+        seq.need_thickness=seq.step==0.12 || seq.band.blocks>0
+        seq.heights=n
+        return end+1
+    }
+    if at_bytes(row,0,"; layer num/total_layer_count: ") {
+        if n!=seq.notified+1 || seq.cameras!=seq.notified || n!=seq.heights {reject("X1C layer change out of sequence at $n")?}
+        let change=scripts.change.replace("{layer_num+1}","$n").replace("{layer_num}","${n-1}").replace("[total_layer_count]","$scheduled")
+        if !at_bytes(body,pos,change) || !at_bytes(body,pos+change.len(),"\n") {reject("X1C layer notification mismatch at $n")?}
+        seq.notified=n
+        return pos+change.len()+1
+    }
+    if at_bytes(row,0,";========Date") {
+        if n!=seq.cameras+1 || seq.notified!=n || seq.lifts+1!=n || scripts.timelapse.is_empty() ||
+           !at_bytes(body,pos,scripts.timelapse) {reject("X1C timelapse mismatch at layer $n")?}
+        seq.cameras=n
+        return pos+scripts.timelapse.len()
+    }
+    if row[0]==59 {return end+1}
+    if std.bytes.eq(row,"G17") && !seq.plane {seq.plane=true;return end+1}
+    if std.bytes.eq(row,"M1003 S1") && n==2 && !seq.recovery && !seq.closed {seq.recovery=true;return end+1}
+    if std.bytes.eq(row,"M1003 S0") && n==layers && seq.recovery && !seq.closed {seq.closed=true;return end+1}
+    if at_bytes(row,0,"M204 S") {
+        let a=std.num.parse_u64(std.text.from_utf8_slice(row[6..])?) ?? 0
+        if a>=1 && a<=20000 && std.bytes.eq(row,"M204 S$a") {return end+1}
+    }
+    if std.bytes.eq(row,"M106 S0") || std.bytes.eq(row,"M106 P2 S0") ||
+       std.bytes.eq(row,"M106 S255") || std.bytes.eq(row,"M106 P2 S178") {return end+1}
+    reject("Unexpected X1C control on layer $n")?
+    end+1
+}
+
+fn sequence_move(mut seq:Sequence,row:[u8],w:MotionWords,n:u64,layers:u64,more:bool,z:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let arc=row[1]==50 || row[1]==51
+    if w.malformed || w.extra || row[1]==48 || n==0 || seq.lifts>=layers ||
+       (w.has_f && w.f<=0.0) || (w.has_z && w.has_e) ||
+       (!w.has_x && !w.has_y && !w.has_e && !w.has_z && !w.has_f) ||
+       (w.has_e && !w.has_x && !w.has_y && w.e.abs()>0.80001) {
+        reject("Malformed X1C move at layer $n")?
+    }
+    let level=replay_z(seq.band,n,seq.step)
+    if seq.next_move>0 {
+        if seq.next_move==1 && row[1]==49 && w.has_x && w.has_y && w.has_z && (w.z.to_f64()-level-0.4).abs()<0.0001 && !w.has_e && !w.has_i && !w.has_j && !w.has_p {
+            seq.next_move=2
+            return
+        }
+        if seq.next_move==2 && row[1]==49 && !w.has_x && !w.has_y && w.has_z && (w.z.to_f64()-level).abs()<0.0001 && !w.has_e && !w.has_i && !w.has_j && !w.has_p {
+            seq.next_move=0
+            return
+        }
+        reject("Incomplete X1C spiral transfer on layer $n")?
+    }
+    if seq.plane {
+        // Internal pocket transfers may turn about either perpendicular.
+        // Coordinate rounding contributes at most sqrt(2)*0.0005 mm.
+        if more && n==seq.cameras {
+            let nominal=0.4/(2.0*std.f64.PI*std.f64.atan2(std.f64.PI/60.0,1.0))
+            let radius=(w.i.to_f64()*w.i.to_f64()+w.j.to_f64()*w.j.to_f64()).sqrt()
+            if !at_bytes(row,0,"G3 Z") || !w.has_z || (w.z.to_f64()-level-0.4).abs()>0.0001 ||
+               w.has_x || w.has_y || !w.has_i || !w.has_j || (radius-nominal).abs()>0.00071 ||
+               (z-level).abs()>0.0001 || w.p!=1.0 || w.f!=30000.0 {
+                reject("Unexpected X1C spiral transfer on layer $n")?
+            }
+            seq.plane=false
+            seq.transfers+=1
+            seq.next_move=1
+            return
+        }
+        let expected=replay_z(seq.band,seq.lifts+1,seq.step)+0.4
+        if !at_bytes(row,0,"G3 Z") || !w.has_z || (w.z.to_f64()-expected).abs()>0.0001 ||
+           w.has_x || w.has_y || w.i!=1.217 || w.j!=0.0 || !w.has_j || w.p!=1.0 || w.f!=30000.0 ||
+           seq.cameras!=seq.lifts+1 || (more && n!=seq.lifts+2) || (!more && seq.lifts+1!=layers) {
+            reject("Unexpected X1C helical lift at layer $n")?
+        }
+        seq.lifts+=1
+        seq.plane=false
+        return
+    }
+    if w.has_p || (arc && (!w.has_i || !w.has_j || !w.has_x || !w.has_y || w.e<=0.0)) ||
+       (!arc && (w.has_i || w.has_j)) || (w.e>0.0 && (w.has_x || w.has_y) && seq.cameras!=n) {
+        reject("Unexpected X1C model motion at layer $n")?
+    }
+}

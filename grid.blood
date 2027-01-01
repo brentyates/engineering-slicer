@@ -1,0 +1,473 @@
+namespace engineering_slicer
+
+// Rectangular uninterrupted grid regions. Each chord has two endpoints on
+// the perimeter. Sort the endpoints around the contour and join the shortest
+// adjacent spans that do not close a cycle. The result is a set of trails.
+@derive(Copy)
+struct InfillBox { x:f64,y:f64,w:f64,h:f64 }
+
+fn fill_box(p: Vec<i64>,margin:f64) -> Option<InfillBox> {
+    if p.len()!=9 || p[0]!=4 { return .None }
+    let a = point(p,1)
+    let b = point(p,3)
+    let c = point(p,5)
+    let d = point(p,7)
+    if !(a.x==b.x && b.y==c.y && c.x==d.x && d.y==a.y) &&
+       !(a.y==b.y && b.x==c.x && c.y==d.y && d.x==a.x) { return .None }
+    let w = (a.x-c.x).abs()-2.0*margin
+    let h = (a.y-c.y).abs()-2.0*margin
+    if w<=0.0 || h<=0.0 { return .None }
+    .Some(InfillBox { x:a.x.min(c.x)+margin,y:a.y.min(c.y)+margin,w,h })
+}
+
+fn boundary_coordinate(p:XY,box:InfillBox) -> f64 {
+    let x = p.x-box.x
+    let y = p.y-box.y
+    if y<0.00005 { x.max(0.0) }
+    else if x>box.w-0.00005 { box.w+y }
+    else if y>box.h-0.00005 { 2.0*box.w+box.h-x }
+    else { 2.0*(box.w+box.h)-y }
+}
+
+fn grid_chords(mut ends:Vec<XY>,box:InfillBox,angle:f64,step:f64,spacing:f64) {
+    let (s,c) = std.f64.sin_cos(angle*std.f64.PI/180.0)
+    let half = (s.abs()*box.w+c.abs()*box.h)*0.5
+    if half<spacing { return }
+    let n = ((half-spacing)/step).floor().to_i64()
+    for j in 0..=(2*n).to_u64() {
+        let off = (j.to_i64()-n).to_f64()*step
+        let x = box.w*0.5-s*off
+        let y = box.h*0.5+c*off
+        let lo = -1e6f64
+        let hi = 1e6f64
+        if c.abs()>1e-10 {
+            let a = -x/c
+            let b = (box.w-x)/c
+            lo = lo.max(a.min(b))
+            hi = hi.min(a.max(b))
+        }
+        if s.abs()>1e-10 {
+            let a = -y/s
+            let b = (box.h-y)/s
+            lo = lo.max(a.min(b))
+            hi = hi.min(a.max(b))
+        }
+        if hi-lo<spacing { continue }
+        for t in [lo,hi] {
+            ends.push(XY { x:box.x+(x+t*c).clamp(0.0,box.w),y:box.y+(y+t*s).clamp(0.0,box.h) })
+        }
+    }
+}
+
+fn grid_root(mut parents:Vec<u64>,id:u64) -> u64 {
+    let node = id
+    while node!=parents[node] {
+        parents[node] = parents[parents[node]]
+        node = parents[node]
+    }
+    node
+}
+
+fn segment_distance_sq(p:XY,a:XY,b:XY) -> f64 {
+    let x = b.x-a.x
+    let y = b.y-a.y
+    let norm = x*x+y*y
+    let u = if norm==0.0 { 0.0f64 } else { (((p.x-a.x)*x+(p.y-a.y)*y)/norm).clamp(0.0,1.0) }
+    let dx = p.x-a.x-u*x
+    let dy = p.y-a.y-u*y
+    dx*dx+dy*dy
+}
+
+// Douglas-Peucker on a single connected polyline. Always keep both ends.
+// Compact the strokes in place and never merge across a travel move.
+fn simplify_trail(mut lines:Vec<Stroke>,start:u64,tolerance:f64) {
+    if lines.len()<=start+1 { return }
+    let pending:Vec<u64> = [lines.len()]
+    let read = start
+    let write = start
+    while !pending.is_empty() {
+        let end = pending[pending.len()-1]
+        let a = lines[read].a
+        let b = lines[end-1].b
+        let peak = tolerance*tolerance
+        let split = read
+        for i in read+1..end {
+            let d = segment_distance_sq(lines[i].a,a,b)
+            if d>peak { peak=d;split=i }
+        }
+        if split!=read { pending.push(split);continue }
+        lines[write] = Stroke {a,b,kind:lines[read].kind}
+        write+=1
+        read=end
+        pending.truncate(pending.len()-1)
+    }
+    lines.truncate(write)
+}
+
+fn grid_add(mut lines:Vec<Stroke>,a:XY,b:XY) {
+    if dist(a,b)>=0.001 { lines.push(Stroke { a,b,kind:.Core }) }
+}
+
+fn grid_tip(p:XY,q:XY,spacing:f64) -> XY {
+    let d = dist(p,q)
+    let extent = (4.0*spacing).min((d-spacing)*0.5)
+    if extent<spacing*0.5 || ((p.x-q.x).abs()>1e-7 && (p.y-q.y).abs()>1e-7) { return p }
+    XY { x:p.x+(q.x-p.x)*extent/d,y:p.y+(q.y-p.y)*extent/d }
+}
+
+fn connected_grid(mut lines:Vec<Stroke>,box:InfillBox,angle:f64,spacing:f64,density:f64,odd:bool) -> bool {
+    let ends = Vec.new<XY>()
+    let step = (200000.0*spacing/density).floor()*0.00001
+    for a in [angle,angle+90.0] { grid_chords(mut ends,box,a,step,spacing) }
+    grid_trails(mut lines,box,spacing,odd,ends,.None,0.0)
+}
+
+// Project the two families through the model origin and round their
+// intersections on the same lattice used by the solid scan converter.
+fn diagonal_chords(mut ends:Vec<XY>,box:InfillBox,spacing:f64,density:f64,origin:XY) {
+    let pitch = (200000.0*spacing/density).floor()
+    let quarter = (std.f64.PI*0.25).to_f32()
+    // make_fill_lines tests against the original surface before
+    // intersecting the inset polygon (FillRectilinear.cpp:2994).
+    let limit = (spacing*100000.0).floor()+10.0
+    let inset = (spacing*50000.0).floor()
+    for odd in [false,true] {
+        let angle = if odd { quarter+quarter*2.0 } else { quarter }
+        let (s,c) = std.f64.sin_cos((angle+quarter*2.0).to_f64())
+        let frame = SolidFrame { center:origin,s,c }
+        let bounds = solid_bounds(frame,box,0.0,odd)
+        let source = solid_bounds(frame,box,-inset,odd)
+        let u = ((source.left.x+limit)/pitch).ceil()*pitch
+        while u<=source.right.x-limit {
+            for lower in [true,false] {
+                let hit = solid_point(frame,u,solid_intersection(bounds,u,lower))
+                ends.push(hit)
+            }
+            u += pitch
+        }
+    }
+}
+
+// Project a lattice hit onto its closest side. A rotated endpoint may
+// miss both edges by a few units near a corner.
+fn grid_position(p:XY,box:InfillBox) -> u64 {
+    let x=((p.x-box.x)*100000.0).round()
+    let y=((p.y-box.y)*100000.0).round()
+    let w=(box.w*100000.0).round()
+    let h=(box.h*100000.0).round()
+    let horizontal=y.abs().min((y-h).abs())<=x.abs().min((x-w).abs())
+    if horizontal {
+        if y<h*0.5 {return x.clamp(0.0,w).to_u64()}
+        return (2.0*w+h-x.clamp(0.0,w)).to_u64()
+    }
+    if x>w*0.5 {return (w+y.clamp(0.0,h)).to_u64()}
+    (2.0*(w+h)-y.clamp(0.0,h)).to_u64()
+}
+
+// FillBase.cpp create_boundary_infill_graph inserts the actual chord
+// endpoints between corners. Subtracting cumulative distances in scaled
+// units preserves sub-lattice differences that break connection ties.
+fn grid_distances(ends:Vec<XY>,order:Vec<u64>,box:InfillBox,origin:XY) -> Vec<f64> {
+    let n=order.len()
+    let params=Vec.with_capacity<f64>(n)
+    let left=((box.x-origin.x)*100000.0).round()
+    let right=((box.x+box.w-origin.x)*100000.0).round()
+    let bottom=((box.y-origin.y)*100000.0).round()
+    let top=((box.y+box.h-origin.y)*100000.0).round()
+    let corners=[XY{x:right,y:top},XY{x:left,y:top},XY{x:left,y:bottom},XY{x:right,y:bottom}]
+    let w=right-left
+    let h=top-bottom
+    let edges=[w,w+h,2.0*w+h,2.0*(w+h)]
+    let first=0u64
+    for key in order {
+        params.push(0.0)
+        if (key/65536).to_f64()<w+h { first+=1 }
+    }
+    let previous=corners[0]
+    let length=0.0f64
+    let side=0u64
+    for k in 0..n {
+        let key=order[(first+k)%n]
+        let pos=(key/65536).to_f64()
+        let along=if pos<w+h {pos+w+h} else {pos-w-h}
+        while side<3 && along>=edges[side] {
+            side+=1
+            length+=dist(previous,corners[side])
+            previous=corners[side]
+        }
+        let id=key%65536
+        let p=ends[id]
+        let hit=XY{x:((p.x-origin.x)*100000.0).round(),y:((p.y-origin.y)*100000.0).round()}
+        length+=dist(previous,hit)
+        params[id]=length
+        previous=hit
+    }
+    while side<4 {
+        side+=1
+        length+=dist(previous,corners[side%4])
+        previous=corners[side%4]
+    }
+    let costs=Vec.with_capacity<f64>(n)
+    for _ in 0..n { costs.push(0.0) }
+    for k in 0..n {
+        let id=order[k]%65536
+        let d=params[order[(k+1)%n]%65536]-params[id]
+        costs[id]=if d<0.0 {d+length} else {d}
+    }
+    move costs
+}
+
+// Equal-length joins are common on symmetric shapes. The pinned Studio
+// build partitions the chords in scan order with a median-of-three pivot,
+// then uses insertion sort on spans of at most sixteen elements. Preserve
+// this order instead of using endpoint numbers to break length ties.
+fn rank_spans(mut spans:Vec<u64>,costs:Vec<f64>,lo:u64,hi:u64,depth:u64) {
+    if hi-lo<=16 || depth==0 {
+        for i in lo+1..hi {
+            let entry = spans[i]
+            let j = i
+            while j>lo && costs[spans[j-1]]>costs[entry] {
+                spans[j] = spans[j-1]
+                j -= 1
+            }
+            spans[j] = entry
+        }
+        return
+    }
+    let a = lo+1
+    let b = lo+(hi-lo)/2
+    let c = hi-1
+    let x = costs[spans[a]]
+    let y = costs[spans[b]]
+    let z = costs[spans[c]]
+    let mid = if x<y { if y<z { b } else if x<z { c } else { a } }
+        else if x<z { a } else if y<z { c } else { b }
+    let pivot = spans[mid]
+    spans[mid] = spans[lo]
+    spans[lo] = pivot
+    let left = lo+1
+    let right = hi-1
+    loop {
+        while left<hi && costs[spans[left]]<costs[pivot] { left+=1 }
+        while right>lo && costs[spans[right]]>costs[pivot] { right-=1 }
+        if left>=right { break }
+        let v = spans[right]
+        spans[right] = spans[left]
+        spans[left] = v
+        left+=1
+        right-=1
+    }
+    rank_spans(mut spans,costs,lo,left,depth-1)
+    rank_spans(mut spans,costs,left,hi,depth-1)
+}
+
+// Length along one side, including a tiny detour if a rotated
+// intersection falls just past a corner. Retain the original hit for E.
+@derive(Copy)
+struct BoundaryRun { a:XY,b:XY,lead:f64,tail:f64,length:f64 }
+
+fn edge_run(p:XY,q:XY,box:InfillBox) -> BoundaryRun {
+    let a = p
+    let b = q
+    let horizontal = (p.x-q.x).abs()>(p.y-q.y).abs()
+    if horizontal {
+        let y = if p.y+q.y<2.0*box.y+box.h { box.y } else { box.y+box.h }
+        if (a.y-y).abs()>(a.x-box.x).abs().min((a.x-box.x-box.w).abs()) { a.y = y }
+        if (b.y-y).abs()>(b.x-box.x).abs().min((b.x-box.x-box.w).abs()) { b.y = y }
+    } else {
+        let x = if p.x+q.x<2.0*box.x+box.w { box.x } else { box.x+box.w }
+        if (a.x-x).abs()>(a.y-box.y).abs().min((a.y-box.y-box.h).abs()) { a.x = x }
+        if (b.x-x).abs()>(b.y-box.y).abs().min((b.y-box.y-box.h).abs()) { b.x = x }
+    }
+    let lead = dist(a,p)
+    let tail = dist(b,q)
+    BoundaryRun { a,b,lead,tail,length:lead+dist(a,b)+tail }
+}
+
+fn grid_trails(mut lines:Vec<Stroke>,box:InfillBox,spacing:f64,odd:bool,ends:Vec<XY>,lattice:Option<XY>,tolerance:f64) -> bool {
+    let n = ends.len()
+    if n<4 || n>65535 { return false }
+    let order = Vec.with_capacity<u64>(n)
+    let links = Vec.with_capacity<u64>(n)
+    let parents = Vec.with_capacity<u64>(n/2)
+    let tips = Vec.with_capacity<XY>(n)
+    let vertices = ends.clone()
+    let bends = ends.clone()
+    let limited = Vec.with_capacity<u64>(n)
+    let far = Vec.with_capacity<u64>(n)
+    let front = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let position=if lattice.is_some() {grid_position(ends[i],box)} else {(boundary_coordinate(ends[i],box)*100000.0).round().to_u64()}
+        order.push(position*65536+i)
+        links.push(n)
+        limited.push(n)
+        tips.push(ends[i])
+        far.push(if i%2==0 { i+1 } else { i-1 })
+        front.push(i%2==0)
+        if i%2==0 { parents.push(i/2) }
+    }
+    order.sort()
+    let spans = Vec.with_capacity<u64>(n)
+    let next = Vec.with_capacity<u64>(n)
+    for i in 0..n { next.push(0) }
+    for i in 0..n { next[order[i]%65536] = order[(i+1)%n]%65536 }
+    let costs=if lattice is .Some(origin) {grid_distances(ends,order,box,origin)} else {Vec.new<f64>()}
+    for u in 0..n {
+        if lattice.is_some() {
+            if costs[u]<100.0 {return false}
+            spans.push(u)
+            continue
+        }
+        let v = next[u]
+        let a = ends[u]
+        let b = ends[v]
+        if lattice.is_none() && (a.x-b.x).abs()>0.0001 && (a.y-b.y).abs()>0.0001 { continue }
+        let length = edge_run(a,b,box).length
+        if length<0.001 { return false }
+        if length>=20.0 { continue }
+        spans.push((length*1e11).round().to_u64()*65536+u)
+    }
+    if lattice.is_some() && !spans.is_empty() { rank_spans(mut spans,costs,0,spans.len(),32) }
+    else { spans.sort() }
+    for key in spans {
+        let u = key%65536
+        let v = next[u]
+        if links[u]!=n || links[v]!=n || limited[u]!=n || limited[v]!=n { continue }
+        let a = grid_root(mut parents,u/2)
+        let b = grid_root(mut parents,v/2)
+        if a==b { continue }
+        // Long spans consume both ends with limited anchors facing
+        // each other, before any remaining free ends choose a side.
+        if lattice.is_some() && costs[u]>=2000000.0 {
+            limited[u]=v
+            limited[v]=u
+            continue
+        }
+        links[u] = v
+        links[v] = u
+        // The completed trail crosses its last link counterclockwise.
+        let first = far[u]
+        let last = far[v]
+        far[first] = last
+        far[last] = first
+        front[first] = true
+        front[last] = false
+        if a<b { parents[b]=a } else { parents[a]=b }
+    }
+    for i in 0..n {
+        let id = order[i]%65536
+        if links[id]!=n { continue }
+        if lattice is .Some(origin) {
+            let left = edge_run(ends[id],ends[order[(i+n-1)%n]%65536],box)
+            let right = edge_run(ends[id],ends[order[(i+1)%n]%65536],box)
+            let prior=order[(i+n-1)%n]%65536
+            let backward=if limited[id]!=n {limited[id]==prior} else {costs[prior]>costs[id]}
+            let span = if backward { left } else { right }
+            if span.length>spacing {
+                let len = (4.0*spacing).min(span.length-spacing*0.5)
+                // take_limited walks through a corner if the requested
+                // anchor is longer than the first segment.
+                let a = if len<=span.lead {ends[id]} else {span.a}
+                let b = if len<=span.lead {span.a} else {span.b}
+                if dist(a,b)<0.000001 {continue}
+                let t = ((len-dist(ends[id],a))/dist(a,b)).min(1.0)
+                bends[id]=a
+                if span.lead<=0.0001 {vertices[id]=a}
+                tips[id] = clip_local(XY { x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t },origin)
+            }
+            continue
+        }
+        let left = grid_tip(ends[id],ends[order[(i+n-1)%n]%65536],spacing)
+        let right = grid_tip(ends[id],ends[order[(i+1)%n]%65536],spacing)
+        tips[id] = if dist(left,ends[id])>dist(right,ends[id]) { left } else { right }
+    }
+    // Fill::connect_infill retains the lower source polyline index
+    // at each merge, independently of the direction of the join.
+    if lattice.is_some() {
+        order.clear()
+        for id in 0..n {
+            if links[id]==n && front[id] {
+                order.push(grid_root(mut parents,id/2)*65536+id)
+            }
+        }
+        order.sort()
+    }
+    for key in order {
+        let e = key%65536
+        if links[e]!=n || (lattice.is_some() && !front[e]) { continue }
+        let start = lines.len()
+        grid_add(mut lines,tips[e],bends[e])
+        grid_add(mut lines,bends[e],vertices[e])
+        links[e] = e
+        loop {
+            let opposite = if e%2==0 { e+1 } else { e-1 }
+            grid_add(mut lines,vertices[e],vertices[opposite])
+            if links[opposite]==n {
+                grid_add(mut lines,vertices[opposite],bends[opposite])
+                grid_add(mut lines,bends[opposite],tips[opposite])
+                links[opposite] = opposite
+                break
+            }
+            e = links[opposite]
+            let edge = edge_run(vertices[opposite],vertices[e],box)
+            if edge.lead>0.0001 { grid_add(mut lines,vertices[opposite],edge.a) }
+            grid_add(mut lines,if edge.lead>0.0001 { edge.a } else { vertices[opposite] },if edge.tail>0.0001 { edge.b } else { vertices[e] })
+            if edge.tail>0.0001 { grid_add(mut lines,edge.b,vertices[e]) }
+        }
+        if odd {
+            reverse_edges(mut lines,start,lines.len())
+            for k in start..lines.len() {
+                let a = lines[k].a
+                lines[k].a = lines[k].b
+                lines[k].b = a
+            }
+        }
+        if tolerance>0.0 { simplify_trail(mut lines,start,tolerance) }
+    }
+    true
+}
+
+test "rectangular grids cover each interior chord once and stay inside their box" {
+    for w in [14.1f64,18.1,22.1,28.1,49.0] {
+        for h in [11.3f64,18.1,31.2] {
+            for degrees in [0.0f64,15.0,33.5,45.0,90.0,130.0] {
+                let box = InfillBox { x:12.3,y:54.3,w,h }
+                let strokes = Vec.new<Stroke>()
+                let spacing = 0.40707963
+                assert connected_grid(mut strokes,box,degrees,spacing,0.15,true)
+                let ids = Set.new<i64>()
+                let step = (200000.0*spacing/0.15).floor()*0.00001
+                let center = XY { x:box.x+w/2.0,y:box.y+h/2.0 }
+                let (s,c) = std.f64.sin_cos(degrees*std.f64.PI/180.0)
+                // Determine the expected scan rows analytically, independently
+                // of clipping, boundary joins and traversal order.
+                let across = (((s.abs()*w+c.abs()*h)*0.5-spacing)/step).floor().to_u64()
+                let along = (((s.abs()*h+c.abs()*w)*0.5-spacing)/step).floor().to_u64()
+                for l in strokes {
+                    assert l.kind==.Core && dist(l.a,l.b)>0.0009
+                    for p in [l.a,l.b] {
+                        assert p.x>=box.x-1e-7 && p.x<=box.x+w+1e-7
+                        assert p.y>=box.y-1e-7 && p.y<=box.y+h+1e-7
+                    }
+                    let m = XY { x:(l.a.x+l.b.x)*0.5-box.x,y:(l.a.y+l.b.y)*0.5-box.y }
+                    if m.x<1e-6 || m.x>w-1e-6 || m.y<1e-6 || m.y>h-1e-6 { continue }
+                    let a = project(XY { x:l.a.x-center.x,y:l.a.y-center.y },c,s)
+                    let b = project(XY { x:l.b.x-center.x,y:l.b.y-center.y },c,s)
+                    let horizontal = (a.y-b.y).abs()<1e-6
+                    assert horizontal || (a.x-b.x).abs()<1e-6
+                    let row = (if horizontal { a.y } else { a.x })/step
+                    assert (row-row.round()).abs()<1e-6
+                    let key = 2*row.round().to_i64()+(if horizontal { 1i64 } else { 0i64 })
+                    assert ids.insert(key)
+                }
+                assert ids.len()==2*(across+along+1)
+            }
+        }
+    }
+}
+
+test "the grid fast path refuses holes, clipped corners and collapsed regions" {
+    assert fill_box([4,0,0,10000,0,10000,10000,0,10000,4,1,1,1,2,2,2,2,1],0.3).is_none()
+    assert fill_box([4,0,0,10000,0,9000,10000,0,10000],0.3).is_none()
+    assert fill_box([4,0,0,10000,0,10000,10000,0,10000],5.0).is_none()
+}

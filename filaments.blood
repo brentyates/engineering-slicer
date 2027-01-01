@@ -1,0 +1,138 @@
+namespace engineering_slicer
+
+// Slots in project data are one-based. X1C T commands are zero-based.
+@derive(std.Json)
+struct Palette {
+    tower:TowerSettings = TowerSettings {}
+    colours:Vec<str> = [], matrix:Vec<f64> = [], multiplier:f64 = 1.0
+}
+
+@derive(std.Json)
+struct Swap {
+    layer:u64, previous:u64, next:u64, volume_mm3:f64, pulses:u64, pulse_mm:f64
+}
+
+@derive(std.Json)
+struct ToolPlan {
+    compact:CompactReport=CompactReport{}
+    order:StartOrder=StartOrder {}
+    initial_load_seconds:u64=0, swap_delay_seconds:u64=0
+    tower:PrimeTower = PrimeTower {}
+    preview_only:bool = false, priced:bool = false, requested_mm3:f64 = 0.0
+    first_slot:Vec<u64> = [], changes:Vec<Swap> = []
+}
+
+fn rgb(text:str) -> Option<u32> {
+    if text.len()!=7 || !text.starts_with("#") { return .None }
+    let value = 0u32
+    for i in 1..7u64 {
+        let c = text.byte(i).to_u32()
+        value *= 16
+        if c>=48 && c<=57 { value += c-48 }
+        else if c>=65 && c<=70 { value += c-55 }
+        else if c>=97 && c<=102 { value += c-87 }
+        else { return .None }
+    }
+    .Some(value)
+}
+
+fn filament_colour(job:Job,slot:u64) -> str {
+    if slot>0 && slot<=job.palette.colours.len() { return job.palette.colours[slot-1].clone() }
+    if slot==2 { "#ee8454" } else { "#49c7a3" }
+}
+
+fn read_palette(o:Options) -> Palette needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    let p = std.json.decode<Palette>(opt(o,"palette","{}"))?
+    p.tower.ribbed=flag(o,"prime_tower_rib_wall",p.tower.ribbed)?
+    p.tower.fillet=flag(o,"prime_tower_fillet_wall",p.tower.fillet)?
+    p.tower.openings=flag(o,"prime_tower_skip_points",p.tower.openings)?
+    p.tower.line_ironing=flag(o,"prime_tower_line_ironing",p.tower.line_ironing)?
+    let t = p.tower
+    if !(t.x>=-1000.0 && t.x<=1000.0 && t.y>=-1000.0 && t.y<=1000.0 && t.width>=1.0 && t.width<=256.0 &&
+         t.volume>=0.0 && t.volume<=10000.0 && t.gap>=0.0 && t.gap<=100.0 && t.speed>=0.0 && t.speed<=1000.0 &&
+         t.rib>=0.0 && t.rib<=100.0 && t.brim>=-1.0 && t.brim<=50.0) { reject("Invalid prime tower settings")? }
+    let m = t.motion
+    if !(m.retract>=0.0 && m.retract<=100.0 && m.retract_feed<=60000 && m.print<=100000 &&
+         m.first_print<=100000 && m.travel<=100000 && m.first_travel<=100000) { reject("Invalid tower motion settings")? }
+    let n = p.colours.len()
+    if n>64 || !(p.multiplier>=0.0 && p.multiplier<=10.0) { reject("Invalid filament settings")? }
+    for colour in p.colours {
+        if rgb(colour).is_none() { reject("Expected #RRGGBB filament colour")? }
+    }
+    if !p.matrix.is_empty() && (n<2 || p.matrix.len()!=n*n) { reject("Expected a square filament flush matrix")? }
+    for v in p.matrix {
+        if !(v>=0.0 && v<=10000.0) { reject("Invalid flush volume")? }
+    }
+    move p
+}
+
+fn profile_palette(mut opts:Options,conf:Options) needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    let raw = opt(conf,"filament_colour","[]")
+    if !raw.starts_with("[") { return }
+    let p = Palette { colours:std.json.decode<Vec<str>>(raw)? }
+    if p.colours.len()>1 {
+        p.tower = tower_settings(conf)?
+        if conf.data.contains("filament_type") {
+            let types = std.json.decode<Vec<str>>(opt(conf,"filament_type","[]"))?
+            if types.len()<2 || types[0]!="PLA" || types[1]!="PLA" { reject("Two-colour X1C preview requires two PLA filaments")? }
+        }
+        let key = if opt(conf,"prime_volume_mode","Default")=="Fast" { "flush_multiplier_fast" } else { "flush_multiplier" }
+        p.multiplier = std.num.parse_f64(first_setting(conf,key,"1")?)?
+        for v in std.json.decode<Vec<str>>(opt(conf,"flush_volumes_matrix","[]"))? {
+            p.matrix.push(std.num.parse_f64(v)?)
+        }
+    }
+    opts.data.insert("palette",std.json.encode(p))
+}
+
+// ToolOrdering.cpp uses a row per outgoing filament and a column per
+// incoming filament. GCode.cpp splits the requested volume into at most
+// four equal lengths before expanding the X1C filament change template.
+fn swap_for(p:Palette,layer:u64,previous:u64,next:u64) -> Swap {
+    let volume = 0.0f32
+    if !p.matrix.is_empty() && p.colours.len()>=2 {
+        let k = (previous-1)*p.colours.len()+next-1
+        volume = (p.matrix[k].to_f32().to_f64()*p.multiplier).to_f32()
+    }
+    let pulses = if volume>0.0f32 { std.num.clamp((volume/135.0f32).to_f64().round().to_u64(),1u64,4u64) } else { 0u64 }
+    let length = volume/(std.f64.PI*0.875*0.875).to_f32()
+    let pulse = if pulses==0 { 0.0 } else { (length/pulses.to_f64().to_f32()).to_f64() }
+    Swap { layer,previous,next,volume_mm3:volume.to_f64(),pulses,pulse_mm:pulse }
+}
+
+// Both filaments start at the bed. Carry the loaded tool across layers,
+// including the transition onto the taller part after its partner ends.
+// Stock X1C Generic PLA profile. These delays exclude motion, heating and flush.
+fn ams_initial_seconds() -> u64 {29}
+fn ams_change_seconds() -> u64 {28+ams_initial_seconds()}
+
+fn schedule_tools(parts:Vec<Placement>,layers:u64,job:Job) -> ToolPlan needs { std.sys.Stdio } fails { std.Malformed } {
+    let a = 0u64
+    let b = 0u64
+    for p in parts {
+        if p.item.filament==1 { a = std.num.max(a,p.layers) }
+        else if p.item.filament==2 { b = std.num.max(b,p.layers) }
+        else { reject("X1C object assignments support filament slots 1 and 2")? }
+    }
+    if b==0 { return ToolPlan {} }
+    if job.machine!="x1c" || job.experimental { reject("Use the X1C baseline for two-colour preview")? }
+    let result = ToolPlan { preview_only:true, priced:!job.palette.matrix.is_empty() }
+    result.order=choose_start(job.palette,a,b,job.ams_order=="auto")
+    let loaded=if a>0 {result.order.selected_slot} else {2u64}
+    for i in 0..layers {
+        let first = if i>=a { 2u64 } else if i>=b { 1u64 } else { loaded }
+        result.first_slot.push(first)
+        let last = if i<a && i<b { 3-first } else { first }
+        if loaded!=last {
+            let change = swap_for(job.palette,i+1,loaded,last)
+            result.requested_mm3 += change.volume_mm3
+            result.changes.push(move change)
+            loaded = last
+        }
+    }
+    result.initial_load_seconds=ams_initial_seconds()
+    result.swap_delay_seconds=ams_change_seconds()*result.changes.len()
+    let tower=prime_plan(job,parts,result.changes)
+    result.tower=if job.ams_fit_tower {fit_ams_tower(job,parts,result.changes,move tower)?} else {move tower}
+    move result
+}

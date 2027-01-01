@@ -1,0 +1,153 @@
+namespace engineering_slicer
+
+// Optional machine-space point on the overhanging wall, at its deposited Z.
+// Only the mixed-height experiment may request this support edit.
+@derive(Copy,std.Json)
+struct WallTarget {x:f64=0.0,y:f64=0.0,z:f64=0.0}
+
+@derive(std.Json)
+struct AnchorPlane {z_mm:f64,before:WallContact,after:WallContact}
+
+@derive(std.Json)
+struct WallAnchor {
+    target:WallTarget=WallTarget{},layer:u64=0,tip_z_mm:f64=0.0
+    ramp:Vec<WallMark> = [],planes:Vec<AnchorPlane> = []
+    note:str=""
+}
+
+fn wall_target(o:Options) -> WallTarget needs {std.sys.Stdio} fails {std.Malformed} {
+    if !o.data.contains("anchor_x") && !o.data.contains("anchor_y") && !o.data.contains("anchor_z") {return WallTarget{}}
+    let t=WallTarget{x:real(o,"anchor_x",0.0,5.0,249.0)?,y:real(o,"anchor_y",0.0,23.0,248.0)?,z:real(o,"anchor_z",0.0,2.0,245.0)?}
+    if t.x==0.0 || t.y==0.0 || t.z==0.0 || (t.z*5.0-(t.z*5.0).round()).abs()>1e-6 {
+        reject("Supply anchor X, Y and the wall top Z on the standard grid")?
+    }
+    t
+}
+
+fn anchor_lane(x:i64,a:i64,b:i64) -> WallMark {
+    WallMark{a:XY{x:x.to_f64()*0.001,y:a.to_f64()*0.001},b:XY{x:x.to_f64()*0.001,y:b.to_f64()*0.001}}
+}
+
+// All three support planes and their immediate neighbors are standard
+// layers. Check the complete segment, including both model-facing ends.
+fn anchor_clear(m:WallMark,sections:[Section],i:u64) -> bool {
+    fold_clear(m.a.x,m.a.y) && fold_clear(m.b.x,m.b.y) &&
+    strand_clear_section(m.a,m.b,sections[i].paths,0.631) &&
+    strand_clear_section(m.a,m.b,sections[i-1].paths,0.211) &&
+    strand_clear_section(m.a,m.b,sections[i+1].paths,0.211)
+}
+
+fn anchor_free(m:WallMark,row:Vec<WallMark>,skip:u64,limit:f64) -> bool {
+    for i in 0..row.len() {
+        if i!=skip && gap_between(m.a,m.b,row[i].a,row[i].b)<limit-1e-8 {return false}
+    }
+    true
+}
+
+// Clip to the longest clear interval containing the target Y. Clearance
+// for a fixed starting point is monotone as the far endpoint advances.
+fn anchor_end(x:i64,y:i64,end:i64,sections:[Section],i:u64,row:Vec<WallMark>) -> i64 {
+    let good=y
+    let bad=end
+    while (bad-good).abs()>1 {
+        let mid=(bad+good)/2
+        let m=anchor_lane(x,std.num.min(y,mid),std.num.max(y,mid))
+        if anchor_clear(m,sections,i) && anchor_free(m,row,std.u64.MAX,0.42) {good=mid} else {bad=mid}
+    }
+    good
+}
+
+// Replace a 320 micron shoulder with a 640 micron shoulder. Move its
+// original attachment one layer earlier, and branch another 320 microns
+// toward the wall. No new bed root or change to the model is needed.
+fn wall_ramp(t:WallTarget,sections:[Section],mut folds:Vec<Vec<WallMark>>,i:u64) -> Vec<WallMark> {
+    let y=micron(t.y)
+    for k in 0..folds[i-1].len() {
+        let seed=folds[i-1][k]
+        let x=micron(seed.a.x)
+        let lo=micron(seed.a.y)
+        let hi=micron(seed.b.y)
+        if x!=micron(seed.b.x) || lo>=y || hi<=y || hi-lo>32000 {continue}
+        let dx=x-((x+1000)/2000)*2000
+        if dx.abs()!=320 || (x+2*dx-micron(t.x)).abs()>175 {continue}
+        let shoulder=anchor_lane(x+dx,lo,hi)
+        if !anchor_clear(seed,sections,i-2) || !anchor_clear(shoulder,sections,i-1) ||
+           !anchor_free(seed,folds[i-2],std.u64.MAX,0.32) || !anchor_free(shoulder,folds[i-1],k,0.42) ||
+           !strand_backed(seed,folds[i-3]) || !strand_backed(shoulder,[seed]) {continue}
+        let a=anchor_end(x+2*dx,y,std.num.max(lo,y-10000)-1,sections,i,folds[i])
+        let b=anchor_end(x+2*dx,y,std.num.min(hi,y+10000)+1,sections,i,folds[i])
+        if y-a<500 || b-y<500 || b-a<2000 {continue}
+        let tip=anchor_lane(x+2*dx,a,b)
+        if !anchor_clear(tip,sections,i) || !anchor_free(tip,folds[i],std.u64.MAX,0.42) ||
+           !strand_backed(tip,[shoulder]) {continue}
+        folds[i-2].push(seed)
+        folds[i-1][k]=shoulder
+        folds[i].push(tip)
+        return [seed,shoulder,tip]
+    }
+    []
+}
+
+fn plan_wall_anchor(t:WallTarget,p:Plan,s:[Section],mut mask:Supports,mut prior:Vec<Vec<WallMark>>) -> WallAnchor needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=(t.z*5.0).round().to_u64()+2*p.band.blocks
+    if n>p.layers || n<p.band.after+5*p.band.blocks+6 || n>s.len() ||
+       n>mask.folds.len() || micron(layer_z(p,n-1))!=micron(t.z) {
+        reject("Choose a deposited wall at least six standard layers beyond the fine band")?
+    }
+    let i=n-3
+    for j in i-3..=i+1 {prior.push(mask.folds[j].clone())}
+    // X1C output subtracts 2 mm from plate Y. The request, audit and
+    // reported endpoints all use the machine frame, routing uses the plate.
+    let local=t
+    local.y+=2.0
+    let ramp=wall_ramp(local,s,mut mask.folds,i)
+    if ramp.is_empty() {reject("No clear three-layer Strand branch reaches the target wall")?}
+    WallAnchor{target:t,layer:n,tip_z_mm:layer_z(p,i),ramp:machine_branches(ramp),
+        note:"Support added across a 0.20 mm vertical release gap. Four whole-plane contact screens use the same emitted model, with the original and changed support. Proximity cannot establish adhesion, sag or removability."}
+}
+
+fn machine_branches(lines:Vec<WallMark>) -> Vec<WallMark> {
+    let placed=Vec.new<WallMark>()
+    for m in lines {
+        placed.push(WallMark{a:reach_point(printed_point(m.a,2.0)),b:reach_point(printed_point(m.b,2.0))})
+    }
+    move placed
+}
+
+fn ramp_plane(window:BandWindow,k:u64,old:Vec<WallMark>,recent:Vec<WallMark>) -> WallContact {
+    let base=window.planes[k-1]
+    let upper=window.planes[k]
+    let history:Vec<BearingPlane> = [BearingPlane{top:base.z-0.2,all:WallTrace{marks:machine_branches(old)}},
+        BearingPlane{top:base.z,all:WallTrace{marks:machine_branches(recent)},model:base.model.clone(),widths:base.widths.clone()}]
+    let audit=WallAudit{}
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.20}
+    wall_plane(mut audit,mut scene,history,upper.walls,upper.layer,upper.z)
+    move audit.focus.contact
+}
+
+fn measure_wall_anchor(code:[u8],g:MixedGrid,prior:Vec<Vec<WallMark>>,mask:Supports,mut a:WallAnchor) needs {std.sys.Stdio} fails {std.Malformed} {
+    let window=BandWindow{first:a.layer-4,last:a.layer,step:0.20,band:g}
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.2}
+    let _=scan_window(code,mut scene,mut window)?
+    if window.planes.len()!=5 || prior.len()!=5 {reject("Missing wall anchor audit planes")?}
+    let hit=false
+    let point=XY{x:a.target.x,y:a.target.y}
+    let walls=window.planes[4].walls
+    for j in 0..walls.trace.marks.len() {
+        let m=walls.trace.marks[j]
+        if walls.roles[j]==1 && segment_distance_sq(point,m.a,m.b)<=0.04 {hit=true;break}
+    }
+    if !hit {reject("Anchor point must lie within 0.20 mm of an emitted outer wall")?}
+    let delta=0.0f64
+    for k in 1..=4u64 {
+        let i=a.layer-6+k
+        let before=ramp_plane(window,k,prior[k-1],prior[k])
+        let after=ramp_plane(window,k,mask.folds[i-1],mask.folds[i])
+        delta+=after.total.isolated_mm-before.total.isolated_mm
+        if k==4 && after.total.isolated_mm>=before.total.isolated_mm-0.5 {
+            reject("Branch did not reduce isolated wall by 0.5 mm on the requested plane")?
+        }
+        a.planes.push(AnchorPlane{z_mm:window.planes[k].z,before:move before,after:move after})
+    }
+    if delta>=0.0 {reject("Branch did not improve the complete affected window")?}
+}

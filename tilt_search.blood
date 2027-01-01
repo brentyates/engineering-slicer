@@ -1,0 +1,142 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct TiltReport {
+    checked:bool=false,found:bool=false,tested:u64=0,eligible:u64=0
+    config:TiltConfig=TiltConfig{},planes:Vec<str> = ["zx","zy","xy"]
+    triangles:u64=0,volume_mm3:f64=0.0,exported:bool=false,export_volume_mm3:f64=0.0
+    selected:Vec<TiltPose> = [],shortlist:Vec<TiltPose> = [],axial:Vec<TiltPose> = [],samples:Vec<TiltPose> = []
+    note:str="Geometry screen before slicing. Plane IDs index planes. Build +Z runs from the first named source axis toward the second. Rotate by frame and subtract origin. Tip depth measures material above the final sampling plane on the chosen layer grid after a 0.20 mm first layer, independent of the shape of the tip. Base is signed section area at 0.10 mm. Low steep sums projected steep undersides from the base sample up to the third layer center, counting overlaps. Steep is projected downward area above 0.20 mm below the threshold angle. Protected normals are within 45 degrees of the chosen direction. Not an adhesion, clearance, support access or strength test. Reslice the rotated STL upright and reassign all intent."
+}
+
+fn tilt_config(o:Options) -> TiltConfig needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    for key in o.data.keys_view() {
+        if !among(["model","output","layer","plane","degrees","window_deg","min_tip_mm","step_deg","min_base_mm2","max_low_mm2","max_height_mm","margin_mm","threshold_deg","protect","max_protected_mm2","load","max_load_z","all_poses"],key) {
+            reject("Unknown tilt option $key")?
+        }
+    }
+    let cfg=TiltConfig{}
+    cfg.plane=opt(o,"plane","all")
+    if !among(["zx","zy","xy","all"],cfg.plane) {reject("Use zx, zy, xy or all for tilt plane")?}
+    cfg.step=integer(o,"step_deg",5,1,90)?
+    if 90%cfg.step!=0 {reject("Choose a step dividing 90 degrees")?}
+    if o.data.contains("degrees") {
+        if cfg.plane=="all" || o.data.contains("step_deg") {reject("For a fixed angle specify one plane and omit the step")?}
+        cfg.angle=real(o,"degrees",0.0,0.0,359.99)?
+        if (cfg.angle*100.0-(cfg.angle*100.0).round()).abs()>1e-7 {reject("Use hundredths of a degree")?}
+    }
+    cfg.window_deg=real(o,"window_deg",0.0,0.0,5.0)?
+    if (cfg.window_deg*100.0-(cfg.window_deg*100.0).round()).abs()>1e-7 || (cfg.window_deg>0.0 && cfg.angle<0.0) {
+        reject("Use a window in hundredths of a degree with one center angle")?
+    }
+    cfg.layer=real(o,"layer",0.20,0.12,0.20)?
+    if cfg.layer!=0.12 && cfg.layer!=0.20 {reject("Choose a 0.12 or 0.20 mm tilt grid")?}
+    cfg.min_tip_mm=real(o,"min_tip_mm",0.0,0.0,if cfg.layer==0.12 {0.119f64} else {0.199f64})?
+    cfg.max_low=real(o,"max_low_mm2",1e9,0.0,1e9)?
+    cfg.min_base=real(o,"min_base_mm2",5.0,0.0,65536.0)?
+    cfg.max_height=real(o,"max_height_mm",250.0,0.2,250.0)?
+    cfg.margin=real(o,"margin_mm",7.0,0.0,100.0)?
+    cfg.threshold=real(o,"threshold_deg",30.0,1.0,89.0)?
+    cfg.max_z=real(o,"max_load_z",1.0,0.0,1.0)?
+    if o.data.contains("load") {
+        let vals=std.json.decode<Vec<f64>>(opt(o,"load",""))?
+        if vals.len()!=3 {reject("Provide a 3D load direction")?}
+        let v=V{x:vals[0],y:vals[1],z:vals[2]}
+        let mag=length(v)
+        if !(mag>=1e-8 && mag<1e8) {reject("Use a finite nonzero load direction")?}
+        cfg.load=V{x:v.x/mag,y:v.y/mag,z:v.z/mag}
+    } else if o.data.contains("max_load_z") {reject("The load limit needs a load direction")?}
+    let face=opt(o,"protect","none")
+    if face!="none" {
+        let matched=false
+        for i in 0..6u64 {
+            if face!=up_axis(i) {continue}
+            matched=true
+            cfg.protect=V{x:rotate(V{x:1.0,y:0.0,z:0.0},i.to_i64()).z,y:rotate(V{x:0.0,y:1.0,z:0.0},i.to_i64()).z,z:rotate(V{x:0.0,y:0.0,z:1.0},i.to_i64()).z}
+        }
+        if !matched {reject("Choose a protected source direction x, -x, y, -y, z or -z")?}
+        cfg.max_protected=real(o,"max_protected_mm2",0.0,0.0,1e9)?
+    } else if o.data.contains("max_protected_mm2") {reject("Choose a protected direction for this limit")?}
+    move cfg
+}
+
+fn tilt_better(a:TiltPose,b:TiltPose) -> bool {
+    if a.steep_mm2!=b.steep_mm2 {return a.steep_mm2<b.steep_mm2}
+    if a.base_mm2!=b.base_mm2 {return a.base_mm2>b.base_mm2}
+    a.size.z<b.size.z
+}
+
+fn tilt_sweep(mesh:Mesh,opts:Options) -> TiltReport needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.json.Bad} {
+    let cfg=tilt_config(opts)?
+    let full=flag(opts,"all_poses",false)?
+    if mesh.skipped!=mesh.fine.len() || !paired_source(mesh) {reject("Tilt needs a closed source mesh with paired edges and no collapsed facets")?}
+    let src=tilt_source(mesh,cfg)
+    if src.volume<=0.0 {reject("Check outward winding before screening")?}
+    let report=TiltReport{checked:true,volume_mm3:src.volume,triangles:src.faces.len()}
+    for plane in report.planes {
+        if cfg.plane!="all" && cfg.plane!=plane {continue}
+        let ids=Vec.new<u64>()
+        if cfg.angle>=0.0 {
+            let center=(cfg.angle*100.0).round().to_u64()
+            let radius=(cfg.window_deg*100.0).round().to_u64()
+            for k in 0..=radius*2 {ids.push((36000+center+k-radius)%36000)}
+        } else {
+            for degree in 0..360u64 {
+                if degree%cfg.step==0 {ids.push(degree*100)}
+            }
+        }
+        let rows=std.tasks.par_map_dynamic(ids.view_of(),2) { d => tilt_at(src,cfg,plane,d) }
+        for r in rows {
+            report.tested+=1
+            if full {report.samples.push(r)}
+            if (r.degrees*100.0).round().to_u64()%9000==0 {report.axial.push(r)}
+            if !r.eligible {continue}
+            report.eligible+=1
+            let n=report.shortlist.len()
+            if n==10 && !tilt_better(r,report.shortlist[n-1]) {continue}
+            if n<10 {report.shortlist.push(r)}
+            let at=report.shortlist.len()-1
+            while at>0 && tilt_better(r,report.shortlist[at-1]) {
+                report.shortlist[at]=report.shortlist[at-1]
+                at-=1
+            }
+            report.shortlist[at]=r
+        }
+    }
+    if report.eligible>0 {report.found=true;report.selected.push(report.shortlist[0])}
+    report.config=move cfg
+    move report
+}
+
+fn tilt_stl(mesh:Mesh,mut report:TiltReport) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed} {
+    let pose=report.selected[0]
+    let bytes=header()
+    for n in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=if n<mesh.faces.len() {mesh.faces[n]} else {mesh.fine[n-mesh.faces.len()]}
+        write_face(mut bytes,Tri{a:sub(tilt_point(pose.frame,t.a),pose.origin),b:sub(tilt_point(pose.frame,t.b),pose.origin),c:sub(tilt_point(pose.frame,t.c),pose.origin)})
+    }
+    bytes.put_u32_le(80,report.triangles.to_u32())
+    let rotated=read_mesh(bytes)?
+    if rotated.faces.len()+rotated.fine.len()!=report.triangles || !paired_source(rotated) {reject("Rotation changed mesh topology at binary32 precision")?}
+    let v=0.0f64
+    for t in rotated.faces {v+=facet_volume(t)}
+    for t in rotated.fine {v+=facet_volume(t)}
+    if (v-report.volume_mm3).abs()>report.volume_mm3*0.00001 {reject("Volume changed after rotation")?}
+    report.exported=true
+    report.export_volume_mm3=v
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn tilt_command(o:Options,root:str) -> TiltReport needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let path=scoped(root,opt(o,"model",""))?
+    let target=opt(o,"output","")
+    let dest=""
+    if !target.is_empty() {
+        dest=scoped(root,target)?
+        if !(dest.ends_with(".stl") || dest.ends_with(".STL")) || std.sys.Fs.exists(dest)? {reject("Choose a new .stl output")?}
+    }
+    let mesh=read_mesh(std.sys.Fs.read(path)?)?
+    let report=tilt_sweep(mesh,o)?
+    if report.found && !dest.is_empty() {std.sys.Fs.write_atomic(dest,tilt_stl(mesh,mut report)?)?}
+    move report
+}

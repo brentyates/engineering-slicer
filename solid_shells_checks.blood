@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+// Two copies of a box in a single 3MF resource. Their triangles are
+// interleaved and their meeting planes share coordinates, never indices.
+fn adjoining_boxes(fault:str) -> zip.Archive fails {zip.Error} {
+    let archive=zip.Archive.new()
+    let xml=r#"<model unit="millimeter"><resources><object id="7" type="model"><mesh><vertices>"#
+    for base in [0u64,10] {
+        for z in [0u64,4] {
+            for xy in [[0u64,0],[10,0],[10,8],[0,8]] {
+                xml.push("<vertex x=\"${base+xy[0]}\" y=\"${xy[1]}\" z=\"$z\"/>")
+            }
+        }
+    }
+    xml.push("</vertices><triangles>")
+    for t in [[0u64,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]] {
+        for k in [0u64,8] {
+            if k==8 && fault=="open" && t[0]==0 && t[1]==2 {continue}
+            let reverse=k==8 && (fault=="inside" || (fault=="flipped" && t[0]==0 && t[1]==2))
+            let b=if reverse {t[2]} else {t[1]}
+            let c=if reverse {t[1]} else {t[2]}
+            xml.push("<triangle v1=\"${k+t[0]}\" v2=\"${k+b}\" v3=\"${k+c}\"/>")
+        }
+    }
+    xml.push("</triangles></mesh></object></resources><build><item objectid=\"7\"/></build></model>")
+    archive.put("3D/3dmodel.model",xml,.Deflated)?
+    move archive
+}
+
+test "closed solids remove shared faces from every cut and preserve the source on project replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let a=adjoining_boxes("")?
+        let row=StudioMember{source_plate:1,item:1,object_id:7,instance_id:0}
+        let d=member_desk(a,row)?
+        assert d.board.assets[0].shell_ends.len()==2 && d.board.assets[0].shell_ends[0]==12
+        assert d.board.assets[0].faces.len()==24
+        assert d.plan.layers==20
+        let raw=model_archive(d.board,d.plan,d.job)?
+        let board=decode_board("boxes.3mf",raw)?
+        assert board.assets[0].shell_ends==d.board.assets[0].shell_ends
+        validate(board.assets[0])?
+        let count=0u64
+        let idx=schedule(board,d.plan,d.plan.parts[0],mut count)?
+        for bin in idx.bins {
+            let s=indexed_section(idx,bin)
+            assert s.valid && s.paths.len()==9 && s.paths[0]==4
+            assert (skin_area_mm2(s.paths)-160.0).abs()<0.000001
+            // The projection grid uses 100 times as many units per axis.
+            let precise=model_section(idx,bin.index,d.plan.parts[0])
+            assert precise.valid && (skin_area_mm2(precise.paths)/10000.0-160.0).abs()<0.000001
+        }
+        assert model_archive(board,d.plan,d.job)?==raw
+        let changed=zip.Archive.from_bytes(raw)?
+        changed.put("Metadata/positive-shells.json","[3]",.Deflated)?
+        let broken:Option<Board>=try decode_board("bad.3mf",changed.to_bytes())
+        assert broken.is_none()
+    }
+}
+
+test "closed solids reject missing triangles, reversed shells and inconsistent winding" {
+    provide {std.sys.Host} {
+        for reason in ["open","flipped","inside"] {
+            let a=adjoining_boxes(reason)?
+            let bad:Option<Desk>=try member_desk(a,StudioMember{object_id:7,instance_id:0})
+            assert bad.is_none()
+        }
+    }
+}
+
+test "closed solids keep a real clearance gap and remove double counted overlap" {
+    provide {std.sys.Host} {
+        let d=member_desk(adjoining_boxes("")?,StudioMember{object_id:7,instance_id:0})?
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+        for shift in [0.025f64,-2.0] {
+            let faces=idx.faces.clone()
+            for i in 0..faces.len() {
+                if idx.solids[i]==0 {continue}
+                faces[i].a.x+=shift
+                faces[i].b.x+=shift
+                faces[i].c.x+=shift
+            }
+            let s=solid_section(faces,idx.bins[0],idx.solids,false)
+            assert s.valid
+            if shift>0.0 {
+                assert s.paths.len()==18 && (skin_area_mm2(s.paths)-160.0).abs()<0.000001
+            } else {
+                assert s.paths.len()==9 && (skin_area_mm2(s.paths)-144.0).abs()<0.000001
+            }
+        }
+    }
+}
+
+test "closed solids hold checked export for proven narrow tips and retain printable islands" {
+    provide {std.sys.Host} {
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        let p=Section{valid:true,index:0,paths:[4,0,0,900,0,900,900,0,900]}
+        let pair=Section{valid:true,index:1,paths:[4,0,0,250,0,250,900,0,900,4,2300,0,2600,0,2600,900,2300,900]}
+        assert terminal_layers([p.clone(),pair.clone()],d.job,true)==1
+        assert terminal_layers([p.clone(),pair.clone()],d.job,false)==0
+        assert terminal_layers([p.clone(),pair.clone(),p.clone()],d.job,true)==0
+        pair.paths[12]=2900
+        pair.paths[14]=2900
+        assert terminal_layers([p.clone(),pair.clone()],d.job,true)==0
+        let r=ProjectCheck{passages_match:true,positive_shells:2,narrow_tip_sections:1,scheduled_layers:20,layers:19}
+        compare_reopened(mut r,"G1 X0\n","G1 X0\n")
+        export_verdict(mut r)
+        assert r.exact && r.stage=="narrow_tip" && !r.passed && !r.checked_export_available
+    }
+}

@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+// One-shot expansion. Only the resolved per-feature settings go into a
+// project, so a later change to the source cannot retarget other holes.
+fn bridge_target(design:Intent,scale:f64,top:u64,source:u64,target:u64) -> bool {
+    let n=design.features.len()
+    if source>=n || target>=n || source==target {return false}
+    let f=design.features[source]
+    let t=design.features[target]
+    if bridge_count(f.bridge)==0 || f.role!="bolt" || t.role!="unassigned" || t.bridge!="none" ||
+       t.first_layer!=f.first_layer || t.last_layer!=f.last_layer ||
+       (t.diameter-f.diameter).abs()*scale>1e-6 {return false}
+    let a=head_track(design,source,scale,top)
+    let b=head_track(design,target,scale,top)
+    if a>=n || b>=n || a==b {return false}
+    let h=design.features[a]
+    let other=design.features[b]
+    h.role=="bolt" && other.role=="unassigned" && other.bridge=="none" &&
+        (other.diameter-h.diameter).abs()*scale<=1e-6
+}
+
+fn bridge_selection(mut design:Intent,scale:f64,top:u64,source:u64,targets:Vec<u64>) -> str {
+    let n=design.features.len()
+    if targets.is_empty() || targets.len()>15 {return "Select one to fifteen matching bolt passages."}
+    if source>=n || bridge_count(design.features[source].bridge)==0 {
+        return "Choose an existing Open or Film passage as the source."
+    }
+    // Validate the whole request before changing either member of any pair.
+    let heads=Vec.new<u64>()
+    for i in 0..targets.len() {
+        let k=targets[i]
+        if k>=n {return "Unknown destination. Use the passage name from the current part."}
+        let name=design.features[k].name
+        if !bridge_target(design,scale,top,source,k) {
+            return "$name needs two unassigned sections with matching diameters and layer ranges."
+        }
+        let h=head_track(design,k,scale,top)
+        for j in 0..i {
+            if targets[j]==k || heads[j]==h {return "$name repeats a selected fastener."}
+        }
+        heads.push(h)
+    }
+    let a=head_track(design,source,scale,top)
+    let walls=design.features[a].walls
+    let f=design.features[source].clone()
+    for i in 0..targets.len() {
+        let h=heads[i]
+        let k=targets[i]
+        design.features[h].role="bolt"
+        design.features[h].walls=walls
+        design.features[k].role="bolt"
+        design.features[k].walls=f.walls
+        design.features[k].bridge=f.bridge.clone()
+        design.features[k].min_passage_mm=f.min_passage_mm
+        design.features[k].min_head_mm=f.min_head_mm
+        design.features[k].min_head_depth_mm=f.min_head_depth_mm
+    }
+    design.review.confirmed=false
+    ""
+}
+
+fn expand_bridges(mut job:Job,items:Vec<Piece>,names:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    check_intent(job,items)?
+    if items.len()!=1 || !job.experimental || !named_seats(job.intent) || names.len()>1050 {
+        reject_input("Use one experimental part with an assigned Open or Film passage.")?
+    }
+    let ids=Vec.new<u64>()
+    for raw in names.split(",") {
+        let name=raw.trim()
+        let k=feature_id(job.intent,name)
+        if name.is_empty() || k>=job.intent.features.len() {
+            if !short_label(name) {reject_input("Unknown passage name. Use existing feature names.")?}
+            reject_input("Unknown passage '$name'. Use existing feature names.")?
+        }
+        ids.push(k)
+    }
+    if ids.len()<2 {reject_input("Use the source passage followed by the target passages, for example H32,H2,H8.")?}
+    let targets=Vec.new<u64>()
+    for i in 1..ids.len() {targets.push(ids[i])}
+    // arrange and named_seat subsequently check actual layer and mesh bounds.
+    let problem=bridge_selection(mut job.intent,items[0].scale,std.u64.MAX,ids[0],targets)
+    if !problem.is_empty() {
+        for id in ids {
+            if !short_label(job.intent.features[id].name) {reject(problem)?}
+        }
+        reject_input(problem)?
+    }
+}
+
+fn bridge_revision(design:Intent,scale:f64,source:u64) -> str {
+    hex_digest(std.crypto.sha256("$source/$scale/${std.json.encode(design)}"))
+}
+
+fn copy_bridge_form(mut d:Desk,form:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    if d.preview || d.machine!="x1c" || d.plan.parts.len()!=1 || d.plan.tools.preview_only || !d.job.experimental {return}
+    let source=0u64
+    let version=""
+    let targets=Vec.new<u64>()
+    if form.len()>1024 {reject("Unexpected bridge form")?}
+    for field in form.split("&") {
+        let pair=field.split("=")
+        if pair.len()!=2 {reject("Invalid bridge choice")?}
+        if pair[0]=="revision" && version.is_empty() && pair[1].len()==64 {version=pair[1].clone();continue}
+        let id=std.num.parse_u64(pair[1]) ?? 0
+        if id==0 || id>d.job.intent.features.len() {reject("Unknown bridge feature")?}
+        if pair[0]=="source" && source==0 {source=id}
+        else if pair[0]=="target" {targets.push(id-1)}
+        else {reject("Invalid bridge field")?}
+    }
+    let scale=d.board.items[0].scale
+    if source==0 || version!=bridge_revision(d.job.intent,scale,source-1) {
+        d.status="The bolt settings changed. Select matching holes again."
+        return
+    }
+    let state=snapshot(d)
+    let problem=bridge_selection(mut state.job.intent,scale,d.plan.parts[0].layers,source-1,targets)
+    if !problem.is_empty() {d.status=move problem;return}
+    state.studio_config=""
+    apply_change(mut d,move state,"Updated ${targets.len()} matching bolt pairs. Slice to check each opening.",false)?
+}

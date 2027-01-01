@@ -1,0 +1,186 @@
+namespace engineering_slicer
+
+// FillBase::connect_infill. Store the walk between adjacent line ends
+// once, including every intervening corner in contour order.
+struct GridWalk {
+    edge:u64, to:u64, length:f64, corners:Vec<XY>=[]
+}
+
+fn grid_walks(field:Vec<XY>,ends:Vec<XY>) -> Vec<GridWalk> {
+    let n=field.len()
+    let m=ends.len()
+    let edge=Vec.new<u64>()
+    for p in ends {
+        let i=band_edge(p,field)
+        if i==n {return []}
+        edge.push(i)
+    }
+    let walks=Vec.new<GridWalk>()
+    for k in 0..m {
+        let i=edge[k]
+        let walk=GridWalk{edge:i,to:m,length:0.0}
+        let prev=ends[k]
+        for _ in 0..=n {
+            let q=field[(i+1)%n]
+            let d=dist(prev,q)
+            let nearest=d+2.0
+            for j in 0..m {
+                if j==k || edge[j]!=i || dist(ends[j],q)>=d+1.0 {continue}
+                let gap=dist(prev,ends[j])
+                if gap<nearest {walk.to=j;nearest=gap}
+            }
+            if walk.to<m {
+                walk.length+=nearest
+                break
+            }
+            walk.length+=d
+            walk.corners.push(q)
+            prev=q
+            i=(i+1)%n
+        }
+        if walk.to==m || walk.length<2.0 {return []}
+        walks.push(move walk)
+    }
+    move walks
+}
+
+fn hook_interval(walks:Vec<GridWalk>,start:u64) -> u64 {
+    let prior=walks.len()
+    for i in 0..walks.len() {if walks[i].to==start {prior=i}}
+    if prior==walks.len() || walks[start].length<walks[prior].length {return prior}
+    start
+}
+
+fn grid_hook(ends:Vec<XY>,walks:Vec<GridWalk>,start:u64,reach:f64) -> Vec<XY> {
+    let k=hook_interval(walks,start)
+    let forward=k==start
+    if k>=walks.len() || walks[k].length<reach {return []}
+    let path=walks[k].corners.clone()
+    if !forward {path.reverse()}
+    path.push(ends[if forward {walks[k].to} else {k}])
+    let hook:Vec<XY>=[ends[start]]
+    let length=reach
+    for q in path {
+        let p=hook[hook.len()-1]
+        let d=dist(p,q)
+        if d>=length {
+            hook.push(clip_crossing(p,q,length/d))
+            return move hook
+        }
+        hook.push(q)
+        length-=d
+    }
+    []
+}
+
+// FillBase::mark_boundary_segments_touching_infill clips both
+// ends before checking overlap with candidate boundary walks.
+fn blocked_walk(a:XY,b:XY,ends:Vec<XY>,spacing:f64) -> bool {
+    let margin=1.7*spacing
+    let r2=0.64*spacing*spacing
+    for i in 0..ends.len()/2 {
+        let p=ends[i*2]
+        let q=ends[i*2+1]
+        let d=dist(p,q)
+        if d<=2.0*margin {continue}
+        let c=clip_crossing(p,q,margin/d)
+        let e=clip_crossing(q,p,margin/d)
+        if segment_distance_sq(c,a,b)<=r2 || segment_distance_sq(e,a,b)<=r2 ||
+           segment_distance_sq(a,c,e)<=r2 || segment_distance_sq(b,c,e)<=r2 ||
+           tower_crossing(a,b,c,e).is_some() {return true}
+    }
+    false
+}
+
+fn clear_walk(ends:Vec<XY>,walk:GridWalk,start:u64,spacing:f64) -> bool {
+    let at=ends[start]
+    for p in walk.corners {
+        if blocked_walk(at,p,ends,spacing) {return false}
+        at=p
+    }
+    !blocked_walk(at,ends[walk.to],ends,spacing)
+}
+
+fn contour_grid(field:Vec<XY>,spacing:f64,density:f64) -> Vec<XY> {
+    let runs=grid_runs(field,[],spacing,density,false,false)
+    if runs.len()!=1 {return []}
+    runs[0].clone()
+}
+
+// Join shortest unused intervals without creating cycles. At a
+// concavity a blocked link can leave several independent runs.
+fn grid_runs(field:Vec<XY>,source:Vec<XY>,spacing:f64,density:f64,check:bool,odd:bool) -> Vec<Vec<XY>> {
+    let ends=sweep_chords(field,source,spacing,density,false,true)
+    let n=ends.len()
+    if n<4 {return []}
+    let walks=grid_walks(field,ends)
+    if walks.len()!=n {return []}
+    let usable=Vec.new<bool>()
+    for i in 0..n {usable.push(!check || clear_walk(ends,walks[i],i,spacing))}
+    let link=Vec.new<u64>()
+    let group=Vec.new<u64>()
+    for i in 0..n {link.push(n);group.push(i/2)}
+    for _ in 1..n/2 {
+        let length=2000000.0
+        let a=n
+        for k in 0..n {
+            let b=walks[k].to
+            if !usable[k] || link[k]!=n || link[b]!=n || group[k]==group[b] {continue}
+            if walks[k].length<length {a=k;length=walks[k].length}
+        }
+        if a==n {break}
+        let b=walks[a].to
+        link[a]=b
+        link[b]=a
+        let old=group[b]
+        for i in 0..n {if group[i]==old {group[i]=group[a]}}
+    }
+    let runs=Vec.new<Vec<XY>>()
+    let done=Set.new<u64>()
+    for i in 0..n {
+        if link[i]!=n || done.contains(group[i]) {continue}
+        let _=done.insert(group[i])
+        let run=walk_grid(ends,walks,link,i,spacing,check)
+        if check && link[i^1]!=n && walks[i^1].to!=link[i^1] {run.reverse()}
+        if odd {run.reverse()}
+        if run.is_empty() {return []}
+        runs.push(move run)
+    }
+    move runs
+}
+
+fn grid_anchor(ends:Vec<XY>,walks:Vec<GridWalk>,start:u64,spacing:f64,check:bool) -> Vec<XY> {
+    // A crossing stroke can already cover an endpoint after its
+    // margins are clipped. Both anchor directions then have zero reach.
+    if check && blocked_walk(ends[start],ends[start],ends,spacing) {return [ends[start]]}
+    grid_hook(ends,walks,start,4.0*spacing)
+}
+
+fn walk_grid(ends:Vec<XY>,walks:Vec<GridWalk>,link:Vec<u64>,start:u64,spacing:f64,check:bool) -> Vec<XY> {
+    let n=ends.len()
+    let out=grid_anchor(ends,walks,start,spacing,check)
+    if out.is_empty() {return []}
+    out.reverse()
+    let k=start^1
+    for _ in 0..n/2 {
+        let j=link[k]
+        if j==n {break}
+        out.push(ends[k])
+        if walks[k].to==j {
+            for q in walks[k].corners {out.push(q)}
+        } else {
+            let corners=walks[j].corners.view_of()
+            for i in 0..corners.len() {out.push(corners[corners.len()-1-i])}
+        }
+        out.push(ends[j])
+        k=j^1
+    }
+    if link[k]!=n || k==start {return []}
+    let side=hook_interval(walks,start)
+    if side==hook_interval(walks,k) && walks[side].length<8.0*spacing {return []}
+    let tail=grid_anchor(ends,walks,k,spacing,check)
+    if tail.is_empty() {return []}
+    for q in tail {out.push(q)}
+    for p in mut out {p.x*=0.00001;p.y*=0.00001}
+    move out
+}

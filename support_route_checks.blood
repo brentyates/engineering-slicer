@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+fn trial_run(x:f64,y:f64) -> Stroke {
+    Stroke{a:XY{x,y:4.0},b:XY{x:y,y:4.0},kind:.Support}
+}
+
+test "support route preserves boundary strokes, arc chains and orientation" {
+    let ring=trial_run(12.0,14.0)
+    ring.arc=1
+    let model=trial_run(51.0,52.0)
+    model.kind=.Wall
+    let lines:Vec<Stroke>=[trial_run(0.0,1.0),trial_run(40.0,39.0),ring,trial_run(14.0,12.0),trial_run(7.0,2.0),trial_run(49.0,50.0),model]
+    let result=shorten_support(mut lines)
+    assert result.changed==1 && result.retract_after<=result.retract_before && result.travel_after_mm<result.travel_before_mm
+    assert lines[0].a.x==0.0 && lines[0].b.x==1.0 && lines[5].b.x==50.0 && lines[6].kind==.Wall
+    assert lines[1].a.x==2.0 && lines[1].b.x==7.0
+    assert lines[2].arc==1 && lines[2].a.x==12.0 && lines[2].b.x==14.0 && lines[3].b.x==12.0
+}
+
+test "support route retains a good original, near joins and huge layers" {
+    let seq:Vec<Stroke>=[trial_run(1.0,2.0),trial_run(2.0001,3.0),trial_run(5.0,6.0),trial_run(9.0,10.0)]
+    let r=shorten_support(mut seq)
+    assert r.checked==1 && r.changed==0 && r.travel_after_mm==r.travel_before_mm && seq[1].a.x==2.0001
+    for i in 0..1025u64 {seq.push(trial_run(22.0,23.0))}
+    assert shorten_support(mut seq).limited==1 && seq[1].a.x==2.0001
+}
+
+test "support route option, process reload and undo require explicit experimental mode" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        for flags in [["--support","--support-route","short"],["--experimental","--support-route","short"],["--support","--support-route","other"]] {
+            let o=arguments(["plan",p.clone(),flags[0].clone(),flags[1].clone(),flags[2].clone()])?
+            let invalid:Option<Job>=try to_job(o,"plan","balanced")
+            assert invalid.is_none()
+        }
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--support"])?)?
+        assert d.job.support_route=="local"
+        command(mut d,"up34")?
+        assert d.job.experimental && d.job.support_route=="short" && tools_list().contains("support_route")
+        let opts=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut opts,d.job)?
+        assert to_job(opts,"plan","balanced")?.support_route=="short"
+        command(mut d,"up5")?
+        assert !d.job.support && d.job.support_route=="local"
+        command(mut d,"part-undo")?
+        assert d.job.support_route=="short" && d.job.support
+        command(mut d,"part-undo")?
+        assert d.job.support_route=="local" && !d.job.experimental
+    }
+}
+
+test "support route deposit checks accept reorder but catch geometry, E, arc and model changes" {
+    provide {std.sys.Host} {
+        let pre="; Engineering Slicer test experimental X1C export. Hardware untested.\nM83 ; use relative distances for extrusion\n; CHANGE_LAYER\nG1 Z.2\n; FEATURE: support\n"
+        let one="G1 X1 Y4\nG1 X2 Y4 E.1\n"
+        let reversed="G1 X2 Y4\nG1 X1 Y4 E.1\n"
+        let two="G1 X6 Y4\nG2 X8 Y4 I1 J0 E.2\n"
+        let tail="; FEATURE: Outer wall\nG1 X9 Y4\nG1 X11 Y4 E.3\n; MACHINE_END_GCODE_START\n"
+        let control="$pre$one$two$tail"
+        let candidate="$pre$two$reversed$tail"
+        let result=compare_deposits(control,candidate)?
+        assert result.same_deposits && result.reference_model==1 && result.candidate_support==2
+        for changed in [candidate.replace("E.1","E.10001"),candidate.replace("G2 ","G3 "),candidate.replace("I1","I1.001"),candidate.replace("X1 Y4","X1.001 Y4"),"$pre$two$one$one$tail"] {
+            let mismatch=compare_deposits(control,changed)?
+            assert !mismatch.same_deposits && mismatch.first_support_difference==1 && mismatch.first_model_difference==0
+        }
+        assert compare_deposits(control,candidate.replace("X11","X12"))?.first_model_difference==1
+        let bad:Option<DepositCheck>=try compare_deposits(control,candidate.replace("Z.2","Z.4"))
+        assert bad.is_none()
+    }
+}
+
+test "support route preserves every stroke and never trades distance for retractions" {
+    for count in 4..95u64 {
+        let paths=Vec.new<Stroke>()
+        let seed=count
+        for i in 0..count {
+            seed=(seed*16807)%2147483647
+            let x=(seed%4000).to_f64()*0.05
+            let line=trial_run(x,x+0.57)
+            line.intent_id=(i+1).to_u8()
+            paths.push(line)
+        }
+        let original=paths.clone()
+        let r=shorten_support(mut paths)
+        assert r.checked==1 && r.travel_after_mm<=r.travel_before_mm && r.retract_after<=r.retract_before
+        assert original.len()==paths.len() && paths[0].a.x==original[0].a.x && paths[count-1].b.x==original[count-1].b.x
+        let seen=Vec.new<bool>()
+        for _ in 0..count {seen.push(false)}
+        for line in paths {
+            let index=line.intent_id.to_u64()-1
+            assert !seen[index]
+            seen[index]=true
+            let old=original[index]
+            assert (line.a.x==old.a.x && line.b.x==old.b.x) || (line.a.x==old.b.x && line.b.x==old.a.x)
+        }
+    }
+}

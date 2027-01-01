@@ -1,0 +1,53 @@
+# Engineering Slicer
+
+A native macOS slicer written in [Blood](https://github.com/anomalyco/blood). Prepare functional parts, inspect the toolpaths and let an agent edit the same plate you see. Manual and AI edits share one undo history.
+
+**Experimental and offline.** The first target is the Bambu Lab X1 Carbon with a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. No physical print has been qualified. A successful archive check verifies file consistency and specific motion constraints. It cannot confirm fit, adhesion, strength or safe operation on a particular printer.
+
+## Start on Apple Silicon
+
+Use Xcode Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Run from the extracted source directory.
+
+```sh
+blood --version
+blood pkg fetch --frozen
+blood check --frozen
+mkdir -p build
+BLOOD_JOBS=4 blood build --release --frozen -o build/engineering-slicer
+build/engineering-slicer studio examples/coupon.stl --plate supertack
+```
+
+For X1C checks, install Bambu Studio locally. The app searches Applications for the required templates and verifies their contents. If needed, set the profile path before starting the executable. Use the actual app name on your Mac.
+
+```sh
+export ENGINEERING_SLICER_X1C_PROFILES="/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/machine"
+build/engineering-slicer preflight
+```
+
+If preflight rejects a profile, leave the digest checks enabled. The [Mac build guide](START.md) includes bundling and an offline two-part exercise.
+
+## Try it
+
+1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move XY** switches to a top view for positioning.
+2. Choose **Objects → duplicate**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
+3. **Slice plate** computes the paths. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
+4. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
+
+## Use an agent
+
+```sh
+build/engineering-slicer live status
+build/engineering-slicer live inspect
+build/engineering-slicer live find object-process
+```
+
+Connect a stdio client to `build/engineering-slicer live-mcp` for the current window. **Pause** stops live control. For an independent headless session use `build/engineering-slicer mcp --root "$PWD/examples"`. Read [live control and MCP](LIVE.md) before editing a document. Only give file access to trusted clients. A client may send tool results to its own model provider.
+
+## Evidence and limitations
+
+* [Two identical rails with different settings](validation/process207/README.md) illustrates shared document edits, undo, estimated material and program replay.
+* [Fixed placement and Bambu Studio](validation/plate206/README.md) reports independent comparisons. Both slicers can flag or produce geometry that deserves further inspection. This project has no general byte-parity claim.
+* [Blood evaluation](BLOOD.md) describes testing and timings. [Algorithm references](UPSTREAM.md) trace the Studio source used in the work.
+* Multi-material and engineering experiments are incomplete. Keep them separate from the ordinary single-spool workflow.
+
+See [Contributing](CONTRIBUTING.md). Released under the [GNU AGPL version 3 only](LICENSE). See [notices and attribution](NOTICE.md).

@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+test "automatic branch samples clipped outer walls in path order and excludes the fine exit and horizontal spans" {
+    let a=XY{x:73.0,y:82.0}
+    let b=XY{x:73.4,y:92.0}
+    let c=XY{x:73.0,y:102.0}
+    let plane=WallPlane{roles:[1,1],trace:WallTrace{marks:[WallMark{a,b},WallMark{a:b,b:c}]}}
+    let scan=BranchScan{collect:true,first:18}
+    let row=WallContact{layer:17,role:"Outer wall",z_mm:3.0,longest:MissRun{first_mark:0,last_mark:1,
+        start:tower_between(a,b,0.5),end:tower_between(b,c,0.5),length_mm:dist(a,b)}}
+    collect_branch(mut scan,row,plane)
+    assert scan.sites.is_empty()
+    row.layer=18
+    collect_branch(mut scan,row,plane)
+    assert scan.sites.len()==1 && scan.sites[0].points.len()==16
+    let points=scan.sites[0].points
+    assert points[0].y>87.0 && points[15].y<97.0 && points[7].x>73.38
+    row.role="Inner wall"
+    collect_branch(mut scan,row,plane)
+    row.role="Outer wall"
+    row.longest.end.y=row.longest.start.y
+    collect_branch(mut scan,row,plane)
+    assert scan.sites.len()==1
+}
+
+test "automatic branch skips unreachable sites and fits mirrored supports near the shoulder center" {
+    for dir in [-1i64,1i64] {
+        let x=if dir<0 {74000i64} else {182000i64}
+        let (s,f)=branch_fixture(x,dir)
+        let mask=Supports{masks:[],overhangs:[],folds:move f}
+        let row=BranchSite{layer:8,span:12.0}
+        let pos=(x+dir*1000).to_f64()*0.001
+        for y in [97.0f64,90.5,84.0] {row.points.push(WallTarget{x:pos,y,z:1.6})}
+        let scan=BranchScan{sites:[BranchSite{layer:8,span:14.0,points:[WallTarget{x:30.0,y:32.0,z:1.6}]},move row]}
+        let prior=Vec.new<Vec<WallMark>>()
+        let count=0u64
+        let result=choose_branch(scan,s.view_of(),mut mask,mut prior,mut count)
+        assert count==1 && prior.len()==5 && result.layer==8 && result.target.y==90.5
+        assert result.ramp.len()==3 && micron(result.ramp[2].b.y)==99525
+        assert strand_verify(mask.folds).unsupported_layer==0
+    }
+}
+
+test "automatic branch with no feasible seed or no remaining budget preserves control paths" {
+    let (s,f)=branch_fixture(74000,-1)
+    let mask=Supports{masks:[],overhangs:[],folds:move f}
+    let before=std.json.encode(mask.folds)
+    let scan=BranchScan{sites:[BranchSite{layer:8,span:15.0,points:[WallTarget{x:73.0,y:92.0,z:1.6}]}]}
+    let prior=Vec.new<Vec<WallMark>>()
+    let count=64u64
+    let limited=choose_branch(scan,s.view_of(),mut mask,mut prior,mut count)
+    assert limited.layer==0 && count==64 && std.json.encode(mask.folds)==before
+    count=0
+    s[6].paths=[4,72800,93000,73100,93000,73100,95000,72800,95000]
+    let blocked=choose_branch(scan,s.view_of(),mut mask,mut prior,mut count)
+    assert blocked.layer==0 && count==1 && std.json.encode(mask.folds)==before
+}
+
+test "automatic branch refuses worse access crowding isolation or a new support root" {
+    let a=BranchSummary{support_lines:100,roots:8,isolated_mm:18.0,access_checked:true}
+    let b=a.clone()
+    b.support_lines=102
+    b.isolated_mm=12.0
+    let change=WallAnchor{}
+    for k in 0..4u64 {
+        let plane=AnchorPlane{z_mm:2.0+k.to_f64()*0.2,before:WallContact{},after:WallContact{}}
+        if k==3 {plane.before.longest.length_mm=7.0;plane.before.total.isolated_mm=7.0}
+        change.planes.push(move plane)
+    }
+    assert branch_better(a,b,change)
+    for k in 0..8u64 {
+        let bad=b.clone()
+        if k==0 {bad.roots+=1}
+        if k==1 {bad.indirect+=1}
+        if k==2 {bad.enclosed+=1}
+        if k==3 {bad.crowded_mm+=1.0}
+        if k==4 {bad.isolated_mm=17.7}
+        if k==5 {bad.worst.longest.length_mm=0.8}
+        if k==6 {bad.far_mm2+=0.1}
+        if k==7 {bad.access_checked=false}
+        assert !branch_better(a,bad,change)
+    }
+    change.planes[0].after.total.isolated_mm=1.0
+    assert !branch_better(a,b,change)
+}
+
+test "automatic branch form and CLI reject implicit experiments and unreviewed writes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let uniform=branch_form("start_z=&experimental=true")?
+        let fine=branch_form("start_z=151.4&experimental=true")?
+        assert uniform.blocks==0 && fine.after==757 && fine.blocks==1
+        for form in ["start_z=0.2","start_z=0.3&experimental=true","start_z=&experimental=false","start_z=&experimental=true&output=a"] {
+            let denied:Option<MixedGrid>=try branch_form(form)
+            assert denied.is_none()
+        }
+        let opts=arguments(["auto-anchor","examples/coupon.stl"])?
+        let implicit:Option<AutoReport>=try auto_anchor(opts,"")
+        assert implicit.is_none()
+        opts.data.insert("experimental","true")
+        opts.data.insert("output","unreviewed.gcode.3mf")
+        let bad:Option<AutoReport>=try auto_anchor(opts,"")
+        assert bad.is_none()
+        assert tools_list().contains("auto_anchor")
+    }
+}
+
+test "automatic branch no-op on the solid coupon has no downloadable plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let result=review_branch(load_model("examples/coupon.stl")?,MixedGrid{})?
+            assert !result.report.improved && result.bytes.is_empty() && result.report.archive_sha256.is_empty()
+            assert result.report.baseline.layers==40 && result.report.baseline.source_sha256.len()==64
+        }
+    }
+}

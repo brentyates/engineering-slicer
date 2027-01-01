@@ -1,0 +1,103 @@
+namespace engineering_slicer
+
+test "bridge backing measures the weakest station at either end, including arcs" {
+    let s=Counterbore{part:1,first_layer:21,last_layer:22,x:128.0,y:126.0,recess_mm:8.4,bore_mm:4.4,half_window_mm:4.88,rows:7}
+    assert landing_points(s,19).is_empty() && landing_points(s,21).is_empty()
+    let p=landing_points(s,20)
+    assert p.len()==140
+    assert (p[0].x-123.12).abs()<1e-8 && (p[4].x-123.52).abs()<1e-8
+    assert (p[5].x-132.88).abs()<1e-8 && (p[9].x-132.48).abs()<1e-8
+    let empty=landing_result(p,20)
+    assert empty.ends==28 && empty.under_target==28 && empty.uncovered==28
+    let zero=XY{x:0.0,y:0.0}
+    let a=XY{x:p[0].x,y:p[0].y}
+    let b=XY{x:p[4].x,y:p[4].y}
+    land_bead(mut p,a,b,zero,false,0.4,a.x,b.x,a.y,b.y)
+    let one=landing_result(p,20)
+    // The next line is 0.38 mm away. It has 0.21 + 0.20 - 0.38 mm
+    // of contact, below target but not an actual gap.
+    assert (p[10].overlap-0.03).abs()<1e-8
+    assert one.under_target==27 && one.uncovered==26
+    p[2].overlap=0.099
+    let partial=landing_result(p,20)
+    assert partial.under_target==28 && partial.uncovered==26
+    p[2].overlap=0.10
+    assert landing_result(p,20).under_target==27
+    let arc:Vec<LandingPoint>=[LandingPoint{x:1.0,y:1.0},LandingPoint{x:1.0,y: -1.0}]
+    land_bead(mut arc,zero,XY{x:2.0,y:0.0},XY{x:1.0,y:0.0},true,0.4,0.0,2.0,-1.0,1.0)
+    assert arc[0].overlap==0.4 && arc[1].overlap==0.0
+    let film=s
+    film.last_layer=21
+    assert landing_points(film,20).len()==260
+}
+
+test "bridge backing preserves flange clearances and only touches launch layers" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-angle.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental","--counterbore-hole-bridging","partiallybridge"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        let before=d.stats.passage_checks.clone()
+        let original=d.layers.clone()
+        assert before.len()==3
+        let next=workspace_for(path,o)?
+        command(mut next,"seat-backing")?
+        assert next.job.bridge_backing
+        history(mut next,true)?
+        assert !next.job.bridge_backing
+        history(mut next,false)?
+        let saved=project_info(zip.Archive.from_bytes(model_archive(next.board,next.plan,next.job)?)?)?
+        assert saved.settings.bridge_backing
+        slice_plate(mut next)?
+        assert next.stats.support_mm3==0.0 && next.stats.passage_checks.len()==3
+        for j in 0..3u64 {
+            let g=next.stats.passage_checks[j]
+            assert g.landing.layer==15+5*j && g.landing.ends==4*next.plan.counterbores[j].rows
+            assert g.head.clear_mm==before[j].head.clear_mm && g.clear_mm==before[j].clear_mm && g.bridge_moves==before[j].bridge_moves
+            assert g.landing.uncovered<=g.landing.under_target && g.landing.under_target<=g.landing.ends
+        }
+        command(mut next,"back-seat-3")?
+        assert next.current==24 && next.camera.seat==3
+        let changes=0u64
+        for i in 0..d.layers.len() {
+            let a=original[i].objects[0].lines
+            let b=next.layers[i].objects[0].lines
+            if i==14 || i==19 || i==24 {
+                if a.len()!=b.len() {changes+=1}
+                continue
+            }
+            assert a.len()==b.len()
+            for k in 0..a.len() {
+                assert a[k].kind==b[k].kind && dist(a[k].a,b[k].a)==0.0 && dist(a[k].b,b[k].b)==0.0
+            }
+        }
+        assert changes>0
+        let replay=Stats{}
+        let body=preview_body(next,MachineScripts{},mut replay)?
+        assert body.len()>0 && std.json.encode(replay.passage_checks)==std.json.encode(next.stats.passage_checks)
+    }
+}
+
+test "bridge backing accepts named film and leaves reference and unassigned jobs alone" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental","--bridge-backing","true"])?
+        let no_bridge:Option<Report>=try execute("plan",o,"")
+        assert no_bridge.is_none()
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support"])?)?
+        for op in ["purpose-scan","purpose-film1","seat-backing"] {command(mut d,op)?}
+        assert d.job.bridge_backing
+        command(mut d,"purpose-plain1")?
+        assert !d.job.bridge_backing
+        history(mut d,true)?
+        slice_plate(mut d)?
+        assert d.stats.passage_checks[0].after_film && d.stats.passage_checks[0].landing.ends==52
+        assert d.stats.support_mm3==0.0
+        let root=std.path.resolve(".")?
+        let req=r#"{"id":7,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/counterbore.obj","orientation":"z","plate":"supertack","experimental":true,"support":true,"bridge_backing":true,"counterbore_hole_bridging":"partiallybridge"}}}"#
+        let reply=rpc(req,root)
+        assert reply.contains(r#""isError":false"#) && reply.contains(r#""bridge_backing":true"#) && reply.contains(r#""ends":28"#)
+        assert rpc(req.replace(r#""experimental":true"#,r#""experimental":false"#),root).contains(r#""isError":true"#)
+        assert rpc(req.replace(r#""experimental":true"#,r#""experimental":true,"reference":"missing.gcode""#),root).contains(r#""isError":true"#)
+    }
+}

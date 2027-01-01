@@ -1,0 +1,83 @@
+namespace engineering_slicer
+
+// Only probe integer microns strictly inside the interval between the
+// leading measured setting and its next coverage-limited neighbor.
+// Probe the top first, then bisect. Coverage can be discontinuous, so
+// this is a bounded proposal, never a certificate of global optimality.
+@derive(std.Json)
+struct PinProbe {extra_um:u64=0,support_margin_mm:Option<f64> = .None,within_budget:bool=false,loss:SupportLoss=SupportLoss{}}
+
+struct PinInterval {lo:u64=0,hi:u64=0}
+
+fn pin_interval(report:PinTuneReport) -> PinInterval {
+    if !report.refine || report.selected+1>=report.rows.len() {return PinInterval{}}
+    let lower=report.rows[report.selected]
+    let upper=report.rows[report.selected+1]
+    if upper.status!="coverage_budget" && upper.status!="new_uncovered_area" {return PinInterval{}}
+    if upper.minimum_mm<=lower.minimum_mm || upper.extra_mm<=lower.extra_mm ||
+        upper.extra_mm>0.20 || upper.extra_mm-lower.extra_mm>0.010000001 {return PinInterval{}}
+    PinInterval{lo:(lower.extra_mm*1000.0+1e-8).floor().to_u64(),
+        hi:(upper.extra_mm*1000.0-1e-8).ceil().to_u64()}
+}
+
+fn probe_microns(interval:PinInterval,first:bool) -> u64 {
+    if interval.hi<=interval.lo+1 {return 0}
+    if first {return interval.hi-1}
+    (interval.lo+interval.hi)/2
+}
+
+// Strand emits the straight segments in folds. Support routing may reorder
+// or reverse them. Neither operation changes the point-to-segment distances.
+// Require empty raster masks and compare the final emitted bands separately.
+fn probe_roofs(s:Supports) -> SupportReach fails {std.Malformed} {
+    if s.targets.is_empty() || s.folds.len()!=s.targets.len() || s.masks.len()!=s.targets.len() {fail std.Malformed{at:0}}
+    let reach=SupportReach{}
+    for i in 0..s.targets.len() {
+        if !s.masks[i].is_empty() {fail std.Malformed{at:0}}
+        if s.targets[i].is_empty() {continue}
+        let plane=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+        for m in s.folds[i] {plane.lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+        measure_roof(mut reach,s.targets[i],plane,i,[],true)
+    }
+    move reach
+}
+
+fn same_pin_bands(a:SupportReach,b:SupportReach) -> bool {
+    if !a.checked || !b.checked || a.samples!=b.samples || a.layers!=b.layers ||
+        a.roofs.len()!=a.layers || b.roofs.len()!=b.layers || a.roofs.is_empty() {return false}
+    for i in 0..a.roofs.len() {
+        let x=a.roofs[i].pin
+        let y=b.roofs[i].pin
+        if x.layer!=y.layer || x.rotation!=y.rotation || x.target_sha256!=y.target_sha256 || x.bands!=y.bands {return false}
+    }
+    true
+}
+
+struct PinProposal {extra_um:u64,reach:SupportReach,cache:SupportPlan}
+
+fn refine_spacing(board:Board,job:Job,plan:Plan,stack:Vec<Vec<Section>>,base:SupportReach,index:u64,mut report:PinTuneReport) -> Option<PinProposal> needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let span=pin_interval(report)
+    if probe_microns(span,true)==0 {return .None}
+    let settings=job.clone()
+    settings.record_roofs=true
+    settings.mode="measure"
+    settings.output=""
+    let choice:Option<PinProposal> = .None
+    for i in 0..5u64 {
+        let n=probe_microns(span,i==0)
+        if n==0 {break}
+        settings.pin_routes[index].support_extra_mm=n.to_f64()/1000.0
+        let cache=slice_support(board,settings,plan,stack)?
+        if cache.masks.len()!=1 {fail std.Malformed{at:0}}
+        let reach=probe_roofs(cache.masks[0])?
+        let probe=PinProbe{extra_um:n}
+        if !compare_pin_reach(mut probe.loss,base,reach,cache.masks[0].targets) {fail std.Malformed{at:0}}
+        probe.within_budget=probe.loss.new_far_mm2==0.0 && probe.loss.near_mm2<=report.max_loss_mm2+1e-9
+        if probe.within_budget {
+            span.lo=n
+            choice=.Some(PinProposal{extra_um:n,reach:move reach,cache:move cache})
+        } else {span.hi=n}
+        report.probes.push(move probe)
+    }
+    move choice
+}

@@ -1,0 +1,232 @@
+namespace engineering_slicer
+
+// Studio 02.09.02.65. Only expand the pinned, single-material X1C profile.
+// Local profiles are data. A project, recipe or tool argument cannot supply scripts.
+struct MachineScripts { filament:str = "", start: str = "", end: str = "", change: str = "", timelapse: str = "" }
+
+fn hex_digest(bytes: [u8]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(digits.byte((b/16).to_u64()))
+        out.push_byte(digits.byte((b%16).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+fn pinned_script(text: str,expected: str) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    let clean = ""
+    for row in text.replace("\r","").lines() {
+        if row.contains("M1006") { continue }
+        clean.push(row)
+        clean.push("\n")
+    }
+    let code = clean.trim()
+    if hex_digest(std.crypto.sha256(code)) != expected {
+        reject_input("Unsupported X1C template. Use unmodified Bambu Studio 02.09.02.65 resources.")?
+    }
+    code.clone()
+}
+
+fn read_script(folder: str,key: str,expected: str) -> str needs { std.sys.Fs,std.sys.Stdio } fails { std.Malformed,std.json.Bad,std.sys.IoError } {
+    let path = std.path.join(folder,"Bambu Lab X1 Carbon 0.4 nozzle template $key.json")
+    if !std.sys.Fs.exists(path)? { reject_input("Missing $key. Set ENGINEERING_SLICER_X1C_PROFILES to Studio's profiles/BBL/machine directory.")? }
+    let o = Options { data: Map.new<str,str>() }
+    merge_json(mut o,std.sys.Fs.read_text(path)?)?
+    pinned_script(opt(o,key,""),expected)?
+}
+
+fn x1c_folder() -> str needs { std.sys.Env,std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES") ?? ""
+    if folder.is_empty() {
+        for app in ["BambuStudio","Bambu Studio"] {
+            let path = "/Applications/$app.app/Contents/Resources/profiles/BBL/machine"
+            if std.sys.Fs.exists(path)? { folder = path.clone(); break }
+        }
+    }
+    move folder
+}
+
+fn x1c_scripts() -> MachineScripts needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.Malformed,std.json.Bad,std.sys.IoError } {
+    x1c_templates(false)?
+}
+
+// The resolved two-PLA preset uses the common change routine. The nozzle
+// override in the same installation has different commands and variables.
+fn x1c_templates(dual:bool) -> MachineScripts needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.Malformed,std.json.Bad,std.sys.IoError } {
+    let folder = x1c_folder()?
+    if folder.is_empty() || !std.path.is_abs(folder) { reject_input("Install Bambu Studio 02.09.02.65 in Applications or set ENGINEERING_SLICER_X1C_PROFILES to its absolute profiles/BBL/machine directory.")? }
+    let common = Options { data:Map.new<str,str>() }
+    merge_json(mut common,std.sys.Fs.read_text(std.path.join(folder,"fdm_bbl_3dp_001_common.json"))?)?
+    let template = pinned_script(opt(common,"time_lapse_gcode",""),"5E1AD5B4D0EEB8519AFC49817D64D6D54E8E3F7B3A53877EFFF1AD87CC35AA7D")?
+    let head = template.split("{elsif")[0].replace("{if timelapse_type == 0}","")
+    MachineScripts {
+        filament:if dual {pinned_script(opt(common,"change_filament_gcode",""),change_digest())?} else {""},
+        timelapse: "${head}\nM623\n\n",
+        start: read_script(folder,"machine_start_gcode","85A74DE5C23214ACF765013B7EA3E64EAE6786B99C65E2A8C9BE69531A117690")?,
+        end: read_script(folder,"machine_end_gcode","EAB0391BBA1AC5649EB089E99EE7904DEE33EF4263CA0926310EBDC4DFC1B668")?,
+        change: read_script(folder,"layer_change_gcode","137DF44EDC98F7192367EF747FA45B94E38F29286791277B8ECCF64DC5AF227E")?
+    }
+}
+
+fn mm3dp(x: f64) -> str {
+    let mm = (x*1000.0).round()/1000.0
+    if mm == mm.round() { return "${mm.to_u64()}" }
+    std.json.encode(mm)
+}
+
+fn bed_word(x:f64) -> str {
+    let scale = if x>=100.0 { 1000.0f64 } else if x>=10.0 { 10000.0f64 } else { 100000.0f64 }
+    let mm = (x*scale).round()/scale
+    if mm == mm.round() { return "${mm.to_u64()}" }
+    std.json.encode(mm)
+}
+
+// The start script is pinned to 0.20 mm. Only subsequent planes vary.
+fn x1c_z(n:u64,step:f64) -> f64 {
+    if n==0 {return 0.0}
+    0.20+(n-1).to_f64()*step
+}
+
+fn x1c_bounds(plan: Plan,job: Job) -> Vec<f64> needs { std.sys.Stdio } fails { std.Malformed } {
+    if plan.band.blocks>0 {reject("Variable layers are restricted to offline mixed-band analysis")?}
+    if plan.tools.preview_only { reject("Machine output requires a single filament")? }
+    profile_bounds(plan,job)?
+}
+
+fn profile_bounds(plan:Plan,job:Job) -> Vec<f64> needs {std.sys.Stdio} fails {std.Malformed} {
+    if job.experimental && (plan.empty_top>0 || job.bottom==0 || job.top==0) {
+        reject("X1C experiments require top and bottom skins and no missing top sections")?
+    }
+    if job.layer==0.12 && (!job.experimental || job.build_plate!="supertack" || (job.support && (!fine_strand(job) || plan.parts.len()!=1)) ||
+       !job.classic_walls || job.bottom<5 || job.top<5 || plan.layers<2 || plan.empty_top!=0) {
+        reject("0.12 mm X1C export needs experimental SuperTack, Classic walls, at least five top and bottom skins, two or more layers and either no supports or single-part Strand")?
+    }
+    if plan.first!=0.20 || (plan.layers>1 && plan.step!=job.layer) {reject("X1C plan has a different layer grid")?}
+    if job.nozzle_mm!=0.4 || job.machine != "x1c" || job.bed != 256.0 || job.height != 250.0 ||
+       !job.stock_pla || !among(["supertack","textured-pei"],job.build_plate) ||
+       job.nozzle_temp != 220 || job.bed_temp != plate_heat(job.build_plate) || job.flow != 12.0 || job.flow_ratio != 0.98 ||
+       job.initial_height != 0.2 || (job.layer != 0.2 && job.layer != 0.12) || !job.fixed_layers ||
+       job.outer_width != 0.42 || job.outer_speed != 200.0 || job.first_width != 0.5 ||
+       job.initial_speed>50.0 || job.first_fill_speed>105.0 || job.inner_speed>300.0 ||
+       job.solid_speed>250.0 || job.speed>270.0 || job.top_speed>200.0 || job.bridge_speed>50.0 {
+        reject("X1C packaging requires 0.20 mm or experimental 0.12 mm with the X1C and Generic PLA profile")?
+    }
+    let m = if job.skirts == 0 { 0.0 } else { job.skirt_distance+job.first_width*job.skirts.to_f64() }
+    let x = plan.center.x-plan.selected.size.x*0.5-m
+    let y = plan.center.y-plan.selected.size.y*0.5-m
+    let w = plan.selected.size.x+2.0*m
+    let h = plan.selected.size.y+2.0*m
+    if plan.parts.len()==1 {
+        x+=plan.parts[0].arrange_shift.x
+        y+=plan.parts[0].arrange_shift.y
+    }
+    for part in plan.parts {
+        if part.brim_extent==0.0 { continue }
+        let right = (x+w).max(part.brim_max.x)
+        let back = (y+h).max(part.brim_max.y)
+        x=x.min(part.brim_min.x)
+        y=y.min(part.brim_min.y)
+        w=right-x; h=back-y
+    }
+    if plan.layers == 0 || layer_z(plan,scheduled_layers(plan)-1)>245.0 || x<4.0 || x+w>250.0 || y-2.0<20.0 || y+h>249.0 {
+        reject("Move parts clear of the purge lines and plate edges. X1C packaging limits are X4–250 Y20–249 Z245.")?
+    }
+    for p in plan.parts {
+        let m = if p.brim_extent>0.0 { p.brim_extent+m } else { 0.0f64 }
+        if m>0.0 && (p.center_x-p.size.x*0.5-m<4.0 || p.center_x+p.size.x*0.5+m>250.0 ||
+                     p.center_y-p.size.y*0.5-m<22.0 || p.center_y+p.size.y*0.5+m>249.0) {
+            reject("Move the brim clear of X1C purge lines and plate edges")?
+        }
+    }
+    for p in plan.parts { if p.trimmed>0 { reject("Cannot package omitted layers")? } }
+    [x,y,w,h]
+}
+
+// Constants match Studio's evaluated output for the profile checked above.
+fn machine_text(script: str,box: [f64],z: f64) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    plate_text(script,box,z,"textured-pei")?
+}
+
+fn plate_text(script:str,box:[f64],z:f64,plate:str) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    let out = ""
+    let stack = Vec.new<bool>()
+    let on = true
+    for row in script.lines() {
+        let t = row.trim()
+        if t.starts_with("{if ") {
+            let indent = row.len()-t.len()
+            stack.push(on)
+            // At 45 C the pinned PLA fan predicate is false. Only
+            // textured PEI uses a negative Z compensation.
+            if t.starts_with("{if (bed_temperature[") {on=on && plate_heat(plate)>45}
+            if t.starts_with("{if curr_bed_type==") {on=on && plate=="textured-pei"}
+            if on { out.push(row[..indent]); out.push("\n") }
+            if t.starts_with("{if (max_layer_z") { on = on && z+100.0 < 250.0 }
+            continue
+        }
+        if t == "{else}" {
+            on = stack[stack.len()-1] && !on
+            continue
+        }
+        if t.starts_with("{endif}") {
+            on = stack.pop() ?? false
+            if on {
+                out.push(row[..row.len()-t.len()])
+                out.push(t[7..])
+                out.push("\n")
+            }
+            continue
+        }
+        if !on { continue }
+        if !row.contains("{") && !row.contains("[") { out.push(row); out.push("\n"); continue }
+        let line = row.replace("[initial_no_support_extruder]","0")
+            .replace("[bed_temperature_initial_layer_single]","${plate_heat(plate)}").replace("[nozzle_temperature_initial_layer]","220")
+            .replace("[outer_wall_acceleration]","5000").replace("[default_acceleration]","10000")
+        let parts = line.split("{")
+        out.push(parts[0])
+        for k in 1..parts.len() {
+            let pair = parts[k].split("}")
+            if pair.len()!=2 { reject("Malformed X1C expression")? }
+            let key = pair[0].replace(" ","")
+            let v = match key {
+                "+0.0" => "0", "-0.04" => "-0.04", "curr_bed_type" => plate_label(plate),
+                "flush_temperatures0" => "240", "flush_volumetric_speeds0/2.4053*60" => "299.339",
+                "nozzle_temperature_initial_layer0-20" => "200",
+                "nozzle_temperature_initial_layer0" | "nozzle_temperature0" => "220",
+                "-retraction_length0" => "-0.8", "retraction_length0" => "0.8",
+                "outer_wall_volumetric_speed/(0.3*0.5)*60" => "4800",
+                "outer_wall_volumetric_speed/(0.3*0.5)/4*60" => "1200",
+                "outer_wall_volumetric_speed/(1.75*1.75/4*3.14)*0.02" => "0.099831",
+                "outer_wall_volumetric_speed/(1.75*1.75/4*3.14)*60/4" => "74.8733",
+                "outer_wall_volumetric_speed/(1.75*1.75/4*3.14)*60" => "299.493",
+                "first_layer_print_min[0]" => bed_word(box[0]), "first_layer_print_min[1]" => bed_word(box[1]),
+                "first_layer_print_size[0]" => bed_word(box[2]), "first_layer_print_size[1]" => bed_word(box[3]),
+                "max_layer_z+0.5" => mm3dp(z+0.5), "max_layer_z+100.0" => mm3dp(z+100.0),
+                "max_layer_z+98.0" => mm3dp(z+98.0),
+                _ => ""
+            }
+            if v.is_empty() { reject("Unsupported X1C expression $key")? }
+            out.push(v)
+            out.push(pair[1])
+        }
+        out.push("\n")
+    }
+    if !stack.is_empty() || out.contains("[") || out.contains("{") { reject("Incomplete machine script")? }
+    move out
+}
+
+test "local X1C scripts expand only when installed explicitly for verification" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let scripts = x1c_scripts()?
+            let box = [88.0f64,113.0,80.0,30.0]
+            let start = machine_text(scripts.start,box,8.0)?
+            assert start.contains("G29 A X88 Y113 I80 J30")
+            assert start.contains("G29.1 Z-0.04")
+            assert start.contains("M109 S220")
+            assert machine_text(scripts.end,box,8.0)?.contains("G1 Z108 F600")
+            assert machine_text(scripts.end,box,150.0)?.contains("G1 Z250 F600")
+        }
+    }
+}

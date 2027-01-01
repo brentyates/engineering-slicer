@@ -1,0 +1,109 @@
+namespace engineering_slicer
+
+fn bed_example() -> str {
+    "G90\nM83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.20\n; LAYER_HEIGHT: 0.20\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2\nG1 X20 E.2\n; FEATURE: Brim\nG1 X22 E.1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.32\n; LAYER_HEIGHT: 0.12\n; FEATURE: Bridge\nG1 X10 Y10 Z.32\nG1 X22 E.3\n; CHANGE_LAYER\n; Z_HEIGHT: 0.36\n; LAYER_HEIGHT: 0.16\n; FEATURE: Support interface\nG1 X10 Y12 Z.36\nG1 X22 E.1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.44\n; LAYER_HEIGHT: 0.12\n; FEATURE: Overhang wall\nG1 X10 Y10 Z.44\nG1 X22 E.3\n; MACHINE_END_GCODE_START\n"
+}
+
+test "bed audit skips auxiliary planes and excludes brim and support" {
+    provide {std.sys.Host} {
+        for label in ["Brim","Support","Skirt"] {
+            let src=bed_example().replace("Brim",label)
+            let scene=SupportScene{bed_map:true}
+            let a=bed_paths(src,mut scene)?
+            assert a.checked && a.base_mm==10.0 && a.planes.len()==2
+            assert (a.miss_mm-1.6).abs()<1e-6 && a.bridge_miss_mm==a.miss_mm && a.outer_miss_mm==0.0
+            assert a.planes[1].below_z_mm==0.32 && a.planes[1].miss_mm==0.0 && a.outer[1].length_mm==12.0
+            assert a.worst_role=="Bridge" && a.worst_marks==1 && a.planes[0].runs.before_only==1
+            assert bed_svg(scene).contains("Model at Z") && scene.pair.layer==2
+        }
+    }
+}
+
+test "bed audit separates bends from chord and travel from continuous paths" {
+    provide {std.sys.Host} {
+        let scene=SupportScene{}
+        let bent=bed_example().replace("G1 X22 E.3","G1 X22 E.3\nG1 Y12 E.2")
+        let a=bed_paths(bent,mut scene)?
+        let span=a.planes[0].longest
+        assert (span.length_mm-3.6).abs()<1e-6 && span.chord_mm<2.6 && span.bow_mm>1.0
+        assert a.worst_marks==2 && a.worst_role=="Bridge"
+        let split=bent.replace("G1 Y12 E.2","G1 E-.3\nG1 E.3\nG1 Y12 E.2")
+        let b=bed_paths(split,mut scene)?
+        assert b.planes[0].runs.neither==1 && b.planes[0].runs.before_only==1
+        assert (b.planes[0].longest_mm-2.0).abs()<1e-6
+    }
+}
+
+test "bed audit checks wall arcs and physical continuity" {
+    provide {std.sys.Host} {
+        let scene=SupportScene{}
+        let arc=bed_example().replace("G1 X22 E.3","G3 X22 Y10 I6 J0 E.4").replace("Bridge","Outer wall")
+        let a=bed_paths(arc,mut scene)?
+        assert a.worst_marks>10 && a.outer_miss_mm>15.0 && a.bridge_miss_mm==0.0
+        assert a.planes[0].longest.bow_mm>5.0 && a.worst_role=="Outer or overhang wall"
+        for wrong in [arc.replace("I6","I5"),arc.replace("I6","I6 P2"),arc.replace("Z.32","Z.42"),
+            arc.replace("M83","M82"),arc.replace("G90","G91"),arc.replace("Outer wall","Mystery"),
+            arc.replace("0.12","0.20"),arc.replace("; MACHINE_END_GCODE_START","")] {
+            let bad:Option<BedAudit>=try bed_paths(wrong,mut scene)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "bed audit tilt limit follows the third model center and honors area limits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let mesh=load_model("examples/ledge.obj")?
+        for i in 0..mesh.faces.len() {
+            if mesh.faces[i].a.z==32.0 {mesh.faces[i].a.z=0.40}
+            if mesh.faces[i].b.z==32.0 {mesh.faces[i].b.z=0.40}
+            if mesh.faces[i].c.z==32.0 {mesh.faces[i].c.z=0.40}
+        }
+        let a=tilt_form(mesh,"plane=zx&degrees=0&max_low_mm2=863")?
+        assert !a.report.found && a.report.axial[0].low_steep_mm2==864.0
+        let b=tilt_form(mesh,"plane=zx&degrees=0&max_low_mm2=864")?
+        assert b.report.found
+        let c=tilt_form(mesh,"plane=zx&degrees=0&layer=0.12&max_low_mm2=0")?
+        assert c.report.found && c.report.axial[0].low_steep_mm2==0.0
+        let bad:Option<TiltReview>=try tilt_form(mesh,"max_low_mm2=-1")
+        assert bad.is_none()
+    }
+}
+
+test "bed audit uploads a complete saved plate and presents separate wall results" {
+    provide {std.sys.Host} {
+        let form=fixture_file("turn.gcode",bed_example())
+        let review=bed_upload(move form)?
+        assert review.name=="turn.gcode" && review.audit.checked && review.svg.contains("Backing before")
+        assert tools_list().contains("bed_map") && tools_list().contains("max_low_mm2")
+    }
+}
+
+test "bed audit separates previous plane and earlier same-plane walls at bridge ends" {
+    provide {std.sys.Host} {
+        let scene=SupportScene{}
+        let src=bed_example()
+        let first=bed_paths(src,mut scene)?
+        assert first.endpoints[0].passes==1 && first.endpoints[0].one_end==1 && first.endpoints[0].longest_open_mm==12.0
+        let wall="; FEATURE: Inner wall\nG1 X22 Y9 Z.32\nG1 X22 Y11 E.05\n"
+        let early=src.replace("; FEATURE: Bridge","${wall}; FEATURE: Bridge")
+        let late=src.replace("G1 X22 E.3\n; CHANGE_LAYER","G1 X22 E.3\n${wall}; CHANGE_LAYER")
+        assert bed_paths(early,mut scene)?.endpoints[0].with_wall==1
+        assert bed_paths(late,mut scene)?.endpoints[0].one_end==1
+        let hidden=src.replace("G1 X22 E.3","G2 I1 J0 E.3")
+        let bad:Option<BedAudit>=try bed_paths(hidden,mut scene)
+        assert bad.is_none()
+    }
+}
+
+test "bed audit counts short links and arcs separately using a closed endpoint threshold" {
+    let at=XY{x:10.0,y:10.0}
+    let far=XY{x:12.0,y:10.0}
+    let plane=WallTrace{marks:[WallMark{a:at,b:far}]}
+    let r=BedBridge{}
+    bed_pass(mut r,plane,WallTrace{},XY{x:10.0,y:10.4},XY{x:11.0,y:10.4},true)
+    bed_pass(mut r,plane,WallTrace{},XY{x:10.0,y:10.401},XY{x:12.0,y:10.401},true)
+    bed_pass(mut r,plane,WallTrace{},at,XY{x:10.999,y:10.0},true)
+    bed_pass(mut r,plane,WallTrace{},at,far,false)
+    assert r.passes==2 && r.short_moves==1 && r.arcs==1 && r.below_both==1 && r.no_ends==1
+    assert r.longest_open_mm==2.0 && r.start_y==10.401
+}

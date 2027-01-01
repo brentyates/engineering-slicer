@@ -1,0 +1,300 @@
+namespace engineering_slicer
+
+// Each endpoint belongs to precisely one boundary. Keep the owner's index
+// through sorting so a short distance can never join two different rings.
+struct GridCuts { ends:Vec<XY>=[], owners:Vec<u64>=[] }
+
+fn plate_cuts(rings:Vec<Vec<XY>>,spacing:f64,density:f64) -> GridCuts {
+    let cuts=GridCuts{}
+    if rings.is_empty() || density<=0.0 || density>=1.0 || spacing<1.0 {return move cuts}
+    let step=(2.0*spacing/density).floor()
+    let quarter=(std.f64.PI*0.25).to_f32()
+    for angle in [quarter*3.0f32,quarter*5.0f32] {
+        let (s,c)=std.f64.sin_cos(angle.to_f64())
+        let frame=SolidFrame{center:XY{x:0.0,y:0.0},s,c}
+        let rotated=Vec.new<Vec<XY>>()
+        let lo=1e30f64
+        let hi= -1e30f64
+        for ring in rings {
+            let contour=Vec.new<XY>()
+            for p in ring {
+                let q=rotate_solid(frame,p.x,p.y)
+                if rotated.is_empty() {lo=lo.min(q.x);hi=hi.max(q.x)}
+                contour.push(q)
+            }
+            rotated.push(move contour)
+        }
+        let margin=(spacing*0.5).floor()+10.0
+        let u=((lo+margin)/step).ceil()*step
+        while u<=hi-margin {
+            let hits=Vec.new<f64>()
+            let ids=Vec.new<u64>()
+            for id in 0..rotated.len() {
+                let pair=scan_crossings(rotated[id],u)
+                if pair.is_empty() && id!=0 {continue}
+                if pair.len()!=2 {return GridCuts{}}
+                for q in pair {
+                    let j=hits.len()
+                    hits.push(q.y)
+                    ids.push(id)
+                    while j>0 && hits[j-1]<q.y {
+                        hits[j]=hits[j-1]
+                        ids[j]=ids[j-1]
+                        j-=1
+                    }
+                    hits[j]=q.y
+                    ids[j]=id
+                }
+            }
+            if hits.len()<2 || cuts.ends.len()+hits.len()>256 {return GridCuts{}}
+            for k in 0..hits.len() {
+                if k>0 && hits[k-1]-hits[k]<spacing*0.5 {return GridCuts{}}
+                let p=solid_point(frame,u,hits[k])
+                cuts.ends.push(XY{x:(p.x*100000.0).round(),y:(p.y*100000.0).round()})
+                cuts.owners.push(ids[k])
+            }
+            u+=step
+        }
+    }
+    move cuts
+}
+
+fn plate_walks(rings:Vec<Vec<XY>>,cuts:GridCuts) -> Vec<GridWalk> {
+    let n=cuts.ends.len()
+    let out=Vec.new<GridWalk>()
+    for _ in 0..n {out.push(GridWalk{edge:0,to:n,length:0.0})}
+    for id in 0..rings.len() {
+        let ids=Vec.new<u64>()
+        let points=Vec.new<XY>()
+        for j in 0..n {
+            if cuts.owners[j]==id {ids.push(j);points.push(cuts.ends[j])}
+        }
+        if ids.is_empty() {continue}
+        let local=grid_walks(rings[id],points)
+        if local.len()!=ids.len() {return []}
+        let seen=Set.new<u64>()
+        for k in 0..ids.len() {
+            let w=local[k].clone()
+            w.to=ids[w.to]
+            if seen.contains(w.to) {return []}
+            let _=seen.insert(w.to)
+            out[ids[k]]=move w
+        }
+    }
+    move out
+}
+
+// A two-hit ring has two walks between the same pair. Store the actual
+// selected arc on both ends, even when traversing the trail backwards.
+struct PlateLinks { link:Vec<u64>=[], via:Vec<u64>=[], front:Vec<bool>=[] }
+
+fn plate_links(ends:Vec<XY>,walks:Vec<GridWalk>,spacing:f64) -> PlateLinks {
+    let n=ends.len()
+    let links=PlateLinks{}
+    let far=Vec.new<u64>()
+    let parents=Vec.new<u64>()
+    let spans=Vec.new<u64>()
+    let costs=Vec.new<f64>()
+    for i in 0..n {
+        links.link.push(n)
+        links.via.push(n)
+        links.front.push(i%2==0)
+        far.push(i^1)
+        if i%2==0 {parents.push(i/2)}
+        spans.push(i)
+        costs.push(walks[i].length)
+    }
+    rank_spans(mut spans,costs,0,n,32)
+    for a in spans {
+        if costs[a]>2000000.0 {break}
+        let b=walks[a].to
+        if links.link[a]!=n || links.link[b]!=n {continue}
+        let u=grid_root(mut parents,a/2)
+        let v=grid_root(mut parents,b/2)
+        if u==v || !clear_walk(ends,walks[a],a,spacing) {continue}
+        parents[v]=u
+        links.link[a]=b
+        links.link[b]=a
+        links.via[a]=a
+        links.via[b]=a
+        let first=far[a]
+        let last=far[b]
+        far[first]=last
+        far[last]=first
+        links.front[first]=true
+        links.front[last]=false
+    }
+    move links
+}
+
+fn plate_hook(ends:Vec<XY>,walks:Vec<GridWalk>,links:PlateLinks,i:u64,spacing:f64) -> Vec<XY> {
+    let side=hook_interval(walks,i)
+    let other=if side==i {walks[i].to} else {side}
+    let space=walks[side].length-spacing
+    if links.link[other]==ends.len() && hook_interval(walks,other)==side {space*=0.5}
+    let reach=space.min(4.0*spacing)
+    if reach<spacing*0.5 {return [ends[i]]}
+    let hook=grid_hook(ends,walks,i,reach)
+    if hook.is_empty() {return [ends[i]]}
+    for k in 1..hook.len() {
+        if blocked_walk(hook[k-1],hook[k],ends,spacing) {return [ends[i]]}
+    }
+    move hook
+}
+
+// Only a single boundary walk may become an arc. Never fit across a
+// diagonal deposit or between two different hole walls.
+fn plate_curve(mut runs:Vec<Stroke>,mut bends:Vec<Bend>,path:Vec<XY>,origin:XY,tol:f64) {
+    let part=Vec.new<Stroke>()
+    let a=brim_point(origin,path[0])
+    for k in 1..path.len() {
+        let b=brim_point(origin,path[k])
+        if dist(a,b)<0.001 {continue}
+        grid_add(mut part,a,b)
+        a=b
+    }
+    if tol>0.0 && part.len()>=4 {
+        if fit_bend(part.view_of(),tol.min(0.012)) is .Some(bend) {
+            bends.push(bend)
+            runs.push(Stroke{a:part[0].a,b:part[part.len()-1].b,kind:.Core,arc:bends.len().to_u32()})
+            return
+        }
+    }
+    for e in part {runs.push(e)}
+}
+
+fn plate_trails(mut bends:Vec<Bend>,rings:Vec<Vec<XY>>,origin:XY,spacing:f64,density:f64,odd:bool,tol:f64) -> Vec<Stroke> {
+    let cuts=plate_cuts(rings,spacing,density)
+    let n=cuts.ends.len()
+    if n<4 {return []}
+    let walks=plate_walks(rings,cuts)
+    if walks.len()!=n {return []}
+    let links=plate_links(cuts.ends,walks,spacing)
+    let runs=Vec.new<Stroke>()
+    let used=0u64
+    for i in 0..n {
+        if links.link[i]!=n || links.front[i]==odd {continue}
+        let hook=plate_hook(cuts.ends,walks,links,i,spacing)
+        hook.reverse()
+        plate_curve(mut runs,mut bends,hook,origin,tol)
+        let k=i
+        while used<n/2 {
+            grid_add(mut runs,brim_point(origin,cuts.ends[k]),brim_point(origin,cuts.ends[k^1]))
+            used+=1
+            k=k^1
+            let next=links.link[k]
+            if next==n {break}
+            let via=links.via[k]
+            let path:Vec<XY>=[cuts.ends[k]]
+            let mid=walks[via].corners.view_of()
+            for j in 0..mid.len() {path.push(mid[if via==k {j} else {mid.len()-1-j}])}
+            path.push(cuts.ends[next])
+            plate_curve(mut runs,mut bends,path,origin,tol)
+            k=next
+        }
+        if links.link[k]!=n || k==i {return []}
+        let tail=plate_hook(cuts.ends,walks,links,k,spacing)
+        plate_curve(mut runs,mut bends,tail,origin,tol)
+    }
+    if used!=n/2 {return []}
+    move runs
+}
+
+// Match all contours, including any that were too small or irregular for
+// seam fitting. A missing profile leaves the ordinary clipped hatch intact.
+fn plate_box(paths:Vec<i64>,bores:Vec<BoreAim>) -> Option<InfillBox> {
+    if bores.is_empty() || bores.len()>16 {return .None}
+    let box=Vec.new<i64>()
+    let matched=Set.new<u64>()
+    let i=0u64
+    while i<paths.len() {
+        let n=paths[i].to_u64()
+        if n>1024 || i+2*n>=paths.len() {return .None}
+        let ring=Vec.new<XY>()
+        for j in 0..n {ring.push(point(paths,i+1+2*j))}
+        if n==4 && box.is_empty() && shell_area(ring)>0.0 {
+            for j in i..i+9 {box.push(paths[j])}
+        } else {
+            if n<12 || shell_area(ring)>=0.0 {return .None}
+            let id=bores.len()
+            for j in 0..bores.len() {
+                if matched.contains(j) {continue}
+                let ok=true
+                for p in ring {
+                    if (dist(p,bores[j].center)-bores[j].radius).abs()>0.025 {ok=false;break}
+                }
+                if ok {id=j;break}
+            }
+            if id==bores.len() {return .None}
+            let _=matched.insert(id)
+        }
+        i+=2*n+1
+    }
+    if matched.len()!=bores.len() {return .None}
+    fill_box(box,0.0)
+}
+
+fn plate_fields(box:InfillBox,origin:XY,bores:Vec<BoreAim>,inset:f64,outer:f64,spacing:f64) -> Vec<Vec<XY>> {
+    let l=((box.x-origin.x)*100000.0).round()+inset
+    let r=((box.x+box.w-origin.x)*100000.0).round()-inset
+    let b=((box.y-origin.y)*100000.0).round()+inset
+    let t=((box.y+box.h-origin.y)*100000.0).round()-inset
+    let rings=Vec.new<Vec<XY>>()
+    rings.push([XY{x:l,y:b},XY{x:r,y:b},XY{x:r,y:t},XY{x:l,y:t}])
+    let extra=inset-(outer.to_f32().to_f64()/0.00001).floor()*0.5
+    let radii=Vec.new<f64>()
+    for i in 0..bores.len() {
+        let aim=bores[i]
+        if aim.profile.len()<12 || aim.profile.len()>128 || extra<=0.0 {return []}
+        let field=brim_miter(aim.profile,-extra)
+        if field.len()!=aim.profile.len() || shell_area(field)>=0.0 {return []}
+        let radius=0.0f64
+        for k in 0..field.len() {
+            let p=field[k]
+            let q=field[(k+1)%field.len()]
+            let minimum=aim.radius+inset*0.00001-0.04
+            if segment_distance_sq(aim.center,brim_point(origin,p),brim_point(origin,q))<minimum*minimum {return []}
+            if p.x<=l+spacing || p.x>=r-spacing || p.y<=b+spacing || p.y>=t-spacing {return []}
+            let d=dist(brim_point(origin,p),aim.center)
+            if (d-aim.radius-inset*0.00001).abs()>0.04 {return []}
+            radius=radius.max(d)
+        }
+        for j in 0..i {
+            if dist(bores[j].center,aim.center)<=radius+radii[j]+spacing*0.00001 {return []}
+        }
+        radii.push(radius)
+        rings.push(move field)
+    }
+    move rings
+}
+
+fn perforated_grid(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,paths:Vec<i64>,bores:Vec<BoreAim>,plan:Plan,part:u64,inset:f64,outer:f64,sparse:f64,density:f64,odd:bool,tol:f64) -> bool {
+    let .Some(raw)=plate_box(paths,bores) else {return false}
+    let (box,origin)=placed_fill(raw,plan,part)
+    let spacing=sparse*100000.0
+    let rings=plate_fields(box,origin,bores,inset,outer,spacing)
+    if rings.is_empty() {return false}
+    let bends=Vec.new<Bend>()
+    let runs=plate_trails(mut bends,rings,origin,spacing,density,odd,tol)
+    commit_plate(mut lines,mut arcs,runs,bends,[],box,bores,inset,sparse)
+}
+
+// Keep arc indices local until route_grid has accepted the complete layer.
+fn commit_plate(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,runs:Vec<Stroke>,bends:Vec<Bend>,rim:Vec<Stroke>,box:InfillBox,bores:Vec<BoreAim>,inset:f64,sparse:f64) -> bool {
+    if runs.is_empty() {return false}
+    let start=lines.len()
+    if !route_grid(mut lines,runs,rim,box,inset*0.00001,sparse) {return false}
+    for i in start..lines.len() {
+        if lines[i].arc>0 {lines[i].arc+=arcs.len().to_u32()}
+        if !lines[i].internal_travel {continue}
+        for bore in bores {
+            let limit=bore.radius+inset*0.00001+sparse
+            if segment_distance_sq(bore.center,lines[i-1].b,lines[i].a)<=limit*limit {
+                lines[i].internal_travel=false
+                break
+            }
+        }
+    }
+    for b in bends {arcs.push(b)}
+    true
+}

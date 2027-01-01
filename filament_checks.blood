@@ -1,0 +1,105 @@
+namespace engineering_slicer
+
+test "directional flush cost, multiplier and GCode.cpp pulse limits" {
+    let p = Palette {colours:["#448888","#3377df"],matrix:[0.0,310.0,400.0,0.0],multiplier:0.5}
+    let a = swap_for(p,1,1,2)
+    let b = swap_for(p,2,2,1)
+    assert a.volume_mm3==155.0 && b.volume_mm3==200.0
+    assert a.pulses==1 && b.pulses==1
+    p.multiplier = 2.0
+    assert swap_for(p,1,1,2).pulses==4
+    p.multiplier = 0.0
+    assert swap_for(p,1,1,2).pulse_mm==0.0
+    assert rgb("#33AaFF")==.Some(0x33aaff) && rgb("#44'fff").is_none()
+}
+
+test "X1C copies can use distinct slots with undo, project round trip and protected preview" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        edit_plate(mut d,"select1")?
+        edit_plate(mut d,"filament2")?
+        assert d.plan.tools.preview_only && d.plan.tools.changes.len()==40
+        assert !d.plan.tools.priced
+        edit_plate(mut d,"undo")?
+        assert !d.plan.tools.preview_only
+        edit_plate(mut d,"redo")?
+        let bytes = model_archive(d.board,d.plan,d.job)?
+        let reopened = decode_board("test.3mf",bytes)?
+        assert reopened.assets.len()==2 && reopened.items[0].filament==1 && reopened.items[1].filament==2
+        let archive = zip.Archive.from_bytes(bytes)?
+        let imported = assigned_board(archive,object_slots(archive)?)?
+        assert imported.items[0].filament==1 && imported.items[1].filament==2
+        let restored = arrange(imported.assets,imported.items,d.job)?
+        assert (restored.parts[1].center_y-d.plan.parts[1].center_y).abs()<0.001
+        imported.items[0].turns = 1
+        imported.items[0].scale = 0.4
+        let rotated = arrange(imported.assets,imported.items,d.job)?
+        assert rotated.parts[0].center_x==restored.parts[0].center_x && rotated.parts[0].center_y==restored.parts[0].center_y
+        slice_plate(mut d)?
+        assert d.spool.len()==0 && d.shading=="filament"
+        assert d.layers[0].objects[0].part==0 && d.layers[1].objects[0].part==1
+        assert d.stats.model_mm3_by_slot.len()==2 && d.stats.model_mm3_by_slot[0]>0.0
+        assert (d.stats.model_mm3_by_slot[0]+d.stats.model_mm3_by_slot[1]-d.stats.volume_mm3).abs()<0.00001
+        let png = render_frame(d)
+        command(mut d,"type")?
+        assert !std.bytes.eq(png,render_frame(d))
+        let stats = Stats {}
+        let invalid:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts {},mut stats)
+        assert invalid.is_none()
+    }
+}
+
+test "MCP assigned model paths include transitions and refuse invalid or flattened output" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let root = std.path.resolve(".")?
+        let req = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/coupon.stl","copies":3,"filament_ids":[2,1,2]}}}"#
+        let report = rpc(req,root)
+        assert report.contains(r#""preview_only":true"#) && report.contains(r#""model_mm3_by_slot":["#)
+        for ids in ["[1,2]","[1,1,0]","[1,1,3]","[]"] {
+            assert rpc(req.replace("[2,1,2]",ids),root).contains(r#""isError":true"#)
+        }
+        assert rpc(req.replace("plan","slice"),root).contains(r#""isError":true"#)
+        let args:Vec<str> = ["plan","examples/coupon.stl","--copies","3","--filament-ids","[2,1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        slice_plate(mut d)?
+        assert d.layers[0].objects[0].part==1 && d.layers[1].objects[2].part==1
+        assert d.plan.tools.changes.len()==d.layers.len()
+    }
+}
+
+test "a shorter second object can leave a tool change at the next layer boundary" {
+    provide { std.sys.Host } {
+        let args:Vec<str> = ["plan","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        d.plan.parts[1].layers=3
+        let tools = schedule_tools(d.plan.parts,40,d.job)?
+        assert tools.changes.len()==4 && tools.changes[3].layer==4 && tools.changes[3].next==1
+        assert tools.first_slot[3]==1 && tools.first_slot[39]==1
+    }
+}
+
+test "frozen X1C two-colour model and change order stays separate from a full file pass" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let root = std.path.join(pack,"pinned05")
+            let cases = std.json.decode<Vec<Fixture>>(std.sys.Fs.read_text(std.path.join(root,"cases.json"))?)?
+            let result = check_fixture(root,cases[3])?
+            assert result.name=="two" && !result.exact && result.colour.len()==1
+            let c = result.colour[0]
+            assert c.tower.layers==50 && c.tower.fill_matches==2626 && c.tower.reference_fill_moves==2626 && c.tower.fill_moves==2626
+            assert c.tower.wipe_without_progress==50 && c.tower.wipe_blocks_exact==0
+            assert c.tower.reference_shell_moves==1894 && c.tower.shell_moves==1894 && c.tower.shell_matches>=1891
+            assert c.tower.ordered_blocks==50 && c.tower.shell_layers_exact>=47
+            assert c.tower.shell_blocks_exact>=28 && c.tower.shell_without_progress>=47
+            assert c.ordered_layers==100 && c.reference_layers==100 && c.preview_layers==100
+            assert c.changes==50 && c.reference_changes==50 && c.requested_mm3==17750.0
+            assert c.generated_flush_blocks==175 && c.reference_flush_blocks==175
+            assert c.raw_change_matches==45 && c.matches_without_progress==50
+            assert c.first_change_difference==9 && c.reference_line=="M73 P21 R99"
+            assert c.clock.reference_context && c.clock.exact_intervals==50 && c.clock.intervals==50
+            assert c.clock.reference_updates==181 && c.clock.generated_updates==181 && c.clock.matching_updates==181
+            assert duration_text(c.clock.estimated_seconds)=="2h 6m 37s"
+        }
+    }
+}

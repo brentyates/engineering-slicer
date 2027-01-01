@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+fn audit_example(src:str) -> BearingAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let code=std.bytes.Bytes.new()
+    code.push_str(src)
+    support_bearing(code)?
+}
+
+test "support pad audit matches bottom Z across model layers and separates mixed groups" {
+    provide {std.sys.Host} {
+        let r=audit_example("M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: Support\nG1 X10 Y10 Z0.2\nG1 X20 E1\n; CHANGE_LAYER\n; FEATURE: Outer wall\n; Z_HEIGHT: 0.3\nG1 X10 Y20 Z0.3\nG1 X20 E1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.45\n; LAYER_HEIGHT: 0.25\n; FEATURE: Support\nG1 X10 Y10.15 Z0.45\nG1 X20 E1\n; FEATURE: Support interface\n; LAYER_HEIGHT: 0.1\nG1 X10 E1")?
+        assert r.planes==2 && r.mixed_planes==1 && r.pairs==1 && r.separate_planes==1
+        assert r.bed_join.layer==3 && r.bed_join.near_mm>9.99 && r.bed_join.miss_mm==0.0
+        assert r.separate_mm==10.0 && r.bed_mm==10.0
+    }
+}
+
+test "support pad model context never changes the support score" {
+    provide {std.sys.Host} {
+        let r=audit_example("M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2\nG1 X20 E1\n; CHANGE_LAYER\n; FEATURE: support\n; Z_HEIGHT: 0.4\n; LAYER_HEIGHT: 0.2\nG1 X10 Y20 Z0.4\nG1 X20 E1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.6\n; LAYER_HEIGHT: 0.2\nG1 X10 Y10 Z0.6\nG1 X20 E1\n; MACHINE_END_GCODE_START\n")?
+        assert r.model_below_worst && r.worst.longest_mm>9.99 && r.worst_with_model.longest_mm==0.0
+        assert r.separate_planes==1 && r.pairs==1 && r.bed_join.length_mm==0.0
+    }
+}
+
+test "support pad audit refuses absolute extrusion or incompatible Z" {
+    provide {std.sys.Host} {
+        for command in ["M82\n","M83\nG1 Z0.32\n"] {
+            let r:Option<BearingAudit>=try audit_example("; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: support\nG1 X10 Y10 Z0.2\n${command}G1 X20 E1")
+            assert r.is_none()
+        }
+    }
+}
+
+test "support pad fixed hatch stays on grid after extent changes" {
+    let p:Vec<i64>=[4,11000,10000,22000,10000,22000,20000,11000,20000]
+    assert support_rounded(support_grid(p))==p
+    for x in [11000i64,11840i64] {
+        p[1]=x
+        p[7]=x
+        let lines=Vec.new<Stroke>()
+        hatch_grid(mut lines,p,90.0,2.0,.Support,0.0,false,true)
+        assert lines.len()>=4
+        for line in lines {assert (line.a.x*0.5-(line.a.x*0.5).round()).abs()<0.0001}
+    }
+}
+
+test "support pad covers a shifted lane without entering the model" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--support","--support-base","pad"])?,"plan","balanced")?
+        let roof=Section{paths:[4,49000,40000,51000,40000,51000,51000,49000,51000],valid:true,index:1}
+        let sections:Vec<Section>=[roof.clone(),roof]
+        let base=trial_tab_layer()
+        base.lines[0]=Stroke{a:XY{x:52.0,y:40.0},b:XY{x:52.0,y:50.0},kind:.Support}
+        let upper=WallTrace{marks:[WallMark{a:XY{x:53.0,y:40.0},b:XY{x:53.0,y:50.0}}]}
+        let result=lay_pad(mut base,upper,sections,job)?
+        assert result.active && result.before.miss_mm>9.99 && result.after.miss_mm==0.0
+        assert result.lanes+4==base.lines.len()
+        for line in base.lines {
+            if line.kind==.Support {assert line.a.x.min(line.b.x)>51.5 || line.a.y.max(line.b.y)<39.5}
+        }
+    }
+}
+
+test "support pad refuses a missing upper layer and the cutter region" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--support","--support-base","column"])?,"plan","balanced")?
+        let layer=trial_tab_layer()
+        let roof=Section{paths:[],valid:true,index:1}
+        let sections:Vec<Section>=[roof.clone(),roof]
+        let upper=WallTrace{}
+        let missing:Option<SupportPad>=try lay_pad(mut layer,upper,sections,job)
+        assert missing.is_none()
+        upper.marks.push(WallMark{a:layer.lines[0].a,b:layer.lines[0].b})
+        let unsafe_pad:Option<SupportPad>=try lay_pad(mut layer,upper,sections,job)
+        assert unsafe_pad.is_none() && layer.lines.len()==5
+    }
+}
+
+test "support pad opt in, process reload, MCP and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        for flags in [["--support","--support-base","pad"],["--experimental","--support-base","other"]] {
+            let o=arguments(["plan",p.clone(),flags[0].clone(),flags[1].clone(),flags[2].clone()])?
+            let invalid:Option<Job>=try to_job(o,"plan","balanced")
+            assert invalid.is_none()
+        }
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--support"])?)?
+        assert d.job.support_base=="standard"
+        command(mut d,"up38")?
+        assert d.job.experimental && d.job.support_base=="pad"
+        command(mut d,"up38")?
+        assert d.job.support_base=="column" && tools_list().contains("support_audit") && tools_list().contains("support_base")
+        let opts=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut opts,d.job)?
+        assert to_job(opts,"plan","balanced")?.support_base=="column"
+        command(mut d,"up5")?
+        assert !d.job.support && d.job.support_base=="standard"
+        command(mut d,"part-undo")?
+        assert d.job.support && d.job.support_base=="column"
+    }
+}
+
+test "support pad large plate budget retains aggregate limits and sidecar validation" {
+    provide {std.sys.Host} {
+        let opts=plate_zip_options()
+        let normal=zip.Options.default()
+        assert opts.max_entry_bytes==96*1024*1024 && opts.max_inflate_bytes==opts.max_entry_bytes
+        assert opts.max_inflated_bytes==normal.max_inflated_bytes && opts.max_entries==normal.max_entries
+        assert opts.max_archive_bytes==normal.max_archive_bytes
+        let archive=zip.Archive.new()
+        archive.put("Metadata/plate_1.gcode","G1 X10 Y10\n",.Deflated)?
+        archive.put("Metadata/plate_1.gcode.md5","INVALID",.Deflated)?
+        let mismatch:Option<Programs>=try parse_programs("trial.3mf",archive.to_bytes())
+        assert mismatch.is_none()
+    }
+}

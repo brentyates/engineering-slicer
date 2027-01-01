@@ -1,0 +1,206 @@
+namespace engineering_slicer
+
+// Stock X1C, relative extrusion. Trace the start of a closed wall from
+// its seam, or retrace the end of an open run. Never cross a disconnected
+// span or replace an arc with a straight chord during a wipe.
+fn wipe_points(run:[Stroke],origin:XY) -> Vec<XY> {
+    let path = Vec.new<XY>()
+    if run.is_empty() { return [] }
+    let pos = run[run.len()-1].b
+    let wall = run[0].seam && dist(pos,run[0].a)<=0.4
+    let left = 2.0
+    for i in 0..run.len() {
+        let edge = run[if wall { i } else { run.len()-1-i }]
+        if edge.arc!=0 { break }
+        let from = if wall { edge.a } else { edge.b }
+        if (!wall || i!=0) && dist(pos,from)>0.00001 { break }
+        let target = if wall { edge.b } else { edge.a }
+        let len = dist(pos,target)
+        if len<0.001 { break }
+        let f = (left/len).min(1.0)
+        let p = XY { x:pos.x+(target.x-pos.x)*f,y:pos.y+(target.y-pos.y)*f }
+        // Polyline::clip_end truncates the cut in model-local units.
+        // A micrometre-scale rounding here can change the last E word.
+        if f<1.0 { p = clip_local(p,origin) }
+        path.push(p)
+        left -= len
+        if left<0.001 { break }
+        pos = p
+    }
+    // If the trace is too short, retract in place.
+    if left>0.001 { return [] }
+    move path
+}
+
+// Arc fitting replaces several chords with one instruction. Studio wipes
+// along the pre-fit polyline. Replay only the prefix for the exact closed
+// run it belongs to, never across a seam or a disconnected span.
+struct WallWipe { end:XY,points:Vec<XY> }
+
+fn run_wipe(run:[Stroke],origin:XY,wipes:Vec<WallWipe>) -> Vec<XY> {
+    if !run.is_empty() && (run[run.len()-1].kind==.Gap || ((run[run.len()-1].kind==.Skin || run[run.len()-1].kind==.Floating) && run[run.len()-1].wipe!=0)) {
+        let last = run[run.len()-1]
+        if last.wipe>0 && last.wipe.to_u64()<=wipes.len() {
+            let trace = wipes[last.wipe.to_u64()-1]
+            if dist(last.b,trace.end)<0.000001 { return trace.points.clone() }
+        }
+        let length = dist(last.a,last.b)
+        if length<0.001 { return [] }
+        if length<2.0 { return [last.a] }
+        return wipe_points(run[run.len()-1..run.len()],origin)
+    }
+    if !run.is_empty() && run[0].seam && run[0].wipe!=0 {
+        let index = run[0].wipe.to_u64()-1
+        if index<wipes.len() && dist(run[run.len()-1].b,wipes[index].end)<0.000001 {
+            return wipes[index].points.clone()
+        }
+    }
+    wipe_points(run,origin)
+}
+
+// Use line lengths on the integer lattice so subtracting translated
+// coordinates cannot flip a half-unit rounding decision on negative E.
+fn wipe_units(a:XY,b:XY) -> f64 {
+    let dx = ((a.x-b.x)*100000.0).round()
+    let dy = ((a.y-b.y)*100000.0).round()
+    (dx*dx+dy*dy).sqrt()
+}
+
+fn wipe_retract(mut b:std.bytes.Bytes,run:[Stroke],speed:f64,accel:bool,origin:XY,wipes:Vec<WallWipe>,limit:bool,inherited:f64) -> XY {
+    let pos = run[run.len()-1].b
+    let points = run_wipe(run,origin,wipes)
+    if points.is_empty() {
+        b.push_str("G1 E-.8 F1800\n")
+        if accel { b.push_str("M204 S10000\n") }
+        return pos
+    }
+    let total = 0.0f64
+    let previous = pos
+    for next in points { total+=wipe_units(previous,next); previous=next }
+    let scale = 76000.0/total.min(200000.0)
+    let feed=speed
+    if limit {
+        let cap=wipe_feed_limit(pos,points,scale)
+        if (if feed==0.0 {inherited} else {feed})>cap {feed=cap}
+    }
+    b.push_str("; WIPE_START\n")
+    if feed>0.0 {
+        b.push_str("G1 F")
+        decimal_word(mut b,feed,1000)
+        b.push_byte(10)
+    }
+    if accel { b.push_str("M204 S10000\n") }
+    // Studio rounds each negative E word independently. Forcing the last
+    // segment to absorb previous rounding changes the emitted instruction.
+    for i in 0..points.len() {
+        let next = points[i]
+        let units = (wipe_units(pos,next)*scale).round().to_u64()
+        b.push_str("G1")
+        xy(mut b,next,2.0)
+        b.push_str(" E")
+        decimal_word(mut b,-units.to_f64()/100000.0,100000)
+        b.push_byte(10)
+        pos = next
+    }
+    b.push_str("; WIPE_END\nG1 E-.04 F1800\n")
+    pos
+}
+
+// GCodeWriter::travel_to_xyz picks the perpendicular that keeps the
+// complete turn inside the bed. The center is relative to the wipe end.
+fn spiral_travel(mut b:std.bytes.Bytes,from:XY,to:XY,z:f64,bed:f64) {
+    let radius=0.4/(2.0*std.f64.PI*std.f64.atan2(std.f64.PI/60.0,1.0))
+    let length=dist(from,to)
+    let arc=false
+    if length>0.00001 {
+        for sign in [1.0f64,-1.0f64] {
+            let x=sign*radius*(from.y-to.y)/length
+            let y=sign*radius*(to.x-from.x)/length
+            let cx=from.x+x
+            let cy=from.y+y-2.0
+            if cx<radius || cy<radius || cx+radius>bed || cy+radius>bed {continue}
+            b.push_str("G17\nG3 Z")
+            decimal_word(mut b,z+0.4,1000)
+            b.push_str(" I")
+            decimal_word(mut b,x,1000)
+            b.push_str(" J")
+            decimal_word(mut b,y,1000)
+            b.push_str(" P1  F30000\n")
+            arc=true
+            break
+        }
+    }
+    if !arc {
+        b.push_str("G1 Z")
+        decimal_word(mut b,z+0.4,1000)
+        b.push_str(" F30000\n")
+    }
+    b.push_str("G1")
+    xy(mut b,to,2.0)
+    b.push_str(" Z")
+    decimal_word(mut b,z+0.4,1000)
+    b.push_str("\nG1 Z")
+    decimal_word(mut b,z,1000)
+    b.push_str("\nG1 E.8 F1800\n")
+}
+
+// A 3 degree slope gains 0.4 mm before the constant-height segment.
+fn lift_distance() -> f64 {
+    let (s,c) = std.f64.sin_cos(std.f64.PI/60.0)
+    0.4*c/s
+}
+
+fn raised_travel(mut b:std.bytes.Bytes,from:XY,to:XY,z:f64) {
+    let ramp = lift_distance()
+    let d = dist(from,to)
+    b.push_str("G1")
+    if d>ramp+0.001 {
+        let f = ramp/d
+        xy(mut b,XY { x:from.x+f*(to.x-from.x),y:from.y+f*(to.y-from.y) },2.0)
+        b.push_str(" Z")
+        decimal_word(mut b,z+0.4,1000)
+        b.push_str(" F30000\nG1")
+    }
+    xy(mut b,to,2.0)
+    b.push_str(" Z")
+    decimal_word(mut b,z+0.4,1000)
+    if d<=ramp+0.001 { b.push_str(" F30000") }
+    b.push_str("\nG1 Z")
+    decimal_word(mut b,z,1000)
+    b.push_str("\nG1 E.8 F1800\n")
+}
+
+fn layer_tag(mut b:std.bytes.Bytes,plan:Plan,i:u64) {
+    b.push_str("; CHANGE_LAYER\n; Z_HEIGHT: ")
+    let z = layer_z(plan,i)
+    if z<1.0 { b.push_byte(48) }
+    decimal_word(mut b,z,1000)
+    b.push_str("\n; LAYER_HEIGHT: ")
+    // The processor tag uses the difference of rounded single-precision Z values.
+    let h = if i==0 { z } else { (z.to_f32()-layer_z(plan,i-1).to_f32()).to_f64() }
+    if h<1.0 { b.push_byte(48) }
+    decimal_word(mut b,h,if h<0.1 { 10000000 } else { 1000000 })
+    b.push_byte(10)
+}
+
+test "stock wipes conserve relative E, avoid arc shortcuts and follow open trails" {
+    let a = XY { x:1.0,y:3.0 }
+    let b = XY { x:5.0,y:3.0 }
+    let c = XY { x:5.0,y:4.5 }
+    let run: Vec<Stroke> = [Stroke { a,b,kind:.Core },Stroke { a:b,b:c,kind:.Core }]
+    let text = std.bytes.Bytes.new()
+    let p = wipe_retract(mut text,run,0.0,false,a,[],false,0.0)
+    assert p.x==4.5 && p.y==3.0
+    assert text.to_str()?=="; WIPE_START\nG1 X5 Y1 E-.57\nG1 X4.5 Y1 E-.19\n; WIPE_END\nG1 E-.04 F1800\n"
+    run[0].arc = 1
+    assert wipe_points(run,a).is_empty()
+    run[0].arc = 0
+    run[0].b.x = 3.0
+    assert wipe_points(run,a).is_empty()
+}
+
+test "Z travel reaches clearance before long translations and restores the layer" {
+    let b = std.bytes.Bytes.new()
+    raised_travel(mut b,XY { x:4.0,y:5.0 },XY { x:20.0,y:5.0 },0.8)
+    assert b.to_str()?=="G1 X11.632 Y3 Z1.2 F30000\nG1 X20 Y3 Z1.2\nG1 Z.8\nG1 E.8 F1800\n"
+}

@@ -1,0 +1,179 @@
+namespace engineering_slicer
+
+// Stock X1C, single nozzle, two Generic PLA slots with the same prime
+// volume. Purge to the chute is separate from wiping on the tower.
+@derive(std.Json)
+struct TowerSettings {
+    x:f64 = 15.0, y:f64 = 220.0, width:f64 = 35.0, volume:f64 = 45.0
+    gap:f64 = 1.5, rib:f64 = 8.0, brim:f64 = 3.0, speed:f64 = 90.0
+    ribbed:bool = true, fillet:bool = true, openings:bool = true, line_ironing:bool = true
+    motion:TowerMotion = TowerMotion {}
+    enabled:bool = true, supported:bool = true
+}
+
+@derive(std.Json)
+struct PrimeTower {
+    first_layer_box:TowerBox=TowerBox{xmin:0.0,ymin:0.0,xmax:0.0,ymax:0.0}
+    shift_mm:XY=XY{x:0.0,y:0.0}
+    status:str = "unused", layers:u64 = 0
+    shell_slot:u64=1
+    origin:XY = XY{x:0.0,y:0.0}, width:f64 = 0.0, depth:f64 = 0.0
+    rib:f64 = 0.0, pitch:f64 = 0.0, line:f64 = 0.5
+    rows:u64 = 0, foundation_rows:u64 = 0
+    fill_mm3:f64 = 0.0, wall_mm3:f64 = 0.0, brim_mm3:f64 = 0.0
+    fillet:bool = true, openings:bool = true, iron_start:bool = true
+    return_paths:Vec<Vec<XY>> = []
+    moves:u64 = 0, material_by_slot:Vec<f64> = []
+}
+
+fn tower_settings(o:Options) -> TowerSettings needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    let t = TowerSettings {}
+    t.motion = tower_motion(o)?
+    t.enabled = flag(o,"enable_prime_tower",true)?
+    t.x = std.num.parse_f64(first_setting(o,"wipe_tower_x","15")?)?
+    t.y = std.num.parse_f64(first_setting(o,"wipe_tower_y","220")?)?
+    t.width = real(o,"prime_tower_width",35.0,1.0,256.0)?
+    t.rib = real(o,"prime_tower_rib_width",8.0,0.0,100.0)?
+    t.brim = real(o,"prime_tower_brim_width",3.0,-1.0,50.0)?
+    t.speed = real(o,"prime_tower_max_speed",90.0,0.0,1000.0)?
+    let gap = opt(o,"prime_tower_infill_gap","150%")
+    t.gap = std.num.parse_f64(gap.replace("%",""))?/100.0
+    t.volume = std.num.parse_f64(first_setting(o,"filament_prime_volume","45")?)?
+    if opt(o,"filament_prime_volume","").starts_with("[") {
+        for raw in std.json.decode<Vec<str>>(opt(o,"filament_prime_volume","[]"))? {
+            if std.num.parse_f64(raw)?!=t.volume { t.supported=false }
+        }
+    }
+    t.ribbed=flag(o,"prime_tower_rib_wall",true)?
+    t.fillet=flag(o,"prime_tower_fillet_wall",true)?
+    t.openings=flag(o,"prime_tower_skip_points",true)?
+    t.line_ironing=flag(o,"prime_tower_line_ironing",true)?
+    for key in ["prime_tower_flat_ironing","enable_tower_interface_features","prime_tower_side_scrape","prime_tower_enable_framework"] {
+        if flag(o,key,false)? { t.supported=false }
+    }
+    for key in ["prime_tower_line_width","prime_tower_extra_rib_length","wipe_tower_rotation_angle"] {
+        if opt(o,key,"0")!="0" { t.supported=false }
+    }
+    move t
+}
+
+fn tower_area(h:f64,line:f64) -> f64 {
+    let z = h.to_f32()
+    (z*(line.to_f32()-z*(1.0f32-std.f64.PI.to_f32()/4.0f32))).to_f64()
+}
+
+fn tower_rows(volume:f64,width:f64,line:f64,height:f64) -> u64 {
+    let length = volume.to_f32()/tower_area(height,line).to_f32()
+    (length/(width-2.0*line).to_f32()).to_f64().ceil().to_u64()
+}
+
+// set_toolchange and plan_tower_new make two passes. A ribbed tower
+// squares the initial band area, rounds up, then reflows the band.
+fn prime_plan(job:Job,parts:Vec<Placement>,changes:Vec<Swap>) -> PrimeTower {
+    if changes.is_empty() { return PrimeTower {} }
+    let settings = job.palette.tower
+    if !settings.enabled { return PrimeTower {status:"disabled"} }
+    let unsupported = PrimeTower {status:"unsupported"}
+    if !settings.supported || job.layer!=job.initial_height || settings.brim<0.0 ||
+       !(settings.width>=10.0 && settings.width<=100.0 && settings.volume>=5.0 && settings.volume<=300.0 &&
+       settings.gap>=1.0 && settings.gap<=3.0 && (!settings.ribbed || (settings.rib>=4.0 && settings.rib<=20.0)) && settings.brim<=10.0 &&
+       settings.speed>=1.0 && settings.speed<=400.0 && settings.x>=0.0 && settings.y>=0.0) { return unsupported }
+    let line = 0.5
+    let pitch = line*settings.gap
+    let count = tower_rows(settings.volume,settings.width,line,job.layer)
+    let band = count.to_f64()*pitch+line
+    let width = if settings.ribbed { ((band*settings.width).sqrt()/line).ceil()*line } else { settings.width }
+    let rows = tower_rows(settings.volume,width,line,job.layer)
+    let depth = rows.to_f64()*pitch+line
+    let rib = if settings.ribbed { settings.rib.min(width.min(depth)*0.5) } else { 0.0 }
+    let foundation = ((depth-line)/line+0.00001).floor().to_u64()
+    let height = changes.len().to_f64()*job.layer
+    let limit = if height<=5.0 { 5.0 } else if height<=100.0 { 5.0+(height-5.0)*15.0/95.0 } else { 20.0+(height-100.0)*20.0/150.0 }
+    if limit>depth-line || width<10.0 || depth<10.0 || (settings.ribbed && (width-depth).abs()>width*0.25) || foundation<2 { return unsupported }
+    for i in 0..changes.len() { if changes[i].layer!=i+1 { return unsupported } }
+    let tower = PrimeTower {status:"preview",shell_slot:changes[0].previous,layers:changes.len(),width,depth,rib,pitch,line,rows,foundation_rows:foundation,
+                            fillet:settings.ribbed && settings.fillet,openings:settings.openings,
+                            iron_start:settings.openings && settings.line_ironing,material_by_slot:[0.0,0.0]}
+    let wall = tower_wall(tower,0,job.arc_fitting)
+    let origin = XY{x:(settings.x.to_f32()-wall.min_x.to_f32()).to_f64(),y:(settings.y.to_f32()-wall.min_y.to_f32()).to_f64()}
+    let clearance = rib*0.5+settings.brim+line
+    let x = origin.x-clearance
+    let y = origin.y-clearance
+    let right = origin.x+width+clearance
+    let rear = origin.y+depth+clearance
+    if x<0.0 || y<0.0 || right>job.bed || rear>job.bed || (x<18.0 && y<28.0) { return PrimeTower {status:"outside"} }
+    for p in parts {
+        let extra = margin_mm(job)
+        if p.center_x+p.size.x*0.5+extra>x && p.center_x-p.size.x*0.5-extra<right &&
+           p.center_y+p.size.y*0.5+extra>y && p.center_y-p.size.y*0.5-extra<rear { return PrimeTower {status:"collision"} }
+    }
+    tower.origin=origin
+    let area = tower_area(job.layer,line)
+    // The four wall openings repeat. Reuse their metrics for tall towers.
+    let lengths:Vec<f64> = [0.0,0.0,0.0,0.0]
+    let counts:Vec<u64> = [0,0,0,0]
+    for i in 0..changes.len() {
+        if i<4 || i.to_f64()<(3.0*job.layer/area).floor() {
+            let shell = if i==0 { wall.clone() } else { tower_wall(tower,i,job.arc_fitting) }
+            lengths[i%4] = tower_perimeter(shell)
+            counts[i%4] = shell.lines.len()
+            let loops=tower_brims(shell,job,tower,i)
+            if i==0 {
+                // Keep the configured origin in double precision until
+                // the first-layer corners are snapped to the bed grid.
+                let base=XY{x:settings.x-wall.min_x.to_f32().to_f64(),y:settings.y-wall.min_y.to_f32().to_f64()}
+                if loops.is_empty() {plan_returns(mut tower,shell.contour,base,job.bed,parts,changes)}
+                else {plan_returns(mut tower,loops[loops.len()-1].contour,base,job.bed,parts,changes)}
+            }
+            for brim in loops {
+                let amount = tower_perimeter(brim)*area
+                tower.brim_mm3+=amount
+                tower.material_by_slot[tower.shell_slot-1]+=amount
+                tower.moves+=brim.lines.len()
+            }
+        }
+        let shell_volume = lengths[i%4]*area
+        tower.moves+=counts[i%4]
+        tower.wall_mm3+=shell_volume
+        tower.material_by_slot[tower.shell_slot-1]+=shell_volume
+        let n = if i==0 { foundation } else { rows }
+        let spacing = if i==0 { line } else { pitch }
+        let fill = area*(n.to_f64()*(width-2.0*line)+(n-1).to_f64()*spacing)
+        tower.fill_mm3+=fill
+        tower.material_by_slot[changes[i].next-1]+=fill
+        tower.moves+=if tower.iron_start { 2*n } else { 2*n-1 }
+    }
+    move tower
+}
+
+@derive(Copy,std.Json)
+struct TowerMotion {
+    first_print:u64 = 500, first_travel:u64 = 6000
+    print:u64 = 10000, travel:u64 = 10000
+    retract:f64 = 0.8, retract_feed:u64 = 1800
+}
+
+// The current X1C preview uses one extruder and one set of machine limits.
+fn tower_motion(o:Options) -> TowerMotion needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    let first_print = std.num.parse_f64(first_setting(o,"initial_layer_acceleration","500")?)?
+    let first_travel = std.num.parse_f64(first_setting(o,"initial_layer_travel_acceleration","6000")?)?
+    let print = std.num.parse_f64(first_setting(o,"default_acceleration","10000")?)?
+    let travel = std.num.parse_f64(first_setting(o,"travel_acceleration","10000")?)?
+    let maximum = std.num.parse_f64(first_setting(o,"machine_max_acceleration_extruding","20000")?)?
+    let override = real(o,"prime_tower_acceleration",0.0,0.0,100000.0)?
+    if override>0.0 { print=override }
+    let retract = std.num.parse_f64(first_setting(o,"retraction_length","0.8")?)?
+    let speed = std.num.parse_f64(first_setting(o,"retraction_speed","30")?)?
+    for a in [first_print,first_travel,print,travel,maximum] {
+        if !(a>=0.0 && a<=100000.0) { reject("Invalid tower acceleration")? }
+    }
+    if !(retract>=0.0 && retract<=100.0 && speed>=0.0 && speed<=1000.0) { reject("Invalid tower retraction")? }
+    if maximum>0.0 {
+        first_print=first_print.min(maximum)
+        first_travel=first_travel.min(maximum)
+        print=print.min(maximum)
+        travel=travel.min(maximum)
+    }
+    TowerMotion {first_print:first_print.round().to_u64(),first_travel:first_travel.round().to_u64(),
+        print:print.round().to_u64(),travel:travel.round().to_u64(),retract,retract_feed:(speed*60.0).round().to_u64()}
+}

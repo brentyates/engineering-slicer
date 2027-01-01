@@ -1,0 +1,160 @@
+namespace engineering_slicer
+
+// One unsupported bead between the sparse core and the last wall below
+// a flat roof. Distances are in 10 nm units until placed on the plate.
+fn floating_ring(mut ring:Vec<Stroke>,box:InfillBox,outer:f64,inner:f64,gap:f64,origin:XY,cooled:bool) -> f64 {
+    let t = inner-outer
+    let minimum = 0.4*0.85
+    if t<=0.0 || t>=minimum*100000.0 { return 0.0 }
+    let straight = (outer+(t*0.5).floor())*0.00001
+    // The diagonal junction is equidistant from two outer edges
+    // and the inner corner. The straight runs meet the corner tangents.
+    let r = t*(2.0-2.0f64.sqrt())
+    let junction = (outer+r.round())*0.00001
+    let inset = inner*0.00001
+    let w = box.w
+    let h = box.h
+    if w.min(h)<=2.0*inset+0.8 { return 0.0 }
+    let points = [
+        XY { x:w-junction,y:junction },XY { x:w-straight,y:inset },XY { x:w-straight,y:h-inset },
+        XY { x:w-junction,y:h-junction },XY { x:w-inset,y:h-straight },XY { x:inset,y:h-straight },
+        XY { x:junction,y:h-junction },XY { x:straight,y:h-inset },XY { x:straight,y:inset },
+        XY { x:junction,y:junction },XY { x:inset,y:straight },XY { x:w-inset,y:straight }
+    ]
+    let link = dist(points[0],points[1])
+    if gap>=link-0.001 { return 0.0 }
+    let start = if (w-h).abs()<0.00001 { 0u64 } else { 1u64 }
+    // Both windings use the same junctions, including the clipped seam.
+    let step = if cooled { points.len()-1 } else { 1u64 }
+    for k in 0..points.len() {
+        let p = points[((start+k)*step)%points.len()]
+        let q = points[((start+k+1)*step)%points.len()]
+        if k+1==points.len() {
+            let scale = gap/link
+            q.x -= (q.x-p.x)*scale
+            q.y -= (q.y-p.y)*scale
+        }
+        let a = XY { x:box.x+p.x,y:box.y+p.y }
+        let b = XY { x:box.x+q.x,y:box.y+q.y }
+        if k+1==points.len() { b = clip_local(b,origin) }
+        ring.push(Stroke { a,b,kind:.Floating })
+    }
+    // Average the tapered corner widths by length. Three short
+    // outgoing links after the starting corner use minimum spacing.
+    let full = 2.0*(w+h-4.0*inset)+8.0*link-gap
+    let mean = (minimum+(2.0*r).floor()*0.00001)*0.5
+    let bead = mean.max(minimum)
+    // In the opposite winding all straight segments use minimum
+    // spacing. Only the clipped corner links carry the taper.
+    let spacing = if cooled { minimum+(8.0*link-gap)*(bead-minimum)/full }
+                  else { bead-3.0*link*(bead-minimum)/full }
+    (spacing.to_f32()+0.2f32*(1.0-std.f64.PI/4.0).to_f32()).to_f64()
+}
+
+fn clipped_axis(x:f64,origin:f64) -> f64 {
+    let units = (x-origin)*100000.0
+    if (units-units.round()).abs()<1e-6 { return x }
+    origin+units.to_i64().to_f64()*0.00001
+}
+
+fn clip_local(p:XY,origin:XY) -> XY {
+    XY { x:clipped_axis(p.x,origin.x),y:clipped_axis(p.y,origin.y) }
+}
+
+// Rectangular counterpart of travel_inside_internal_regions_no_wall_crossing.
+// Both endpoints are already inside a convex, hole-free sparse region.
+// A move staying near a wall for at least the retract threshold still wipes.
+fn internal_travel(a:XY,b:XY,box:InfillBox,inset:f64,proximity:f64) -> bool {
+    let length = dist(a,b)
+    if length<1.0 { return true }
+    let at = 0.0f64
+    let near_since = -1.0f64
+    while at<=length {
+        let x = a.x+(b.x-a.x)*(at/length)-box.x
+        let y = a.y+(b.y-a.y)*(at/length)-box.y
+        let clearance = x.min(box.w-x).min(y).min(box.h-y)-inset
+        if clearance<=proximity {
+            if near_since<0.0 { near_since=at }
+            if at-near_since>=1.0 { return false }
+        } else { near_since = -1.0 }
+        at += (clearance-proximity).max(0.5)
+    }
+    true
+}
+
+fn roof_grid(mut lines:Vec<Stroke>,box:InfillBox,origin:XY,outer:f64,inner:f64,wall_width:f64,sparse:f64,density:f64,gap:f64,odd:bool,tolerance:f64,cooled:bool) -> f64 {
+    let ring = Vec.new<Stroke>()
+    let width = floating_ring(mut ring,box,outer,inner,gap,origin,cooled)
+    let edge = (inner+(sparse*50000.0).floor())*0.00001
+    if width==0.0 || box.w.min(box.h)<=2.0*edge+sparse || lines.is_empty() { return 0.0 }
+    let core = InfillBox { x:box.x+edge,y:box.y+edge,w:box.w-2.0*edge,h:box.h-2.0*edge }
+    let ends = Vec.new<XY>()
+    diagonal_chords(mut ends,core,sparse,density,origin)
+    let runs = Vec.new<Stroke>()
+    if !grid_trails(mut runs,core,sparse,odd,ends,.Some(origin),tolerance) || runs.is_empty() { return 0.0 }
+    if !route_grid(mut lines,runs,ring,box,outer*0.00001-(wall_width-(1.0-std.f64.PI/4.0)*0.2)*0.5,wall_width) {return 0.0}
+    width
+}
+
+// For fixed-direction paths, visit the closest available start after
+// the previous extrusion. A dry move can stay within the sparse region.
+fn route_grid(mut lines:Vec<Stroke>,runs:Vec<Stroke>,ring:Vec<Stroke>,box:InfillBox,wall_center:f64,wall_width:f64) -> bool {
+    if runs.is_empty() || lines.is_empty() {return false}
+    let starts = Vec.new<u64>()
+    let begin = 0u64
+    for k in 1..=runs.len() {
+        if k<runs.len() && dist(runs[k-1].b,runs[k].a)<0.001 { continue }
+        starts.push(begin)
+        begin = k
+    }
+    starts.push(runs.len())
+    let count = starts.len()-1
+    // Avoid quadratic sorting on pathological inputs.
+    if count>256 { return false }
+    let total=if ring.is_empty() {count} else {count+1}
+    let done = Set.new<u64>()
+    for k in 0..total {
+        let at = lines[lines.len()-1].b
+        let best = 1e20f64
+        let next = count
+        for j in 0..total {
+            if done.contains(j) { continue }
+            let entry = if j==count { ring[0].a } else { runs[starts[j]].a }
+            let d = dist(at,entry)
+            if d<best { best = d; next = j }
+        }
+        let _ = done.insert(next)
+        let start = lines.len()
+        if next==count { for edge in ring { lines.push(edge) } }
+        else { for j in starts[next]..starts[next+1] { lines.push(runs[j]) } }
+        if k>0 {
+            lines[start].internal_travel = internal_travel(at,lines[start].a,box,wall_center,wall_width)
+        }
+    }
+    true
+}
+
+test "floating shells enclose the reduced core and respect the seam gap" {
+    for w in [12.0f64,16.0,20.0,26.0,32.0] {
+        for h in [15.0f64,20.0,25.0,32.0] {
+            let box = InfillBox { x:128.0-w*0.5,y:128.0-h*0.5,w,h }
+            let lines = Vec.new<Stroke>()
+            let origin = XY { x:128.0,y:128.0 }
+            let width = floating_ring(mut lines,box,80559.0,112396.0,0.06,origin,false)
+            assert width>0.399 && width<0.400 && lines.len()==12
+            assert (dist(lines[0].a,lines[11].b)-0.06).abs()<0.00002
+            let last = lines[0].a
+            for line in lines {
+                assert line.kind==.Floating && dist(last,line.a)<1e-8
+                assert dist(line.a,line.b)>0.07
+                let x = (line.a.x-128.0).abs()
+                let y = (line.a.y-128.0).abs()
+                assert x<w*0.5-0.80 && y<h*0.5-0.80
+                assert x>w*0.5-1.124 || y>h*0.5-1.124
+                last = line.b
+            }
+            assert floating_ring(mut lines,box,80559.0,112396.0,0.2,origin,false)==0.0
+            assert lines.len()==12
+        }
+    }
+}

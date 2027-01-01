@@ -1,0 +1,154 @@
+namespace engineering_slicer
+
+fn landing_example(src:str,gap:f64,z:f64) -> SpanReview needs {std.sys.Stdio} fails {std.Malformed} {
+    let code=std.bytes.Bytes.new()
+    code.push_str(src)
+    let scene=SupportScene{enabled:true,gap,focus:z}
+    let report=scan_support(code,mut scene)?
+    SpanReview{audit:move report,svg:span_svg(scene)}
+}
+
+fn landing_restart() -> str {
+    "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.20\n; LAYER_HEIGHT: 0.20\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2\nG1 X20 E0.3\n; CHANGE_LAYER\n; Z_HEIGHT: 0.56\n; LAYER_HEIGHT: 0.12\n; FEATURE: Support interface\nG1 X10 Y10 Z0.56\nG1 X20 E0.2\n"
+}
+
+test "support landing isolates restarts across real rather than nominal release gaps" {
+    provide {std.sys.Host} {
+        let src=landing_restart()
+        let no=landing_example(src,0.2,0.56)?
+        let yes=landing_example(src,0.24,0.56)?
+        assert no.audit.landing.focus.unexplained_mm>9.999 && no.audit.landing.focus.restart
+        assert yes.audit.landing.groups==1 && yes.audit.landing.restarts==1
+        assert yes.audit.landing.starts[0].model_mm>9.999 && yes.audit.landing.unexplained_mm==0.0
+        assert yes.audit.separate_planes==1 && yes.audit.pairs==0 && yes.audit.worst.layer==0
+        assert yes.svg.contains("Model · gap") && yes.svg.contains("No unexplained span")
+        assert no.svg.contains("Near neither")
+    }
+}
+
+test "support landing recognizes a nearby model on a partial branch without changing the baseline" {
+    provide {std.sys.Host} {
+        let src="${landing_restart()}; CHANGE_LAYER\n; Z_HEIGHT: 0.68\n; LAYER_HEIGHT: 0.12\n; FEATURE: Support\nG1 X10 Y10 Z0.68\nG1 X25 E0.3\n"
+        let a=landing_example(src,0.36,0.68)?
+        let r=a.audit.landing
+        assert r.groups==2 && r.restarts==1 && r.focus.layer==3
+        assert (r.focus.support_mm-10.4).abs()<0.001
+        assert (r.focus.unexplained_mm-4.6).abs()<0.001 && r.focus.model_mm<0.001
+        assert r.worst.longest.before && !r.worst.longest.after
+        assert (r.length_mm-r.unexplained_mm-r.model_mm-r.support_mm).abs()<1e-6
+        let ref=audit_example(src)?
+        assert !ref.landing.checked && ref.miss_mm==a.audit.miss_mm
+        assert ref.worst.longest_mm==a.audit.worst.longest_mm
+    }
+}
+
+test "support landing gives support priority and measures remaining model only length" {
+    provide {std.sys.Host} {
+        let src="M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.20\n; LAYER_HEIGHT: 0.20\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2\nG1 X20 E1\n; FEATURE: Support\nG1 X10 Y10\nG1 X15 E1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.40\n; LAYER_HEIGHT: 0.20\n; FEATURE: Support\nG1 X10 Y10 Z0.4\nG1 X20 E1"
+        let a=landing_example(src,0.0,0.0)?
+        let r=a.audit.landing
+        assert a.audit.bed_mm==5.0 && r.groups==1 && r.restarts==0
+        assert r.unexplained_mm==0.0 && r.model_mm>4.59 && r.support_mm>5.39
+        assert r.focus.layer==2 && a.audit.miss_mm>4.59
+    }
+}
+
+test "support landing respects physical bottom of mixed height groups and breaks" {
+    provide {std.sys.Host} {
+        let src="${landing_restart()}; LAYER_HEIGHT: 0.24\nG1 X10 Y10\nG1 X17 E0.1\nG1 E-0.1\nG1 X20 E0.1\n"
+        let a=landing_example(src,0.12,0.56)?
+        let r=a.audit.landing
+        assert r.restarts==2 && r.focus.unexplained_mm>9.999
+        assert r.starts[1].model_mm>9.999 && r.starts[1].unexplained_mm==0.0
+        let b=landing_example(src,0.0,0.0)?
+        assert b.audit.landing.starts[1].longest.length_mm<7.01
+        let bad:Option<SpanReview>=try landing_example(src,0.24,0.2)
+        assert bad.is_none()
+    }
+}
+
+test "support landing rejects unpositioned model extrusions and height mismatch" {
+    provide {std.sys.Host} {
+        let src=landing_restart()
+        for bad in [src.replace("Z0.2\n","Z0.4\n"),src.replace("M83","M82"),src.replace("G1 X10 Y10 Z0.2\n",""),src.replace("0.12\n","0.6\n")] {
+            let r:Option<SpanReview>=try landing_example(bad,0.24,0.0)
+            assert r.is_none()
+        }
+    }
+}
+
+test "support landing form, CLI and tool schema bound the requested gap" {
+    provide {std.sys.Host} {
+        let src=landing_restart()
+        for v in ["0.24","0.601","-1","bad"] {
+            let file=fixture_file("test.gcode",src)
+            let o=arguments(["inspect","test.gcode","--support-gap-mm",v.clone()])?
+            let gap:Option<f64>=try real(o,"support_gap_mm",-1.0,0.0,0.6)
+            let trial:Option<SpanReview>=try support_review(move file,0.56,v)
+            if v=="0.24" {
+                let .Some(r)=trial else {fail std.Malformed{at:0}}
+                assert r.audit.landing.focus.layer==2
+                assert tools_list().contains("support_gap_mm")
+            } else {assert gap.is_none() && trial.is_none()}
+        }
+    }
+}
+
+test "support landing experimental terminal rule keeps printable small tips" {
+    provide {std.sys.Host} {
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--experimental"])?)?
+        let wide=Section{valid:true,index:0,paths:[4,0,0,800,0,800,900,0,900]}
+        let small=Section{valid:true,index:1,paths:[4,0,0,250,0,250,900,0,900]}
+        let edge=Section{valid:true,index:1,paths:[4,0,0,110,0,110,900,0,900]}
+        assert empty_terminal_layers([wide.clone(),edge.clone()],d.job)==1
+        assert empty_terminal_layers([wide.clone(),small],d.job)==0
+        assert empty_terminal_layers([wide.clone(),edge,wide.clone()],d.job)==0
+    }
+}
+
+test "support landing optional Cab left and right plate restarts" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("ENGINEERING_SLICER_CAB_SUPPORT") is .Some(root) {
+            for side in ["L","R"] {
+                let data=std.sys.Fs.read(std.path.join(root,"Snug-$side/sliced/plate_1.gcode"))?
+                let scene=SupportScene{focus:132.44,gap:0.24}
+                let r=scan_support(data,mut scene)?
+                assert r.landing.restarts==8 && r.landing.omitted==0 && r.landing.focus.unexplained_mm>3.0
+                assert r.landing.groups==r.pairs+r.separate_planes
+                assert (r.landing.length_mm-r.length_mm-r.separate_mm).abs()<1e-5
+                let t=SupportScene{gap:0.36,focus:132.44}
+                let q=scan_support(data,mut t)?
+                assert q.landing.focus.unexplained_mm<0.01 && q.landing.unexplained_mm<=r.landing.unexplained_mm
+            }
+        }
+    }
+}
+
+test "support landing fractional angle window wraps and validates input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let m=load_model("examples/ledge.obj")?
+        let a=tilt_form(m,"plane=zx&degrees=0&window_deg=0.02&min_base_mm2=0")?
+        assert a.report.tested==5 && a.report.axial.len()==1
+        let b=tilt_form(m,"plane=zx&degrees=359.99&min_base_mm2=0")?
+        assert b.report.tested==1 && b.report.selected[0].degrees==359.99
+        let c=tilt_form(m,"plane=zx&degrees=0&min_tip_mm=0.15")?
+        assert !c.report.found && c.report.axial[0].tip_depth_mm<0.101
+        for bad in ["plane=xy&degrees=0.005","plane=xy&window_deg=1","plane=zx&degrees=1&window_deg=6","min_tip_mm=0.21"] {
+            let r:Option<TiltReview>=try tilt_form(m,bad)
+            assert r.is_none()
+        }
+    }
+}
+
+test "support landing optional Cab refinement exports a complete 0.20 mm top" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_FASCIA") is .Some(file) {
+            let m=load_model(file)?
+            let a=tilt_form(m,"plane=xy&degrees=134&window_deg=0.50&min_base_mm2=20&min_tip_mm=0.17")?
+            assert a.report.tested==101 && a.report.exported && a.report.selected[0].degrees==134.21
+            assert a.report.selected[0].tip_depth_mm>0.19
+            let mesh=read_mesh(a.stl)?
+            assert paired_source(mesh) && mesh.lo.z==0.0
+        }
+    }
+}

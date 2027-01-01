@@ -1,0 +1,182 @@
+namespace engineering_slicer
+
+// Machine coordinates. Offsets refer to the verified, unwrapped executable.
+// Only wall moves in the first closing layer may receive a temporary cap.
+@derive(std.Json)
+struct CrossMove {
+    layer:u64,role:str,a:XY,b:XY,width_mm:f64,feed_mm_min:f64
+    length_mm:f64=0.0,start_overlap_mm:f64=0.0,end_overlap_mm:f64=0.0
+    start_run_mm:f64=0.0,end_run_mm:f64=0.0,longest_gap_mm:f64=0.0
+    begin:u64=0,end:u64=0
+}
+@derive(std.Json)
+struct BoreCrossing {
+    speed_mm_s:u64=0,layer:u64=0,verified:bool=false
+    center:XY=XY{x:0.0,y:0.0},radius_mm:f64=0.0
+    moves:Vec<CrossMove> = []
+    reason:str=""
+}
+
+// A candidate must explain both consecutive requests, including the
+// extremities of every raster strip. A nearby hole alone is insufficient.
+fn fits_roof(b:Bore,strips:Vec<RoofStrip>) -> bool {
+    if strips.is_empty() {return false}
+    let center=XY{x:b.x,y:b.y}
+    for s in strips {
+        let y=s.row.to_f64()*0.25+0.125
+        if dist(center,XY{x:s.left,y})>b.radius+0.10 || dist(center,XY{x:s.right,y})>b.radius+0.10 {return false}
+    }
+    true
+}
+
+fn closing_bore(sections:Vec<Section>,roofs:Vec<Vec<RoofStrip>>,n:u64) -> Option<Bore> {
+    if n<4 || n>=sections.len() || n>roofs.len() {return .None}
+    let prior=sections[n-2].paths
+    let at=0u64
+    let found:Option<Bore> = .None
+    while at<prior.len() {
+        if ring_bore(prior,at) is .Some(b) {
+            if b.radius<=3.0 && fits_roof(b,roofs[n-2]) && fits_roof(b,roofs[n-1]) {
+                if found.is_some() {return .None}
+                found = .Some(b)
+            }
+        }
+        at+=1+2*prior[at].to_u64()
+    }
+    let .Some(b)=found else {return .None}
+    if closing_profile(sections,n,b) {.Some(b)} else {.None}
+}
+
+fn closing_profile(sections:Vec<Section>,n:u64,b:Bore) -> bool {
+    // The bore must still contain empty space at the first crossing,
+    // then solid material across its interior at the bridge layer.
+    let partial=edges(sections[n-1].paths)
+    let lid=edges(sections[n].paths)
+    let inside=false
+    let outside=false
+    for k in 0..16u64 {
+        let a=k.to_f64()*std.f64.PI/8.0
+        let x=1000.0*(b.x+0.65*b.radius*std.f64.cos(a))
+        let y=1000.0*(b.y+0.65*b.radius*std.f64.sin(a))
+        if winding(lid,x,y)!=1 {return false}
+        if winding(partial,x,y)==1 {inside=true} else {outside=true}
+    }
+    inside && outside && winding(lid,1000.0*b.x,1000.0*b.y)==1
+}
+
+// Project nominal widths onto XY. Discount 0.03 mm for endpoint
+// rounding and arc approximation. Each sample must cover half of
+// its interval, so grazing contact cannot count as a supported run.
+fn crossing_landings(mut m:CrossMove,lower:BandSlice) {
+    let span=dist(m.a,m.b)
+    m.length_mm=span
+    let count=(span/0.01).ceil().max(1.0).to_u64()
+    let step=span/count.to_f64()
+    let gap=0u64
+    let start=0u64
+    let tail=0u64
+    let worst=0u64
+    for i in 0..=count {
+        let p=tower_between(m.a,m.b,i.to_f64()/count.to_f64())
+        let margin=0.0f64
+        for k in 0..lower.model.marks.len() {
+            let s=lower.model.marks[k]
+            let r=0.5*(m.width_mm+lower.widths[k])-0.03
+            if p.x<s.a.x.min(s.b.x)-r || p.x>s.a.x.max(s.b.x)+r ||
+               p.y<s.a.y.min(s.b.y)-r || p.y>s.a.y.max(s.b.y)+r {continue}
+            margin=margin.max(r-segment_distance_sq(p,s.a,s.b).sqrt())
+        }
+        if i==0 {m.start_overlap_mm=margin}
+        if i==count {m.end_overlap_mm=margin}
+        if margin<step*0.5 {
+            gap+=1
+            worst=std.num.max(worst,gap)
+            tail=0
+        } else {
+            if i==start {start+=1}
+            gap=0
+            tail+=1
+        }
+    }
+    m.start_run_mm=(start.to_f64()-1.0).max(0.0)*step
+    m.end_run_mm=(tail.to_f64()-1.0).max(0.0)*step
+    m.longest_gap_mm=span.min(worst.to_f64()*step)
+}
+
+// The profile can carry the active line width over from the previous
+// plane. Read it from the beginning. Anchor both ends to model deposits
+// only, excluding removables, travel and any same-layer material.
+fn crossing_lines(src:[u8],spans:Vec<LayerSpan>,window:BandWindow,mut c:BoreCrossing) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=c.layer
+    if n<2 || n>=spans.len() || window.first==0 || window.first>=n || window.planes.len()<=n-window.first {return false}
+    let pos=spans[0].begin
+    let width=0.0f64
+    let role=""
+    let p=XY{x:0.0,y:0.0}
+    let feed=0.0f64
+    let known=false
+    while pos<spans[n].end {
+        let begin=pos
+        let stop=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..stop]
+        pos=stop+1
+        if at_bytes(row,0,"; LINE_WIDTH: ") {width=std.num.parse_f64(std.text.from_utf8_slice(row[14..])?)?}
+        if begin<spans[n-1].begin {continue}
+        if at_bytes(row,0,"; FEATURE: ") {role=std.text.from_utf8_slice(row[11..])?}
+        if row.len()<4 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_f {feed=crossing_feed(row)}
+        let a=p
+        if w.has_x {p.x=arc_component(w.x.to_f64())}
+        if w.has_y {p.y=arc_component(w.y.to_f64())}
+        let ready=known
+        if w.has_x && w.has_y {known=true}
+        if !ready || row[1]!=49 || !w.has_x || !w.has_y || w.e<=0.0 {continue}
+        let first=begin<spans[n].begin
+        if first && role!="Inner wall" && role!="Outer wall" {continue}
+        if !first && role!="Bridge" {continue}
+        if segment_distance_sq(c.center,a,p)>=c.radius_mm*c.radius_mm {continue}
+        if !(width>0.0 && width<=0.60 && feed>0.0 && feed<=30000.0) ||
+            w.has_f || w.has_z || dist(a,p)>2.0*c.radius_mm+1.6 {return false}
+        let m=CrossMove{layer:if first {n} else {n+1},role:role.clone(),a,b:p,width_mm:width,feed_mm_min:feed,begin,end:pos}
+        crossing_landings(mut m,window.planes[m.layer-1-window.first])
+        c.moves.push(move m)
+        if c.moves.len()>10 {return false}
+    }
+    true
+}
+
+fn crossing_guard(c:BoreCrossing) -> str {
+    let inner=0u64
+    let outer=0u64
+    let bridges=0u64
+    for m in c.moves {
+        if m.start_run_mm<0.05 || m.end_run_mm<0.05 {return "Insufficient model contact at a crossing endpoint"}
+        if m.layer==c.layer && (m.role=="Inner wall" || m.role=="Outer wall") {
+            if m.feed_mm_min<=60.0*c.speed_mm_s.to_f64() || m.longest_gap_mm<0.2 {return "Wall already slow or continuously backed"}
+            if m.role=="Inner wall" {inner+=1} else {outer+=1}
+        } else if m.layer==c.layer+1 && m.role=="Bridge" {bridges+=1}
+        else {return "Unexpected crossing role"}
+    }
+    if inner!=1 || outer!=1 || bridges==0 {return "Expected one inner and one outer crossing followed by a bridge"}
+    ""
+}
+
+fn plan_crossing(code:[u8],sections:Vec<Section>,support:SupportPlan,reach:SupportReach,mut c:BoreCrossing) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=reach.first_empty_model_layer
+    if !reach.checked || reach.empty_layers!=2 {return "Expected exactly two unserved roof layers"}
+    let .Some(b)=closing_bore(sections,support.mixed_roofs,n) else {return "No unique small round opening closing in two layers"}
+    c.layer=n
+    c.center=XY{x:b.x,y:b.y-2.0}
+    c.radius_mm=b.radius
+    let spans=layer_spans(code)
+    if spans.len()!=sections.len() {return "Inconsistent layer count"}
+    for i in (n-3)..=(n-2) {
+        if std.bytes.find(code,spans[i].begin,spans[i].end,"; FEATURE: support")<spans[i].end {return "Unexpected support below the crossing"}
+    }
+    let window=BandWindow{first:n-1,last:n,step:0.20}
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.20}
+    let _scan=scan_window(code,mut scene,mut window)?
+    if window.planes.len()!=2 || !crossing_lines(code,spans,window,mut c)? {return "Ambiguous crossing commands"}
+    crossing_guard(c)
+}

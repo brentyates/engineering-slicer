@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+fn cab_pin_control() -> PinAudit {
+    PinAudit{checked:true,required_mm:1.70,available_mm:1.422,
+        start:V{x:129.595438,y:169.567,z:1.968768},end:V{x:132.235438,y:169.567,z:1.968768},
+        model:PinLimit{role:"Bridge",layer:25,width_mm:0.4,height_mm:0.4,z_mm:3.08,
+            from_xy:XY{x:130.138,y:169.398},to_xy:XY{x:132.355,y:169.398}},
+        removable:PinLimit{diameter_mm:1.886}}
+}
+
+test "local bridge fit chooses the largest strand with reserve and rejects out of range requests" {
+    let pin=cab_pin_control()
+    let c=propose_bridge(pin,0.12)
+    assert c.layer==25 && c.diameter_mm==0.25
+    assert propose_bridge(pin,0.20).layer==0
+    pin.required_mm=1.71
+    assert propose_bridge(pin,0.12).layer==0
+    pin.required_mm=1.60
+    assert propose_bridge(pin,0.12).diameter_mm==0.30
+    pin.removable.diameter_mm=1.58
+    assert propose_bridge(pin,0.12).layer==0
+    pin=cab_pin_control()
+    pin.model.role="Outer wall"
+    assert propose_bridge(pin,0.12).layer==0
+    pin=cab_pin_control()
+    pin.model.to_xy.x+=4.0
+    assert propose_bridge(pin,0.12).layer==0
+}
+
+test "local bridge fit requires continuous backing below the whole span" {
+    provide {std.sys.Host} {
+        let c=propose_bridge(cab_pin_control(),0.12)
+        let body="; CHANGE_LAYER\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.42\nG1 X132.584 Y169.176\nG1 X129.584 Y169.176 E.05783\n"
+        let overlap=bridge_overlap(body,layer_spans(body)[0],c)?
+        assert overlap>0.09 && overlap<0.1
+        for other in [body.replace("Outer wall","support"),body.replace("Outer wall","Bridge"),body.replace("0.42","0.20"),body.replace("169.176","168.9"),body.replace("X129.584","X131.3")] {
+            assert bridge_overlap(other,layer_spans(other)[0],c)?<0.05
+        }
+    }
+}
+
+test "local bridge fit checks every executable command and bounds the new E word" {
+    let a="; CHANGE_LAYER\nG1 X130.138 Y169.398\nG1 F3000\nG1 X132.355 Y169.398 E.11351\nM106 S255\n; CHANGE_LAYER\nM73 L2\n"
+    let b=a.replace("E.11351","E.04434")
+    let c=propose_bridge(cab_pin_control(),0.12)
+    c.layer=1
+    let good=BridgeReview{choice:c}
+    assert check_bridge_delta(a,b,layer_spans(a),layer_spans(b),mut good)
+    assert good.changed==1 && good.commands==5
+    for bad in [a.clone(),b.replace("E.04434","E.01"),b.replace("S255","S254"),b.replace("X132.355","X132.356"),b.replace("L2","L3"),b.replace("E.04434","E.04434 F3000")] {
+        let row=BridgeReview{choice:c}
+        assert !check_bridge_delta(a,bad,layer_spans(a),layer_spans(bad),mut row)
+    }
+}
+
+test "local bridge fit refuses duplicated or displaced strokes and applies only one adjustment" {
+    provide {std.sys.Host} {
+        let c=propose_bridge(cab_pin_control(),0.12)
+        let line=Stroke{a:XY{x:c.a.x,y:c.a.y+2.0},b:XY{x:c.b.x,y:c.b.y+2.0},kind:.Bridge}
+        let layer=PlateLayer{objects:[Layer{part:0,lines:[line],arcs:[],angle:0.0,lost:false}]}
+        fit_bridge(mut layer,c)?
+        assert layer.objects[0].lines[0].pin_diameter==0.25
+        layer.objects[0].lines.push(line)
+        let duplicate:Option<()>=try fit_bridge(mut layer,c)
+        assert duplicate.is_none()
+        layer.objects[0].lines.clear()
+        line.b.x+=0.01
+        layer.objects[0].lines.push(line)
+        let shifted:Option<()>=try fit_bridge(mut layer,c)
+        assert shifted.is_none()
+    }
+}
+
+test "local bridge fit full and short exports preserve the other door opening" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_PIN_DOOR") else {return}
+        let opts=arguments(["test-detail",file.clone(),"--experimental","--plate","supertack","--opening","X8-D9759DBB799FCA2D","--purpose","pin","--pin-mm","1.5","--radial-mm","0.1","--bridge-fit","--full-part"])?
+        let d=detail_desk(opts,"",false)?
+        let cat=side_catalog(d)?
+        let goal=detail_goal(opts,cat)?
+        let neighbor=select_side(cat,"X9-D9759DBB799FCA2D","pin",1.50,0.10)?
+        let scripts=x1c_scripts()?
+        let trial=detail_search(d.board,d.job,scripts,goal)?
+        assert trial.report.passed && trial.report.bridge.status=="adjusted" && trial.report.bridge.changed==1
+        assert trial.report.reference_pin.fits && trial.report.chosen.pin.fits && !trial.report.bridge.control.fits
+        let code=checked_plate(move trial.archive)?
+        assert hex_digest(std.crypto.sha256(code))==trial.report.full_sha256
+        let x9=pin_program(code.view_of(),deposit_ranges(code.view_of())?,d.plan,neighbor)?
+        assert x9.fits && (x9.available_mm-1.777).abs()<0.001
+    }
+}

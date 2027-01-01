@@ -1,0 +1,266 @@
+namespace engineering_slicer
+
+test "prime tower courses ramp, alternate ends, fit ribs and taper the brim" {
+    provide { std.sys.Host } {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        let t = d.plan.tools.tower
+        assert t.status=="preview" && t.layers==40 && t.rows==26 && t.foundation_rows==39
+        assert t.width==20.5 && t.depth==20.0 && t.pitch==0.75
+        assert t.fill_mm3>1900.0 && t.brim_mm3>190.0 && t.wall_mm3>320.0
+        assert (t.material_by_slot[0]+t.material_by_slot[1]-t.fill_mm3-t.brim_mm3-t.wall_mm3).abs()<0.0001
+        let count = 0u64
+        for i in 0..t.layers {
+            let c = tower_course(d.job,t,d.plan.tools.changes[i])
+            let rows = if i==0 { 39u64 } else { 26u64 }
+            assert c.fill.len()==2*rows+2 && !c.fill[0].dry && c.fill[1].dry && c.fill[2].dry
+            assert c.fill[0].speed<c.fill[5].speed && c.fill[0].speed==c.fill[3].speed
+            assert c.wall_slot==1 && c.fill_slot==2-i%2 && c.shell.lines.len()==27
+            assert c.fill[0].a.x==if i%4==0 || i%4==3 { 0.5 } else { 20.0 }
+            assert c.fill[0].a.y==if i%2==0 { 0.5 } else { 19.25 }
+            assert c.brims.len()==if i==0 { 7u64 } else if i<6 { 6-i } else { 0u64 }
+            count+=2*rows+c.shell.lines.len()
+            for wall in c.brims { count+=wall.lines.len() }
+        }
+        assert count==t.moves
+    }
+}
+
+test "tower profile round trip, plate limits and unsupported shapes" {
+    provide { std.sys.Host } {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        let config = Options {data:Map.new<str,str>()}
+        d.job.palette.tower.x=164.864
+        d.job.palette.tower.y=213.972
+        d.job.palette.tower.speed=70.0
+        merge_json(mut config,colour_settings(d.job))?
+        let t = tower_settings(config)?
+        assert t.x==164.864 && t.y==213.972 && t.speed==70.0 && t.supported
+        d.job.palette.tower.x=d.plan.parts[0].center_x
+        d.job.palette.tower.y=d.plan.parts[0].center_y
+        assert prime_plan(d.job,d.plan.parts,d.plan.tools.changes).status=="collision"
+        d.job.palette.tower.x=240.0
+        assert prime_plan(d.job,d.plan.parts,d.plan.tools.changes).status=="outside"
+        d.job.palette.tower.enabled=false
+        assert prime_plan(d.job,d.plan.parts,d.plan.tools.changes).status=="disabled"
+        config.data.insert("filament_prime_volume",r#"["45","60"]"#)
+        d.job.palette.tower=tower_settings(config)?
+        assert prime_plan(d.job,d.plan.parts,d.plan.tools.changes).status=="unsupported"
+        let no_swaps = Vec.new<Swap>()
+        assert prime_plan(d.job,d.plan.parts,no_swaps).status=="unused"
+    }
+}
+
+test "inspect prime tower from Prepare and Preview" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        command(mut d,"tower")?
+        assert d.camera.tower
+        let frame = render_frame(d)
+        command(mut d,"slice")?
+        assert d.preview && d.plan.tools.preview_only
+        command(mut d,"layer1")?
+        let first = render_frame(d)
+        assert !std.bytes.eq(first,frame)
+        command(mut d,"travel")?
+        assert !std.bytes.eq(first,render_frame(d))
+        command(mut d,"travel")?
+        command(mut d,"layer2")?
+        assert !std.bytes.eq(first,render_frame(d))
+        command(mut d,"fit")?
+        assert !d.camera.tower
+    }
+}
+
+test "collapsed joins preserve the offset direction across a straight run" {
+    let path:Vec<XY> = [XY{x:0.0,y:0.0},XY{x:100000.0,y:0.0},XY{x:200000.0,y:2.0},
+                XY{x:200000.0,y:100000.0},XY{x:0.0,y:100000.0}]
+    let result = tower_offset(path,45000.0)
+    let found = false
+    for p in result { if p.x==245000.0 && p.y== -44998.0 { found=true } }
+    assert found
+}
+
+test "shell and fill include travel, limits and gap crossings independently of progress" {
+    provide { std.sys.Host } {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        let conf = Options {data:Map.new<str,str>()}
+        merge_json(mut conf,r#"{"machine_max_acceleration_extruding":["8000"],"prime_tower_acceleration":"7200","prime_tower_max_speed":"75","prime_tower_brim_width":"0"}"#)?
+        d.job.palette.tower=tower_settings(conf)?
+        let t = prime_plan(d.job,d.plan.parts,d.plan.tools.changes)
+        assert t.brim_mm3==0.0 && t.moves==40*(52+27)+26
+        let swap = d.plan.tools.changes[2]
+        let c = tower_course(d.job,t,swap)
+        let shell = tower_shell_text(t,d.job,c,2)
+        let wipe = tower_wipe_text(t,d.job,c,2)
+        assert shell.starts_with("; WIPE_TOWER_START\nM204 S8000\n")
+        assert shell.contains("G1 E-0.8000 F1800\nM204 S8000\n")
+        assert shell.contains(" F600\nG1 E0.8000 F1800\nM204 S7200\n")
+        assert wipe.contains("M204 S7200\n") && wipe.contains(" F1485\n")
+        let change="; FilamentChangeGCodeStart\nT1\n; FilamentChangeGCodeEnd\n"
+        let restore=return_text(t,2,0.6,d.job.retraction_minimum_travel)
+        let block="$change$restore${wipe}M220 R\nG1 F30000\nG4 S0\nG92 E0\n; CP TOOLCHANGE END\n;------------------\n"
+        let combined=TowerCheck {}
+        let _=compare_transition(mut combined,t,2,d.job,block,change,wipe)
+        assert combined.transitions_exact==1 && combined.returns_exact==1
+        let update=block.replace("G4 S0\n; CP_TOOLCHANGE_WIPE","G4 S0\nM73 P9 R3\n; CP_TOOLCHANGE_WIPE")
+        let _=compare_transition(mut combined,t,2,d.job,update,change,wipe)
+        assert combined.transitions_exact==1 && combined.transitions_without_progress==2
+        let altered=update.replace("G4 S0\nM73","G4 S1\nM73")
+        let _=compare_transition(mut combined,t,2,d.job,altered,change,wipe)
+        assert combined.returns_without_progress==2 && combined.transitions_without_progress==2
+        assert combined.first_return_difference.contains("G4 S1")
+        let check = TowerCheck {}
+        let cache=Vec.new<TowerText>()
+        let _=compare_tower(mut check,t,d.job,swap,"$shell$wipe","",mut cache)
+        assert check.shell_blocks_exact==1 && check.wipe_blocks_exact==1 && check.ordered_blocks==1
+        let progress = shell.replace("M204 S7200\n","M73 P12 R36\nM204 S7200\n")
+        let changed = wipe.replace(" F1485\n"," F1486\n")
+        let _=compare_tower(mut check,t,d.job,swap,"$changed$progress","",mut cache)
+        assert check.shell_blocks_exact==1 && check.shell_without_progress==2
+        assert check.wipe_without_progress==1 && check.ordered_blocks==1 && !check.first_fill_difference.is_empty()
+        assert tower_without_progress("M73 P3 R2\nM73 C15\nG1  X1  \n")=="M73 C15\nG1  X1  \n"
+    }
+}
+
+test "X1C two-colour reference diagnostics are shared by plan, MCP and Preview" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let root = std.path.resolve(std.path.join(pack,"pinned05"))?
+            let model = std.path.join(root,"20mm_cube.obj")
+            let second = std.path.join(root,"cube_with_hole.obj")
+            let ref = std.path.join(root,"two-1/plate_1.gcode")
+            let profile = std.path.join(root,"two-1/settings.json")
+            let args:Vec<str> = ["plan",model.clone(),"--add",second,"--filament-ids","[1,2]","--load-settings",profile,"--reference",ref.clone()]
+            let opts = arguments(args)?
+            let result = execute("plan",opts,"")?
+            assert result.parity=="multicolour_preview_only" && result.colour.len()==1 && result.settings.output==""
+            let c = result.colour[0]
+            assert c.tower.returns_exact==49 && c.tower.returns_without_progress==50
+            assert c.tower.transitions_exact==0 && c.tower.transitions_without_progress==50
+            let req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"plan","arguments":{"model":"20mm_cube.obj","add":["cube_with_hole.obj"],"filament_ids":[1,2],"load_settings":"two-1/settings.json","reference":"two-1/plate_1.gcode"}}}"#
+            let response = rpc(req,root)
+            assert response.contains(std.json.encode(c)) && response.contains(r#""isError":false"#)
+            let d = workspace_for(model,opts)?
+            slice_plate(mut d)?
+            let actual = colour_reference(d.plan,d.job,d.layers,d.change_script,programs(ref)?)?
+            assert std.json.encode(actual)==std.json.encode(c)
+            d.colour.push(move actual)
+            command(mut d,"inspect-tower")?
+            assert d.current==0 && d.camera.tower
+            command(mut d,"prepare")?
+            command(mut d,"up2")?
+            assert d.colour.is_empty() && d.change_script.is_empty()
+        }
+    }
+}
+
+test "scanline ties keep the brim seam until the projected edge passes the turn" {
+    let a=XY{x:20.0,y:0.0}
+    let b=XY{x:10.0,y:11.0}
+    let d=XY{x:0.0,y:25.0}
+    assert !tower_swap(a,b,XY{x:11.0,y:10.0},d)
+    assert tower_swap(a,b,XY{x:11.0,y:9.0},d)
+    assert !tower_swap(a,b,b,d)
+}
+
+test "tower approach enters on the purge side and skips detours outside the plate" {
+    let from=XY{x:20.0,y:60.0}
+    let to=XY{x:40.0,y:31.0}
+    let lo=XY{x:30.0,y:30.0}
+    let hi=XY{x:55.0,y:55.0}
+    let route=tower_approach(from,to,lo,hi,256.0,lo)
+    assert route.len()==3 && route[1].x==30.0 && (route[1].y-31.0).abs()<0.00002
+    assert tower_approach(from,to,lo,hi,55.0,lo).len()==2
+    let q=tower_float_point(XY{x: -1.8315,y:17.99245})
+    assert arc_component(tower_coordinate(q.x,17.01608,20.5))==15.184
+}
+
+test "eight X1C tower placements and profiles keep the entire change through the wipe" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let root=std.path.join(pack,"tower-routes")
+            if std.sys.Fs.exists(root)? {
+                let suite=check_suite(root)?
+                assert !suite.exact && suite.passed==0 && suite.failed==8
+                let raw=0u64
+                for item in suite.results {
+                    let t=item.colour[0].tower
+                    assert t.layers==50 && t.transitions_exact==0 && t.transitions_without_progress==50
+                    assert t.returns_without_progress==50 && t.first_return_difference.is_empty()
+                    if item.name=="short" { assert t.shell_matches==1537 && t.shell_without_progress==50 }
+                    if item.name=="fine" { assert t.shell_matches>=1327 && t.shell_without_progress>=49 }
+                    raw+=t.returns_exact
+                }
+                assert raw==397
+            }
+        }
+    }
+}
+
+test "Prepare tower controls share the CLI plan, clear previews and round trip both project settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d=workspace_for(args[1],arguments(args)?)?
+        command(mut d,"tower-fillet")?
+        assert !d.plan.tools.tower.fillet && d.camera.tower
+        command(mut d,"tower-iron")?
+        assert !d.plan.tools.tower.iron_start && d.plan.tools.tower.openings
+        command(mut d,"tower-rib")?
+        command(mut d,"tower-gap")?
+        let t=d.plan.tools.tower.clone()
+        assert t.width==35.0 && t.depth==11.75 && t.rib==0.0 && !t.openings
+        assert t.return_paths.len()==4 && t.return_paths[0].len()==2
+        let course=tower_course(d.job,t,d.plan.tools.changes[0])
+        assert course.shell.lines.len()==4 && course.fill.len()==43
+        for line in course.fill { assert !line.dry }
+        let cli:Vec<str> = ["plan",args[1].clone(),"--copies","2","--filament-ids","[1,2]","--prime-tower-rib-wall","false",
+                         "--prime-tower-fillet-wall","false","--prime-tower-skip-points","false","--prime-tower-line-ironing","false"]
+        let plan=execute("plan",arguments(cli)?,"")?
+        assert std.json.encode(plan.plan.tools.tower)==std.json.encode(t)
+        let config=Options {data:Map.new<str,str>()}
+        merge_json(mut config,colour_settings(d.job))?
+        let external=tower_settings(config)?
+        assert !external.ribbed && !external.fillet && !external.openings && !external.line_ironing
+        let archive=zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?
+        let project=project_info(archive)?
+        assert std.json.encode(project.settings.palette)==std.json.encode(d.job.palette)
+        command(mut d,"slice")?
+        assert d.preview && !d.layers.is_empty()
+        command(mut d,"prepare")?
+        command(mut d,"part-undo")?
+        assert d.layers.is_empty() && d.plan.tools.tower.openings && !d.plan.tools.tower.iron_start
+        command(mut d,"part-redo")?
+        assert std.json.encode(d.plan.tools.tower)==std.json.encode(t)
+    }
+}
+
+test "X1C straight and ribbed towers match complete wipe intervals with optional ironing and openings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let root=std.path.join(pack,"tower-walls")
+            if std.sys.Fs.exists(root)? {
+                let suite=check_suite(root)?
+                assert !suite.exact && suite.passed==0 && suite.failed==13
+                let raw=0u64
+                let returns=0u64
+                let fills=0u64
+                let walls=0u64
+                for item in suite.results {
+                    let t=item.colour[0].tower
+                    assert t.layers==50 && t.transitions_without_progress==50
+                    assert t.fill_matches==t.reference_fill_moves && t.fill_matches==t.fill_moves
+                    if item.name!="closed" { assert t.shell_without_progress==50 && t.shell_matches==t.reference_shell_moves }
+                    fills+=t.fill_matches
+                    walls+=t.shell_matches
+                    raw+=t.transitions_exact
+                    returns+=t.returns_exact
+                }
+                assert raw>=247 && returns>=649 && fills==28582 && walls>=11617
+            }
+        }
+    }
+}

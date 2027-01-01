@@ -1,0 +1,176 @@
+namespace engineering_slicer
+
+// Plate-space bins, saturated at the edges. A triangle is visible to a
+// center if their XY bounds could come within 8 mm. The largest head
+// search uses a radius of 7.2 mm. Large faces go into a shared list.
+@derive(Copy)
+struct SeatBounds {first:u64,stop:u64,left:i64,right:i64,bottom:i64,top:i64}
+struct SeatLookup {
+    rings:Vec<Vec<SeatBounds>> = []
+    cells:Vec<Vec<u32>> = [], broad:Vec<u32> = []
+}
+
+fn seat_cell(x:f64) -> u64 { (x/16.0).floor().clamp(0.0,15.0).to_u64() }
+
+fn seat_lookup(mesh:Mesh,p:Placement,sections:Vec<Section>,count:u64) -> SeatLookup {
+    let index=SeatLookup{}
+    if count<4 {return move index}
+    // A capped auxiliary index. Oversized jobs keep the complete scan.
+    let total=mesh.faces.len()+mesh.fine.len()
+    if total<=1000000 {
+        for _ in 0..256u64 {index.cells.push([])}
+        for k in 0..total {
+            let t=joint_face(mesh,k)
+            let a=locate(t.a,p)
+            let b=locate(t.b,p)
+            let c=locate(t.c,p)
+            let left=seat_cell(a.x.min(b.x).min(c.x)-8.0)
+            let right=seat_cell(a.x.max(b.x).max(c.x)+8.0)
+            let bottom=seat_cell(a.y.min(b.y).min(c.y)-8.0)
+            let top=seat_cell(a.y.max(b.y).max(c.y)+8.0)
+            if (right-left+1)*(top-bottom+1)>9 {index.broad.push(k.to_u32());continue}
+            for y in bottom..=top {
+                for x in left..=right {index.cells[y*16+x].push(k.to_u32())}
+            }
+        }
+    }
+    let entries=0u64
+    for layer in sections {
+        let boxes=Vec.new<SeatBounds>()
+        let paths=layer.paths
+        let at=0u64
+        while at<paths.len() {
+            let stop=at+1+paths[at].to_u64()*2
+            let b=SeatBounds{first:at,stop,left:paths[at+1],right:paths[at+1],bottom:paths[at+2],top:paths[at+2]}
+            at+=1
+            while at<stop {
+                b.left=std.num.min(b.left,paths[at])
+                b.right=std.num.max(b.right,paths[at])
+                b.bottom=std.num.min(b.bottom,paths[at+1])
+                b.top=std.num.max(b.top,paths[at+1])
+                at+=2
+            }
+            boxes.push(b)
+            entries+=1
+            if entries>250000 {index.rings.clear();return move index}
+        }
+        index.rings.push(move boxes)
+    }
+    move index
+}
+
+// Keep entire intersecting contours in original order, including enclosing
+// shells, islands and any long edges crossing the shoulder window. No clip
+// vertices are introduced. The extra 2 microns cover grid rounding.
+fn nearby_rings(paths:Vec<i64>,bounds:Vec<SeatBounds>,s:Counterbore) -> Vec<i64> {
+    let r=s.half_window_mm+1.002
+    let left=micron(s.x-r)
+    let right=micron(s.x+r)
+    let bottom=micron(s.y-r)
+    let top=micron(s.y+r)
+    let near=Vec.new<i64>()
+    for b in bounds {
+        if b.left>right || b.right<left || b.bottom>top || b.top<bottom {continue}
+        for i in b.first..b.stop {near.push(paths[i])}
+    }
+    move near
+}
+
+fn indexed_seat(mesh:Mesh,p:Placement,sections:Vec<Section>,mut s:Counterbore,index:SeatLookup,plan:Plan) -> bool {
+    if !index.cells.is_empty() {
+        let ids=index.cells[seat_cell(s.y)*16+seat_cell(s.x)]
+        let nearby=Mesh{faces:Vec.with_capacity<Tri>(ids.len()+index.broad.len()),skipped:0,lo:mesh.lo,hi:mesh.hi}
+        for k in ids {nearby.faces.push(joint_face(mesh,k.to_u64()))}
+        for k in index.broad {nearby.faces.push(joint_face(mesh,k.to_u64()))}
+        // Both clearance routines visit all faces, including fine ones.
+        // If no local face witnesses the radius, the global nearest face
+        // could be outside the bin. Revert to the full query in that case.
+        if !nearby.faces.is_empty() {
+            if !track_with_index(nearby,p,sections,mut s,index) {return false}
+            if s.mesh_passage_mm<16.0 {
+                s.pocket=head_pocket(nearby,p,s,plan)
+                return true
+            }
+        }
+    }
+    if !track_with_index(mesh,p,sections,mut s,index) {return false}
+    s.pocket=head_pocket(mesh,p,s,plan)
+    true
+}
+
+// One recognition pass per adjacent layer instead of testing each lower
+// contour again for every upper bore. Preserve the original contour order.
+fn seat_bores(paths:Vec<i64>) -> Vec<Bore> {
+    let at=0u64
+    let out=Vec.new<Bore>()
+    while at<paths.len() {
+        if ring_bore(paths,at) is .Some(b) {out.push(b)}
+        at+=1+2*paths[at].to_u64()
+    }
+    move out
+}
+
+// Bin by the midpoint of the move's bounding box. For a half extent
+// of at most 6 mm and a bead up to 2 mm wide, 7 mm of extra reach
+// covers every point on the bead. Wider or longer moves use all seats.
+struct SeatMoves { all:Vec<u64> = [], bins:Vec<Vec<u64>> = [] }
+
+fn seat_moves(seats:Vec<Counterbore>,checks:Vec<PassageCheck>,number:u64) -> SeatMoves {
+    let result=SeatMoves{}
+    for j in 0..seats.len() {result.all.push(j)}
+    // First layer establishes finite upper bounds. Those bounds can
+    // only decrease during the remaining layers.
+    if seats.len()<8 || number==1 {return move result}
+    for _ in 0..256u64 {result.bins.push([])}
+    for j in 0..seats.len() {
+        let s=seats[j]
+        let diameter=checks[j].path_mm.max(s.recess_mm)
+        if number<s.first_layer {diameter=diameter.max(checks[j].head.path_mm)}
+        let pad=(diameter*0.5).max(s.half_window_mm)+7.003
+        for y in seat_cell(s.y-pad)..=seat_cell(s.y+pad) {
+            for x in seat_cell(s.x-pad)..=seat_cell(s.x+pad) {result.bins[y*16+x].push(j)}
+        }
+    }
+    move result
+}
+
+// An entire contour inside one closed, convex seat window cannot
+// contribute material after subtraction. Require this for every contour.
+// Mixed or straddling contours retain the sequential clipping order.
+fn windows_cover(paths:Vec<i64>,seats:Vec<Counterbore>) -> bool {
+    let at=0u64
+    while at<paths.len() {
+        let stop=at+1+2*paths[at].to_u64()
+        let left=paths[at+1]
+        let right=left
+        let bottom=paths[at+2]
+        let top=bottom
+        at+=1
+        while at<stop {
+            left=std.num.min(left,paths[at])
+            right=std.num.max(right,paths[at])
+            bottom=std.num.min(bottom,paths[at+1])
+            top=std.num.max(top,paths[at+1])
+            at+=2
+        }
+        let found=false
+        for s in seats {
+            let h=s.half_window_mm
+            if left>=micron(s.x-h) && right<=micron(s.x+h) && bottom>=micron(s.y-h) && top<=micron(s.y+h) {
+                found=true
+                break
+            }
+        }
+        if !found {return false}
+    }
+    true
+}
+
+fn subtract_windows(mut paths:Vec<i64>,seats:Vec<Counterbore>) {
+    if paths.is_empty() {return}
+    if seats.len()>=4 && windows_cover(paths,seats) {paths.clear();return}
+    for s in seats {
+        paths=diff(paths,seat_window(s,0.0))
+        if paths.is_empty() {return}
+    }
+}

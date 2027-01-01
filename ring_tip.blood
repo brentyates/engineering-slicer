@@ -1,0 +1,205 @@
+namespace engineering_slicer
+
+// A closed extrusion can turn inside a passage narrower than the minimum
+// straight rail. A ring stack must land on existing bed-backed rails.
+@derive(Copy,std.Json)
+struct RingTip {
+    first_layer:u64=0, last_layer:u64=0, segments:u64=0, trimmed_rails:u64=0
+    contact_x_mm:f64=0.0,contact_y_mm:f64=0.0,contact_radius_mm:f64=0.0
+    neighbor_samples:u64=0, min_model_mm:f64=0.0,min_next_mm:f64=0.0
+}
+
+fn ring_requested(job:Job) -> bool {
+    job.roof_pins.len()==1 && job.roof_pins[0].surface=="ring"
+}
+
+fn ring_path(c:XY,r:f64) -> Vec<WallMark> {
+    let lines=Vec.new<WallMark>()
+    let a=reach_point(XY{x:c.x+r,y:c.y})
+    let first=a
+    for k in 1..=32u64 {
+        let angle=k.to_f64()*std.f64.PI/16.0
+        let b=if k==32 {first} else {reach_point(XY{x:c.x+r*std.f64.cos(angle),y:c.y+r*std.f64.sin(angle)})}
+        lines.push(WallMark{a,b})
+        a=b
+    }
+    move lines
+}
+
+// A line segment's 340 µm neighbourhood is convex. Both ends in the
+// same neighbourhood prove coverage of the whole chord. Subdivide where
+// the backing line changes. Ambiguous intervals fail closed.
+fn ring_backed(m:WallMark,lower:Vec<WallMark>,depth:u64) -> bool {
+    let first=false
+    let last=false
+    for n in lower {
+        let a=segment_distance_sq(m.a,n.a,n.b)<=0.34*0.34
+        let b=segment_distance_sq(m.b,n.a,n.b)<=0.34*0.34
+        if a && b {return true}
+        first=first || a
+        last=last || b
+    }
+    if !first || !last || depth==0 {return false}
+    let mid=tower_between(m.a,m.b,0.5)
+    ring_backed(WallMark{a:m.a,b:mid},lower,depth-1) && ring_backed(WallMark{a:mid,b:m.b},lower,depth-1)
+}
+
+fn ring_lands(lines:Vec<WallMark>,lower:Vec<WallMark>) -> bool {
+    if lines.len()!=32 || lower.is_empty() {return false}
+    for i in 0..lines.len() {
+        let m=lines[i]
+        let a=lines[(i+1)%lines.len()].a
+        if a.x!=m.b.x || a.y!=m.b.y || !fold_clear(a.x,a.y) || dist(m.a,m.b)<0.038 ||
+           !ring_backed(m,lower,6) {return false}
+    }
+    true
+}
+
+fn ring_plane(r:RingTip,n:u64) -> bool {r.first_layer>0 && n>=r.first_layer && n<=r.last_layer}
+
+fn ring_verified(layers:Vec<Vec<WallMark>>,z:u64) -> bool {
+    if z==0 || layers[z].len()<32 {return false}
+    let start=layers[z].len()-32
+    let ring=Vec.new<WallMark>()
+    for i in start..layers[z].len() {
+        let m=layers[z][i]
+        for k in 0..start {
+            let n=layers[z][k]
+            if gap_between(m.a,m.b,n.a,n.b)<0.42 {return false}
+        }
+        ring.push(m)
+    }
+    ring_lands(ring,layers[z-1])
+}
+
+fn ring_below(paths:Vec<i64>,c:XY,limit:f64) -> Option<Bore> {
+    let i=0u64
+    while i<paths.len() {
+        if ring_bore(paths,i) is .Some(b) {
+            if b.radius>=0.88 && b.radius<=1.04 && dist(c,XY{x:b.x,y:b.y})<=limit {return .Some(b)}
+        }
+        i+=1+2*paths[i].to_u64()
+    }
+    .None
+}
+
+// Shorten an end only. Do not split a rail or delete a parent. Leave
+// clearance for the bead and the rounding of both paths to 1 micron.
+fn ring_trim(m:WallMark,c:XY,r:f64) -> Option<WallMark> {
+    let cross=m.a.y==m.b.y
+    let normal=if cross {m.a.y-c.y} else {m.a.x-c.x}
+    let pad=r+0.423
+    if normal.abs()>=pad {return .Some(m)}
+    let half=(pad*pad-normal*normal).sqrt()
+    let x=if cross {c.x} else {c.y}
+    let lo=if cross {m.a.x} else {m.a.y}
+    let hi=if cross {m.b.x} else {m.b.y}
+    if lo>=x+half || hi<=x-half {return .Some(m)}
+    if hi<=lo || (lo<x-half && hi>x+half) {return .None}
+    if lo<x-half {hi=x-half} else {lo=x+half}
+    if hi-lo<0.801 {return .None}
+    let a=if cross {XY{x:lo,y:m.a.y}} else {XY{x:m.a.x,y:lo}}
+    let b=if cross {XY{x:hi,y:m.b.y}} else {XY{x:m.b.x,y:hi}}
+    .Some(WallMark{a:reach_point(a),b:reach_point(b)})
+}
+
+// Check every other roof served by a shortened rail, using its own
+// overhang strips and all marks before and after the edit.
+fn ring_bands(marks:Vec<WallMark>,targets:Vec<RoofStrip>,z:u64) -> str {
+    let plane=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+    for m in marks {plane.lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+    let reach=SupportReach{}
+    measure_roof(mut reach,targets,plane,z,[],true)
+    if reach.roofs.is_empty() {return ""}
+    reach.roofs[0].pin.bands.clone()
+}
+
+fn ring_keeps(before:str,after:str) -> bool {
+    if before.is_empty() || before.len()!=after.len() {return false}
+    for k in 0..before.len() {if after.byte(k)<before.byte(k) {return false}}
+    true
+}
+
+// Follow the measured bore down to the opening. Only a short transition
+// may continue past the last circular section, using the measured slope.
+// Work on copies until a lower rail covers the entire first loop.
+fn fit_ring(mut s:Supports,sections:[Section],pin:RoofPin) -> RingTip {
+    if pin.layer<5 || pin.layer>sections.len() || pin.bands.len()>64 {return RingTip{}}
+    let top=pin.layer-3
+    if !s.folds[top].is_empty() || pin.target_sha256!=roof_signature(pin.layer,s.targets[top]) {return RingTip{}}
+    let pts=tip_samples(pin,s.targets[top])
+    if pts.is_empty() {return RingTip{}}
+    let c=XY{x:0.0,y:0.0}
+    for t in pts {c.x+=t.p.x;c.y+=t.p.y}
+    c.x/=pts.len().to_f64()
+    c.y/=pts.len().to_f64()
+    let delta=XY{x:0.0,y:0.0}
+    let rim=0u64
+    let report=RingTip{last_layer:top+1,min_model_mm:500.0,min_next_mm:500.0}
+    let changes=Vec.new<Vec<WallMark>>()
+    for j in 0..std.num.min(top,32u64) {
+        let z=top-j
+        if ring_below(sections[z].paths,c,if j==0 {0.30} else {0.06}) is .Some(b) {
+            if rim!=0 {return RingTip{}}
+            if j!=0 {delta=XY{x:b.x-c.x,y:b.y-c.y}}
+            c=XY{x:b.x,y:b.y}
+        } else {
+            if j<2 || rim==6 {return RingTip{}}
+            rim+=1
+            c.x+=delta.x
+            c.y+=delta.y
+        }
+        let r=if j==0 {0.315} else if rim==0 {0.28} else {0.24}
+        let lines=ring_path(c,r)
+        let gap=tip_gap(lines,sections,z)
+        if !gap.checked || gap.center_to_model_mm<0.632 || gap.center_to_next_mm<0.212 {return RingTip{}}
+        report.min_model_mm=report.min_model_mm.min(gap.center_to_model_mm)
+        report.min_next_mm=report.min_next_mm.min(gap.center_to_next_mm)
+        if j==0 {
+            for t in pts {if !slot_covered(lines,t) {return RingTip{}}}
+            report.contact_x_mm=c.x
+            report.contact_y_mm=c.y-2.0
+            report.contact_radius_mm=r
+        }
+        let prior=report.trimmed_rails
+        let plane=Vec.new<WallMark>()
+        for m in s.folds[z] {
+            let .Some(n)=ring_trim(m,c,r) else {return RingTip{}}
+            if n.a.x!=m.a.x || n.a.y!=m.a.y || n.b.x!=m.b.x || n.b.y!=m.b.y {report.trimmed_rails+=1}
+            plane.push(n)
+        }
+        let landed=ring_lands(lines,s.folds[z-1])
+        for m in lines {plane.push(m)}
+        if report.trimmed_rails!=prior && !s.targets[z].is_empty() {
+            let old=ring_bands(s.folds[z],s.targets[z],z)
+            if !ring_keeps(old,ring_bands(plane,s.targets[z],z)) {return RingTip{}}
+            report.neighbor_samples+=old.len()
+        }
+        changes.push(move plane)
+        if landed {
+            report.first_layer=z+1
+            report.segments=32*changes.len()
+            for k in 0..changes.len() {s.folds[top-k]=changes[k].clone()}
+            return report
+        }
+    }
+    RingTip{}
+}
+
+fn ring_clear_on_export(s:Supports,sections:[Section],job:Job) -> bool {
+    let r=s.canopy.ring
+    if r.first_layer==0 {return true}
+    if !ring_requested(job) || r.first_layer<2 || r.last_layer<r.first_layer ||
+       r.last_layer+2!=job.roof_pins[0].layer || r.last_layer+2>sections.len() ||
+       r.last_layer>s.folds.len() || r.last_layer-r.first_layer>=32 ||
+       r.segments!=32*(r.last_layer-r.first_layer+1) {return false}
+    for z in r.first_layer-1..r.last_layer {
+        let lines=s.folds[z]
+        if lines.len()<32 {return false}
+        let ring=Vec.new<WallMark>()
+        for i in lines.len()-32..lines.len() {ring.push(lines[i])}
+        let gap=tip_gap(ring,sections,z)
+        if !gap.checked || gap.center_to_model_mm<0.632 || gap.center_to_next_mm<0.212 {return false}
+    }
+    true
+}

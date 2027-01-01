@@ -1,0 +1,240 @@
+namespace engineering_slicer
+
+fn seat_coupon(outside:f64) -> str {
+    let obj="# M4 test ring, 4.4 mm through, 8.4 mm recess by 4 mm, head down\n"
+    let radii=[outside,outside,2.2,2.2,4.2,4.2]
+    let heights=[0u64,8,8,4,4,0]
+    let n=64u64
+    for k in 0..6u64 {
+        for j in 0..n {
+            let angle=2.0*std.f64.PI*j.to_f64()/n.to_f64()
+            let x=(radii[k]*std.f64.cos(angle)*100000.0).round()/100000.0
+            let y=(radii[k]*std.f64.sin(angle)*100000.0).round()/100000.0
+            obj.push("v $x $y ${heights[k]}\n")
+        }
+    }
+    for k in 0..6u64 {
+        for j in 0..n {
+            let a=k*n+j+1
+            let b=k*n+(j+1)%n+1
+            let c=((k+1)%6)*n+(j+1)%n+1
+            let d=((k+1)%6)*n+j+1
+            obj.push("f $a $b $c\nf $a $c $d\n")
+        }
+    }
+    move obj
+}
+
+test "counterbore bridges on a downward facing M4 shoulder" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("seat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"ring.obj")
+        std.sys.Fs.write_atomic(path,seat_coupon(11.0))?
+        if std.sys.Env.var("ENGINEERING_SLICER_WRITE_SEAT") is .Some(target) {std.sys.Fs.write_atomic(target,seat_coupon(11.0))?}
+        let args:Vec<str> = ["plan",path.clone(),"--experimental","--support","--orientation","z","--plate","supertack"]
+        let opts=arguments(args)?
+        opts.data.insert("counterbore_hole_bridging","partiallybridge")
+        let result=execute("plan",opts,"")?
+        assert result.plan.counterbores.len()==1
+        let b=result.plan.counterbores[0]
+        assert b.first_layer==21 && b.last_layer==22 && result.stats.support_mm3==0.0
+        assert (b.bore_mm-4.4).abs()<0.01 && (b.recess_mm-8.4).abs()<0.01
+    }
+}
+
+test "counterbore open passage survives both banks and the round wall above" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let opts=arguments(["plan",path.clone(),"--support","--orientation","z","--plate","supertack"])?
+        let d=workspace_for(path,opts)?
+        command(mut d,"seat-open")?
+        assert d.job.experimental && d.job.counterbore_hole_bridging=="partiallybridge"
+        history(mut d,true)?
+        assert d.job.counterbore_hole_bridging=="none"
+        history(mut d,false)?
+        slice_plate(mut d)?
+        let s=d.plan.counterbores[0]
+        assert d.stats.support_mm3==0.0
+        command(mut d,"seat-view")?
+        assert d.current==20
+        if std.sys.Env.var("ENGINEERING_SLICER_SEAT_SVG") is .Some(target) {std.sys.Fs.write_atomic(target,seat_diagram(d))?}
+        let center=XY{x:s.x,y:s.y}
+        for i in 20u64..23u64 {
+            let count=0u64
+            for line in d.layers[i].objects[0].lines {
+                assert line.kind!=.Support
+                if line.arc==0 {assert segment_distance_sq(center,line.a,line.b)>2.16*2.16}
+                else {let bend=d.layers[i].objects[0].arcs[line.arc.to_u64()-1];assert seat_clear(center,line.a,line.b,bend.offset,bend.sweep<0.0)}
+                if line.kind!=.Bridge || dist(line.a,line.b)<2.0*s.half_window_mm-0.01 {continue}
+                assert segment_distance_sq(center,line.a,line.b)>=2.409*2.409
+                if i==20 {assert line.a.y==line.b.y}
+                if i==21 {assert line.a.x==line.b.x}
+                count+=1
+            }
+            if i<22 {assert count==s.rows*2}
+        }
+    }
+}
+
+test "counterbore film closes only the shoulder and ordinary supports still work" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let opts=arguments(["plan",path.clone(),"--experimental","--support","--orientation","z"])?
+        let control=workspace_for(path,opts)?
+        slice_plate(mut control)?
+        assert control.stats.support_mm3>0.0 && control.plan.counterbores.is_empty()
+        opts.data.insert("counterbore_hole_bridging","sacrificiallayer")
+        let d=workspace_for(path,opts)?
+        slice_plate(mut d)?
+        let s=d.plan.counterbores[0]
+        assert s.first_layer==21 && s.last_layer==21 && d.stats.support_mm3==0.0
+        for i in 20u64..22u64 {
+            let closed=false
+            for line in d.layers[i].objects[0].lines {
+                if line.arc==0 && segment_distance_sq(XY{x:s.x,y:s.y},line.a,line.b)<0.21*0.21 {closed=true}
+            }
+            assert closed==(i==20)
+        }
+    }
+}
+
+test "counterbore opts in explicitly and refuses a reversed shoulder or inadequate rim" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("edge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"edge.obj")
+        std.sys.Fs.write_atomic(path,seat_coupon(6.5))?
+        let o=arguments(["plan",path.clone(),"--orientation","z","--counterbore-hole-bridging","partiallybridge"])?
+        let disabled:Option<Report> = try execute("plan",o,"")
+        assert disabled.is_none()
+        o.data.insert("experimental","true")
+        let edge:Option<Report> = try execute("plan",o,"")
+        assert edge.is_none()
+        o.data.insert("model","examples/counterbore.obj")
+        o.data.insert("orientation","-z")
+        let inverted:Option<Report> = try execute("plan",o,"")
+        assert inverted.is_none()
+    }
+}
+
+fn seat_deposit(value:str) -> XY {
+    let v=std.num.parse_i64(value) ?? 0
+    XY{x:(v/1000000).to_f64()*0.001,y:(v%1000000).to_f64()*0.001}
+}
+
+test "counterbore X1C package matches preview and preserves the center in emitted moves" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/counterbore.obj"
+        let scripts=x1c_scripts()?
+        for mode in ["partiallybridge","sacrificiallayer"] {
+            let opts=arguments(["package",path.clone(),"--plate","supertack","--experimental","--support","--counterbore-hole-bridging",mode.clone()])?
+            let d=workspace_for(path,opts)?
+            slice_plate(mut d)?
+            let data=Vec.new<u8>()
+            let run=execute_job("package",opts,"",true,mut data)?
+            let code=checked_plate(data.clone())?
+            assert code==checked_plate(preview_archive(d,scripts)?)?
+            let check=read_x1c(move data,scripts,false,"")?
+            assert check.x1c_audit.motion.checked_layers==40
+            let ranges=deposit_ranges(code.view_of())?
+            let cursor=DepositCursor{}
+            let seat=run.plan.counterbores[0]
+            let center=XY{x:seat.x,y:seat.y-2.0} // X1C output coordinates include the nozzle offset.
+            for i in 0..ranges.len() {
+                let layer=deposit_layer(code.view_of()[ranges[i].begin..ranges[i].end],mut cursor,i+1)?
+                assert layer.support.is_empty()
+                let crossed=false
+                let spans=0u64
+                for mark in layer.model {
+                    let fields=mark.split(" ")
+                    let a=seat_deposit(fields[fields.len()-5])
+                    let b=seat_deposit(fields[fields.len()-4])
+                    let offset=XY{x:(std.num.parse_i64(fields[fields.len()-3]) ?? 0).to_f64()*0.001,y:(std.num.parse_i64(fields[fields.len()-2]) ?? 0).to_f64()*0.001}
+                    if mode=="partiallybridge" && (i==20 || i==21) && mark.starts_with("Bridge ") {assert segment_distance_sq(center,a,b)>=2.409*2.409}
+                    if !seat_clear(center,a,b,offset,fields[fields.len()-6]=="50") {crossed=true}
+                    if mark.starts_with("Bridge ") && dist(a,b)>=2.0*seat.half_window_mm-0.01 {spans+=1}
+                }
+                if i==20 && mode=="sacrificiallayer" {assert crossed && spans>=24}
+                else {assert !crossed}
+                if mode=="partiallybridge" && (i==20 || i==21) {assert spans==2*seat.rows}
+            }
+        }
+    }
+}
+
+test "counterbore supports on an unrelated ledge are preserved" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let opts=arguments(["plan",path.clone(),"--experimental","--orientation","z","--support","--add","examples/ledge.obj"])?
+        let baseline=workspace_for(path,opts)?
+        slice_plate(mut baseline)?
+        opts.data.insert("counterbore_hole_bridging","partiallybridge")
+        let d=workspace_for(path,opts)?
+        slice_plate(mut d)?
+        assert d.plan.counterbores.len()==1 && d.stats.support_mm3>0.0 && d.stats.support_mm3<baseline.stats.support_mm3
+        let count=0u64
+        for i in 0..d.layers.len() {
+            let a=Vec.new<XY>()
+            let b=Vec.new<XY>()
+            for layer in baseline.layers[i].objects {
+                if layer.part!=1 {continue}
+                for line in layer.lines {if line.kind==.Support {a.push(line.a);a.push(line.b)}}
+            }
+            for layer in d.layers[i].objects {
+                for line in layer.lines {
+                    if line.kind==.Support {assert layer.part==1;b.push(line.a);b.push(line.b)}
+                }
+            }
+            assert a.len()==b.len()
+            for j in 0..a.len() {assert dist(a[j],b[j])<0.00001}
+            count+=b.len()
+        }
+        assert count>0
+    }
+}
+
+// Use the curve for arc moves. A chord through a valid bore can cross its center.
+fn seat_clear(center:XY,a:XY,b:XY,offset:XY,clockwise:bool) -> bool {
+    if offset.x==0.0 && offset.y==0.0 {return segment_distance_sq(center,a,b)>2.16*2.16}
+    let radius=(offset.x*offset.x+offset.y*offset.y).sqrt()
+    let bend=Bend{offset,radius,sweep:directed_sweep(a,b,offset,clockwise),segments:0,error_mm:0.0}
+    let last=a
+    for k in 1u64..129u64 {
+        let q=arc_point(a,bend,k.to_f64()/128.0)
+        if segment_distance_sq(center,last,q)<2.16*2.16 {return false}
+        last=q
+    }
+    true
+}
+
+// Optional evidence for the M4 fixture, drawn from actual post-slice
+// strokes. Crop a 13 mm square around the common hole axis.
+fn seat_diagram(d:Desk) -> str {
+    let seat=d.plan.counterbores[0]
+    let svg="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1080 446' width='1080' height='446' font-family='Helvetica,Arial,sans-serif' fill='#132c3c'><rect width='1080' height='446' rx='16' fill='#f3f5f5'/>"
+    svg.push("<text x='30' y='40' font-size='24' font-weight='bold'>M4   /   Open counterbore</text><text x='1050' y='39' text-anchor='end' font-size='15'>X1C   ·   0.20 mm   ·   Supports on</text>")
+    let labels=["Recess","First bridge","Cross bridge","Round wall"]
+    let notes=["8.4 mm diameter","Leave an open slot","Close both ends","4.4 mm passage"]
+    for j in 0..4u64 {
+        let x=30+258*j
+        let i=19+j
+        svg.push("<g transform='translate($x 68)'><text font-size='16' font-weight='bold' y='16'>L${i+1}   /   ${labels[j]}</text><defs><clipPath id='panel$j'><rect y='31' width='246' height='246'/></clipPath></defs><g clip-path='url(#panel$j)'><g transform='translate(123 154) scale(18.9230769)'><rect x='-6.5' y='-6.5' width='13' height='13' fill='#102633'/><g fill='none' stroke-width='0.344' stroke-linecap='round'>")
+        let lo=XY{x:0.0,y:0.0}
+        let hi=lo
+        for l in d.layers[i].objects[0].lines {
+            if l.dry {continue}
+            let a=XY{x:l.a.x-seat.x,y:l.a.y-seat.y}
+            let b=XY{x:l.b.x-seat.x,y:l.b.y-seat.y}
+            let color=if l.kind==.Bridge {"#ffb755"} else if l.kind==.Wall {"#6edbd4"} else {"#568297"}
+            if l.arc>0 {
+                let bend=d.layers[i].objects[0].arcs[l.arc.to_u64()-1]
+                svg_arc(mut svg,mut lo,mut hi,a,b,bend.offset,bend.sweep<0.0,color)
+            } else {svg.push("<path stroke='$color' d='M${std.json.encode(a.x)} ${std.json.encode(-a.y)}L${std.json.encode(b.x)} ${std.json.encode(-b.y)}'/>")}
+        }
+        svg.push("</g><circle r='2.2' fill='none' stroke='#fff' stroke-width='.048' stroke-dasharray='.12 .12'/></g></g><text y='302' font-size='16'>${notes[j]}</text></g>")
+    }
+    svg.push("<path d='M30 391H1050' stroke='#bacdd3'/><text x='30' y='422' font-size='15'>Amber · bridges        Teal · perimeters        Dashed · nominal bolt passage</text><text x='1050' y='422' text-anchor='end' font-size='14'>Toolpath preview   /   Hardware untested</text></svg>")
+    move svg
+}

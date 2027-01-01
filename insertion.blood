@@ -1,0 +1,112 @@
+namespace engineering_slicer
+
+// Only orient accepts entry constraints. The separate specimen and
+// rigid-row commands continue to reject fields they cannot honor.
+@derive(std.Json)
+struct GaugeSpec {
+    opening:str,pin_mm:f64,radial_mm:f64,entry:str="sampled",depth_mm:f64=0.0,support_extra_mm:f64=0.0
+}
+@derive(std.Json)
+struct Insertion {
+    id:str,label:str,entry:str,depth_mm:f64,required_mm:f64
+    start_mm:f64=0.0,end_mm:f64=0.0,through_mm:f64=0.0
+    mesh_mm:f64=0.0,allowed:bool=false,selected:str=""
+    from:V=origin3(),to:V=origin3()
+}
+
+fn parse_gauges(raw:str) -> Vec<GaugeSpec> needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if raw.len()>8192 {reject("Pin request exceeds 8192 bytes")?}
+    let specs=std.json.decode<Vec<GaugeSpec>>(raw)?
+    if specs.is_empty() || specs.len()>16 {reject("Choose one to sixteen independent pins")?}
+    let root=std.json.Cursor.new(raw)
+    for i in 0..specs.len() {
+        let object=root.index(i)?
+        let fields=Set.new<str>()
+        loop {
+            let .Some(field)=object.next_field()? else {break}
+            let k=field.key_str()?
+            if !among(["opening","pin_mm","radial_mm","entry","depth_mm","support_extra_mm"],k) || !fields.insert(k.clone()) {
+                reject("Unknown or repeated orientation pin field")?
+            }
+        }
+        if !fields.contains("opening") || !fields.contains("pin_mm") || !fields.contains("radial_mm") {
+            reject("Specify opening, pin_mm and radial_mm")?
+        }
+        let s=specs[i]
+        if !(s.support_extra_mm>=0.0 && s.support_extra_mm<=0.20) {reject("Choose 0 to 0.20 mm of extra support space per side")?}
+        if !among(["sampled","start","end","either","through"],s.entry) {reject("Choose sampled, start, end, either or through")?}
+        if s.entry=="sampled" || s.entry=="through" {
+            if s.depth_mm!=0.0 {reject("A depth only applies to start, end or either")?}
+        } else if !(s.depth_mm>=0.001 && s.depth_mm<=256.0) {reject("Specify depth_mm from the selected sample toward the other end")?}
+    }
+    move specs
+}
+
+fn insertion(mesh:Mesh,t:SideTarget,s:GaugeSpec) -> Insertion needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=t.opening
+    let a=r.start
+    let b=r.end
+    let delta=sub(b,a)
+    let span=length(delta)
+    if !(span>0.0 && s.depth_mm<=span+1e-9) {reject("${r.label} depth exceeds sampled span. Check the endpoint coordinates.")?}
+    let limit=r.gauge_mm
+    let probe=Insertion{id:r.id.clone(),label:r.label.clone(),entry:s.entry.clone(),depth_mm:s.depth_mm,required_mm:s.pin_mm+2.0*s.radial_mm}
+    // Reach beyond the entire X1C build volume from either sample.
+    let left=joint_step(a,delta,-512.0/span)
+    let right=joint_step(b,delta,512.0/span)
+    let first=joint_step(a,delta,s.depth_mm/span)
+    let last=joint_step(b,delta,-s.depth_mm/span)
+    probe.start_mm=entry_diameter(mesh,left,first,limit)
+    probe.end_mm=entry_diameter(mesh,right,last,limit)
+    probe.through_mm=entry_diameter(mesh,left,right,limit)
+    probe.selected=s.entry.clone()
+    if s.entry=="either" {probe.selected=if probe.start_mm>=probe.end_mm {"start"} else {"end"}}
+    if probe.selected=="sampled" {
+        probe.from=a
+        probe.to=b
+        probe.mesh_mm=limit
+    } else if probe.selected=="through" {
+        probe.from=left
+        probe.to=right
+        probe.mesh_mm=probe.through_mm
+    } else if probe.selected=="start" {
+        probe.from=left
+        probe.to=first
+        probe.mesh_mm=probe.start_mm
+    } else {
+        probe.from=right
+        probe.to=last
+        probe.mesh_mm=probe.end_mm
+    }
+    probe.allowed=probe.mesh_mm>=probe.required_mm-1e-9
+    move probe
+}
+
+fn plan_entries(mesh:Mesh,targets:Vec<SideTarget>,specs:Vec<GaugeSpec>) -> Vec<Insertion> needs {std.sys.Stdio} fails {std.Malformed} {
+    let requests=Vec.new<Insertion>()
+    for target in targets {
+        for s in specs {
+            if s.opening==target.opening.id {
+                requests.push(insertion(mesh,target,s)?)
+                break
+            }
+        }
+    }
+    if requests.len()!=targets.len() {reject("Missing pin entry request")?}
+    move requests
+}
+
+fn insertion_blocked(mut r:OrientationReport) -> bool {
+    let blocked=false
+    for e in r.insertions {
+        if !e.allowed {
+            r.warnings.push("${e.label} · ${e.selected} entry allows Ø${mm3dp(e.mesh_mm)} mm in the mesh. Required Ø${mm3dp(e.required_mm)} mm.")
+            blocked=true
+        }
+    }
+    if !r.insertions.is_empty() {
+        r.warnings.push("Depth starts at the chosen observed point, measured along its fitted axis. Start and end diameters include the requested depth, or just approach for sampled and through. Either selects the wider nominal entry before slicing, preferring start on ties. Through checks both mouths. Sampled does not constrain insertion.")
+    }
+    if blocked {r.warnings.push("Entry blocked in source geometry. No orientations sliced.")}
+    blocked
+}

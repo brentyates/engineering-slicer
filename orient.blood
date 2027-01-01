@@ -1,0 +1,362 @@
+namespace engineering_slicer
+
+// All candidates use the same process. A failed pose is evidence too.
+// Keep one set of sections and one program live at a time. Each slice
+// already uses the worker pool for sections and paths.
+@derive(std.Json)
+struct OrientationCost {
+    outline:OutlineCheck=OutlineCheck{}
+    bores:BoreReview=BoreReview{}
+    walls:PlateWalls=PlateWalls{},flow_excess:u64=0,wipe_excess:u64=0
+    taper_lines:u64=0,taper_mm:f64=0.0
+    pins:Vec<PinAudit> = [], program_sha256:str="", pin_margin_mm:f64=0.0, exclusion:str=""
+    rotation:u64=0, samples:u64=0, excluded:u64=0, lost_samples:u64=0
+    verified_deposits:u64=0, split_offset_um:i64=0
+    orientation:str, status:str="placement"
+    recovered_sections:u64=0, solid_core_layers:Vec<u64> = [], wall_checks:WallChecks=WallChecks{}
+    layers:u64=0, repaired_bottom:u64=0, empty_top:u64=0, brim_skipped:bool=false
+    load_z_fraction:f64=0.0, overhang_layers:u64=0
+    seconds:f64=0.0, grams:f64=0.0, support_grams:f64=0.0
+    support_reach:SupportReach=SupportReach{}
+    support_access:SupportAccess=SupportAccess{}
+    loads:LoadScreen=LoadScreen{}
+    tabs:TabReport=TabReport{}, fine_wall_layers:Vec<u64> = []
+    detected_holes:u64=0, tiny_base:bool=false, anchor_brim:AnchorReport=AnchorReport{}
+    base_model_mm3:f64=0.0, support_layers:u64=0, bore_starts:u64=0
+    tie_mm:f64=0.0, collar_mm:f64=0.0, local_mm:f64=0.0
+    within_budget:bool=false, uses_requested_seams:bool=false, frontier:bool=false
+}
+
+@derive(std.Json)
+struct OrientationReport {
+    apply_limits:bool=false
+    wall_contact:bool=false
+    routed:Vec<GaugeSpec> = [], insertions:Vec<Insertion> = [], gauges:Vec<SideTarget> = [], scan_height_mm:f64=0.0
+    references:Vec<RoofSource> = [], requirements:Vec<RoofPin> = []
+    bed_rotations:bool=false, apply:Vec<TurnRecipe> = []
+    priority:str="", choices:Vec<PoseChoice> = []
+    recommended_up:str="", plate:str="", experimental:bool=false, support:bool=false
+    poses:Vec<OrientationCost> = [], estimated:u64=0
+    elapsed_ms:f64=0.0, warnings:Vec<str> = []
+}
+
+fn up_axis(i:u64) -> str {
+    match i {0=>"z",1=>"-z",2=>"x",3=>"-x",4=>"y",_=>"-y"}
+}
+
+fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],gauges:Vec<SideTarget>,checks:Vec<Insertion>,height:f64,contact:bool,config:str,mut row:OrientationCost) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let candidate=job.clone()
+    // Orientation screening comes before feature assignments. Never map
+    // bore labels onto a plane where the observed sections can change.
+    let turning= !job.roof_pins.is_empty()
+    if job.intent.review.required && !turning {candidate.intent=Intent{}}
+    candidate.orientation=i.to_i64()
+    candidate.mode="estimate"
+    candidate.output=""
+    candidate.body_only=true
+    let items=board.items.clone()
+    items[0].axis= -2
+    if turning {
+        items[0].turns=row.rotation/90
+        for p in mut candidate.roof_pins {p.rotation=row.rotation}
+    }
+    let plan=arrange_poses(board.assets,items,candidate,poses)?
+    row.load_z_fraction=plan.selected.load_z_fraction
+    row.status="profile or bounds"
+    let _box=x1c_bounds(plan,candidate)?
+    row.status="sections"
+    // Reuse the upright scan once for all six placements.
+    let section_job=candidate.clone()
+    detach_finish(mut section_job)
+    section_job.pin_routes.clear()
+    let sections=sections_for(board,section_job,mut plan)?
+    if !candidate.pin_routes.is_empty() {
+        plan.pin_axes=route_axes(plan.parts[0],height,gauges,checks)?
+        plan.finish_axis=track_opening(candidate,plan)?
+    }
+    row.recovered_sections=plan.recovered_sections
+    row.layers=plan.layers
+    row.empty_top=plan.empty_top
+    row.brim_skipped=plan.parts[0].brim_skipped
+    row.repaired_bottom=plan.parts[0].repaired_bottom
+    if plan.trimmed>0 {row.status="omitted tip";return}
+    if turning && !screen_turn(mut row,sections[0].view_of()[..plan.parts[0].layers],candidate,plan.step) {return}
+    row.status="toolpaths"
+    let metrics=Timing{}
+    let spool=std.bytes.Bytes.new()
+    let layers=Vec.new<PlateLayer>()
+    let cache=mesh_support(board,candidate,plan,sections)
+    if pull_blocked(candidate,cache.pull) {row.support_reach.pull=cache.pull;row.status="ring exit clearance";return}
+    if turning {
+        let best=cache.masks[0].canopy
+        let trial=best.trials[best.selected]
+        if !canopy_pass(trial) {
+            row.lost_samples=trial.lost_samples
+            row.status=if trial.stale_roof>0 {"changed roof"} else if !trial.continuous {"discontinuous support"}
+                else if row.lost_samples>0 {"lost ${row.lost_samples} sites"} else {"area limit"}
+            return
+        }
+    }
+    if job.intent.review.required && !turning {
+        let scan=scan_tracks(sections[0],plan.parts[0],plan.step)?
+        row.detected_holes=scan.features.len()
+        if row.detected_holes<job.intent.review.min_bores.to_u64() {
+            row.status="only ${row.detected_holes} of ${job.intent.review.min_bores} required bores visible"
+            return
+        }
+        if job.intent.review.support=="clear_bores" {
+            let conflict=bore_conflict(scan,plan.parts[0],cache.masks[0])
+            if !conflict.is_empty() {row.status=move conflict;return}
+        }
+    }
+    let issue=WallIssue{contact_probe:contact}
+    errdefer {
+        if issue.thin_layer>0 {row.status="too thin for line width at layer ${issue.thin_layer}"}
+    }
+    let stats=run_supported(candidate,plan,sections,cache,mut issue,mut metrics,mut layers,mut spool,true,scripts,false)?
+    row.outline=stats.outline.clone()
+    row.verified_deposits=stats.strand.verified_deposits
+    row.split_offset_um=stats.canopy.oblique.offset_um
+    row.support_grams=stats.support_mm3*0.00124
+    row.support_layers=stats.support_layers
+    row.support_reach=stats.support_reach.clone()
+    row.support_access=stats.support_access.clone()
+    if job.intent.review.access!="report" && job.support {
+        let problem=access_conflict(row.support_access,job.intent.review.access=="straight")
+        if !problem.is_empty() {row.status=move problem;return}
+        if !row.support_access.checked {row.status="support access unchecked";return}
+    }
+    row.status="machine audit"
+    if !candidate.experimental && candidate.build_plate!="supertack" {
+        let _audit=audit_spool(spool,plan.layers,stats.strokes)?
+    }
+    let priced=price_program(plan,candidate,scripts,spool,mut stats)?
+    apply_prediction(mut stats,priced.schedule)
+    row.taper_lines=stats.tapered_edges.lines
+    row.taper_mm=stats.tapered_edges.length_mm
+    row.seconds=stats.estimated_total_seconds
+    row.grams=stats.estimated_grams_pla
+    row.base_model_mm3=stats.base_model_mm3
+    row.tiny_base=stats.base_model_mm3/candidate.initial_height<1.0
+    if !gauges.is_empty() {
+        row.status="support reach"
+        check_reach(candidate,stats.support_reach)?
+        row.status="pin audit"
+        let program=priced_gcode(plan,candidate,priced.bytes,priced.schedule,stats,"")?
+        check_pose_paths(program.view_of(),plan,height,gauges,checks,mut row)?
+    }
+    if contact {
+        row.status="wall contact"
+        check_reach(candidate,stats.support_reach)?
+        let program=priced_gcode(plan,candidate,priced.bytes,priced.schedule,stats,config)?
+        measure_contact(program.view_of(),stats,sections,mut row)?
+    }
+    row.tabs=stats.tabs
+    row.wall_checks=stats.wall_checks
+    if !row.wall_checks.unresolved.is_empty() && row.exclusion.is_empty() {
+        row.exclusion="Unverified outer wall on layer ${row.wall_checks.unresolved[0]}"
+    }
+    row.solid_core_layers=stats.solid_core_layers
+    row.fine_wall_layers=stats.fine_wall_layers
+    row.anchor_brim=stats.anchor_brim
+    row.overhang_layers=stats.overhang_layers
+    row.bore_starts=stats.bore_seams.starts
+    row.tie_mm=stats.tie_mm
+    row.collar_mm=stats.collar_mm
+    row.local_mm=stats.local_mm
+    if row.outline.attention && row.exclusion.is_empty() {row.exclusion=outline_reason(row.outline)}
+    row.status="estimated"
+}
+
+// A row is dominated only if another eligible candidate is at least
+// as good on each metric and strictly better on at least one.
+fn dominates(a:OrientationCost,b:OrientationCost) -> bool {
+    if a.outline.attention || b.outline.attention || !a.exclusion.is_empty() || !b.exclusion.is_empty() {return false}
+    if !a.within_budget || !b.within_budget || !a.uses_requested_seams || !b.uses_requested_seams {return false}
+    if a.loads.checks.len()!=b.loads.checks.len() {return false}
+    let improves=false
+    for i in 0..a.loads.checks.len() {
+        let x=a.loads.checks[i]
+        let y=b.loads.checks[i]
+        if x.name!=y.name || x.z_fraction>y.z_fraction {return false}
+        if x.z_fraction<y.z_fraction {improves=true}
+    }
+    // On symmetric parts a few microseconds of numerical noise must
+    // not knock the original orientation out of the contact results.
+    if a.walls.checked && b.walls.checked {
+        for key in ["time","material","support"] {
+            let x=pose_cost(a,key)
+            let y=pose_cost(b,key)
+            if x>y {return false}
+            if x<y {improves=true}
+        }
+        return a.load_z_fraction<=b.load_z_fraction && (improves || a.load_z_fraction<b.load_z_fraction)
+    }
+    if a.seconds>b.seconds || a.grams>b.grams || a.support_grams>b.support_grams ||
+       a.load_z_fraction>b.load_z_fraction {return false}
+    improves || a.seconds<b.seconds || a.grams<b.grams || a.support_grams<b.support_grams ||
+        a.load_z_fraction<b.load_z_fraction
+}
+
+fn orientation_costs(board:Board,job:Job,grams:f64,minutes:f64) -> OrientationReport needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    compare_with_pins(board,job,grams,minutes,[])?
+}
+
+fn compare_with_pins(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>) -> OrientationReport needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    compare_axes(board,job,grams,minutes,specs,false,"")?
+}
+
+fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,contact:bool,config:str) -> OrientationReport needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    if contact && (!can_compare_contact(job) || !specs.is_empty()) {
+        reject_input("Compare wall contact on a full X1C part before assigning local features, design constraints or pin gauges.")?
+    }
+    if job.machine!="x1c" || board.items.len()!=1 || board.items[0].filament!=1 {
+        reject("Compare orientations with one X1C part on one spool")?
+    }
+    if job.intent.review.required {
+        let problem=review_inputs(job)
+        if !problem.is_empty() {reject(problem)?}
+        if !job.intent.features.is_empty() && job.roof_pins.is_empty() {reject("Compare orientations before assigning features on a fixed design plane.")?}
+    }
+    check_item(board.items[0],board.assets.len())?
+    let timer=std.time.Timer.start()
+    let report=OrientationReport{wall_contact:contact,plate:job.build_plate.clone(),support:job.support,experimental:job.experimental}
+    if !specs.is_empty() && !job.pin_routes.is_empty() {reject("Choose pins for observation or pin_routes for Strand avoidance")?}
+    for request in specs {
+        if request.support_extra_mm!=0.0 {reject("Use pin_routes for extra support spacing")?}
+    }
+    report.routed=job.pin_routes.clone()
+    if !specs.is_empty() || !job.pin_routes.is_empty() {
+        let selected=if specs.is_empty() {job.pin_routes.clone()} else {specs.clone()}
+        gauge_scan(board,job,selected,mut report)?
+        if insertion_blocked(mut report) {
+            report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+            return move report
+        }
+    }
+    let scripts=x1c_scripts()?
+    let poses=Vec.new<Pose>()
+    for i in 0..6u64 {poses.push(evaluate(board.assets[board.items[0].source],job,i.to_i64()))}
+    let count=6u64
+    let fixed=0u64
+    if !job.roof_pins.is_empty() {
+        let item=board.items[0]
+        if job.support_base!="canopy" || item.keep_center || item.dx!=0.0 || item.dy!=0.0 || job.bed!=256.0 {
+            reject("Compare protected rotations with one centered Canopy part on the X1C.")?
+        }
+        for p in job.roof_pins {
+            if p.rotation!=item.turns*90 {reject("Start with the original zero-turn project or apply a saved rotation and its pins together.")?}
+        }
+        let original=arrange_poses(board.assets,board.items,job,poses.view_of())?
+        fixed=original.parts[0].axis.to_u64()
+        count=4
+        report.bed_rotations=true
+        report.requirements=job.roof_pins.clone()
+    }
+    for index in 0..count {
+        let i=if report.bed_rotations {fixed} else {index}
+        let row=OrientationCost{orientation:up_axis(i)}
+        if report.bed_rotations {row.rotation=90*index}
+        let pose=poses[i]
+        row.load_z_fraction=pose.load_z_fraction
+        if job.intent.review.required {row.loads=screen_loads(job,i.to_i64())}
+        if job.intent.review.required && row.loads.min_margin< -1e-9 {
+            row.status=if row.loads.checks.len()==1 {"load exceeds limit"} else {"${row.loads.limiting_case} exceeds limit"}
+        } else if job.seam_position=="distributed" && pose.load_z_fraction>=0.999999 {
+            row.status="load is vertical"
+        } else {
+            measure_pose(board,job,scripts,i,poses.view_of(),report.gauges,report.insertions,report.scan_height_mm,contact,config,mut row) catch {
+                std.Malformed => {}
+                _ => ?
+            }
+        }
+        if row.status=="estimated" {
+            report.estimated+=1
+            row.uses_requested_seams=job.seam_position!="distributed" || row.bore_starts>0
+            row.within_budget=row.grams<=grams && row.seconds<=60.0*minutes
+        }
+        report.poses.push(move row)
+    }
+    let eligible=0u64
+    for i in 0..report.poses.len() {
+        if !pose_allowed(report.poses[i]) {continue}
+        let best=true
+        for other in report.poses {
+            if dominates(other,report.poses[i]) {best=false;break}
+        }
+        report.poses[i].frontier=best
+        eligible+=1
+    }
+    if contact {
+        suggest_contact(mut report)
+    } else if !report.gauges.is_empty() {
+        suggest_clear_pose(mut report)
+    } else if report.bed_rotations {
+        choose_turn(mut report,board.items[0],job)
+        report.warnings.push("Up axis fixed. Each rotation measures the original roof sites in source order. Use apply[0] with the same project to retain all settings. Recheck support removal, joints and surface finish.")
+    } else if job.intent.review.required {
+        rank_poses(mut report,job.intent.review.priority)
+        if report.recommended_up.is_empty() {report.warnings.push("No recommended axis. Check the load, bore visibility, supports, bases and budgets.")}
+        report.warnings.push("Preliminary orientation before assigning features. Each priority respects the same constraints and budgets. Ties favor more load margin, lower worst cross-layer fraction, support mass and time. Inspect the base and scan again.")
+    }
+    for p in report.poses {
+        if p.outline.attention {
+            report.warnings.push("Review small features on flagged axes. The outline check measures the four XY extremes of each part layer. Internal details and printed fit remain unverified.")
+            break
+        }
+    }
+    if !contact && eligible==0 {report.warnings.push("No estimated orientation meets the limits and requested seam mode.")}
+    for p in report.poses {
+        if p.brim_skipped {report.warnings.push("Some automatic brims were skipped. Inspect the first layer of those poses.");break}
+    }
+    for p in report.poses {
+        if p.tiny_base {report.warnings.push("Some poses deposit under 1 mm² of nominal model material on the bed. Check adhesion.");break}
+    }
+    for p in report.poses {
+        if p.support_access.enclosed_moves>0 {
+            report.warnings.push("Enclosed support found. Check affected poses and choose whether to reject them.")
+            break
+        }
+    }
+    for p in report.poses {
+        if p.support_access.indirect_moves>0 {
+            report.warnings.push("Some support midpoints have an air path but no direct axial approach. Inspect removal separately.")
+            break
+        }
+    }
+    if !job.support {report.warnings.push("Support is off. Check the overhangs before comparing costs.")}
+    if !job.zones.is_empty() {report.warnings.push("Local zones stay in print coordinates. Review their coverage after rotation.")}
+    report.warnings.push("The frontier compares time, PLA, support PLA and vertical load fraction only. Check contact, tip repairs and reinforcement coverage. Strength and machine behavior are unverified.")
+    report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move report
+}
+
+fn orient(o:Options,root:str) -> OrientationReport needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    for key in ["compare_seams","preview_layer","add"] {
+        if o.data.contains(key) {reject("orient does not accept $key")?}
+    }
+    let input=scoped(root,opt(o,"model",""))?
+    let settings=o.clone()
+    let specs=Vec.new<GaugeSpec>()
+    let contact=flag(o,"wall_contact",false)?
+    let _=settings.data.remove("wall_contact")
+    if contact && (o.data.contains("pins") || o.data.contains("turn_references")) {
+        reject_input("Compare wall contact separately from pin gauges or protected rotations.")?
+    }
+    if o.data.contains("pins") {
+        if o.data.contains("turn_references") || !flag(o,"experimental",false)? || opt(o,"plate","")!="supertack" {
+            reject("Use orient with pins, experimental and SuperTack without turn references")?
+        }
+        specs=parse_gauges(opt(o,"pins",""))?
+        let _=settings.data.remove("pins")
+    }
+    if o.data.contains("turn_references") {return reference_turns(o,root,input)?}
+    let opts=job_options(settings,root,input)?
+    let job=to_job(opts,"estimate",preset_for(opts))?
+    if o.data.contains("orientation") && job.roof_pins.is_empty() {reject("orient takes an orientation only with protected roofs.")?}
+    job.mesh=input.clone()
+    let board=open_board(input,opts,root)?
+    if board.items.len()==1 && o.data.contains("orientation") {board.items[0].axis= -2}
+    for m in board.assets {validate(m)?}
+    compare_axes(board,job,real(o,"max_grams",1e9,0.01,50000.0)?,real(o,"max_minutes",1e9,0.01,50000.0)?,specs,contact,opts.studio_config)?
+}

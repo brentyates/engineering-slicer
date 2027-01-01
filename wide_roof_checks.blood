@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+test "wide roof sweeps 384 required sites and verifies the emitted plane" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/step.obj"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--support-route","short","--support-base","canopy"])?)?
+        slice_plate(mut d)?
+        let first=d.stats.support_reach.roofs[0]
+        assert first.pin.layer==31 && first.pin.bands.len()==384 && first.near_mm2==46.0
+        let pin=first.pin.clone()
+        pin.bands=""
+        for _ in 0..384u64 {pin.bands.push("2")}
+        d.job.roof_pins=[pin]
+        slice_plate(mut d)?
+        let c=d.stats.canopy
+        let winner=c.trials[c.selected]
+        assert c.trials.len()==3 && winner.fitted_layer==31 && winner.sites.required==384
+        assert winner.sites.at_height==384 && winner.sites.from_bed==384 && winner.sites.selected==384
+        assert winner.near_mm2==48.0 && winner.roof_loss_mm2==0.0 && winner.continuous
+        assert d.stats.strand.verified_planes==1 && d.stats.strand.verified_deposits>0
+        let code=std.bytes.Bytes.new()
+        code.push_str("M83\n")
+        code.push_bytes(d.spool.view_of())
+        let actual=replay_tips(code,5800)?
+        assert actual.lines.len()==d.stats.strand.verified_deposits
+        let audit=support_bearing(code)?
+        assert audit.miss_mm==0.0 && audit.separate_planes==0 && audit.pairs==28
+    }
+}
+
+test "wide roof keeps diagonal endpoint motion inside the micron bound" {
+    for x in 0..=150u64 {
+        let dx=x.to_i64()
+        let dy=tip_end_advance(340,dx)
+        assert dx*dx+dy*dy<=115600 && dx*dx+(dy+1)*(dy+1)>115600
+        assert tip_end_advance(340,-dx)==dy
+    }
+    assert tip_end_advance(200,150)==200 && tip_end_advance(320,100)==320
+    let strip=RoofStrip{left:30.0,right:115.0,row:210}
+    let p=RoofPin{layer:10,target_sha256:"",bands:""}
+    for _ in 0..170u64 {p.bands.push("2")}
+    assert tip_samples(p,[strip.clone()]).is_empty()
+    assert tip_targets(p,[strip.clone()],512).len()==170
+    assert tip_targets(p,[strip],169).is_empty()
+}
+
+test "wide roof preserves stronger bands and rejects a stale reference" {
+    provide {std.sys.Host} {
+        let h=hex_digest(std.crypto.sha256("roof"))
+        let pins:Vec<RoofPin>=[RoofPin{layer:15,bands:"220100",target_sha256:h.clone()}]
+        let other=RoofPin{layer:15,bands:"111020",target_sha256:h.clone()}
+        assert raise_roof(mut pins,other)?==2 && pins[0].bands=="221120"
+        assert raise_roof(mut pins,other)?==0 && pins.len()==1
+        other.layer=16
+        assert raise_roof(mut pins,other)?==4 && pins.len()==2
+        other.bands="1"
+        let bad:Option<u64> = try raise_roof(mut pins,other)
+        assert bad.is_none() && pins[1].bands=="111020"
+        other.bands="222222"
+        other.target_sha256=hex_digest(std.crypto.sha256("shifted"))
+        let stale:Option<u64> = try raise_roof(mut pins,other)
+        assert stale.is_none() && pins[1].target_sha256==h
+    }
+}
+
+test "wide roof accepts CRLF and refuses unpositioned or incompatible motion" {
+    provide {std.sys.Host} {
+        let valid="M83\r\n; CHANGE_LAYER\r\nG1 X10 Y20 Z2.6\r\n; FEATURE: Support transition\r\nG1 Y23 E0.2\r\n; MACHINE_END_GCODE_START\r\nG1 Y24 E1\r\n"
+        let replay=replay_tips(valid,2600)?
+        assert replay.lines.len()==1 && replay.lines[0].b.y==25.0
+        for invalid in ["M82\n; CHANGE_LAYER\nG1 X20 Y40","M83\n; CHANGE_LAYER\nG91",
+          "M83\n; CHANGE_LAYER\nG92 X10","M83\n; CHANGE_LAYER\nG1 Z2.6\n; FEATURE: support\nG1 X11 Y22 E0.1",
+          "M83\n; CHANGE_LAYER\nG1 X20 Y40 Z2.6\n; FEATURE: Support\nG2 Y45 E0.1"] {
+            let denied:Option<Layer> = try replay_tips(invalid,2600)
+            assert denied.is_none()
+        }
+    }
+}
+
+test "wide roof reference import requires an explicit layer and remains read only" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let opts=arguments(["roofs","examples/ledge.obj","--experimental","--orientation","z","--support","--reference","missing.gcode"])?
+        let no_layer:Option<RoofReview> = try inspect_roofs(opts,"")
+        assert no_layer.is_none() && tools_list().contains("Aligned X1C G-code")
+        if std.sys.Env.var("ENGINEERING_SLICER_LEDGE_STUDIO") is .Some(file) {
+            opts.data.insert("reference",file)
+            opts.data.insert("roof_layer","161")
+            opts.data.insert("support_base","canopy")
+            let report=inspect_roofs(opts,"")?
+            assert report.reference.len()==1 && report.requirements.len()==1
+            assert report.reference[0].roof.near_mm2==840.0 && report.reference[0].support_z_mm==31.8
+            assert report.requirements[0].bands==report.reference[0].roof.pin.bands
+            assert report.reference[0].raised_samples>0 && report.reference[0].wall.off_grid==0
+            assert report.passed && report.lost_mm2==0.0
+        }
+    }
+}
+
+test "wide roof row selection respects collision spacing and nonuniform area weights" {
+    let grid=LaneGrid{origin:50000,pitch:10,count:51}
+    let opts=Vec.new<Vec<TipOption>>()
+    for k in 0..grid.count {opts.push([TipOption{end:lane_x(grid,k)}])}
+    opts[0].push(TipOption{end:50150,ids:[0,1]})
+    opts[50].push(TipOption{end:50350,ids:[1,2]})
+    opts[50].push(TipOption{end:50490,ids:[1]})
+    let p=TipTarget{p:XY{x:50.0,y:52.0},radius:0.42}
+    let pts:Vec<TipTarget>=[p,p,TipTarget{p:p.p,radius:0.42,weight:4}]
+    let best=TipFit{}
+    let score=0i64
+    tip_phase(pts,grid,opts,0,false,13,mut best,mut score)
+    assert score==2 && best.sites.selected==2 && best.rows.len()==1
+    tip_phase(pts,grid,opts,0,true,13,mut best,mut score)
+    assert score==5 && best.rows.len()==1 && best.rows[0].end==50350
+    opts[50][1].end=50490
+    tip_phase(pts,grid,opts,0,false,13,mut best,mut score)
+    assert score==6 && best.rows.len()==2 && best.rows[1].end-best.rows[0].end==340
+}

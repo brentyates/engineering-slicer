@@ -1,0 +1,74 @@
+namespace engineering_slicer
+
+// A feed parsed through f32 motion words can round a full-size
+// profile's F8843.478 to a different last digit. Accept only exact
+// standalone feeds the normal emitter can reproduce, down to 0.001.
+fn crossing_feed(row:[u8]) -> f64 {
+    if row.len()<=4 || row.len()>13 || !at_bytes(row,0,"G1 F") {return 0.0}
+    let raw=row[4..]
+    let value=0u64
+    let decimals=0u64
+    let fraction=false
+    for b in raw {
+        if b==46 && !fraction {fraction=true;continue}
+        if b<48 || b>57 {return 0.0}
+        if fraction {decimals+=1}
+        value=value*10+(b-48).to_u64()
+    }
+    if decimals>3 || (fraction && decimals==0) {return 0.0}
+    for _ in decimals..3u64 {value*=10}
+    if value<1000 || value>30000000 {return 0.0}
+    let feed=value.to_f64()/1000.0
+    let canonical=std.bytes.Bytes.new()
+    decimal_word(mut canonical,feed,1000)
+    if std.bytes.eq(canonical.view_of(),raw) {feed} else {0.0}
+}
+
+// Rebind both verified deposits to the planner after cooling. Do not
+// affect the surrounding perimeter, bridge width, fan or travel.
+fn bind_crossing(mut layer:PlateLayer,c:BoreCrossing) needs {std.sys.Stdio} fails {std.Malformed} {
+    if layer.objects.len()!=1 || c.speed_mm_s<10 || c.speed_mm_s>60 || !crossing_guard(c).is_empty() {
+        reject("Invalid bore crossing plan")?
+    }
+    for m in c.moves {
+        if m.layer!=c.layer {continue}
+        let hits=0u64
+        let kind=if m.role=="Inner wall" {Kind.Inner} else {Kind.Wall}
+        for s in mut layer.objects[0].lines {
+            if s.kind!=kind || s.arc!=0 || s.dry {continue}
+            if bridge_xy(printed_point(s.a,2.0),m.a) && bridge_xy(printed_point(s.b,2.0),m.b) {
+                hits+=1
+                s.crossing_cap=c.speed_mm_s.to_u8()
+            }
+        }
+        if hits!=1 {reject("Crossing move changed or became ambiguous")?}
+    }
+}
+
+// Compare the complete unwrapped, replayed machine programs. The only
+// accepted differences are two feed/restore pairs at the exact directed
+// control move offsets. This comparison is separate from the Studio oracle.
+fn crossing_delta(src:[u8],dst:[u8],c:BoreCrossing) -> bool {
+    if c.speed_mm_s<10 || c.speed_mm_s>60 || !crossing_guard(c).is_empty() {return false}
+    let i=0u64
+    let j=0u64
+    let cap="G1 F${c.speed_mm_s*60}\n"
+    for m in c.moves {
+        if m.layer!=c.layer {continue}
+        if m.begin<i || m.begin>=m.end || m.end>src.len() || src[m.end-1]!=10 || !at_bytes(src,m.begin,"G1 X") {return false}
+        if !at_bytes(dst,j,src[i..m.begin]) {return false}
+        j+=m.begin-i
+        if !at_bytes(dst,j,cap) {return false}
+        j+=cap.len()
+        if !at_bytes(dst,j,src[m.begin..m.end]) {return false}
+        j+=m.end-m.begin
+        let restore=std.bytes.Bytes.new()
+        restore.push_str("G1 F")
+        decimal_word(mut restore,m.feed_mm_min,1000)
+        restore.push_byte(10)
+        if !at_bytes(dst,j,restore.view_of()) {return false}
+        j+=restore.len()
+        i=m.end
+    }
+    j<=dst.len() && std.bytes.eq(src[i..],dst[j..])
+}

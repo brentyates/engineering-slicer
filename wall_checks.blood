@@ -1,0 +1,347 @@
+namespace engineering_slicer
+
+// Verify the actual reverse motion after each curved floating shell.
+// An in-place retraction can pass geometry checks while losing the wipe.
+fn printed_roof_wipes(program:str) -> u64 fails {std.Malformed} {
+    let layer=0u64
+    let floating=false
+    let curve=false
+    let wiping=false
+    let count=0u64
+    let distance=0.0f64
+    let last=XY{x:0.0,y:0.0}
+    for row in program.lines() {
+        if row=="; CHANGE_LAYER" {layer+=1}
+        if layer!=35 {continue}
+        if row.starts_with("; FEATURE: ") {floating=row=="; FEATURE: Floating vertical shell"}
+        if !floating {continue}
+        if row=="; WIPE_START" && curve {wiping=true;distance=0.0}
+        if row=="; WIPE_END" && wiping {
+            assert (distance-2.0).abs()<0.004
+            count+=1
+            wiping=false
+            curve=false
+        }
+        if row.starts_with("G3 X") || (wiping && row.starts_with("G1 X")) {
+            let words=row.split(" ")
+            let p=XY{x:std.num.parse_f64(words[1][1..])?,y:std.num.parse_f64(words[2][1..])?}
+            if wiping {
+                assert row.contains(" E-") && dist(last,p)<0.7
+                distance+=dist(last,p)
+            }
+            curve=true
+            last=p
+        }
+    }
+    count
+}
+
+test "two-hole stock coupon keeps every nested loop together and follows curved wipes" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let desk = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        slice_plate(mut desk)?
+        assert desk.layers.len()==40
+        for i in 0..desk.layers.len() {
+            let layer = desk.layers[i].objects[0]
+            let major_arcs=0u64
+            let seams = 0u64
+            let stride = if i==39 { 1u64 } else { 2u64 }
+            let previous = 0u64
+            for j in 0..layer.lines.len() {
+                let line = layer.lines[j]
+                if line.kind!=.Wall && line.kind!=.Inner { continue }
+                if line.arc!=0 {
+                    let arc = layer.arcs[line.arc.to_u64()-1]
+                    assert arc.sweep>0.0 && arc.error_mm<=desk.job.arc_tolerance
+                    if arc.sweep>std.f64.PI {
+                        let lead=if line.seam {j} else {j-1}
+                        assert layer.lines[lead].seam && layer.lines[lead].wipe>0
+                        assert layer.lines[j+1].arc==0
+                        assert dist(line.b,layer.lines[j+1].a)<1e-8
+                        major_arcs+=1
+                    }
+                }
+                if !line.seam { continue }
+                assert line.kind==(if (seams+1)%stride==0 { Kind.Wall } else { Kind.Inner })
+                if seams/stride==0 { assert line.a.x>140.0 && line.a.x<155.0 }
+                else if seams/stride==1 { assert line.a.x<115.0 && line.a.x>100.0 }
+                else { assert line.a.x>166.0 }
+                if seams>0 && layer.lines[previous].wipe!=0 {
+                    let path = layer.lines.view_of()[previous..j]
+                    let trace = run_wipe(path,XY {x:128.0,y:128.0},layer.wipes)
+                    let pos = path[path.len()-1].b
+                    let length = 0.0f64
+                    for q in trace {
+                        assert dist(pos,q)<0.8
+                        length+=dist(pos,q)
+                        pos=q
+                    }
+                    assert trace.len()>=3 && (length-2.0).abs()<0.00002
+                }
+                previous=j
+                seams+=1
+            }
+            assert major_arcs==2*stride
+            let roof_wipes=if i==34 {2u64} else {0u64}
+            assert seams==3*stride && layer.wipes.len()==2*stride+roof_wipes
+        }
+        let scripts = MachineScripts { start:"; start",change:"; change",end:"; end" }
+        let stats = Stats {}
+        let program = preview_body(desk,scripts,mut stats)?.to_str()?
+        assert printed_roof_wipes(program)?==2
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let reference=std.sys.Fs.read_text(std.path.join(pack,"pinned05/coupon-1/plate_1.gcode"))?
+            let printed=coupon_diagonals(program)?
+            let comparable=coupon_diagonals(reference)?
+            assert printed.len()==1088 && comparable.len()==1088
+            let seen=Set.new<u64>()
+            for k in 1054..1088u64 {
+                let a=printed[k].a
+                let b=printed[k].b
+                for j in 1054..1088u64 {
+                    let x=comparable[j].a
+                    let y=comparable[j].b
+                    if (dist(a,x)+dist(b,y)).min(dist(a,y)+dist(b,x))<1e-8 {
+                        assert !seen.contains(j)
+                        let _=seen.insert(j)
+                        break
+                    }
+                }
+            }
+            assert seen.len()==34
+            let expected=coupon_starts(reference)?
+            let actual=coupon_starts(program)?
+            assert actual.len()==158 && expected.len()==158
+            let total=0.0f64
+            let exact=0u64
+            for k in 0..actual.len() {
+                let error=dist(expected[k],actual[k])
+                if error==0.0 {exact+=1}
+                assert error<=0.00401
+                total+=error
+            }
+            assert exact>=118 && total/158.0<0.00045
+            // Compare the actual printed lead and arc geometry. Keep
+            // the extrusion on the arc in the full-file comparison.
+            let lead="G1 X147.993 Y120.142 E.00183\nG3 X147.426 Y120.17 I.003 J5.854 E"
+            assert reference.contains(lead) && program.contains(lead)
+        }
+        let rows = std.bytes.Bytes.new()
+        let wall = false
+        let count = 0u64
+        for row in program.lines() {
+            if row.starts_with("; FEATURE: ") { wall=row=="; FEATURE: Inner wall" || row=="; FEATURE: Outer wall" }
+            if wall && (row.starts_with("G1 X88.") || row.starts_with("G1 X167.")) && row.contains(" E") && !row.contains(" E-") {
+                rows.push_str(row)
+                rows.push_byte(10)
+                count+=1
+            }
+        }
+        assert count==316
+        assert hex_digest(std.crypto.sha256(rows))=="0BDF570EC304DBC46B5F2EBA853D097658462FF84D4737761332D07E6792EEE2"
+        desk.difference = ExtrusionDelta {layer:4,index:2,reference_move:"G1 X5 E.8",actual_move:"G1 X8 E.9",reference_feature:"<input>"}
+        desk.verification="Mismatch"
+        command(mut desk,"layer4")?
+        assert desk.current==3
+        command(mut desk,"prepare")?
+        command(mut desk,"up16")?
+        assert desk.job.print_in_clockwise
+        let opts = arguments(["plan","examples/coupon.stl","--print-in-clockwise","true"])?
+        let cli = execute("plan",opts,"")?
+        assert cli.settings.print_in_clockwise && tools_list().contains("print_in_clockwise")
+        desk.job.inner_first=false
+        slice_plate(mut desk)?
+        assert desk.difference.layer==0 && desk.verification.is_empty()
+        let layer = desk.layers[3].objects[0]
+        assert layer.lines[0].kind==.Wall
+        for a in layer.arcs { assert a.sweep<0.0 }
+    }
+}
+
+test "idler preserves physical Z grid and matches Studio deposited-layer notifications" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let folder = std.path.join(pack,"pinned05")
+            let model = std.path.join(folder,"extruder_idler.obj")
+            let settings = std.path.join(folder,"complex-1/settings.json")
+            let d = workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",settings])?)?
+            slice_plate(mut d)?
+            assert d.layers.len()==189 && d.plan.layers==189 && d.plan.empty_top==1
+            assert d.plan.parts[0].empty_top==1 && scheduled_layers(d.plan)==190
+            assert d.stats.brim_loops==8
+            for i in 0..2u64 {
+                let length = 0.0f64
+                let count = 0u64
+                for line in d.layers[i].objects[0].lines {
+                    if line.kind==.Gap { length+=dist(line.a,line.b);count+=1 }
+                }
+                if i==0 { assert length>1.59 && length<1.61 }
+                else { assert count==12 && length>2.14 && length<2.15 }
+            }
+            assert d.layers[0].cooling_feed==1522
+            assert d.stats.overhang_wall_mm>0.0
+            let overhang=0u64
+            let bridge=0u64
+            for edge in d.layers[2].objects[0].lines {
+                if edge.kind==.Overhang { overhang+=1 }
+                if edge.kind==.Bridge { bridge+=1 }
+            }
+            assert overhang==6 && bridge==4
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let archive = zip.Archive.from_bytes(preview_archive(d,x1c_scripts()?)?)?
+                let actual = std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?)?
+                let reference = std.sys.Fs.read_text(std.path.join(folder,"complex-1/plate_1.gcode"))?
+                // Time estimates depend on later layers. Include the first nine
+                // object blocks, layer ten walls and the following retraction.
+                let blocks = Vec.new<str>()
+                for data in [reference.clone(),actual.clone()] {
+                    let block = ""
+                    let active = false
+                    let transitions = 0u64
+                    let wipes = 0u64
+                    for row in data.lines() {
+                        if row.starts_with("; OBJECT_ID: ") { active=true }
+                        if !active || row.starts_with("M73 P") { continue }
+                        if row=="; CHANGE_LAYER" { transitions+=1 }
+                        if transitions==9 && row=="; WIPE_END" { wipes+=1 }
+                        block.push(row)
+                        block.push("\n")
+                        if wipes==2 && row=="G1 E-.04 F1800" { break }
+                    }
+                    assert transitions==9 && wipes==2
+                    assert block.contains("G2 X136.956 Y123.473 I-.026 J.044 E.0072")
+                    blocks.push(move block)
+                }
+                assert blocks[0].contains("; LINE_WIDTH: 0.4954") && blocks[0].contains("; FEATURE: Overhang wall")
+                assert blocks[0].contains("; FEATURE: Gap infill") && blocks[0].contains("; LINE_WIDTH: 0.644665") && blocks[0]==blocks[1]
+                let index=0u64
+                let fourth=""
+                let fifth=""
+                let eighth=""
+                for row in actual.lines() {
+                    if row=="; CHANGE_LAYER" { index+=1 }
+                    if index==4 { fourth.push(row);fourth.push("\n") }
+                    if index==5 { fifth.push(row);fifth.push("\n") }
+                    if index==8 { eighth.push(row);eighth.push("\n") }
+                    if index>8 { break }
+                }
+                assert hex_digest(std.crypto.sha256(fourth))=="7BF4756F5708A4AE702A2914CA5CA6DB4B154EC3C53BE29211CB9E3DFEBB03CA"
+                assert hex_digest(std.crypto.sha256(fifth))=="0E939A8430C406278540F2DAEA07F9EC20789D610C07C335511769FFB6F133C4"
+                assert hex_digest(std.crypto.sha256(eighth))=="65BA156BDF1463D2AB63DA7AF857DD5F5A5095AE916B135978B7E18B5B0F4A57"
+                // Check widths, wipes and every instruction through the
+                // last matching extrusion layer. Only M73 P is omitted.
+                let early=idler_motion(reference,1,14)
+                assert early.contains("G2 X136.791 Y127.114 I4.46 J-18.997 E.06354")
+                assert early.contains("; LINE_WIDTH: 0.553047")
+                assert early==idler_motion(actual,1,14)
+                // Both branches, both loops, the bridge, grid, and all
+                // progress commands count toward the complete block.
+                let eleventh=idler_block(reference,11,11)
+                assert hex_digest(std.crypto.sha256(eleventh))=="5EE5267A90084C9E23900B26BE260A4F6D9A0ED35E0BF023F06E494DC43FD46A"
+                assert eleventh==idler_block(actual,11,11)
+                let twelfth=idler_block(reference,12,12)
+                assert hex_digest(std.crypto.sha256(twelfth))=="3700D8C94B4A9437520FDF8A7EA0D9EEF121C710C3E7C6FDDB53BEAEB56315F6"
+                assert twelfth==idler_block(actual,12,12)
+                let thirteenth=idler_motion(reference,13,13)
+                assert hex_digest(std.crypto.sha256(thirteenth))=="A468E533F28D01A6AB6F7AD77823523B295A6AEED0056C7ADF0E69F237B9785D"
+                assert thirteenth==idler_motion(actual,13,13)
+                // Include both projected seams, the closing extrusion, wipe and progress.
+                let fourteenth=idler_block(reference,14,14)
+                assert hex_digest(std.crypto.sha256(fourteenth))=="232C12513645B2CE0442258A8996451E704D5363D3E6AE8B4BDFD64F265E060E"
+                assert fourteenth==idler_block(actual,14,14)
+                assert idler_prefix_at(reference,15,30)==idler_prefix_at(actual,15,30)
+                let feature_lines=idler_recess_lines(reference,15)
+                assert hex_digest(std.crypto.sha256(feature_lines))=="1E5D6C14EA62BFF3291C678916A5F0B05A64EFAD29DD54904E7EE98C606B57A5"
+                assert feature_lines==idler_recess_lines(actual,15)
+                let fifteenth=idler_motion(reference,15,15)
+                assert hex_digest(std.crypto.sha256(fifteenth))=="AF91512973A3E07F844E9B66B1B3857CFB52BFB8000E6DE4899A89257AB728D9"
+                assert fifteenth==idler_motion(actual,15,15)
+                let next=idler_recess_lines(reference,16)
+                assert hex_digest(std.crypto.sha256(next))=="41F3D97AB5834F769343EB02956D2B40C3EFAE7E2F5B7621A6133EEC5E4F5F20"
+                assert next==idler_recess_lines(actual,16)
+                let prefix=idler_prefix_at(reference,16,157)
+                let emitted=idler_prefix_at(actual,16,157)
+                assert hex_digest(std.crypto.sha256(prefix))=="FA3B7728FDAFED1E6415C0EDA2C08D4E70B96B8194C6246733B4A99BF05DFC34"
+                let rows=prefix.lines()
+                let output=emitted.lines()
+                for j in 0..157u64 {
+                    if rows[j]=="G1 F1570" {assert output[j].starts_with("G1 F")}
+                    else {assert rows[j]==output[j]}
+                }
+                let records = Vec.new<str>()
+                for data in [move reference,move actual] {
+                    let selected = ""
+                    for row in data.lines() {
+                        if row.starts_with("; total layer number: ") || row.starts_with("; max_z_height: ") ||
+                           row=="; CHANGE_LAYER" || row.starts_with("; Z_HEIGHT: ") ||
+                           row.starts_with("; layer num/total_layer_count: ") || row.starts_with("M73 L") ||
+                           row.starts_with("M991 S0 P") {
+                            selected.push(row)
+                            selected.push("\n")
+                        }
+                    }
+                    records.push(move selected)
+                }
+                assert records[0].contains("; layer num/total_layer_count: 189/190")
+                assert records[0]==records[1]
+            }
+        }
+    }
+}
+
+// The last layer has two consecutive outer bores, with no repeated
+// feature marker. Locate the second approach by its unretract instead.
+fn coupon_starts(code:str) -> Vec<XY> fails {std.Malformed} {
+    let pos=XY{x:0.0,y:0.0}
+    let starts=Vec.new<XY>()
+    let layer=0u64
+    let count=0u64
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {layer+=1;count=0;continue}
+        if layer==0 || count>=(if layer==40 {2u64} else {4u64}) {continue}
+        if line=="; FEATURE: Inner wall" || line=="; FEATURE: Outer wall" ||
+           (layer==40 && count==1 && line.starts_with("G1 E.8 ")) {
+            starts.push(pos)
+            count+=1
+        } else if line.starts_with("G1 X") || line.starts_with("G0 X") ||
+                  line.starts_with("G2 X") || line.starts_with("G3 X") {
+            let words=line.split(" ")
+            pos=XY{x:std.num.parse_f64(words[1][1..])?,y:std.num.parse_f64(words[2][1..])?}
+        }
+    }
+    move starts
+}
+
+test "bore tracks fall back on ambiguous, discontinuous or experimental holes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        let p=d.plan.parts[0]
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,p,mut refs)?
+        let sections=cut_instance(idx,d.job,0)?
+        let job=d.job.clone()
+        job.experimental=true
+        prepare_bore_seams(mut sections,idx,p,job)
+        assert sections[0].bores.is_empty()
+        job.experimental=false
+        job.seam_position="back"
+        prepare_bore_seams(mut sections,idx,p,job)
+        assert sections[0].bores.is_empty()
+        job.seam_position="aligned"
+        let broken=idx.clone()
+        broken.bins[9].faces.clear()
+        prepare_bore_seams(mut sections,broken,p,job)
+        assert sections[0].bores.is_empty()
+        prepare_bore_seams(mut sections,idx,p,job)
+        assert sections[0].bores.len()==2 && sections[39].bores.len()==2
+        let ring=bore_fixture(true,64)
+        let center=XY{x:30.0,y:30.0}
+        let aim=BoreAim{center,radius:4.5,target:ring[0].a,inner:ring[0].a,pitch:5.0}
+        let lines=Vec.new<Stroke>()
+        let arcs=Vec.new<Bend>()
+        let wipes=Vec.new<WallWipe>()
+        assert !projected_bore(ring,[aim.clone(),aim.clone()],0.06,0.012,center,true,mut lines,mut arcs,mut wipes)
+        assert !projected_bore(ring,[aim],0.06,0.001,center,true,mut lines,mut arcs,mut wipes)
+        assert lines.is_empty() && arcs.is_empty() && wipes.is_empty()
+    }
+}

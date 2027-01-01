@@ -1,0 +1,176 @@
+namespace engineering_slicer
+
+// A free end extends closer to the wall than a turn. Build both offsets
+// in the scan frame so only the first and last bead of a run get the extension.
+@derive(Copy)
+struct SolidCut { turn:XY, free:XY, owner:u64 }
+
+fn scan_fields(mut rings:Vec<Vec<XY>>,frame:SolidFrame,b:SolidBounds) {
+    rings[0]=[b.left,b.bottom,b.right,b.top]
+    for i in 1..rings.len() {
+        for j in 0..rings[i].len() {
+            let p=rings[i][j]
+            rings[i][j]=rotate_solid(frame,p.x,p.y)
+        }
+    }
+}
+
+fn solid_cuts(turns:Vec<Vec<XY>>,tips:Vec<Vec<XY>>,start:f64,stop:f64,step:f64,mut free:Vec<XY>) -> GridCuts {
+    let cuts=GridCuts{}
+    let u=start
+    while u<stop {
+        let hits=Vec.new<SolidCut>()
+        for id in 0..turns.len() {
+            let pair=scan_crossings(turns[id],u)
+            let outer=scan_crossings(tips[id],u)
+            if pair.is_empty() && outer.is_empty() && id!=0 {continue}
+            if pair.len()!=2 || (!outer.is_empty() && outer.len()!=2) {return GridCuts{}}
+            for k in 0..2 {
+                let q=XY{x:u,y:pair[k].y.round()}
+                // Near a tangent the smaller hole may have no intersection.
+                let p=if outer.is_empty() {q} else {XY{x:u,y:outer[k].y.round()}}
+                let hit=SolidCut{turn:q,free:p,owner:id}
+                let j=hits.len()
+                hits.push(hit)
+                while j>0 && hits[j-1].turn.y>q.y {
+                    hits[j]=hits[j-1]
+                    j-=1
+                }
+                hits[j]=hit
+            }
+        }
+        if hits.len()<2 || cuts.ends.len()+hits.len()>2048 {return GridCuts{}}
+        for j in 0..hits.len() {
+            let h=hits[j]
+            if j>0 && h.turn.y-hits[j-1].turn.y<100.0 {return GridCuts{}}
+            if (j%2==0 && h.free.y>h.turn.y) || (j%2==1 && h.free.y<h.turn.y) {return GridCuts{}}
+            cuts.ends.push(h.turn)
+            cuts.owners.push(h.owner)
+            free.push(h.free)
+        }
+        u+=step
+    }
+    move cuts
+}
+
+// Only connect adjacent scans on the same side of the same boundary.
+// The forward link records which way to traverse the stored contour walk.
+fn solid_links(cuts:GridCuts,walks:Vec<GridWalk>,step:f64) -> Vec<u64> {
+    let n=walks.len()
+    let via=Vec.new<u64>()
+    for _ in 0..n {via.push(n)}
+    for i in 0..n {
+        let j=walks[i].to
+        let dx=cuts.ends[j].x-cuts.ends[i].x
+        if dx.abs()!=step || i%2!=j%2 || walks[i].length>step*3.0 {continue}
+        let k=if dx>0.0 {i} else {j}
+        if via[k]==n || walks[i].length<walks[via[k]].length {via[k]=i}
+    }
+    move via
+}
+
+fn solid_next(end:u64,via:Vec<u64>,walks:Vec<GridWalk>) -> u64 {
+    let v=via[end]
+    if v==end {walks[v].to} else {v}
+}
+
+fn solid_reach(start:u64,via:Vec<u64>,walks:Vec<GridWalk>,used:Vec<bool>) -> u64 {
+    let at=start
+    let count=0u64
+    while at<via.len() && !used[at/2] {
+        count+=1
+        at=solid_next(at^1,via,walks)
+    }
+    count
+}
+
+fn solid_trails(frame:SolidFrame,cuts:GridCuts,free:Vec<XY>,walks:Vec<GridWalk>,step:f64) -> Vec<Stroke> {
+    let via=solid_links(cuts,walks,step)
+    let used=Vec.new<bool>()
+    let runs=Vec.new<Stroke>()
+    for _ in 0..via.len()/2 {used.push(false)}
+    for i in 0..used.len() {
+        if used[i] {continue}
+        let at=2*i
+        if solid_reach(at+1,via,walks,used)>=solid_reach(at,via,walks,used) {at+=1}
+        let a=solid_point(frame,free[at].x,free[at].y)
+        loop {
+            used[at/2]=true
+            let end=at^1
+            let next=solid_next(end,via,walks)
+            let join=next<via.len() && !used[next/2]
+            let p=if join {cuts.ends[end]} else {free[end]}
+            let b=solid_point(frame,p.x,p.y)
+            runs.push(Stroke{a,b,kind:.Skin})
+            if !join {break}
+            let v=via[end]
+            let n=walks[v].corners.len()
+            let q=solid_point(frame,cuts.ends[next].x,cuts.ends[next].y)
+            // Drop near-collinear corners within the standard 12 micron
+            // path tolerance. Tiny fragments magnify XYZ/E rounding error.
+            let first=runs.len()
+            a=b
+            for j in 0..n {
+                let k=if v==end {j} else {n-j-1}
+                let tip=walks[v].corners[k]
+                let c=solid_point(frame,tip.x,tip.y)
+                if dist(a,c)<0.001 || dist(q,c)<0.001 {continue}
+                runs.push(Stroke{a,b:c,kind:.Skin})
+                a=c
+            }
+            runs.push(Stroke{a,b:q,kind:.Skin})
+            simplify_trail(mut runs,first,0.012)
+            a=q
+            at=next
+        }
+    }
+    move runs
+}
+
+fn drilled_solid(mut lines:Vec<Stroke>,sec:Section,plan:Plan,part:u64,margin:f64,foot:f64,outer:f64,spacing:f64,odd:bool) -> f64 {
+    let .Some(raw)=plate_box(sec.paths,sec.bores) else {return 0.0}
+    let (box,origin)=placed_fill(raw,plan,part)
+    let quarter=(std.f64.PI*0.25).to_f32()
+    let angle=if odd {quarter+quarter*2.0} else {quarter}
+    let (s,c)=std.f64.sin_cos((angle+quarter*2.0).to_f64())
+    let frame=SolidFrame{center:origin,s,c}
+    let bounds=solid_bounds(frame,box,margin,odd)
+    let pitch=(spacing*100000.0).floor()
+    if pitch<100.0 || box.w.min(box.h)*50000.0-margin<pitch {return 0.0}
+    let span=bounds.right.x-bounds.left.x-0.0001
+    let count=(span/pitch).floor()
+    if count<4.0 || count>1024.0 {return 0.0}
+    let step=(span/count).floor().min((pitch*1.2).round())
+    let shrink=(spacing*5000.0).floor()
+    let half=(spacing*50000.0).floor()
+    let outside=inset_solid(bounds,shrink)
+    let inside=inset_solid(outside,half-shrink)
+    // The bore profiles already include first-layer compensation.
+    let bores=sec.bores.clone()
+    for i in 0..bores.len() {bores[i].radius+=foot}
+    let field=InfillBox{x:box.x+foot,y:box.y+foot,w:box.w-2.0*foot,h:box.h-2.0*foot}
+    let inset=margin-(foot*100000.0).round()
+    let turns=plate_fields(field,origin,bores,inset+half,outer,pitch)
+    let tips=plate_fields(field,origin,bores,inset+shrink,outer,pitch)
+    if turns.is_empty() || turns.len()!=tips.len() {return 0.0}
+    scan_fields(mut turns,frame,inside)
+    scan_fields(mut tips,frame,outside)
+    let u=bounds.left.x+((step+10.0)*0.5).floor()
+    while u<=inside.left.x {u+=step}
+    let free=Vec.new<XY>()
+    let cuts=solid_cuts(turns,tips,u,inside.right.x,step,mut free)
+    if cuts.ends.is_empty() {return 0.0}
+    let walks=plate_walks(turns,cuts)
+    if walks.len()!=cuts.ends.len() {return 0.0}
+    let runs=solid_trails(frame,cuts,free,walks,step)
+    // Validate complete segments, including every corner of a turn, before
+    // committing anything. A rejected layer uses the original clipped hatch.
+    for e in runs {
+        for aim in sec.bores {
+            let minimum=aim.radius+margin*0.00001-0.04
+            if segment_distance_sq(aim.center,e.a,e.b)<minimum*minimum {return 0.0}
+        }
+    }
+    for e in runs {lines.push(e)}
+    step*0.00001
+}

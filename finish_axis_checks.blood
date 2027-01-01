@@ -1,0 +1,262 @@
+namespace engineering_slicer
+
+test "pin finish projects the sloping center at each material midpoint on both layer schedules" {
+    provide {std.sys.Host} {
+        let a=V{x:120.0,y:104.0,z:0.0}
+        let b=V{x:130.0,y:99.0,z:20.0}
+        let limit=WallLimit{speed:30,start:1,end:17,radius_mm:2}
+        for step in [0.20f64,0.12] {
+            let lo=0.10f64
+            let hi=0.20+15.5*step
+            let axis=FinishAxis{active:true,first_xy:pin_center(a,b,lo)?,last_xy:pin_center(b,a,hi)?,first_z:lo,last_z:hi}
+            for n in 1..18u64 {
+                let z=if n==1 {0.10f64} else {0.20+(n.to_f64()-1.5)*step}
+                let p=finish_center(limit,axis,n,step)
+                assert (p.x-120.0-z*0.5).abs()<0.00000001
+                assert (p.y-104.0+z*0.25).abs()<0.00000001
+            }
+        }
+        let flat:Option<XY>=try pin_center(a,V{x:130.0,y:104.0,z:0.0},0.0)
+        let sloped:Option<XY>=try pin_center(a,V{x:130.0,y:104.0,z:9.99},1.0)
+        let past:Option<XY>=try pin_center(a,b,20.1)
+        assert flat.is_none() && sloped.is_none() && past.is_none()
+        let exact=pin_center(a,V{x:130.0,y:104.0,z:10.0},5.0)?
+        assert exact.x==125.0 && exact.y==104.0
+    }
+}
+
+test "pin finish guard checks a moving region and detects a stale fixed disk" {
+    provide {std.sys.Host} {
+        let before=guard_example()
+        let after=before.replace("G2 X100","G1 F2400\nG2 X100")
+        let limit=WallLimit{speed:40,start:1,end:2,radius_mm:1}
+        let axis=FinishAxis{active:true,first_xy:XY{x:105.0,y:110.0},last_xy:XY{x:105.0,y:95.0},first_z:0.1,last_z:0.3}
+        let r=compare_axis_feeds(before,after,limit,"X2",axis)?
+        assert r.passed && r.selected==1 && r.slower==1 && r.axis.active
+        let fixed=axis
+        fixed.last_xy=axis.first_xy
+        let wrong=compare_axis_feeds(before,after,limit,"X2",fixed)?
+        assert !wrong.passed && wrong.outside_changed==1
+        let missing:Option<FinishGuard>=try compare_axis_feeds(before,after,limit,"X2",FinishAxis{})
+        assert missing.is_none()
+    }
+}
+
+test "pin finish rejects incomplete and mixed requests including missing reservations" {
+    provide {std.sys.Host} {
+        let path="examples/coupon.stl"
+        for field in ["finish_start","finish_end","finish_radius","finish_speed","finish_opening"] {
+            let o=arguments(["plan",path.clone(),"--finish-speed","40","--finish-opening","X2","--finish-radius","4","--finish-start","2","--finish-end","4"])?
+            o.data.insert(field.clone(),"")
+            let absent:Option<WallLimit>=try wall_limit(o)
+            assert absent.is_none()
+        }
+        for key in ["finish_x","finish_y"] {
+            let o=arguments(["plan",path.clone(),"--finish-speed","40","--finish-opening","X2","--finish-radius","4","--finish-start","2","--finish-end","4"])?
+            o.data.insert(key.clone(),"110")
+            let mixed:Option<WallLimit>=try wall_limit(o)
+            assert mixed.is_none()
+        }
+        let o=arguments(["studio",path.clone(),"--experimental","--finish-speed","40","--finish-opening","X2","--finish-radius","4","--finish-start","2","--finish-end","4"])?
+        let missing:Option<Desk>=try workspace_for(path,o)
+        assert missing.is_none()
+    }
+}
+
+test "pin finish follows translated and rotated cab geometry and clears with its reservation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_PIN_KIT") else {return}
+        let path=std.path.join(dir,"Targets/Left-25.3mf")
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+        let id=d.job.pin_routes[1].opening.clone()
+        assert id=="X2-6DAC438FE1C35640"
+        for bad in ["X2","X2-BF42794FE6C2F04F","X1-6DAC438FE1C35640"] {
+            let blocked:Option<()>=try wall_limit_form(mut d,"finish_speed=40&finish_start=70&finish_end=95&finish_radius=4&finish_opening=$bad")
+            assert blocked.is_none() && d.undo.is_empty() && d.job.finish.speed==0
+        }
+        wall_limit_form(mut d,"finish_speed=40&finish_start=70&finish_end=95&finish_x=&finish_y=&finish_radius=4&finish_opening=$id")?
+        assert d.job.finish_opening==id && d.job.finish.x_mm==0
+        let restored=saved_job(model_archive(d.board,d.plan,d.job)?,true)?
+        assert restored.finish_opening==id && restored.finish.radius_mm==4
+        reserve_axes(d.board,d.job,mut d.plan)?
+        let axis=track_opening(d.job,d.plan)?
+        assert axis.active && axis.first_xy.x>axis.last_xy.x && axis.first_xy.y==axis.last_xy.y
+        let original=d.plan.parts[0].clone()
+        let moved=d.board.clone()
+        for turn in 0..4u64 {
+            moved.items[0].turns=turn
+            moved.items[0].dx=5.0
+            moved.items[0].dy= -3.0
+            let plan=arrange(moved.assets,moved.items,d.job)?
+            reserve_axes(moved,d.job,mut plan)?
+            let tracked=track_opening(d.job,plan)?
+            for layer in [70u64,81,95] {
+                let p=finish_center(d.job.finish,axis,layer,0.2)
+                let x=p.x-original.center_x
+                let y=p.y-original.center_y+2.0
+                for _ in 0..turn {
+                    let tmp=x
+                    x= -y
+                    y=tmp
+                }
+                let q=finish_center(d.job.finish,tracked,layer,0.2)
+                assert (q.x-x-original.center_x-5.0).abs()<0.00001 && (q.y-y-original.center_y+5.0).abs()<0.00001
+            }
+        }
+        command(mut d,"clear-routes")?
+        assert d.job.pin_routes.is_empty() && d.job.finish.speed==0 && d.job.finish_opening.is_empty()
+        history(mut d,true)?
+        assert d.job.finish_opening==id && d.job.pin_routes.len()==9
+    }
+}
+
+// Independent fixture study. Freeze the measured X2 endpoints from the
+// uncapped door plans. Do not use the new projection or hit-test functions.
+fn study_point(right:bool,turn:u64,shift:bool,n:u64) -> XY {
+    let x0=if right {42.66233642358492f64} else {163.00850431856878f64}
+    let x1=if right {93.14166357641507f64} else {213.18849568143122f64}
+    let z0=if right {-496.680666395873f64} else {528.7773564403182f64}
+    let z1=if right {528.680666395873f64} else {-496.7991093700056f64}
+    let z=n.to_f64()*0.2-0.1
+    let dx=(x0*(z1-z)+x1*(z-z0))/(z1-z0)-128.0
+    let dy=122.754f64-126.0
+    for _ in 0..turn {
+        let prev=dx
+        dx= -dy
+        dy=prev
+    }
+    XY{x:dx+(if shift {133.0} else {128.0}),y:dy+(if shift {123.0} else {126.0})}
+}
+
+// Each point of the curve is at most half a sample interval from the
+// nearest sample. Subdivide again if this cannot decide the intersection.
+fn sampled_finish(p:FeedMove,center:XY) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let a=XY{x:arc_component(p.ax.to_f64()),y:arc_component(p.ay.to_f64())}
+    let b=XY{x:arc_component(p.x.to_f64()),y:arc_component(p.y.to_f64())}
+    if dist(center,a)<=4.0 || dist(center,b)<=4.0 {return true}
+    let c=XY{x:a.x+arc_component(p.i.to_f64()),y:a.y+arc_component(p.j.to_f64())}
+    let r=dist(a,c)
+    let angle=std.f64.atan2(a.y-c.y,a.x-c.x)
+    let end=std.f64.atan2(b.y-c.y,b.x-c.x)
+    let sweep=end-angle
+    if p.cmd==50 && sweep>=0.0 {sweep-=2.0*std.f64.PI}
+    if p.cmd==51 && sweep<=0.0 {sweep+=2.0*std.f64.PI}
+    let length=if p.cmd==49 {dist(a,b)} else {r*sweep.abs()}
+    if dist(center,a)>4.0+length {return false}
+    for pitch in [0.05f64,0.002,0.0001,0.000005] {
+        let steps=(length/pitch).ceil().to_u64()+1
+        let near=1e9f64
+        for k in 0..=steps {
+            let t=k.to_f64()/steps.to_f64()
+            let q=XY{x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)}
+            if p.cmd!=49 {
+                let (s,cosine)=std.f64.sin_cos(angle+t*sweep)
+                q=XY{x:c.x+r*cosine,y:c.y+r*s}
+            }
+            near=near.min(dist(center,q))
+            if near<=4.0 {return true}
+        }
+        if near>4.0+0.5*pitch {return false}
+    }
+    reject("Could not resolve a tangent in the independent door sampler.")?
+    false
+}
+
+@derive(std.Json)
+struct PinFeedStudy {
+    placement:str="",deposits:u64=0,walls_in_band:u64=0,hits:u64=0,slower:u64=0,arcs_slower:u64=0
+    missed_by_fixed:u64=0,extra_if_fixed:u64=0,marked_layer:u64=0,marked_moves:u64=0
+}
+
+fn study_panel(mut row:PinFeedStudy,right:bool,turn:u64,shift:bool,before:[u8],after:[u8]) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let left=deposit_ranges(before)?
+    let right_layers=deposit_ranges(after)?
+    assert left.len()==111 && right_layers.len()==111
+    let roles=feed_roles()
+    let state=FeedState{}
+    let candidate=FeedState{}
+    let fixed=XY{x:if right {68.0} else {188.0},y:123.0}
+    let ghost=""
+    let marked=""
+    let unchanged=""
+    for k in 0..111u64 {
+        let src=feed_layer(before[left[k].begin..left[k].end],mut state,k+1,roles)?
+        let dst=feed_layer(after[right_layers[k].begin..right_layers[k].end],mut candidate,k+1,roles)?
+        assert src.len()==dst.len()
+        let center=study_point(right,turn,shift,k+1)
+        let changed=0u64
+        for j in 0..src.len() {
+            let p=src[j]
+            let q=dst[j]
+            row.deposits+=1
+            assert same_feed_path(p,q)
+            let speed=p.f
+            if p.role==1 || p.role==2 {
+                if shift && k%3==0 {ghost.push(detail_path(p))}
+                if k>=69 && k<95 {
+                    row.walls_in_band+=1
+                    let hit=sampled_finish(p,center)?
+                    let old=sampled_finish(p,fixed)?
+                    if hit && !old {row.missed_by_fixed+=1}
+                    if !hit && old {row.extra_if_fixed+=1}
+                    if hit {
+                        row.hits+=1
+                        if speed>2400.0f32 {
+                            speed=2400.0f32
+                            row.slower+=1
+                            changed+=1
+                            if p.cmd>=50 {row.arcs_slower+=1}
+                        }
+                    }
+                }
+            }
+            assert q.f==speed
+        }
+        if changed>row.marked_moves {
+            row.marked_layer=k+1
+            row.marked_moves=changed
+            marked=""
+            unchanged=""
+            for j in 0..src.len() {
+                if src[j].f==dst[j].f {unchanged.push(detail_path(src[j]))}
+                else {marked.push(detail_path(src[j]))}
+            }
+        }
+    }
+    assert row.slower>0 && row.hits>=row.slower
+    if !shift {return ""}
+    let center=study_point(right,turn,shift,row.marked_layer)
+    let x=mm3dp(center.x)
+    let y=mm3dp(center.y)
+    let col=turn%2
+    let line=turn/2
+    let panel="<g transform='translate(${36+col*580} ${116+line*396})'><rect width='564' height='380' rx='12' fill='white'/><text x='20' y='30' font-size='19' font-weight='bold'>${turn*90}°</text><text x='544' y='28' text-anchor='end' font-size='15'>Layer ${row.marked_layer} · X $x   Y $y</text>"
+    panel.push("<g fill='none' stroke-linecap='round' stroke-linejoin='round' transform='translate(183 200) scale(1.72 -1.72) translate(-133 -123)'><path d='$ghost' stroke='#ccd9dc' stroke-width='.48'/><path d='$unchanged' stroke='#66858f' stroke-width='.46'/><path d='$marked' stroke='#c84315' stroke-width='1.3'/><circle cx='$x' cy='$y' r='6' stroke='#007d70' stroke-width='1.1'/><path d='M${fixed.x-4.0} 119l8 8m0 -8l-8 8' stroke='#714b9b' stroke-width='1.4'/></g>")
+    panel.push("<defs><clipPath id='clip$turn'><rect width='200' height='200'/></clipPath></defs><g transform='translate(350 82)' clip-path='url(#clip$turn)'><rect width='200' height='200' fill='#f1f5f5'/><g fill='none' stroke-linecap='round' stroke-linejoin='round' transform='translate(100 100) scale(17 -17) translate(-$x -$y)'><path d='$unchanged' stroke='#9aafb6' stroke-width='.31'/><path d='$marked' stroke='#d64b19' stroke-width='.43'/><circle cx='$x' cy='$y' r='4' stroke='#007d70' stroke-width='.09' stroke-dasharray='.24 .14'/></g></g>")
+    panel.push("<text x='450' y='311' text-anchor='middle' font-weight='bold' fill='#b74217' font-size='16'>${row.slower} moves slowed</text><text x='450' y='335' text-anchor='middle' font-size='14'>across layers 70–95</text></g>")
+    move panel
+}
+
+test "pin finish independent sampler verifies two doors at five placements" {
+    provide {std.sys.Host} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_TRACK_STUDY") else {return}
+        let rows=Vec.new<PinFeedStudy>()
+        for side in ["Left","Right"] {
+            let map="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1216 964' width='1216' height='964' font-family='Helvetica,Arial,sans-serif' fill='#173441'><rect width='1216' height='964' fill='#eff4f5'/><text x='36' y='43' font-size='27' font-weight='bold'>$side door · Following the X2 opening</text><text x='36' y='79' font-size='17'>Four rotations, each shifted +5 mm in X and −3 mm in Y. Each inset shows the busiest changed layer.</text>"
+            for pose in 0..5u64 {
+                let turn=pose%4
+                let name=if pose==4 {side.clone()} else {"$side-${turn*90}"}
+                let row=PinFeedStudy{placement:name.clone()}
+                let a=std.path.join(dir,"${name}-base.gcode.3mf")
+                let b=std.path.join(dir,"${name}-follow.gcode.3mf")
+                let src=feed_program(a,std.sys.Fs.read(a)?)?
+                let dst=feed_program(b,std.sys.Fs.read(b)?)?
+                map.push(study_panel(mut row,side=="Right",turn,pose<4,src,dst)?)
+                rows.push(move row)
+            }
+            map.push("<text x='36' y='939' font-size='16' fill='#b74217'>Orange · slower wall moves</text><text x='368' y='939' font-size='16' fill='#007266'>Green · tracked pin with 4 mm radius in inset</text><text x='862' y='939' font-size='16' fill='#714b9b'>Purple cross · original fixed center</text></svg>")
+            std.sys.Fs.write_atomic(std.path.join(dir,"${side}.svg"),map)?
+        }
+        std.sys.Fs.write_atomic(std.path.join(dir,"sampling.json"),std.json.encode(rows))?
+    }
+}

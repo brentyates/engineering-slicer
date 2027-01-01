@@ -1,0 +1,398 @@
+namespace engineering_slicer
+
+// First-layer compensation for a single convex contour. Coordinates and
+// distances are in the model's 10 nm grid. See ElephantFootCompensation.cpp.
+fn foot_neighbor(path:Vec<XY>,values:Vec<f32>,i:u64,forward:bool) -> f32 {
+    let n = path.len()
+    let step = if forward { 1u64 } else { n-1 }
+    let j = (i+step)%n
+    let walked = dist(path[i],path[j]).to_f32()
+    while walked<40000.0f32 {
+        let k = (j+step)%n
+        if k==i { break }
+        let length = dist(path[j],path[k]).to_f32()
+        if walked+length>40000.0f32 {
+            let t = (40000.0f32-walked)/length
+            return values[j]+t*(values[k]-values[j])
+        }
+        j=k
+        walked+=length
+    }
+    values[j]
+}
+
+// Opposite segments are close in the plane but far apart along the
+// contour. Reject projections around an adjacent corner before measuring
+// the material available for the inset.
+fn foot_distances(ring:Vec<XY>,path:Vec<XY>,params:Vec<f64>,offsets:Vec<f64>,minimum:f64,amount:f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(path.len())
+    let length = offsets[ring.len()]
+    let limit = minimum+2.0*amount
+    let n = path.len()
+    for i in 0..n {
+        let p = path[i]
+        let prev = path[(i+n-1)%n]
+        let next = path[(i+1)%n]
+        let best = limit
+        for j in 0..ring.len() {
+            let a = ring[j]
+            let b = ring[(j+1)%ring.len()]
+            let x = b.x-a.x
+            let y = b.y-a.y
+            let dx = p.x-a.x
+            let dy = p.y-a.y
+            if x*dy-y*dx<=0.0 { continue }
+            let t = ((dx*x+dy*y)/(x*x+y*y)).clamp(0.0,1.0)
+            let u = t*x-dx
+            let v = t*y-dy
+            if (next.x-prev.x)*v<=(next.y-prev.y)*u || u*u+v*v>=best*best { continue }
+            let along = (params[i]-offsets[j]-t*(offsets[j+1]-offsets[j])).abs()
+            let away = along.min(length-along)
+            let span = (u*u+v*v).sqrt()
+            if away>=0.5*std.f64.PI*amount && away>0.6*std.f64.PI*span { best=span }
+        }
+        let delta = if best>=limit { amount.to_f32() } else if best<=minimum { 0.0f32 }
+            else { (best.to_f32()-minimum.to_f32())*0.5f32 }
+        out.push(delta)
+    }
+    let smoothed = Vec.with_capacity<f32>(n)
+    for _ in 0..3 {
+        smoothed.truncate(0)
+        for i in 0..n {
+            let a = foot_neighbor(path,out,i,false)
+            let b = foot_neighbor(path,out,i,true)
+            smoothed.push(out[i].min(out[i]*0.7f32+(a+b)*0.15f32))
+        }
+        let tmp = move out
+        out=move smoothed
+        smoothed=move tmp
+    }
+    move out
+}
+
+fn foot_shift(a:XY,b:XY,at:XY,d:f64) -> XY {
+    let u = normal(a,b)
+    XY {x:(at.x-d*u.x).round(),y:(at.y-d*u.y).round()}
+}
+
+// A projection narrower than the opening diameter proves that no point
+// can contain the opening disk, even along a nonconvex sliver.
+fn foot_sliver(poly:Vec<XY>,diameter:f64) -> bool {
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let n = normal(a,poly[(i+1)%poly.len()])
+        let low = 0.0f64
+        let high = 0.0f64
+        for p in poly {
+            let d = n.x*(p.x-a.x)+n.y*(p.y-a.y)
+            low=low.min(d)
+            high=high.max(d)
+        }
+        if high-low<diameter { return true }
+    }
+    false
+}
+
+fn foot_profile(ring:Vec<XY>,width:f64,height:f64,amount:f64) -> Vec<XY> {
+    if amount<=0.0 || !brim_convex(ring) { return [] }
+    let spacing = width.to_f32()-height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+    let minimum = (width.to_f32()+spacing).to_f64()*100000.0
+    let path = Vec.new<XY>()
+    let params = Vec.new<f64>()
+    let offsets = Vec.new<f64>()
+    let corners = Vec.new<u64>()
+    let length = 0.0f64
+    for j in 0..ring.len() {
+        let a = ring[j]
+        let b = ring[(j+1)%ring.len()]
+        let span = dist(a,b)
+        let steps = (span/(0.5/0.00001)).ceil().to_u64()
+        offsets.push(length)
+        corners.push(path.len())
+        for i in 0..steps {
+            let t = i.to_f64()/steps.to_f64()
+            path.push(XY{x:(a.x+t*(b.x-a.x)).to_i64().to_f64(),y:(a.y+t*(b.y-a.y)).to_i64().to_f64()})
+            params.push(length+span*t)
+        }
+        length+=span
+    }
+    offsets.push(length)
+    let deltas = foot_distances(ring,path,params,offsets,minimum,amount)
+    let out = Vec.with_capacity<XY>(path.len())
+    let j = 0u64
+    for i in 0..path.len() {
+        let prev = (i+path.len()-1)%path.len()
+        let a = path[prev]
+        let b = path[i]
+        out.push(foot_shift(a,b,b,deltas[i].to_f64()))
+        if j<corners.len() && corners[j]==i {
+            j+=1
+            if deltas[i]>0.0f32 {
+                let next = (i+1)%path.len()
+                let c = path[next]
+                out.push(b)
+                out.push(foot_shift(b,c,b,deltas[i].to_f64()))
+            }
+        }
+    }
+    // Remove straight samples before intersecting the corners. Intersecting
+    // first can move a rounded endpoint off the line by one lattice unit.
+    foot_clip(foot_reduce(out,0.0))
+}
+
+// The offset union drops collinear samples, then starts at the vertex
+// immediately after the lower right extremum of the exterior.
+fn foot_reduce(path:Vec<XY>,tol:f64) -> Vec<XY> {
+    let clean = Vec.with_capacity<XY>(path.len())
+    for i in 0..path.len() {
+        let a = path[(i+path.len()-1)%path.len()]
+        let b = path[i]
+        let c = path[(i+1)%path.len()]
+        if (a.x-b.x)*(c.y-b.y)!=(a.y-b.y)*(c.x-b.x) { clean.push(b) }
+    }
+    reduce_ring(clean,tol,false,true)
+}
+
+// Keep the overlap at convex corners until clipping. A short edge can
+// vanish completely on the second inset, leaving a triangular opening.
+fn foot_wall(ring:Vec<XY>,d:f64) -> Vec<XY> {
+    offset_wall(ring,d,false)
+}
+
+fn offset_wall(ring:Vec<XY>,d:f64,scan:bool) -> Vec<XY> {
+    joined_wall(ring,d,scan,false)
+}
+
+fn joined_wall(ring:Vec<XY>,d:f64,scan:bool,square:bool) -> Vec<XY> {
+    let raw=offset_vertices(ring,d,square,2.0)
+    let n=ring.len()
+    if n<3 {return []}
+    let clipped=foot_clip(raw)
+    if d<0.0 { join_tied_edges(mut clipped,raw,raw) }
+    if scan { close_scan_corners(mut clipped,raw) }
+    move clipped
+}
+
+fn offset_vertices(ring:Vec<XY>,d:f64,square:bool,limit:f64) -> Vec<XY> {
+    let n = ring.len()
+    if n<3 { return [] }
+    let raw = Vec.new<XY>()
+    let prev = normal(ring[n-1],ring[0])
+    for i in 0..n {
+        let b = ring[i]
+        let v = normal(b,ring[(i+1)%n])
+        let cross = (prev.x*v.y-prev.y*v.x)*d
+        let dot = prev.x*v.x+prev.y*v.y
+        if cross.abs()<1.0 && dot>0.0 {
+            raw.push(XY{x:(b.x-d*prev.x).round(),y:(b.y-d*prev.y).round()})
+            continue
+        }
+        if cross>0.0 {
+            raw.push(XY{x:(b.x-d*prev.x).round(),y:(b.y-d*prev.y).round()})
+            raw.push(b)
+            raw.push(XY{x:(b.x-d*v.x).round(),y:(b.y-d*v.y).round()})
+        } else if square || 1.0+dot<2.0/(limit*limit) {
+            let (s,c)=std.f64.sin_cos(0.25*std.f64.atan2(prev.x*v.y-prev.y*v.x,dot))
+            let t=s/c
+            raw.push(XY{x:(b.x-d*(prev.x-prev.y*t)).round(),y:(b.y-d*(prev.y+prev.x*t)).round()})
+            raw.push(XY{x:(b.x-d*(v.x+v.y*t)).round(),y:(b.y-d*(v.y-v.x*t)).round()})
+        } else {
+            raw.push(XY{x:(b.x-(prev.x+v.x)*d/(1.0+dot)).round(),y:(b.y-(prev.y+v.y)*d/(1.0+dot)).round()})
+        }
+        prev=v
+    }
+    move raw
+}
+
+fn foot_clip(raw:Vec<XY>) -> Vec<XY> {
+    if raw.len()<3 { return [] }
+    let encoded:Vec<i64> = [raw.len().to_i64()]
+    for q in raw { encoded.push(q.x.to_i64());encoded.push(q.y.to_i64()) }
+    let clipped=combine_grid(encoded,[],.Positive,true)
+    if clipped.is_empty() || clipped.len()!=1+2*clipped[0].to_u64() { return [] }
+    let wall = Vec.new<XY>()
+    for i in 0..clipped[0].to_u64() {
+        wall.push(XY{x:clipped[1+2*i].to_f64(),y:clipped[2+2*i].to_f64()})
+    }
+    reduce_ring(wall,0.0,false,true)
+}
+
+// On a reentrant side the segment bisectors meet the parabola of the
+// corner point and the opposite line. The two contacts may round to the
+// same coordinate. Account for the short chord when averaging flow.
+fn foot_tangent(v:XY,u:XY,b:XY,c:XY) -> XY {
+    let n = normal(b,c)
+    let r = ((v.x-b.x)*n.x+(v.y-b.y)*n.y)/(u.x*n.x+u.y*n.y-1.0)
+    XY{x:(v.x-r*u.x).round(),y:(v.y-r*u.y).round()}
+}
+
+@derive(Copy)
+struct GapSpan { split:bool,a:XY,b:XY,from:f64,to:f64 }
+
+fn foot_split(mut spans:Vec<GapSpan>,a:XY,b:XY,first:f64,last:f64) {
+    let count = ((last-first).abs()/5000.0).ceil().max(1.0).to_u64()
+    let p = a
+    let w = first
+    for i in 1..=count {
+        let t = i.to_f64()/count.to_f64()
+        let q = XY{x:(a.x+t*(b.x-a.x)).to_i64().to_f64(),y:(a.y+t*(b.y-a.y)).to_i64().to_f64()}
+        let next = first+(last-first)*t
+        spans.push(GapSpan {split:i==1 && count>1,a:p,b:q,from:w,to:next})
+        p=q
+        w=next
+    }
+}
+
+// VariableWidth.cpp retains a width range across consecutive spans.
+// Return the weighted sum before simplifying the path within a group.
+fn gap_group(spans:Vec<GapSpan>,start:u64) -> (u64,f64,f64) {
+    let low = spans[start].from
+    let high = low
+    let stop = start
+    let total = 0.0f64
+    let sum = 0.0f64
+    while stop<spans.len() {
+        let s = spans[stop]
+        let l = dist(s.a,s.b)
+        if l>=10.0 {
+            if stop>start && (s.split || (high-s.to).abs().max((low-s.to).abs())>5000.0) { break }
+            low=low.min(s.from).min(s.to)
+            high=high.max(s.from).max(s.to)
+        }
+        total+=l
+        sum+=l*0.5*(s.from+s.to)
+        stop+=1
+    }
+    (stop,total,sum)
+}
+
+fn foot_group(spans:Vec<GapSpan>,origin:XY,h:f64,tolerance:f64) -> Vec<Stroke> {
+    let out = Vec.new<Stroke>()
+    let start = 0u64
+    while start<spans.len() {
+        let (stop,total,sum) = gap_group(spans,start)
+        if total>10.0 {
+            let a = spans[start].a
+            let b = spans[stop-1].b
+            for j in start+1..stop {
+                if segment_distance_sq(spans[j].a,a,b)>tolerance*tolerance { return [] }
+            }
+            let width=(sum/total).to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+            out.push(Stroke{a:brim_point(origin,a),b:brim_point(origin,b),kind:.Gap,width})
+        }
+        start=stop
+    }
+    move out
+}
+
+fn bent_channel(poly:Vec<XY>,origin:XY,h:f64,reach:f64,tol:f64) -> Vec<Stroke> {
+    if poly.len()!=5 { return [] }
+    for i in 0..5u64 {
+        let v = poly[i]
+        let a = poly[(i+1)%5]
+        let b = poly[(i+2)%5]
+        let c = poly[(i+3)%5]
+        let d = poly[(i+4)%5]
+        let u = normal(d,v)
+        let w = normal(v,a)
+        let n = normal(b,c)
+        if u.x*w.y>=u.y*w.x || u.x*n.x+u.y*n.y> -0.924 || w.x*n.x+w.y*n.y> -0.924 { continue }
+        let .Some(p) = gap_center(b,c,d,v) else { continue }
+        let .Some(q) = gap_center(v,a,b,c) else { continue }
+        let l = foot_tangent(v,u,b,c)
+        let r = foot_tangent(v,w,b,c)
+        let .Some(start) = gap_extend(p.point,l,c,d,reach,false) else { continue }
+        let .Some(end) = gap_extend(q.point,r,a,b,reach,false) else { continue }
+        let maximum = p.width.max(q.width).max(2.0*dist(l,v)).max(2.0*dist(r,v))
+        if maximum>reach || dist(start,l)+dist(l,r)+dist(r,end)<2.0*maximum { return [] }
+        let spans = Vec.new<GapSpan>()
+        foot_split(mut spans,start,l,p.width,2.0*segment_distance_sq(l,b,c).sqrt())
+        if dist(l,r)>0.0 { foot_split(mut spans,l,r,2.0*dist(l,v),2.0*segment_distance_sq(r,b,c).sqrt()) }
+        foot_split(mut spans,r,end,2.0*segment_distance_sq(r,v,a).sqrt(),q.width)
+        return foot_group(spans,origin,h,tol)
+    }
+    []
+}
+
+struct FootPath { wall:Vec<XY>,gap:Vec<Stroke>,origin:XY }
+
+// A single tapered channel can close before reaching the other end of
+// the wall. Open the remaining material at the minimum printable width
+// before fitting the two opposite sides of the medial axis.
+fn tapered_contact(contour:Vec<XY>,job:Job,origin:XY) -> Option<FootPath> {
+    if job.foot_compensation<=0.0 || job.walls<2 || job.seam_position!="aligned" || job.print_in_clockwise { return .None }
+    let w = job.first_width
+    let h = job.initial_height
+    let (pitch,step) = wall_pitches(w,w,h)
+    let width = (w.to_f32().to_f64()/0.00001).floor()
+    let tol = job.arc_tolerance*100000.0*(if job.arc_fitting { 0.2 } else { 1.0 })
+    let compensated = foot_profile(contour,w,h,job.foot_compensation*100000.0)
+    let section = foot_reduce(compensated,tol)
+    if section.len()<=contour.len() { return .None }
+    let wall = foot_wall(section,width*0.5)
+    if wall.len()<3 { return .None }
+    if !foot_sliver(wall,2.0*pitch+(step*0.6).floor()-2.0) { return .None }
+    let gap = foot_wall(wall,pitch*0.5)
+    if gap.len()<3 { return .None }
+    let radius = width*0.06
+    let narrow = foot_wall(gap,radius)
+    if narrow.is_empty() && !gap.is_empty() {
+        // A sub-nozzle sliver may disappear during opening. Check its
+        // full breadth before accepting an empty gap.
+        if foot_sliver(gap,2.0*radius) {
+            return .Some(FootPath {wall:move wall,gap:[],origin})
+        }
+        return .None
+    }
+    let opened = foot_reduce(brim_miter(narrow,radius),tol)
+    let trace = if opened.len()==5 { bent_channel(opened,origin,h,2.0*step,tol) }
+        else { finish_channel(opened,origin,h,2.0*step,0.0,radius) }
+    if trace.is_empty() { return .None }
+    let length = 0.0f64
+    for line in trace { length+=dist(line.a,line.b) }
+    if job.gap_speed==0.0 || length<job.filter_out_gap_fill { trace.truncate(0) }
+    .Some(FootPath {wall:move wall,gap:move trace,origin})
+}
+
+fn foot_world(origin:XY,q:XY) -> XY {
+    brim_point(origin,XY{x:(q.x*100000.0).round(),y:(q.y*100000.0).round()})
+}
+
+// Studio fits before rotating the loop to the aligned seam. Stay in
+// model-local coordinates until arc fitting and midpoint rounding finish.
+fn foot_strokes(foot:FootPath,job:Job,mut lines:Vec<Stroke>,mut arcs:Vec<Bend>) -> bool {
+    let path = Vec.with_capacity<XY>(foot.wall.len()+1)
+    for q in foot.wall { path.push(XY{x:q.x*0.00001,y:q.y*0.00001}) }
+    path.push(path[0])
+    let fit = TowerWall {}
+    fit_sampled_wall(mut fit,path,job.arc_fitting,job.arc_tolerance)
+    let n = fit.lines.len()
+    if n<3 { return false }
+    let start = 0u64
+    let best = 2.0f64
+    for i in 0..n {
+        let a = fit.lines[(i+n-1)%n]
+        let b = fit.lines[i]
+        let u = normal(a.a,a.b)
+        let v = normal(b.a,b.b)
+        let score = u.x*v.x+u.y*v.y
+        if score<best { best=score;start=i }
+    }
+    let last = fit.lines[(start+n-1)%n]
+    if last.arc>0 || dist(last.a,last.b)<=job.seam_gap*0.004+0.001 { return false }
+    let first = lines.len()
+    let base = arcs.len().to_u32()
+    for arc in fit.arcs { arcs.push(arc) }
+    for k in 0..n {
+        let s = fit.lines[(start+k)%n]
+        s.a=foot_world(foot.origin,s.a)
+        s.b=foot_world(foot.origin,s.b)
+        if s.arc!=0 { s.arc+=base }
+        s.seam=k==0
+        lines.push(s)
+    }
+    let stop=clip_wall(mut lines,first,lines.len(),job.seam_gap*0.004,.Some(foot.origin))
+    lines.truncate(stop)
+    append_channel(mut lines,foot.gap)
+    true
+}

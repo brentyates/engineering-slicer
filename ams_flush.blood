@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+// Independent reader for the pinned two-PLA X1C change routine. Keep
+// positioning outside this check. A purge is a sequence of E-only strokes,
+// with the final spillage prime excluded from the requested purge volume.
+fn purge_word(rows:[str],i:u64,want:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    if i>=rows.len() || rows[i]!=want {reject("Missing or misplaced AMS purge command at step ${i+1}, expected $want")?}
+}
+
+fn purge_stroke(rows:[str],i:u64,length:f64,feed:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if i>=rows.len() {reject("Missing AMS purge extrusion")?}
+    let parts=words(rows[i])
+    if parts.len()!=3 || parts[0]!="G1" || !parts[1].starts_with("E") || parts[1].len()<2 ||
+        parts[2]!="F$feed" {reject("Expected an E-only AMS purge stroke at F$feed")?}
+    let amount=std.num.parse_f64(parts[1][1..])?
+    // The template writes six significant digits. Bound the last place
+    // directly from the expected magnitude, independently of the emitter.
+    let unit=0.00001f64
+    while unit*1000000.0<=length {unit*=10.0}
+    while unit>1e-12 && unit*100000.0>length {unit/=10.0}
+    if !(amount>0.0 && (amount-length).abs()<=unit*0.50001) {reject("AMS purge stroke length disagrees with the directional flush plan")?}
+    amount
+}
+
+fn verify_purge(rows:[str],swap:Swap,left:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let pulse=swap.pulse_mm
+    let area=std.f64.PI*0.875*0.875
+    if !(pulse>1.0 && pulse<10000.0) || swap.pulses==0 || swap.pulses>4 ||
+       !((pulse*swap.pulses.to_f64()*area-swap.volume_mm3).abs()<=swap.volume_mm3*0.000001) {
+        reject("Invalid AMS purge volume or pulse count")?
+    }
+    let tool=swap.next-1
+    purge_word(rows,0,"M620 S${tool}A")?
+    purge_word(rows,1,"M104 S220")?
+    purge_word(rows,2,"M620.1 E F299 T240")?
+    purge_word(rows,3,"T$tool")?
+    purge_word(rows,4,"M73 E$left")?
+    purge_word(rows,5,"M620.1 E F299 T240")?
+    purge_word(rows,6,"M400")?
+    purge_word(rows,7,"G92 E0")?
+    let i=8u64
+    let total=0.0
+    for n in 0..swap.pulses {
+        purge_word(rows,i,"; FLUSH_START")?
+        i+=1
+        if n==0 {
+            purge_word(rows,i,"M400")?
+            purge_word(rows,i+1,"M109 S240")?
+            total+=purge_stroke(rows,i+2,pulse.min(23.7),299)?
+            i+=3
+            if pulse>23.7 {
+                for _ in 0..4u64 {
+                    total+=purge_stroke(rows,i,(pulse-23.7)*0.02,50)?
+                    total+=purge_stroke(rows,i+1,(pulse-23.7)*0.23,299)?
+                    i+=2
+                }
+            }
+        } else {
+            for _ in 0..5u64 {
+                total+=purge_stroke(rows,i,pulse*0.18,299)?
+                total+=purge_stroke(rows,i+1,pulse*0.02,50)?
+                i+=2
+            }
+        }
+        purge_word(rows,i,"; FLUSH_END")?
+        i+=1
+        // The pinned template does not retract after a fourth pulse.
+        if n<3 {
+            purge_word(rows,i,"G1 E-2 F1800")?
+            purge_word(rows,i+1,"G1 E2 F300")?
+            i+=2
+        }
+    }
+    for line in ["; FLUSH_START","M400","M109 S220","G1 E2 F299","; FLUSH_END","M400","G92 E0","G1 E-2 F1800","M621 S${tool}A"] {
+        purge_word(rows,i,line)?
+        i+=1
+    }
+    if i!=rows.len() || !((total*area-swap.volume_mm3).abs()<=swap.volume_mm3*0.000006) {
+        reject("Unexpected AMS command or incorrect total purge")?
+    }
+    total
+}
+
+// Retain every command between the two filament feed declarations and
+// the final retract. Before and after that interval ignore only known
+// travel, acceleration, fan and dwell instructions from the pinned script.
+fn collect_purge(mut rows:Vec<str>,raw:str) {
+    if raw=="; FLUSH_START" || raw=="; FLUSH_END" {rows.push(raw.clone());return}
+    if raw.is_empty() || raw.starts_with(";") {return}
+    let line=raw.split(";")[0].trim().clone()
+    let outside=rows.len()<3 || (rows.len()>8 && rows[rows.len()-1]=="G1 E-2 F1800" &&
+        rows[rows.len()-2]=="G92 E0")
+    if outside && (line.starts_with("M204 S") || line.starts_with("M106 P") || line.starts_with("M620.1 X") ||
+        line=="M400" || line=="M400 S3" || ((line.starts_with("G1 X") || line.starts_with("G1 Y") ||
+        line.starts_with("G1 Z")) && !line.contains(" E"))) {return}
+    rows.push(move line)
+}

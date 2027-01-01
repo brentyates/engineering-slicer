@@ -1,0 +1,159 @@
+namespace engineering_slicer
+struct TuneSlice {reach:SupportReach,program:std.bytes.Bytes,checks:Vec<PassageCheck>}
+
+fn evaluate_pins(board:Board,job:Job,plan:Plan,stack:Vec<Vec<Section>>,scripts:MachineScripts,base:SupportReach,mut row:PinTrial,move proposal:Option<PinProposal>) -> TuneSlice needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let settings=job.clone()
+    settings.record_roofs=true
+    settings.mode="measure"
+    settings.output=""
+    let predicted=SupportReach{}
+    let cache=if move proposal is .Some(p) {
+        predicted=move p.reach
+        move p.cache
+    } else {slice_support(board,settings,plan,stack)?}
+    let issue=WallIssue{}
+    let t=Timing{}
+    let layers=Vec.new<PlateLayer>()
+    let body=std.bytes.Bytes.new()
+    let stats=run_supported(settings,plan,stack,cache,mut issue,mut t,mut layers,mut body,true,scripts,false)?
+    row.status="support_review"
+    if cache.masks.len()!=1 || !stats.support_reach.checked || !stats.strand.checked || stats.strand.unsupported_layer!=0 ||
+        !stats.support_access.checked || !access_conflict(stats.support_access,true).is_empty() || passage_blocked(stats.passage_checks) {fail std.Malformed{at:0}}
+    row.near_mm2=stats.support_reach.near_mm2
+    row.far_mm2=stats.support_reach.far_mm2
+    row.support_mm3=stats.support_mm3
+    if base.checked {
+        row.status="targets_changed"
+        if !compare_pin_reach(mut row.loss,base,stats.support_reach,cache.masks[0].targets) {fail std.Malformed{at:0}}
+    }
+    if predicted.checked && !same_pin_bands(predicted,stats.support_reach) {
+        row.status="projection_mismatch"
+        fail std.Malformed{at:0}
+    }
+    row.status="replay_refused"
+    let priced=price_program(plan,settings,scripts,body,mut stats)?
+    apply_prediction(mut stats,priced.schedule)
+    // Hash and verify the entire file, including the export header.
+    let program=priced_gcode(plan,settings,priced.bytes,priced.schedule,stats,"")?
+    row.seconds=stats.estimated_total_seconds
+    row.grams=stats.estimated_grams_pla
+    row.clearance=project_clearance(program.view_of(),plan.layers,plan.step,plan.pin_axes,job.pin_routes,0.030)?
+    if !row.clearance.checked || row.clearance.routes.is_empty() {fail std.Malformed{at:0}}
+    let k=weakest_route(row.clearance)
+    row.minimum_mm=row.clearance.routes[k].wider.margin_mm
+    row.weakest=row.clearance.routes[k].label.clone()
+    row.program_sha256=hex_digest(std.crypto.sha256(program.view_of()))
+    row.status="measured"
+    TuneSlice{reach:move stats.support_reach,program:move program,checks:move stats.passage_checks}
+}
+
+fn tune_eligible(job:Job) -> bool {
+    job.experimental && job.machine=="x1c" && job.build_plate=="supertack" && job.layer==0.2 && job.initial_height==0.2 &&
+    job.fixed_layers && job.sample_layers==0 && job.support && job.support_base=="strand" && !job.pin_routes.is_empty() &&
+    job.roof_pins.is_empty() && !job.record_roofs && job.finish.speed==0
+}
+
+fn tune_pins(board:Board,job:Job,budget:f64,refine:bool,goal:u64) -> PinTune needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,std.sys.IoError,zip.Error} {
+    if goal>200 || !tune_eligible(job) || board.items.len()!=1 || board.items[0].filament!=1 || !(budget>=0.0 && budget<=2.0) {
+        reject_input("Choose one experimental 0.20 mm SuperTack X1C part with Strand pin reservations and no finish override. Set a coverage budget of 0 to 2 mm².")?
+    }
+    let scripts=x1c_scripts()?
+    let plan=arrange(board.assets,board.items,job)?
+    // Only the support exclusion radius changes. Reuse the measured axes
+    // and cut geometry while rebuilding supports and motion for every row.
+    let stack=sections_for(board,job,mut plan)?
+    let baseline=PinTrial{}
+    let original=evaluate_pins(board,job,plan,stack,scripts,SupportReach{},mut baseline,.None)?
+    let c=baseline.clearance.clone()
+    let pin=c.routes[weakest_route(c)]
+    baseline.extra_mm=pin.support_extra_mm
+    baseline.status="original"
+    let report=PinTuneReport{min_margin_um:goal,opening:pin.opening.clone(),label:pin.label.clone(),layers:plan.layers,max_loss_mm2:budget,refine,
+        status:pin_tune_target(c),rows:[move baseline]}
+    if report.status=="invalid_baseline" {reject_input("The original program does not clear all nominal pin paths.")?}
+    if goal>0 {
+        report.note="Requested spare radius on every pin after widening each bead edge by 30 µm. Increase only the limiting through pin's support reservation by up to 30 µm. Try discrete settings in ascending order with a support-only screen. Require a full program, no pin regression, budgeted loss of close coverage and no new uncovered points before saving. Already met keeps the original. Simulated fit only."
+        if c.wider_conflicts==0 && meets_pin_target(report.rows[0].minimum_mm,goal) {
+            report.status="already_met"
+            report.target_met=true
+            return PinTune{report:move report}
+        }
+    }
+    if !report.status.is_empty() {return PinTune{report:move report}}
+    let win:Option<TuneSlice> = .None
+    let trial=job.clone()
+    let index=trial.pin_routes.len()
+    for i in 0..trial.pin_routes.len() {if trial.pin_routes[i].opening==pin.opening {index=i}}
+    if index==trial.pin_routes.len() {fail std.Malformed{at:0}}
+    if goal>0 {
+        win=target_candidate(board,job,plan,stack,scripts,original.reach,index,mut report)?
+    }
+    for step in 1..5u64 {
+        if goal>0 {break}
+        if step<4 && report.rows[report.rows.len()-1].extra_mm>=0.20 {continue}
+        let proposed=(pin.support_extra_mm+step.to_f64()*0.01).min(0.20)
+        let proposal:Option<PinProposal> = .None
+        if step==4 {
+            proposal=refine_spacing(board,job,plan,stack,original.reach,index,mut report)?
+            let .Some(p)=proposal else {break}
+            proposed=p.extra_um.to_f64()/1000.0
+            report.refined_row=report.rows.len()
+        }
+        let row=PinTrial{extra_mm:proposed}
+        trial.pin_routes[index].support_extra_mm=proposed
+        let tested:Option<TuneSlice>=provide {std.sys.Stdio.Capture} {
+            let measured:Option<TuneSlice>=try evaluate_pins(board,trial,plan,stack,scripts,original.reach,mut row,move proposal)
+            move measured
+        }
+        if tested.is_some() {
+            row.status=pin_trial_status(report.rows[0],row,budget)
+            if better_pin_trial(row,report.rows[report.selected]) {
+                report.selected=report.rows.len()
+                win=move tested
+            }
+        }
+        report.rows.push(move row)
+    }
+    let .Some(best)=move win else {
+        report.status=if goal>0 {"target_unmet"} else {"no_eligible_gain"}
+        return PinTune{report:move report}
+    }
+    trial.pin_routes[index].support_extra_mm=report.rows[report.selected].extra_mm
+    let raw=model_archive(board,plan,trial)?
+    let restored=saved_job(raw,true)?
+    let check=ProjectCheck{plate:"supertack"}
+    check_reopened(mut check,raw,move restored,scripts,best.program.view_of(),best.checks)?
+    if !check.passed || !check.exact || check.clearance.wider_conflicts!=0 ||
+        std.json.encode(check.clearance)!=std.json.encode(report.rows[report.selected].clearance) {
+        reject_input("The chosen pin trial could not be verified after reopening.")?
+    }
+    report.status="improved"
+    report.verified=true
+    report.target_met=goal>0
+    report.project_sha256=hex_digest(std.crypto.sha256(raw))
+    PinTune{report:move report,project:move raw}
+}
+
+fn tune_command(o:Options,root:str) -> PinTuneReport needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,std.sys.IoError,zip.Error} {
+    for k in o.data.keys_view() {
+        if !among(["model","experimental","output","max_loss_mm2","min_margin_um","refine"],k) {reject_input("Use only model, experimental, max_loss_mm2, min_margin_um, refine and optional output with tune-pins.")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    if !path.ends_with(".3mf") || !flag(o,"experimental",false)? {reject_input("Select a saved .3mf and explicitly enable experimental pin tuning.")?}
+    let dest=""
+    if o.data.contains("output") {
+        dest=scoped(root,opt(o,"output",""))?
+        if !dest.ends_with(".3mf") || dest.ends_with(".gcode.3mf") || std.sys.Fs.exists(dest)? {reject_input("Use a new editable .3mf output filename.")?}
+    }
+    let budget=real(o,"max_loss_mm2",0.0,0.0,2.0)?
+    let raw=std.sys.Fs.read(path)?
+    let job=saved_job(raw,true)?
+    let board=checked_board("plate.3mf",raw,false)?
+    for m in board.assets {validate(m)?}
+    let result=tune_pins(board,job,budget,flag(o,"refine",true)?,integer(o,"min_margin_um",0,0,200)?)?
+    if !dest.is_empty() && result.report.verified {
+        std.sys.Fs.write_atomic(dest,result.project)?
+        result.report.saved=true
+    }
+    move result.report
+}

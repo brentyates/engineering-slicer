@@ -1,0 +1,457 @@
+namespace engineering_slicer
+
+struct Upload { name: str, bytes: Vec<u8> }
+
+fn verify_upload(mut d: Desk,move upload:Upload) -> str needs { std.sys.Fs,std.sys.Stdio,std.sys.Env,std.tasks.Tasks } fails { std.Malformed,zip.Error,std.json.Bad,std.sys.IoError } {
+    let reference = parse_programs(upload.name,move upload.bytes)?
+    let scripts = x1c_scripts()?
+    let actual = parse_programs("plate.gcode.3mf",preview_archive(d,scripts)?)?
+    let result = verify_programs(reference,actual)
+    d.difference=ExtrusionDelta{}
+    d.compare_byte=0
+    d.verification="exact"
+    if result.exact { return "Every G-code byte matches this file." }
+    for plate in result.plates {
+        if plate.exact { continue }
+        d.verification=plate.status.clone()
+        d.compare_byte=plate.first_byte
+        if plate.status!="different" { return "Check failed · ${plate.path} · ${plate.status}" }
+        d.difference = plate.first_extrusion_difference.clone()
+        let extra = if plate.first_instruction>0 { "First differing instruction ${plate.first_instruction}." } else { "Instruction text matches, but file bytes differ." }
+        if d.difference.layer>0 {
+            return "Mismatch at byte ${plate.first_byte}. First differing deposit · layer ${d.difference.layer}, move ${d.difference.index}."
+        }
+        return "Mismatch at byte ${plate.first_byte}, line ${plate.line}, column ${plate.column}. $extra"
+    }
+    d.verification="failed"
+    "Reference check failed."
+}
+
+// Parse a resolved profile as data. Executable machine templates still
+// come exclusively from the pinned Studio installation at export time.
+fn import_settings(mut d:Desk,move upload:Upload) needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    if upload.bytes.len()>1048576 || d.preview || d.job.experimental || d.job.machine!="x1c" { reject("Select X1C in Prepare")? }
+    if !upload.name.ends_with(".json") { reject("Choose a resolved JSON profile")? }
+    let opts = Options { data:Map.new<str,str>() }
+    set_profile(mut opts,std.text.from_utf8(upload.bytes)?)?
+    if opts.studio_config.is_empty() {
+        let c = Options { data:Map.new<str,str>() }
+        merge_json(mut c,std.text.from_utf8(upload.bytes)?)?
+        if opt(c,"printer_settings_id","")!="Bambu Lab X1 Carbon 0.4 nozzle" || opt(c,"version","")!="02.09.02.65" { reject("Unsupported Studio profile")? }
+        let _ = change_template(c)?
+    }
+    opts.data.insert("model",d.model.clone())
+    opts.data.insert("machine","x1c")
+    opts.data.insert("orientation","z")
+    let job = to_job(opts,"slice","balanced")?
+    let state = Revision { items:d.board.items.clone(),active:d.active,job:move job,change_script:move opts.change_script,studio_config:move opts.studio_config }
+    apply_change(mut d,move state,"Studio settings applied",false)?
+}
+
+fn load_document(mut d:Desk,move upload:Upload,append:bool,cancel:bool,experiment:bool) needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    let path = move upload.name
+    let raw = move upload.bytes
+    if experiment && (append || cancel || (!path.ends_with(".3mf") && !path.ends_with(".3MF"))) {reject("Select an Engineering Slicer 3MF project.")?}
+    if append {
+        let mesh = decode_model(path,raw)?
+        validate(mesh)?
+        let state = snapshot(d)
+        state.active = state.items.len()
+        for item in mut state.items { item.keep_center=false }
+        let n = d.board.assets.len()
+        let count = mesh.faces.len()
+        for asset in d.board.assets { count += asset.faces.len() }
+        if count > 4000000 { reject("Save and reopen to compact the project")? }
+        state.items.push(Piece { source: n, name: path.clone() })
+        d.board.assets.push(move mesh)
+        errdefer d.board.assets.truncate(n)
+        apply_change(mut d,move state,"Model added",true)?
+        return
+    }
+    let job = d.job.clone()
+    job.sample_layers=0
+    job.sample_support="local"
+    // Geometry-specific roles belong to the previous model, even when
+    // the next upload happens to have matching dimensions.
+    job.intent=Intent{}
+    job.roundness_holes.clear()
+    detach_finish(mut job)
+    job.pin_routes.clear()
+    let restored = false
+    if path.ends_with(".3mf") || path.ends_with(".3MF") {
+        let archive = zip.Archive.from_bytes(raw)?
+        let opts = Options { data: Map.new<str,str>() }
+        if archive.find(project_metadata()).is_some() {
+            // A new project cannot inherit an experimental opt-in from
+            // the old plate. Confirm saved experiments at the Open action.
+            let p=project_info(archive)?
+            if p.settings.experimental && !experiment {reject_input("Choose Open experimental 3MF for this saved experiment.")?}
+            project_settings(mut opts,p.settings)?
+            job=editor_project_job(mut opts,path,experiment)?
+            restored = true
+        } else if experiment {
+            reject("Expected saved Engineering Slicer project settings.")?
+        } else {
+            let summary=StudioIndex{}
+            let slots=studio_assignments(archive,mut summary,false)?
+            if summary.plates>1 && !cancel {
+                let index=studio_index(archive,raw)?
+                d.choice=StudioChoice{path:move path,bytes:move raw,index:move index}
+                d.status=""
+                return
+            }
+            if !slots.is_empty() && archive.find("Metadata/project_settings.config").is_some() {
+                set_profile(mut opts,std.text.from_utf8(archive.bytes("Metadata/project_settings.config",zip.Options.default())?)?)?
+                opts.data.insert("model",path.clone())
+                opts.data.insert("machine","x1c")
+                opts.data.insert("orientation","z")
+                job = to_job(opts,"slice","balanced")?
+                restored = true
+            }
+        }
+    }
+    if d.job.intent.review.required && !restored {
+        job.intent.review.required=true
+        job.load=[0.0,0.0,0.0]
+        if job.seam_position=="distributed" {job.seam_position="source"}
+    }
+    let board = checked_board(path,raw,cancel)?
+    for m in board.assets { validate(m)? }
+    job.mesh = path.clone()
+    job.output = "plate.gcode"
+    let plan = arrange(board.assets,board.items,job)?
+    d.board = move board
+    d.model = path.clone()
+    d.undo.clear()
+    d.redo.clear()
+    let state = Revision { items: d.board.items.clone(),job: move job,active:0 }
+    activate(mut d,move state,move plan,if restored { "Project restored" } else if cancel {"Cleaned copy loaded. Original STL unchanged."} else { "Model loaded" },false)
+    d.camera = Camera {}
+}
+
+fn slice_for_review(mut d:Desk) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    if d.layers.is_empty() {
+        slice_plate(mut d)?
+        if !d.plan.tools.preview_only && d.job.machine=="x1c" && !(x1c_folder() ?? "").is_empty() {
+            let estimate:Option<(Schedule,f64,MotionAudit,u64,u64)> = try preview_estimate(d)
+            if estimate is .Some(pair) {
+                let (t,travel,audit,limited,support_limited)=move pair
+                d.stats.support_limited_moves=support_limited
+                d.stats.flow_limited_moves=limited
+                d.stats.x1c_motion=move audit
+                apply_prediction(mut d.stats,t)
+                d.stats.travel_mm=travel
+            }
+        }
+    } else { d.preview = true }
+}
+
+fn command(mut d: Desk, op: str) needs { std.sys.Env,std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    if op=="preflight" {
+        d.setup=preflight()
+        d.status=d.setup.message.clone()
+    }
+    else if op=="prepare-project" && can_prepare(d) {
+        let raw=Vec.new<u8>()
+        let _=prepare_part(mut d,1e9,1e9,mut raw) catch {
+            _=>{d.status="Preparation failed. Check X1C templates and placement.";return}
+        }
+    }
+    else if op=="check-project" {
+        editor_check(mut d,0.03)
+    }
+    else if op=="reference-walls" && overlay_available(d) {d.show_reference= !d.show_reference}
+    else if op=="outline-layer" {
+        let index=primary_location(d.stats.outline)
+        let _=focus_location(mut d,index)
+    }
+    else if op.starts_with("bore-zone-") {focus_bore(mut d,std.num.parse_u64(op[10..]) ?? 0)}
+    else if op=="wall-layer" {view_wall_layer(mut d)}
+    else if (op=="wall-increase" || op=="wall-extent") && d.preview && d.project_check.passed {
+        if d.project_check.wall_reference is .Some(ref) {
+            let layer=if op=="wall-extent" {ref.extent_layer} else {ref.largest_increase_layer}
+            if ref.aligned && layer>0 && layer<=d.plan.layers && d.project_check.program_sha256==ref.candidate.program_sha256 {
+                d.current=layer-1
+                d.camera=Camera{orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}
+                d.shading="type"
+                d.status=if op=="wall-extent" {"Layer $layer · Compare the outline with reference layer ${ref.extent_reference_layer}."} else {"Layer $layer · Largest increase in isolated wall length."}
+            }
+        }
+    }
+    else if op.starts_with("part-") { edit_plate(mut d,op[5..])? }
+    else if op.starts_with("pull-") || op=="ring-tips" || op=="concealed-tips" || op=="standard-tips" || op=="protect-roof" || op.starts_with("unpin-") || op.starts_with("loss-") {roof_edit(mut d,op)?}
+    else if op.starts_with("tuned-") {apply_tuning(mut d,op)?}
+    else if op.starts_with("review-") {edit_review(mut d,op[7..])?}
+    else if op.starts_with("purpose-") {edit_intent(mut d,op[8..])?}
+    else if op=="clear-routes" && !d.preview && !d.job.pin_routes.is_empty() {
+        let state=snapshot(d)
+        let attached=!state.job.finish_opening.is_empty()
+        detach_finish(mut state.job)
+        state.job.pin_routes.clear()
+        apply_change(mut d,move state,if attached {"Pin routes and attached wall finish removed."} else {"Pin routes removed. Strand support retained."},false)?
+    }
+    else if (op=="orient" && !d.preview) || (op=="orient-contact" && can_compare_contact(d.job)) {
+        if d.job.intent.review.required {
+            let problem=review_inputs(d.job)
+            if !problem.is_empty() {d.status=move problem;return}
+        }
+        let choices=compare_axes(d.board,d.job,1e9,1e9,[],op=="orient-contact",d.studio_config) catch {
+            _ => {d.status="Check X1C templates and select one part.";return}
+        }
+        d.status=if choices.bed_rotations {"${choices.estimated} of 4 bed rotations estimated."} else {"Estimated ${choices.estimated} of 6 poses. Choose a row to apply."}
+        if d.preview {
+            d.preview=false
+            d.project_check=ProjectCheck{}
+            clear_wall_overlay(mut d); d.wall_svg=""
+            if d.camera.contact {d.camera=Camera{}}
+        }
+        d.orientations=move choices
+    }
+    else if op=="close-poses" {d.orientations=OrientationReport{};d.status="Ready"}
+    else if op.starts_with("pose-") && (!d.preview || axis_review(d)) {
+        for i in 0..d.orientations.poses.len() {
+            if op!="pose-$i" || d.orientations.poses[i].status!="estimated" {continue}
+            if !d.orientations.gauges.is_empty() && !pose_allowed(d.orientations.poses[i]) {return}
+            let state=snapshot(d)
+            if d.orientations.bed_rotations {
+                let pose=d.orientations.poses[i]
+                if !turn_eligible(pose) {return}
+                state.job.orientation=d.plan.parts[0].axis
+                state.items[0].axis= -2
+                state.items[0].turns=pose.rotation/90
+                for pin in mut state.job.roof_pins {pin.rotation=pose.rotation}
+                apply_change(mut d,move state,"Applied ${pose.rotation}° with original roof sites. Slice to verify.",false)?
+                return
+            }
+            let contact=d.orientations.wall_contact
+            if d.orientations.apply_limits {state.job.limit_flow=true;state.job.limit_wipes=true}
+            let digest=d.orientations.poses[i].program_sha256.clone()
+            state.job.orientation=i.to_i64()
+            if !d.orientations.routed.is_empty() {
+                state.job.pin_routes=d.orientations.routed.clone()
+                state.job.support_base="strand"
+            }
+            state.items[0].axis= -2
+            apply_change(mut d,move state,"Orientation changed. Slice to inspect contact and supports.",false)?
+            d.gauge_sha256=move digest
+            if contact {
+                slice_for_review(mut d)?
+                editor_check(mut d,0.03)
+            }
+            return
+        }
+    }
+    else if op=="compare-seams" && d.preview && d.job.seam_position=="distributed" {
+        let comparison=compare_seams(d.board,d.job,d.stats) catch {
+            _ => {d.status="Cannot compare seams. Check X1C templates and process settings.";return}
+        }
+        d.stats.aligned_control=move comparison
+        d.status="Compared with aligned seams at the same density."
+    }
+    else if op == "prepare" { d.pin_tune=PinTune{}; d.pin_sample=PinSample{}; d.project_check=ProjectCheck{};clear_wall_overlay(mut d); d.wall_svg=""; d.preview = false; if d.camera.contact {d.camera=Camera{}} }
+    else if op == "preview" || op == "slice" || op=="roof" {
+        if op=="roof" {
+            if !d.preview || d.plan.tools.preview_only || !studio_motion(d.job) || !d.stats.has_roof_variant || d.machine!="x1c" {
+                reject("Slice an X1C plate with a selectable roof path first")?
+            }
+            let state = snapshot(d)
+            state.job.roof_path = if d.job.roof_path=="bridge" { "cooled" } else { "bridge" }
+            apply_change(mut d,move state,"Changed floating shell",false)?
+        }
+        slice_for_review(mut d)?
+        if op=="roof" {
+            for i in 0..d.layers.len() {
+                for obj in d.layers[i].objects {
+                    for line in obj.lines {
+                        if line.kind==.Floating && line.width==0.0f32 { d.current=i; return }
+                    }
+                }
+            }
+        }
+    } else if op == "left" { d.camera.yaw -= std.f64.PI/8.0 }
+    else if op == "right" { d.camera.yaw += std.f64.PI/8.0 }
+    else if op == "top" { d.camera.tilt = std.f64.HALF_PI; d.camera.yaw = 0.0 }
+    else if op == "front" { d.camera.tilt = 0.15; d.camera.yaw = 0.0 }
+    else if op == "fit" { d.camera = Camera {} }
+    else if op=="inspect-tower" && d.preview && !d.colour.is_empty() {
+        let layer = d.colour[0].tower.first_shell_layer
+        if layer>0 && layer<=d.plan.tools.tower.layers && layer<=d.layers.len() {
+            d.current=layer-1
+            d.camera=Camera {tower:true}
+            d.shading="filament"
+        }
+    }
+    else if among(["support-cap-off","support-cap-30","support-cap-60","support-cap-100"],op) && !d.preview && d.machine=="x1c" && !d.plan.tools.preview_only {
+        let state=snapshot(d)
+        state.job.support_cap=if op=="support-cap-off" {0} else if op=="support-cap-30" {30} else if op=="support-cap-60" {60} else {100}
+        if state.job.support_cap>0 {state.job.experimental=true}
+        apply_change(mut d,move state,"Support feed updated. Slice to check commanded speeds.",false)?
+    }
+    else if op=="apply-motion-limits" && can_apply_limits(d) {
+        let state=snapshot(d)
+        let edge=if d.project_check.stage.is_empty() {0.03} else {d.project_check.clearance.edge_mm}
+        state.job.limit_wipes=true
+        state.job.limit_flow=true
+        apply_change(mut d,move state,"Flow and wipe limits enabled.",false)?
+        if !d.job.intent.review.required && d.job.sample_layers==0 {
+            slice_for_review(mut d)?
+            editor_check(mut d,edge)
+        }
+    }
+    else if op=="toggle-flow" && !d.preview && d.machine=="x1c" && !d.plan.tools.preview_only {
+        let state=snapshot(d)
+        state.job.limit_flow= !state.job.limit_flow
+        apply_change(mut d,move state,"Flow setting updated. Slice to verify the rounded motion.",false)?
+    }
+    else if op=="toggle-wipes" && !d.preview && d.machine=="x1c" && !d.plan.tools.preview_only {
+        let state=snapshot(d)
+        state.job.limit_wipes= !state.job.limit_wipes
+        apply_change(mut d,move state,"Wipe speed updated. Slice to inspect requested retraction.",false)?
+    }
+    else if op.starts_with("round-") && !d.preview && d.machine=="x1c" {edit_hole(mut d,op)?}
+    else if op.starts_with("seat-") && !d.preview && d.machine=="x1c" && !d.plan.tools.preview_only {
+        let state=snapshot(d)
+        if op=="seat-open" {state.job.counterbore_hole_bridging="partiallybridge"}
+        else if op=="seat-film" {state.job.counterbore_hole_bridging="sacrificiallayer"}
+        else if op=="seat-backing" && (state.job.counterbore_hole_bridging!="none" || named_seats(state.job.intent)) {
+            state.job.bridge_backing= !state.job.bridge_backing
+            state.job.auto_backing=false
+        }
+        else if op=="seat-auto" && (state.job.counterbore_hole_bridging!="none" || named_seats(state.job.intent)) {
+            state.job.auto_backing= !state.job.auto_backing
+            state.job.bridge_backing=false
+        }
+        else if op=="seat-preserve" && (state.job.counterbore_hole_bridging!="none" || named_seats(state.job.intent)) {
+            state.job.preserve_support= !state.job.preserve_support
+        }
+        else if op=="seat-off" {state.job.counterbore_hole_bridging="none"}
+        else {reject("Unknown counterbore option")?}
+        if op!="seat-off" {state.job.experimental=true}
+        state.studio_config=""
+        apply_change(mut d,move state,"Counterbore bridging changed. Slice to check the shoulders.",false)?
+    }
+    else if op=="ring-view" && d.preview && d.stats.canopy.ring.first_layer>0 && d.stats.canopy.ring.last_layer<=d.layers.len() {d.camera=Camera{roof:d.stats.canopy.ring.last_layer+2};d.current=d.stats.canopy.ring.last_layer-1}
+    else if d.preview && (op=="seat-view" || op.starts_with("focus-seat-") || op.starts_with("back-seat-") || op.starts_with("head-seat-") || op.starts_with("tight-seat-") || op.starts_with("exit-seat-")) {inspect_seat(mut d,op)}
+    else if op=="seat-compare" && d.preview {
+        let report=compare_seat_support(d.board,d.job,d.plan,d.layers,d.stats,d.spool)?
+        d.stats.seat_support=report
+        d.status="Compared ordinary and bridged support. Preview keeps the selected bridges."
+    }
+    else if op=="ams-rehearse" && d.preview && d.plan.tools.preview_only {
+        let result:Option<Rehearsal>=try rehearse(d.plan,d.job,d.layers,d.change_script,"")
+        if result is .Some(value) {d.stats.ams=move value;d.status="AMS rehearsal complete · offline only"}
+        else {d.status="Rehearsal unavailable. Check profiles, tower and model motion."}
+    }
+    else if op=="ams-compact" && !d.preview && compact_allowed(d.plan,d.job) {
+        let trial=compact_layout(d.plan,d.job)?
+        let r=trial.report
+        if !r.changed {d.status="No smaller centered grid fits this plate."}
+        else {
+            let state=snapshot(d)
+            state.items=move trial.items
+            state.studio_config=""
+            apply_change(mut d,move state,"Compacted · estimated leveling area ${short_num(r.before_mm2)} → ${short_num(r.after_mm2)} mm²",false)?
+            d.plan.tools.compact=r
+        }
+    }
+    else if op=="ams-fit" && !d.preview && d.plan.tools.order.available {
+        let state=snapshot(d)
+        state.job.ams_fit_tower= !state.job.ams_fit_tower
+        apply_change(mut d,move state,"Prime tower position updated. Inspect clearance and return paths.",false)?
+    }
+    else if op=="ams-order" && !d.preview && d.plan.tools.order.available {
+        let state=snapshot(d)
+        state.job.ams_order=if state.job.ams_order=="auto" {"studio"} else {"auto"}
+        apply_change(mut d,move state,"AMS order updated. Colors unchanged.",false)?
+    }
+    else if op.starts_with("tower-") && !d.preview && d.plan.tools.preview_only && d.job.palette.tower.enabled {
+        let state=snapshot(d)
+        let t=state.job.palette.tower
+        if op=="tower-rib" {t.ribbed= !t.ribbed}
+        else if op=="tower-fillet" && t.ribbed {t.fillet= !t.fillet}
+        else if op=="tower-gap" {t.openings= !t.openings}
+        else if op=="tower-iron" && t.openings {t.line_ironing= !t.line_ironing}
+        else {return}
+        state.job.palette.tower=move t
+        state.studio_config=""
+        apply_change(mut d,move state,"Prime tower updated",false)?
+        d.camera=Camera {tower:d.plan.tools.tower.layers>0}
+    }
+    else if op=="tower" && d.plan.tools.tower.layers>0 {
+        d.camera = Camera {tower:!d.camera.tower}
+        if d.camera.tower && d.preview { d.current=std.num.min(d.current,d.plan.tools.tower.layers-1) }
+    }
+    else if op == "bed" { d.camera = Camera { zoom: 1.0, whole: true } }
+    else if op == "zin" { d.camera.zoom = (d.camera.zoom*1.24).min(5.0) }
+    else if op == "zout" { d.camera.zoom = (d.camera.zoom/1.24).max(0.1) }
+    else if op.starts_with("up") || op.starts_with("dn") {
+        let row = std.num.parse_i64(op[2..]) ?? -1
+        change_setting(mut d,row,if op.starts_with("up") { 1 } else { -1 })?
+    } else if d.preview {
+        if op=="contact" && d.plan.parts.len()==1 && !d.plan.tools.preview_only {
+            d.camera=Camera{contact:true}
+            d.current=0
+        }
+        else if op=="seams" { d.show_seams = !d.show_seams }
+        else if op=="travel" { d.show_travel = !d.show_travel }
+        else if op=="retract" { d.show_retract = !d.show_retract }
+        else if op=="filament" && d.plan.tools.preview_only { d.shading = "filament" }
+        else if among(["type","speed","flow"],op) { d.shading = if op=="speed" { "speed" } else if op=="flow" { "flow" } else { "type" } }
+        else if op == "next" { d.current = std.num.min(d.current+1,d.layers.len()-1) }
+        else if op == "prev" && d.current > 0 { d.current -= 1 }
+        else if op.starts_with("layer") {
+            let target = std.num.parse_u64(op[5..]) ?? 1
+            d.current = std.num.clamp(target,1u64,d.layers.len())-1
+        }
+        if d.camera.tower && d.current>=d.plan.tools.tower.layers { d.camera=Camera {} }
+    }
+}
+
+fn typed_transform(mut d: Desk,form: str) needs { std.sys.Stdio } fails { std.Malformed } {
+    let opts = Options { data: Map.new<str,str>() }
+    for field in form.split("&") {
+        let pair = field.split("=")
+        if pair.len() != 2 || !among(["x","y","s","walls","density"],pair[0]) { reject("Expected X, Y and scale")? }
+        opts.data.insert(pair[0].clone(),pair[1].clone())
+    }
+    if opts.data.len() != 5 { reject("Incomplete transform")? }
+    let next = snapshot(d)
+    next.items[d.active].dx = real(opts,"x",0.0,-500.0,500.0)?
+    next.items[d.active].dy = real(opts,"y",0.0,-500.0,500.0)?
+    next.items[d.active].scale = real(opts,"s",100.0,5.0,1000.0)?/100.0
+    let walls = integer(opts,"walls",0,1,16)?
+    let density = real(opts,"density",0.0,0.0,100.0)?/100.0
+    if walls != d.job.walls || next.items[d.active].walls > 0 { next.items[d.active].walls = walls }
+    if (density-d.job.density).abs() > 1e-8 || next.items[d.active].density >= 0.0 { next.items[d.active].density = density }
+    apply_change(mut d,move next,"Part settings applied",true)?
+}
+
+fn clear_ams_comparison(mut r:Rehearsal) {
+    r.reference_checked=false
+    r.reference_executable_sha256=""
+    r.reference_changes=0
+    r.timed_intervals_equal=0
+    r.motion_intervals_equal=0
+    r.first_timed_difference=0
+    r.comparison=DualComparison{}
+    r.tower_audit.reference_layers=0
+    r.tower_audit.equal_layers=0
+    r.tower_audit.first_difference=0
+}
+
+fn diagnose_upload(mut d:Desk,move upload:Upload) -> str needs { std.sys.Stdio,std.sys.Env,std.sys.Fs } fails { std.Malformed,zip.Error } {
+    let files = parse_programs(upload.name,move upload.bytes)?
+    let result = colour_reference(d.plan,d.job,d.layers,d.change_script,files)?
+    d.colour.push(move result)
+    if d.stats.ams.assembled {
+        let .Some(src)=files.data.get_view(files.names[0]) else {fail std.Malformed {at:0}}
+        let run:Option<Rehearsal>=try rehearse(d.plan,d.job,d.layers,d.change_script,std.text.from_utf8_slice(src.view_of())?)
+        if run is .Some(r) {
+            if r.executable_sha256!=d.stats.ams.executable_sha256 {reject("Rehearsal changed during comparison")?}
+            d.stats.ams=move r
+            return "Compared the offline program. Inspect object groups, model deposits and tower motion."
+        }
+        return "Tower comparison only. Rehearse the plate again to check model deposits."
+    }
+    "Partial comparison only. Rehearse before comparing to include model deposits."
+}

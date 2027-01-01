@@ -1,0 +1,103 @@
+namespace engineering_slicer
+
+fn edge_process(j:Job) -> bool {
+    j.nozzle_mm==0.4 && j.layer==0.2 && j.stock_pla && j.walls>=2 && j.outer_width==0.42 &&
+        j.inner_width==0.45 && among(["auto_brim","no_brim"],j.brim_type)
+}
+
+fn edge_grid() -> LaneGrid {
+    let g=rib_lanes(false)
+    LaneGrid{origin:g.origin,pitch:g.pitch/2,count:2*g.count-1,round:true}
+}
+
+@derive(Copy,std.Json)
+struct EdgeSite { layer:u64, x:i64, lo:i64, hi:i64 }
+
+// Intersect nominal second perimeter crossings with the actual roof
+// requests. Both scans run in ascending row order. Only keep crossings
+// at least 360 microns from either ordinary rib, on consecutive rows.
+fn edge_sites(paths:Vec<i64>,targets:Vec<RoofStrip>,layer:u64,mut sites:Vec<EdgeSite>) {
+    if targets.len()<32 {return}
+    let grid=edge_grid()
+    let hits=lane_slice(grid)
+    let field=FoldField{top:[],stop:[]}
+    let step=wall_spacing(1,0.42,0.45,(1.0-std.f64.PI/4.0)*0.2)
+    let wall=offset(offset(paths,-0.21),-step)
+    let at=0u64
+    for span in fold_scan(wall,mut field,false) {
+        while at<targets.len() && targets[at].row<span.row {at+=1}
+        if at==targets.len() {break}
+        for point in [span.left,span.right] {
+            let x=micron(point)
+            let k=lane_start(grid,x-200)
+            if k>=grid.count || k%2==0 || lane_x(grid,k)>x+200 {continue}
+            let j=at
+            while j<targets.len() && targets[j].row==span.row {
+                let t=targets[j]
+                if t.left<=point && point<=t.right && micron(t.left)<=lane_x(grid,k) && lane_x(grid,k)<=micron(t.right) {
+                    let y=span.row.to_i64()*250
+                    strand_add(mut hits.rows[k],y,y+250,0)
+                    break
+                }
+                j+=1
+            }
+        }
+    }
+    for k in 0..grid.count {
+        for r in hits.rows[k] {
+            if r.hi-r.lo>=8000 {sites.push(EdgeSite{layer,x:lane_x(grid,k),lo:r.lo,hi:r.hi})}
+        }
+    }
+}
+
+// Each requested run competes only on its continuously clear length.
+// Intersect free intervals with zero taper, working from the bed up.
+// Equal lengths prefer the lower roof and then the earlier scan.
+fn edge_choice(sections:[Section],sites:Vec<EdgeSite>,brim:i64) -> EdgeSite {
+    let best=EdgeSite{layer:0,x:0,lo:0,hi:0}
+    if sites.is_empty() {return best}
+    let g=rib_lanes(false)
+    let mid=LaneGrid{origin:g.origin+560,pitch:g.pitch,count:g.count-1,round:true}
+    let single=true
+    for site in sites {if site.x!=sites[0].x {single=false;break}}
+    if single {mid.origin=sites[0].x;mid.count=1}
+    let open=lane_slice(mid)
+    for k in 0..mid.count {
+        let lo=if lane_x(mid,k)<18500 {30500i64} else {22500i64}
+        open.rows[k].push(StrandSpan{lo,hi:248250})
+    }
+    let at=0u64
+    for z in 0..sections.len() {
+        if at==sites.len() {break}
+        let blocks=rib_room(mid,sections,z,false,brim)
+        for k in 0..mid.count {
+            if blocks.rows[k].is_empty() || open.rows[k].is_empty() {continue}
+            open.rows[k]=lane_grow(open.rows[k],blocks.rows[k],22500,0)
+        }
+        while at<sites.len() && sites[at].layer==z+3 {
+            let s=sites[at]
+            for span in open.rows[lane_start(mid,s.x)] {
+                let lo=std.num.max(s.lo,span.lo)
+                let hi=std.num.min(s.hi,span.hi)
+                if hi-lo>=8000 && hi-lo>best.hi-best.lo {best=EdgeSite{layer:s.layer,x:s.x,lo,hi}}
+            }
+            at+=1
+        }
+    }
+    best
+}
+
+fn add_edge_rib(mut plan:Supports,sections:[Section],brim:i64) {
+    let sites=Vec.new<EdgeSite>()
+    for z in 2..sections.len() {edge_sites(sections[z].paths,plan.targets[z-2],z+1,mut sites)}
+    let best=edge_choice(sections,sites,brim)
+    if best.layer==0 {return}
+    let x=best.x.to_f64()*0.001
+    let line=WallMark{a:XY{x,y:best.lo.to_f64()*0.001},b:XY{x,y:best.hi.to_f64()*0.001}}
+    for z in 0..best.layer-2 {plan.folds[z].push(line)}
+}
+
+fn edge_summary(t:StrandReport) -> str {
+    if t.edge_planes==0 {return "No extra edge rib on these layers. Inspect coverage as for Slim ribs."}
+    "Extra rib at X ${mm3dp(t.edge_x_mm)} mm from Y ${mm3dp(t.edge_y0_mm)} to ${mm3dp(t.edge_y1_mm)} mm through support layer ${t.edge_planes}. Check flex, fusion and removal."
+}

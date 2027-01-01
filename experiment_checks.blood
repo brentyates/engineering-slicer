@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+test "SuperTack evaluates PLA bed, fan and compensation predicates independently" {
+    provide {std.sys.Host} {
+        let box=[88.0f64,113.0,80.0,30.0]
+        let raw="M140 S[bed_temperature_initial_layer_single]\n{if (bed_temperature[0]>45)}\nM106 P3 S180\n{endif}\n{if curr_bed_type==\"Textured PEI Plate\"}\nG29.1 Z-0.04\n{endif}\n"
+        let cool=plate_text(raw,box,8.0,"supertack")?
+        assert cool.contains("M140 S45") && !cool.contains("G29.1") && !cool.contains("M106")
+        let pei=plate_text(raw,box,8.0,"textured-pei")?
+        assert pei.contains("M140 S55") && pei.contains("G29.1 Z-0.04") && pei.contains("M106 P3 S180")
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let scripts=x1c_scripts()?
+            let start=plate_text(scripts.start,box,8.0,"supertack")?
+            assert start.contains("M190 S45 ") && start.contains("M140 S45 ") && start.contains("M109 S220")
+            assert !start.contains("G29.1 Z-0.04") && !start.contains("M106 P3 S180")
+        }
+    }
+}
+
+test "staggered hatching shifts every repeated angle cycle and needs opt-in" {
+    provide {std.sys.Host} {
+        let o=arguments(["package","examples/coupon.stl","--plate","supertack","--pattern","staggered"])?
+        let no:Option<Job>=try to_job(o,"package","balanced")
+        assert no.is_none()
+        o.data.insert("experimental","true")
+        let j=to_job(o,"package","balanced")?
+        assert j.bed_temp==45 && j.build_plate=="supertack"
+        assert stagger_shift(j,0,2.0)==0.0 && stagger_shift(j,1,2.0)==0.0
+        assert stagger_shift(j,2,2.0)==1.0 && stagger_shift(j,4,2.0)==0.0
+        j.angles=[0.0,30.0,60.0]
+        assert stagger_shift(j,2,3.0)==0.0 && stagger_shift(j,3,3.0)==1.5
+        assert stagger_shift(j,6,3.0)==0.0
+        o.data.insert("build_plate","textured-pei")
+        let mismatch:Option<Job>=try to_job(o,"package","balanced")
+        assert mismatch.is_none()
+        let estimate=arguments(["estimate","examples/coupon.stl","--plate","supertack","--experimental"])?
+        assert to_job(estimate,"estimate","strength")?.bed_temp==45
+    }
+}
+
+test "X1C motion audit detects missing layers, cutter crossings, arc extrema and wrong Z" {
+    provide {std.sys.Host} {
+        let start="; CHANGE_LAYER\nG1 Z.2 F600\nG1 X30 Y30\n"
+        let ok=audit_spool("${start}G1 X31 Y30 E.03\n",1,1)?
+        assert ok.checked_layers==1 && ok.deposited_moves==1 && ok.max_x==31.0
+        for tail in ["G1 X31 Y30 E.03\n; CHANGE_LAYER\n","G1 X251 Y30 E.03\n","G1 Z.4\nG1 X31 Y30 E.03\n",
+                     "G1 X10 Y29\nG1 X19 Y21 E.03\n","G1 X249 Y40\nG3 X249 Y44 I0 J2 E.2\n"] {
+            let result:Option<MotionAudit>=try audit_spool("${start}$tail",1,1)
+            assert result.is_none()
+        }
+    }
+}
+
+test "experimental plate preview and sliced archive keep the same reinforcement" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let o=arguments(["studio",path.clone()])?
+        let d=workspace_for(path,o)?
+        change_setting(mut d,27,1)?
+        assert d.job.build_plate=="supertack" && d.job.bed_temp==45
+        change_setting(mut d,28,1)?
+        assert d.job.experimental && d.job.pattern=="staggered"
+        slice_plate(mut d)?
+        assert d.stats.tie_mm>0.0 && d.stats.collar_mm>0.0
+        let scripts=replay_fixture()
+        let archive=zip.Archive.from_bytes(preview_archive(d,scripts)?)?
+        let code=std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?)?
+        assert code.contains("; Engineering Slicer") && !code.contains("; BambuStudio")
+        assert code.contains("; FEATURE: tie") && code.contains("; FEATURE: collar")
+        assert code.contains("M190 S45") && !code.contains("M106 P3 S150")
+        assert std.text.from_utf8(archive.bytes("Metadata/plate_1.json",zip.Options.default())?)?.contains("supertack_plate")
+        let audit=std.json.decode<MotionAudit>(std.text.from_utf8(archive.bytes("Metadata/engineering-slicer-motion.json",zip.Options.default())?)?)?
+        assert audit.checked_layers==d.plan.layers && audit.deposited_moves==d.stats.strokes
+        let settings=project_info(archive)?.settings
+        assert settings.experimental && settings.build_plate=="supertack" && settings.pattern=="staggered"
+        history(mut d,true)?
+        assert !d.job.experimental && d.job.bed_temp==45 && d.layers.is_empty()
+    }
+}
+
+test "machine budget search checks complete estimates and withholds infeasible files" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let folder=std.r#test.TempDir.with_prefix("x1c-budget")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let path=std.path.join(folder.path(),"part.gcode.3mf")
+            let args=arguments(["estimate","examples/coupon.stl","--experimental","--plate","supertack","--recipe","examples/reinforced.json","--pattern","staggered","--max-grams","15","--max-minutes","48"])?
+            let report=execute("estimate",args,"")?
+            assert report.candidates.len()>1 && report.parity=="experimental"
+            assert report.stats.estimated_grams_pla<=15.0 && report.stats.estimated_total_seconds<=2880.0
+            assert report.stats.estimated_grams_pla>report.stats.grams_pla
+            assert report.stats.tie_mm>0.0 && report.stats.local_mm>0.0 && report.stats.collar_mm>0.0
+            args.data.insert("output",path.clone())
+            args.data.insert("max_grams","0.5")
+            let refused:Option<Report>=try execute("package",args,"")
+            assert refused.is_none() && !std.sys.Fs.exists(path)?
+            args.data.insert("max_grams","15")
+            let made=execute("package",args,"")?
+            assert made.stats.estimated_total_seconds==report.stats.estimated_total_seconds
+            assert made.stats.estimated_grams_pla==report.stats.estimated_grams_pla
+            assert made.settings.density==report.settings.density
+            // Re-run the selected density without search, including fresh
+            // sections, audit, machine time and metadata. Compare all ZIP bytes.
+            let direct=std.path.join(folder.path(),"direct.gcode.3mf")
+            let _mass=args.data.remove("max_grams")
+            let _time=args.data.remove("max_minutes")
+            args.data.insert("density",std.json.encode(made.settings.density))
+            args.data.insert("output",direct.clone())
+            let fixed=execute("package",args,"")?
+            assert fixed.candidates.is_empty() && fixed.stats.estimated_total_seconds==made.stats.estimated_total_seconds
+            assert std.sys.Fs.read(path)?==std.sys.Fs.read(direct)?
+            let actual=evidence(path,0.0)?
+            assert actual.checksum_verified && actual.start_marker && actual.end_marker
+            assert actual.extrusion_moves==made.stats.strokes && actual.layers==made.plan.layers
+        }
+    }
+}

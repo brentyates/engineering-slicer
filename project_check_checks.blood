@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+test "project replay distinguishes instruction, byte, audit, intent and baseline failures" {
+    provide {std.sys.Host} {
+        let first="G1 X1\n; first\n"
+        let comment="G1 X1\n; other\n"
+        let path="G1 X2\n; first\n"
+        let a=ProjectCheck{replay_checked:true,passages_match:true}
+        compare_reopened(mut a,first,comment)
+        assert !a.exact && !a.passed && a.first_line==2 && a.first_instruction==0
+        let b=ProjectCheck{replay_checked:true,passages_match:true}
+        compare_reopened(mut b,first,path)
+        assert !b.passed && b.first_instruction==1 && b.first_byte==5
+        let bad=ProjectCheck{replay_checked:true}
+        compare_reopened(mut bad,first,first)
+        assert bad.exact && !bad.passed && bad.stage=="passages"
+        let audit=ProjectCheck{passages_match:true}
+        compare_reopened(mut audit,first,first)
+        assert audit.exact && !audit.passed && audit.stage=="replay"
+        let digest=digest_option("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")?
+        assert digest=="ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+        let wrong=ProjectCheck{replay_checked:true,passages_match:true,expect_sha256:digest}
+        compare_reopened(mut wrong,first,first)
+        assert wrong.exact && !wrong.passed && wrong.stage=="baseline"
+        let ok=ProjectCheck{replay_checked:true,passages_match:true,expect_sha256:wrong.program_sha256.clone()}
+        compare_reopened(mut ok,first,first)
+        assert ok.passed
+        let invalid:Option<str>=try digest_option("ghijkl0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        let empty:Option<str>=try digest_option("")
+        assert invalid.is_none() && empty.is_none()
+    }
+}
+
+test "project replay checks an editable mount without losing partial warnings or editor state" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/mount-16.obj"
+        let o=arguments(["studio",p.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--counterbore-hole-bridging","partiallybridge","--walls","6","--solid-line-width","0.59","--auto-backing","true"])?
+        let d=workspace_for(p,o)?
+        command(mut d,"check-project")?
+        assert !d.project_check.passed && d.project_check.stage=="preview"
+        slice_plate(mut d)?
+        let original=std.json.encode(d.stats.passage_checks)
+        let layer=d.current
+        assert d.project_check.stage.is_empty()
+        let raw=model_archive(d.board,d.plan,d.job)?
+        let refused:Option<Job>=try saved_job(raw,false)
+        assert refused.is_none()
+        let restored=saved_job(raw,true)?
+        assert restored.auto_backing && restored.walls==6
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            command(mut d,"check-project")?
+            let a=d.project_check
+            assert a.passed && a.exact && a.passages_match && a.replay_checked && a.program_sha256==a.reopened_sha256
+            assert a.holes==16 && a.bridge_ends==448 && a.under_target==5 && a.message.contains("Review 5")
+            assert d.current==layer && d.preview && d.undo.is_empty() && std.json.encode(d.stats.passage_checks)==original
+            assert !std.json.encode(a).contains("mount-16")
+            let tmp=std.r#test.TempDir.with_prefix("project-check")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dest=std.path.join(tmp.path(),"offline.3mf")
+            std.sys.Fs.write_atomic(dest,raw)?
+            let opts=arguments(["check-project","offline.3mf","--plate","supertack","--experimental","--expect-sha256",a.program_sha256.clone()])?
+            let b=project_command(opts,tmp.path())?
+            assert b.passed && b.program_sha256==a.program_sha256 && b.under_target==5 && b.source=="package"
+            assert std.bytes.eq(std.sys.Fs.read(dest)?,raw)
+            opts.data.insert("plate","textured-pei")
+            let conflict:Option<ProjectCheck>=try project_command(opts,tmp.path())
+            assert conflict.is_none()
+        }
+        command(mut d,"prepare")?
+        assert d.project_check.stage.is_empty()
+    }
+}
+
+test "project replay is read only and refuses two colours, sliced archives and overrides" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--plate","supertack"])?)?
+        let zipfile=project_zip(d.board,d.plan,d.job,false)?
+        zipfile.put("Metadata/plate_1.gcode","G1 X1",.Deflated)?
+        let sliced:Option<Job>=try saved_job(zipfile.to_bytes(),true)
+        assert sliced.is_none()
+        let d2=workspace_for(p,arguments(["studio",p.clone(),"--copies","2","--filament-ids","[1,2]"])?)?
+        let dual:Option<Job>=try saved_job(model_archive(d2.board,d2.plan,d2.job)?,true)
+        assert dual.is_none()
+        for flag in ["--output","--reference","--density"] {
+            let opts=arguments(["check-project","model.3mf","--plate","supertack",flag.clone(),"trial"])?
+            let bad:Option<ProjectCheck>=try project_command(opts,"")
+            assert bad.is_none()
+        }
+        assert tools_list().contains("check_project")
+    }
+}

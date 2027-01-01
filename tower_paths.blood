@@ -1,0 +1,251 @@
+namespace engineering_slicer
+
+struct TowerCourse {
+    shell:TowerWall, brims:Vec<TowerWall> = [], fill:Vec<Stroke> = []
+    speed:f64, wall_slot:u64, fill_slot:u64
+}
+
+fn tower_length(wall:TowerWall,s:Stroke) -> f64 {
+    if s.arc==0 { return dist(s.a,s.b) }
+    let arc = wall.arcs[s.arc.to_u64()-1]
+    arc.radius*arc.sweep.abs()
+}
+
+fn tower_perimeter(wall:TowerWall) -> f64 {
+    let total = 0.0
+    for s in wall.lines { total+=tower_length(wall,s) }
+    total
+}
+
+fn tower_brims(wall:TowerWall,job:Job,t:PrimeTower,i:u64) -> Vec<TowerWall> {
+    let step = tower_area(job.layer,t.line)/job.layer
+    let n = (job.palette.tower.brim/step+0.5).floor()
+    if i>0 { n=n.min((3.0/step).floor())-i.to_f64() }
+    let brims = Vec.new<TowerWall>()
+    if n<1.0 || wall.contour.len()<4 { return move brims }
+    let outline = wall.contour.clone()
+    outline.truncate(outline.len()-1)
+    for k in 0..n.to_u64() {
+        outline = tower_offset(outline,(step*100000.0).floor())
+        if outline.len()<3 || outline.len()>4096 { break }
+        let simplified = simplify_ring_from(outline,100.0,0)
+        if simplified.len()<3 { break }
+        let path = Vec.new<XY>()
+        for p in simplified { path.push(XY{x:p.x*0.00001,y:p.y*0.00001}) }
+        let a = path[0]
+        path.push(a)
+        let brim = TowerWall {}
+        fit_tower_wall(mut brim,path,job.arc_fitting)
+        if i==0 && k+1==n.to_u64() {brim.contour=outline.clone()}
+        brims.push(move brim)
+    }
+    move brims
+}
+
+fn tower_speed(job:Job,t:PrimeTower,i:u64) -> f64 {
+    let limit = if i==0 { job.initial_speed } else { job.flow/tower_area(job.layer,t.line) }
+    limit.min(job.palette.tower.speed)
+}
+
+// get_next_pos and toolchange_wipe_new. The first stroke is interrupted
+// after 3 mm to retract and iron over the start of the deposited line.
+fn tower_fill(t:PrimeTower,i:u64,speed:f64) -> Vec<Stroke> {
+    let n = if i==0 { t.foundation_rows } else { t.rows }
+    let gap = if i==0 { t.line } else { t.pitch }
+    let feed = speed*60.0
+    let ramp = [0.33*feed,0.375*feed,0.458*feed,0.875*feed,(0.875*feed+50.0).min(feed)]
+    let lines = Vec.with_capacity<Stroke>(2*n+2)
+    let right = (i+3)%4>=2
+    let a=tower_fill_start(t,i)
+    let x=a.x
+    let y=a.y
+    for k in 0..n {
+        let target = if right { t.width-t.line } else { t.line }
+        let f = ramp[std.num.min(k,4u64)].round()/60.0
+        if k==0 && t.iron_start {
+            let b = XY{x:x+if right { 3.0 } else { -3.0 },y}
+            let c = XY{x:x+if right { -1.5 } else { 1.5 },y}
+            lines.push(Stroke {a,b,kind:.Core,speed:f})
+            lines.push(Stroke {a:b,b:c,kind:.Core,dry:true,speed:10.0})
+            lines.push(Stroke {a:c,b,kind:.Core,dry:true,speed:4.0})
+            a=b
+        }
+        let b = XY{x:target,y}
+        lines.push(Stroke {a,b,kind:.Core,speed:f})
+        if k+1<n {
+            y+=if i%2==0 { gap } else { -gap }
+            a = XY{x:target,y}
+            lines.push(Stroke {a:b,b:a,kind:.Core,speed:f})
+        }
+        right = !right
+    }
+    move lines
+}
+
+fn tower_course(job:Job,t:PrimeTower,swap:Swap) -> TowerCourse {
+    let i = swap.layer-1
+    let speed = tower_speed(job,t,i)
+    let shell = tower_wall(t,i,job.arc_fitting)
+    let brims = tower_brims(shell,job,t,i)
+    TowerCourse {shell:move shell,brims:move brims,fill:tower_fill(t,i,speed),speed,wall_slot:t.shell_slot,fill_slot:swap.next}
+}
+
+// For one fixed tower, successive layers have different brims until
+// the taper ends. Thereafter shell openings, fill direction and the
+// starting corner all repeat every four layers. Slot selection, Z,
+// purge and the return route must still be checked per actual change.
+struct TowerPatterns {
+    courses:Vec<TowerCourse> = []
+    repeat_from:u64=0
+}
+
+fn tower_patterns(job:Job,t:PrimeTower,changes:Vec<Swap>) -> TowerPatterns {
+    let result=TowerPatterns{}
+    for i in 0..changes.len() {
+        if result.repeat_from>0 && i>=result.repeat_from+4 {break}
+        let course=tower_course(job,t,changes[i])
+        if i>0 && result.repeat_from==0 && course.brims.is_empty() {result.repeat_from=i}
+        result.courses.push(move course)
+    }
+    move result
+}
+
+fn tower_pattern(patterns:TowerPatterns,i:u64) -> u64 {
+    if i<patterns.courses.len() {return i}
+    patterns.repeat_from+(i-patterns.repeat_from)%4
+}
+
+fn tower_closest(wall:TowerWall,at:XY) -> u64 {
+    let first = 0u64
+    let best = 1e12f32
+    for j in 0..wall.lines.len() {
+        let p = tower_float_point(wall.lines[j].a)
+        let dx = p.x.to_f32()-at.x.to_f32()
+        let dy = p.y.to_f32()-at.y.to_f32()
+        let d = dx*dx+dy*dy
+        if d<best { first=j;best=d }
+    }
+    first
+}
+
+fn tower_start(t:PrimeTower,i:u64) -> XY {
+    // Slot 1 writes the wall. On its return the last purge row
+    // determines the starting side for this and the following layer.
+    let from_right = i==0 || (((i-1)/2)%2==0)==(t.rows%2==0)
+    // finish_layer_new uses the upper corner of the inset fill box.
+    // The single band's depth excludes the extra wall at the front.
+    let band = t.depth-t.line
+    XY {x:if from_right { t.width-t.line } else { t.line },y:band-t.line}
+}
+
+// WipeTower::finish_layer_new repeatedly offsets the preceding outline.
+// Concave joins use the intersection of the two rounded offset edges.
+fn tower_offset(path:Vec<XY>,delta:f64) -> Vec<XY> {
+    let ring = Vec.new<XY>()
+    for p in path {
+        if ring.is_empty() || dist(p,ring[ring.len()-1])>0.005*delta { ring.push(p) }
+    }
+    if ring.len()<3 { return [] }
+    let n = ring.len()
+    let incoming = Vec.new<XY>()
+    let outgoing = Vec.new<XY>()
+    let u = normal(ring[n-1],ring[0])
+    for i in 0..n {
+        let p = ring[i]
+        let v = normal(p,ring[(i+1)%n])
+        let r = 1.0+u.x*v.x+u.y*v.y
+        let a = XY{x:(p.x+delta*u.x).round(),y:(p.y+delta*u.y).round()}
+        let b = XY{x:(p.x+delta*v.x).round(),y:(p.y+delta*v.y).round()}
+        let sin = delta*(u.x*v.y-u.y*v.x)
+        if sin.abs()<1.0 && r>1.0 { b=a }
+        else if sin>=0.0 && r>2.0/9.0 {
+            a=XY{x:(p.x+delta*(u.x+v.x)/r).round(),y:(p.y+delta*(u.y+v.y)/r).round()}
+            b=a
+        }
+        // ClipperOffset::OffsetPoint returns before advancing the
+        // incoming normal for a turn smaller than one grid unit.
+        if sin.abs()>=1.0 || r<=1.0 { u=v }
+        incoming.push(a)
+        outgoing.push(b)
+    }
+    let points = Vec.new<XY>()
+    // A concave join is a three-point return to the original vertex.
+    // A shallow turn can intersect a return leg before the offset edges
+    // meet. A collapsed return shifts the seam only if the projected
+    // edge changes order at c.y on Clipper's integer scanline.
+    let join = 0u64
+    for i in 0..n {
+        let a = outgoing[(i+n-1)%n]
+        let b = incoming[i]
+        let c = outgoing[i]
+        let d = incoming[(i+1)%n]
+        let point = b
+        if b.x!=c.x || b.y!=c.y {
+            if tower_crossing(a,b,c,d) is .Some(hit) { point=hit }
+            else if tower_crossing(a,b,ring[i],c) is .Some(hit) {
+                if dist(hit,c)>0.0 { points.push(hit) }
+                else if tower_swap(a,b,c,d) && (join==0 || b.y<points[join-2].y) { join=points.len()+2 }
+                point=if dist(hit,c)==0.0 && tower_scan_tie(a,b,c,d) { b } else { c }
+            } else if tower_crossing(b,ring[i],c,d) is .Some(hit) {
+                if dist(hit,b)>0.0 { points.push(b) }
+                else if tower_swap(a,b,c,d) && (join==0 || b.y<points[join-2].y) { join=points.len()+2 }
+                point=hit
+            }
+        }
+        points.push(point)
+    }
+    // Remove duplicate and collinear joins before the next offset.
+    let unique = Vec.with_capacity<XY>(points.len())
+    for k in 0..points.len() {
+        let p = points[(k+join)%points.len()]
+        if unique.is_empty() || dist(unique[unique.len()-1],p)>0.0 { unique.push(p) }
+    }
+    if unique.len()>1 && dist(unique[0],unique[unique.len()-1])==0.0 { unique.truncate(unique.len()-1) }
+    let contour = Vec.new<XY>()
+    let n = unique.len()
+    for i in 0..n {
+        let a = unique[(i+n-1)%n]
+        let b = unique[i]
+        let c = unique[(i+1)%n]
+        if (a.x-b.x)*(c.y-b.y)!=(a.y-b.y)*(c.x-b.x) { contour.push(b) }
+    }
+    if join==0 && !contour.is_empty() {
+        let start=0u64
+        for i in 1..contour.len() {
+            if contour[i].y<contour[start].y || (contour[i].y==contour[start].y && contour[i].x>contour[start].x) { start=i }
+        }
+        let ordered = Vec.with_capacity<XY>(contour.len())
+        for j in 0..contour.len() { ordered.push(contour[(j+start+1)%contour.len()]) }
+        return move ordered
+    }
+    move contour
+}
+
+// At an increasing-Y return, both offset edges may occupy the same
+// integer X at c.y. Clipper retains the incoming point on that tie.
+// The difference feeds the next brim even if this pass simplifies it away.
+fn tower_scan_tie(a:XY,b:XY,c:XY,d:XY) -> bool {
+    if a.y>c.y || c.y>=b.y || b.y>=d.y {return false}
+    let dx=(b.x-a.x)/(b.y-a.y)
+    b.x+(dx*(c.y-b.y)).round()==c.x
+}
+
+// TopX and BuildIntersectList. A rounded tie leaves the order intact.
+fn tower_swap(a:XY,b:XY,c:XY,d:XY) -> bool {
+    if a.y>=d.y || b.y<=c.y || c.y<a.y { return false }
+    let dx = (b.x-a.x)/(b.y-a.y)
+    b.x+(dx*(c.y-b.y)).round()>c.x
+}
+
+fn tower_crossing(a:XY,b:XY,c:XY,d:XY) -> Option<XY> {
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let ex = d.x-c.x
+    let ey = d.y-c.y
+    let den = dx*ey-dy*ex
+    if den==0.0 {return .None}
+    let t=((c.x-a.x)*ey-(c.y-a.y)*ex)/den
+    let u=((c.x-a.x)*dy-(c.y-a.y)*dx)/den
+    if t<0.0 || t>1.0 || u<0.0 || u>1.0 { return .None }
+    .Some(XY{x:(a.x+t*dx).round(),y:(a.y+t*dy).round()})
+}

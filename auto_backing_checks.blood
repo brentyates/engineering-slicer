@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+test "automatic backing widens just the weak shoulder and verifies preview and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-angle.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--plate","supertack","--orientation","z","--support","--counterbore-hole-bridging","partiallybridge","--solid-line-width","0.5"])?
+        let control=workspace_for(path,o)?
+        slice_plate(mut control)?
+        let d=workspace_for(path,o)?
+        command(mut d,"seat-backing")?
+        command(mut d,"seat-auto")?
+        assert d.job.auto_backing && !d.job.bridge_backing
+        history(mut d,true)?
+        assert !d.job.auto_backing && d.job.bridge_backing
+        history(mut d,false)?
+        let saved=project_info(zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?)?
+        assert saved.settings.auto_backing && !saved.settings.bridge_backing
+        slice_plate(mut d)?
+        assert d.stats.support_layers==0 && d.stats.passage_checks.len()==3
+        for j in 0..3u64 {
+            let a=control.stats.passage_checks[j]
+            let b=d.stats.passage_checks[j]
+            assert b.backing.seat==j+1 && b.backing.before.minimum_mm==a.landing.minimum_mm
+            assert b.head.clear_mm==a.head.clear_mm && b.clear_mm==a.clear_mm && b.bridge_moves==a.bridge_moves
+            if j==1 {
+                assert b.backing.status=="widened" && b.backing.before.under_target==1 && b.landing.under_target==0
+                assert b.backing.before.minimum_mm==0.064 && b.landing.minimum_mm==0.221
+            } else {
+                assert b.backing.status=="standard" && b.backing.trial.ends==0
+                assert b.landing.minimum_mm==a.landing.minimum_mm
+            }
+        }
+        for i in 0..control.layers.len() {
+            let a=control.layers[i].objects[0].lines
+            let b=d.layers[i].objects[0].lines
+            if i==19 {assert a.len()!=b.len();continue}
+            assert a.len()==b.len()
+            for k in 0..a.len() {
+                assert a[k].kind==b[k].kind && dist(a[k].a,b[k].a)==0.0 && dist(a[k].b,b[k].b)==0.0
+            }
+        }
+        let repeat=Stats{}
+        let spool=preview_body(d,MachineScripts{},mut repeat)?
+        assert spool.len()>0 && std.json.encode(repeat.passage_checks)==std.json.encode(d.stats.passage_checks)
+        d.layers[19].decisions[0].trial.minimum_mm=0.0
+        let changed=Stats{}
+        let bad:Option<std.bytes.Bytes>=try preview_body(d,MachineScripts{},mut changed)
+        assert bad.is_none()
+        d.layers[19].decisions.clear()
+        let missing=Stats{}
+        let absent:Option<std.bytes.Bytes>=try preview_body(d,MachineScripts{},mut missing)
+        assert absent.is_none()
+    }
+}
+
+test "automatic backing vetoes lost clearance and contact even above the target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=arguments(["plan","examples/counterbore.obj","--experimental","--plate","supertack","--orientation","z","--support","--counterbore-hole-bridging","partiallybridge"])?
+        let r=execute("plan",o,"")?
+        let a=r.stats.passage_checks[0].clone()
+        a.landing.minimum_mm=0.2
+        a.landing.under_target=0
+        let b=a.clone()
+        assert backing_veto(a,b,20).is_empty()
+        b.landing.minimum_mm=0.19
+        assert backing_veto(a,b,20)=="contact_loss"
+        b.landing.minimum_mm=0.22
+        b.head.path_mm-=0.001
+        assert backing_veto(a,b,20)=="clearance"
+        b.head.path_mm=a.head.path_mm
+        a.landing.under_target=1
+        b.landing.under_target=1
+        assert backing_veto(a,b,20)=="no_gain"
+        b.landing.under_target=0
+        assert backing_veto(a,b,20).is_empty()
+    }
+}
+
+test "automatic backing shares an array trial and respects untouched holes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let opts=arguments(["plan","examples/mount-16.obj","--experimental","--orientation","z","--plate","supertack","--support","--counterbore-hole-bridging","partiallybridge","--solid-line-width","0.55","--auto-backing","true"])?
+        let r=execute("plan",opts,"")?
+        let tried=0u64
+        let picked=0u64
+        assert r.stats.passage_checks.len()==16 && r.stats.support_layers==0
+        for g in r.stats.passage_checks {
+            let d=g.backing
+            assert d.before.minimum_mm<=g.landing.minimum_mm && d.before.under_target>=g.landing.under_target
+            if d.before.under_target>0 {
+                tried+=1
+                if d.status=="widened" {picked+=1;assert g.landing.under_target<d.before.under_target}
+                else {assert d.status=="retained" && d.veto_seat>0}
+            } else {assert d.status=="standard"}
+        }
+        assert tried==2 && (picked==0 || picked==2)
+        opts.data.insert("bridge_backing","true")
+        let conflict:Option<Report>=try execute("plan",opts,"")
+        assert conflict.is_none()
+    }
+}
+
+test "automatic backing through MCP excludes reference jobs and preserves named bridges" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let req=r#"{"id":28,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-angle.obj","plate":"supertack","experimental":true,"support":true,"orientation":"z","solid_line_width":0.5,"counterbore_hole_bridging":"partiallybridge","auto_backing":true}}}"#
+        let reply=rpc(req,root)
+        assert reply.contains(r#""isError":false"#) && reply.contains(r#""status":"widened""#)
+        let bad=rpc(req.replace(r#""auto_backing":true"#,r#""auto_backing":true,"reference":"control.gcode""#),root)
+        assert bad.contains(r#""isError":true"#)
+        let o=corner_options()?
+        o.data.insert("copy_bridge","H32,H2,H8,H26")
+        o.data.insert("auto_backing","true")
+        let r=execute("plan",o,"")?
+        assert r.stats.support_layers==19 && r.stats.passage_checks.len()==4
+        for g in r.stats.passage_checks {
+            assert g.required_mm==4.2 && g.head.required_mm==8.0 && g.backing.status=="standard"
+        }
+    }
+}

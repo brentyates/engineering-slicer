@@ -1,0 +1,197 @@
+namespace engineering_slicer
+
+// Store meaning in the model frame. The signed up axis fixes the design
+// plane. Quarter turns and XY translations do not change feature identity.
+@derive(std.Json)
+struct Feature {
+    bridge:str="none"
+    min_passage_mm:f64=0.0, min_head_mm:f64=0.0, min_head_depth_mm:f64=0.0
+    name:str, role:str, x:f64, y:f64
+    first_layer:u64=0, last_layer:u64=0, shift_x:f64=0.0, shift_y:f64=0.0
+    diameter:f64=0.0, drill_mm:f64=0.0, walls:u64=0
+}
+@derive(std.Json)
+struct LoadPath { from:str, to:str, width:f64=3.0 }
+@derive(std.Json)
+struct Intent { review:DesignReview=DesignReview{}, up:str="z", features:Vec<Feature> = [], paths:Vec<LoadPath> = [] }
+@derive(std.Json)
+struct FeatureReport {
+    counterbore_options:Vec<SeatOption> = []
+    intent:Intent, layers:u64, part:str, wall_options:Vec<WallOption> = []
+    coordinates:str="Millimeters from the oriented bounding box center before plate rotation and scale."
+    note:str="Zero layer bounds mark a full-height stationary opening. Other bounds are inclusive, one-based sampled sections. Shift is total XY displacement in model mm. Wall options are isolated bolt proposals for the longest fitting spans. Confirm purpose and access separately."
+}
+
+fn feature_id(intent:Intent,name:str) -> u64 {
+    for i in 0..intent.features.len() {if intent.features[i].name==name {return i}}
+    intent.features.len()
+}
+
+fn check_intent(job:Job,items:Vec<Piece>) needs {std.sys.Stdio} fails {std.Malformed} {
+    let design=job.intent
+    if !among(["report","open","straight"],design.review.access) {reject("Choose report, open or straight for support access")?}
+    let invalid_load=load_problem(design.review)
+    if !invalid_load.is_empty() {reject(invalid_load)?}
+    if !design.review.required && (design.review.access!="report" || design.review.confirmed || design.review.min_bores!= -1 || design.review.max_z_fraction!= -1.0 || !design.review.support.is_empty() || !design.review.reinforcement.is_empty()) {
+        reject("Set intent.review.required to true to enforce the supplied constraints")?
+    }
+    if design.features.is_empty() && design.paths.is_empty() && !design.review.required {return}
+    if !job.experimental || job.machine!="x1c" || !job.classic_walls || items.len()!=1 || items[0].filament!=1 {
+        reject_input("Intent requires one experimental X1C Classic part and one spool")?
+    }
+    if design.features.len()>32 || design.paths.len()>16 || !among(["z","-z","x","-x","y","-y"],design.up) {
+        reject("Use at most 32 features, 16 load paths and a fixed up axis")?
+    }
+    if job.collar>0.0 || job.ties>0.0 {
+        reject("Use named features without automatic collars or ties. Set both to zero.")?
+    }
+    for i in 0..design.features.len() {
+        let f=design.features[i]
+        if f.bridge!="none" && (bridge_count(f.bridge)==0 || f.role!="bolt" || f.first_layer<3 || job.counterbore_hole_bridging!="none") {reject_input("Set bridge on a tracked bolt passage only, with global bridging off. Choose partiallybridge or sacrificiallayer.")?}
+        if !(f.min_passage_mm>=0.0 && f.min_passage_mm<=7.0) || (f.min_passage_mm>0.0 && f.bridge=="none") {reject_input("min_passage_mm needs a bridged bolt passage and a diameter between 0 and 7 mm.")?}
+        if !(f.min_head_mm>=0.0 && f.min_head_mm<=14.0 && f.min_head_depth_mm>=0.0 && f.min_head_depth_mm<=256.0) ||
+            ((f.min_head_mm>0.0 || f.min_head_depth_mm>0.0) && f.bridge=="none") {
+            reject_input("Set min_head_mm (0–14) and min_head_depth_mm (0–256) on a bridged bolt passage only.")?
+        }
+        if f.name.is_empty() || f.name.len()>64 || feature_id(design,f.name)!=i ||
+           !(f.x.abs()<=6000.0 && f.y.abs()<=6000.0) ||
+           !among(["bolt","cosmetic","anchor","unassigned"],f.role) {
+            reject("Provide unique feature names, finite coordinates and a supported role")?
+        }
+        if f.first_layer==0 {
+            if f.last_layer!=0 || f.shift_x!=0.0 || f.shift_y!=0.0 {reject("Partial tracks need both layer bounds")?}
+        } else {
+            if f.last_layer<=f.first_layer || f.last_layer-f.first_layer<4 ||
+               !(f.shift_x.abs()<=6000.0 && f.shift_y.abs()<=6000.0) || f.role=="anchor" || f.drill_mm!=0.0 {
+                reject("Use five or more sampled layers and no drilling allowance on a tracked bore")?
+            }
+        }
+        if f.role=="anchor" {
+            if f.diameter!=0.0 {reject("A load anchor is a point without a bore diameter")?}
+        } else {
+            if !(f.diameter>0.0 && f.diameter<=6000.0) {reject("Hole features require a model diameter")?}
+            for j in 0..i {
+                let prior=design.features[j]
+                let overlap=prior.first_layer==0 || f.first_layer==0 || (f.first_layer<=prior.last_layer && prior.first_layer<=f.last_layer)
+                if overlap && prior.role!="anchor" && (prior.x-f.x).abs()<0.05 && (prior.y-f.y).abs()<0.05 {
+                    reject("Assign one role per hole")?
+                }
+            }
+        }
+        if f.role!="bolt" && (f.drill_mm!=0.0 || f.walls!=0) {reject("Only a bolt feature takes walls and drill_mm")?}
+        if f.walls>16 || !(f.drill_mm>=0.0 && f.drill_mm<=256.0) {reject("Invalid bolt wall count or drill diameter")?}
+    }
+    for path in design.paths {
+        let a=feature_id(design,path.from)
+        let b=feature_id(design,path.to)
+        if a>=design.features.len() || b>=design.features.len() || a==b ||
+           !(path.width>=0.8 && path.width<=20.0) {
+            reject("A load path needs two different named endpoints and a width of 0.8 to 20 mm")?
+        }
+        for index in [a,b] {
+            if !among(["bolt","anchor"],design.features[index].role) {reject("Load paths connect bolts or solid anchors")?}
+        }
+    }
+}
+
+fn placed_feature(f:Feature,p:Placement) -> XY {
+    let x=f.x*p.item.scale
+    let y=f.y*p.item.scale
+    for _ in 0..p.item.turns {let t=x;x= -y;y=t}
+    XY{x:p.center_x+x,y:p.center_y+y}
+}
+
+fn ring_bore(poly:Vec<i64>,at:u64) -> Option<Bore> {
+    let n=poly[at].to_u64()
+    if n<20 || n>4096 {return .None}
+    let low=point(poly,at+1)
+    let high=low
+    for k in 0..n {
+        let v=point(poly,at+1+2*k)
+        low.x=low.x.min(v.x)
+        low.y=low.y.min(v.y)
+        high.x=high.x.max(v.x)
+        high.y=high.y.max(v.y)
+    }
+    let center=tower_between(low,high,0.5)
+    let radius=(high.x-low.x+high.y-low.y)*0.25
+    if radius<0.7 {return .None}
+    let prior=point(poly,at+2*n-1)
+    for k in 0..n {
+        let v=point(poly,at+1+2*k)
+        if (dist(center,v)-radius).abs()>(0.015*radius).min(0.05) ||
+           dist(prior,v)>0.34*radius ||
+           (prior.x-center.x)*(v.y-center.y)-(prior.y-center.y)*(v.x-center.x)>=0.0 {return .None}
+        prior=v
+    }
+    .Some(Bore{x:center.x,y:center.y,radius})
+}
+
+fn bore_at(poly:Vec<i64>,center:XY,radius:f64,tolerance:f64) -> Option<u64> {
+    let i=0u64
+    while i<poly.len() {
+        if ring_bore(poly,i) is .Some(b) {
+            if dist(XY{x:b.x,y:b.y},center)<=0.025 && (b.radius-radius).abs()<=tolerance {return .Some(i)}
+        }
+        i+=1+2*poly[i].to_u64()
+    }
+    .None
+}
+
+fn find_features(board:Board,job:Job,plan:Plan) -> FeatureReport needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if plan.parts.len()!=1 || plan.tools.preview_only {reject("Find features on one part at a time")?}
+    let p=plan.parts[0]
+    let refs=0u64
+    let idx=schedule(board,plan,p,mut refs)?
+    let sections=cut_instance(idx,job,0)?
+    let intent=scan_tracks(sections,p,plan.step)?
+    let fits=wall_options(intent,job,plan,sections)
+    let pairs=seat_options(board.assets[p.item.source],sections,intent,p,plan)
+    FeatureReport{counterbore_options:move pairs,intent:move intent,wall_options:move fits,layers:sections.len(),part:p.item.name.clone()}
+}
+
+fn features(o:Options,root:str) -> FeatureReport needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    let input=scoped(root,opt(o,"model",""))?
+    let opts=job_options(o,root,input)?
+    let job=to_job(opts,"estimate",preset_for(opts))?
+    let board=open_board(input,opts,root)?
+    if board.items.len()==1 && o.data.contains("orientation") {board.items[0].axis= -2}
+    for m in board.assets {validate(m)?}
+    let plan=arrange(board.assets,board.items,job)?
+    find_features(board,job,plan)?
+}
+
+fn validate_features(sections:Vec<Section>,intent:Intent,p:Placement,step:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    for index in 0..intent.features.len() {
+        let f=intent.features[index]
+        let c=placed_feature(f,p)
+        let r=f.diameter*p.item.scale*0.5
+        if f.role=="anchor" {
+            let present=false
+            for s in sections {
+                if winding(edges(s.paths),c.x*1000.0,c.y*1000.0)!=0 {present=true;break}
+            }
+            if !present {reject("Anchor ${f.name} is outside the material")?}
+            continue
+        }
+        if f.drill_mm>0.0 && f.drill_mm<2.0*r-0.001 {reject("The finished diameter is smaller than the modeled bore")?}
+        if f.last_layer>sections.len() || (f.first_layer==0 && sections.len()!=p.layers) {reject("Bore extent changed. Scan again.")?}
+        if f.first_layer>0 {
+            let drift=(f.shift_x*f.shift_x+f.shift_y*f.shift_y).sqrt()*p.item.scale
+            if drift>(f.last_layer-f.first_layer).to_f64()*0.4*step+0.002 {reject("Bore track too steep. Scan again.")?}
+        }
+        for s in sections {
+            if !active_feature(f,s.index) {continue}
+            let center=track_center(f,p,s.index)
+            for j in 0..index {
+                let earlier=intent.features[j]
+                if earlier.role!="anchor" && active_feature(earlier,s.index) && dist(track_center(earlier,p,s.index),center)<=0.05 {
+                    reject("Overlapping bore assignments on layer ${s.index+1}")?
+                }
+            }
+            if bore_at(s.paths,center,r,0.03).is_none() {
+                reject("Feature ${f.name} does not match the round bore on layer ${s.index+1}. Run features again.")?
+            }
+        }
+    }
+}

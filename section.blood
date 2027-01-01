@@ -1,0 +1,423 @@
+namespace engineering_slicer
+
+// Validate directed edge incidence including horizontal faces missed by sectioning.
+@derive(Copy, Eq, Hash)
+struct Key { x: i64, y: i64, z: i64 }
+
+fn micron(x: f64) -> i64 { (x*1000.0).round().to_i64() }
+
+fn validate(mesh: Mesh) needs { std.sys.Stdio } fails { std.Malformed } {
+    if !mesh.shell_ends.is_empty() {validate_shells(mesh)?;return}
+    let issue=facet_issue(mesh.faces)
+    if !issue.is_empty() {reject(issue)?}
+}
+
+fn facet_issue(faces:[Tri]) -> str {
+    let ids = Map.with_capacity<Key,u64>(faces.len()/2+8)
+    let edges = Set.with_capacity<u64>(faces.len()*3)
+    let face = 0u64
+    for t in faces {
+        face += 1
+        let vs = [0u64,0u64,0u64]
+        let i = 0u64
+        for p in [t.a,t.b,t.c] {
+            let k = Key { x: micron(p.x), y: micron(p.y), z: micron(p.z) }
+            if ids.lookup(k) is .Some(id) { vs[i] = id }
+            else {
+                vs[i] = ids.len()
+                ids.insert(k, vs[i])
+            }
+            i += 1
+        }
+        for j in 0..3u64 {
+            let a = vs[j]
+            let b = vs[(j+1)%3]
+            if a == b { return "Degenerate edge at triangle $face after 1 micron rounding" }
+            if !edges.insert(a*4294967296+b) { return "Duplicate directed edge at triangle $face. Check winding and non-manifold faces" }
+        }
+    }
+    let open = 0u64
+    for e in edges.items_view() {
+        if !edges.contains((e%4294967296)*4294967296+e/4294967296) { open += 1 }
+    }
+    if open > 0 { return "Mesh has $open unpaired edges. Close holes or weld the mesh before slicing" }
+    ""
+}
+
+struct Bin { index: u64, z: f64, faces: Vec<u32> }
+struct Index { solids:Vec<u32> = [], fine:Vec<Tri> = [], faces: Vec<Tri>, bins: Vec<Bin> }
+
+fn schedule(board: Board, plan: Plan, p: Placement, mut refs: u64) -> Index needs { std.sys.Stdio } fails { std.Malformed } {
+    let faces = Vec.with_capacity<Tri>(board.assets[p.item.source].faces.len())
+    let bins = Vec.with_capacity<Bin>(p.layers)
+    for i in 0..p.layers {
+        bins.push(Bin { index: i, z: layer_z(plan,i)-0.5*layer_h(plan,i), faces: [] })
+    }
+    let solids=Vec.new<u32>()
+    let ends=board.assets[p.item.source].shell_ends.view_of()
+    let shell=0u64
+    let ordinal=0u64
+    for f in board.assets[p.item.source].faces {
+        if shell<ends.len() && ordinal==ends[shell] {shell+=1}
+        ordinal+=1
+        let t = Tri { a: locate(f.a,p), b: locate(f.b,p), c: locate(f.c,p) }
+        let lo = t.a.z.min(t.b.z).min(t.c.z)
+        let hi = t.a.z.max(t.b.z).max(t.c.z)
+        if hi <= lo { continue }
+        let first = ((lo-plan.first)/plan.step).floor().max(0.0).to_u64()
+        let stop = std.num.min(p.layers, ((hi-plan.first)/plan.step+1.5).ceil().max(1.0).to_u64())
+        if plan.band.blocks>0 {first=first_midplane(bins,lo);stop=first_midplane(bins,hi)}
+        for j in first..stop {
+            if lo <= bins[j].z && hi > bins[j].z {
+                bins[j].faces.push(faces.len().to_u32())
+                refs += 1
+                if refs > 50000000 { reject("Layer intersection limit exceeded")? }
+            }
+        }
+        if !ends.is_empty() {solids.push(shell.to_u32())}
+        faces.push(t)
+    }
+    let fine=Vec.new<Tri>()
+    if closed_source(board.assets[p.item.source]) {
+        for f in board.assets[p.item.source].fine {
+            fine.push(Tri{a:locate(f.a,p),b:locate(f.b,p),c:locate(f.c,p)})
+        }
+    }
+    Index { solids:move solids, fine:move fine, faces: move faces, bins: move bins }
+}
+
+@derive(Copy, Eq, Hash)
+struct Point { x: i64, y: i64 }
+@derive(Copy)
+struct Link { first: Point, second: Point, full: bool }
+
+fn cut(a: V, b: V, z: f64) -> Point {
+    let k = (z-a.z)/(b.z-a.z)
+    Point { x: micron(a.x+k*(b.x-a.x)), y: micron(a.y+k*(b.y-a.y)) }
+}
+
+fn connect(mut graph: Map<Point,Link>, p: Point, q: Point) -> bool {
+    if graph.lookup(p) is .Some(prev) {
+        if prev.full { return false }
+        graph.insert(p, Link { first: prev.first, second: q, full: true })
+    } else {
+        graph.insert(p, Link { first: q, second: q, full: false })
+    }
+    true
+}
+
+struct Section { combined:bool=false, landings:Vec<Bore> = [], ordinary_support:Vec<i64> = [], seats:Vec<Counterbore> = [], retained_base:bool=false, recovered:bool=false, bores:Vec<BoreAim> = [], recess:Option<SeamTarget> = .None, aligned:Option<XY> = .None, projection:Vec<XY> = [], foot:Option<FootPath> = .None, slope:Vec<XY> = [], gap:Vec<Stroke> = [], brim:Vec<Stroke> = [], contact_wall:Vec<XY> = [], paths: Vec<i64>, valid: bool, index: u64 }
+
+fn section(faces: Vec<Tri>, bin: Bin) -> Section {
+    let quick = point_section(faces,bin)
+    if quick.valid || bin.faces.is_empty() { return move quick }
+    edge_section(faces,bin)
+}
+
+fn point_section(faces: Vec<Tri>, bin: Bin) -> Section {
+    section_graph(faces,bin,false)
+}
+
+fn section_graph(faces:Vec<Tri>,bin:Bin,precise:bool) -> Section {
+    let graph = Map.with_capacity<Point,Link>(bin.faces.len())
+    let bad = Section { paths: [], valid: false, index: bin.index }
+    let z = bin.z
+    for id in bin.faces {
+        let t = faces[id.to_u64()]
+        let points = [t.a, t.b, t.c]
+        let hits = [Point { x: 0, y: 0 }, Point { x: 0, y: 0 }]
+        let count = 0u64
+        for i in 0..3u64 {
+            let a = points[i]
+            let b = points[(i+1)%3]
+            if a.z <= z && b.z > z { hits[count] = cut(a,b,z); count += 1 }
+            if b.z <= z && a.z > z { hits[count] = cut(b,a,z); count += 1 }
+        }
+        if count != 2 { return move bad }
+        let p = hits[0]
+        let q = hits[1]
+        if p != q && (!connect(mut graph,p,q) || !connect(mut graph,q,p)) { return move bad }
+    }
+    let paths = Vec.with_capacity<i64>(graph.len()*2)
+    while graph.len() > 0 {
+        let start = graph.keys_view()[0]
+        let p = start
+        let prev = p
+        let base = paths.len()
+        paths.push(0)
+        loop {
+            let .Some(link) = graph.remove(p) else { return move bad }
+            if !link.full { return move bad }
+            paths.push(p.x)
+            paths.push(p.y)
+            let next = if link.first == prev { link.second } else { link.first }
+            if next == start { break }
+            prev = p
+            p = next
+        }
+        let n = (paths.len()-base-1)/2
+        if n < 3 { paths.truncate(base) } else { paths[base] = n.to_i64() }
+    }
+    let clean = normalize_section(paths,precise)
+    Section { valid: !clean.is_empty(), paths: move clean, index: bin.index }
+}
+
+// Only remove sub-resolution tips on a fixed layer grid. A larger loss or
+// missing geometry within the part remains a slicing error.
+fn sections_for(board: Board, job: Job, mut plan: Plan) -> Vec<Vec<Section>> needs { std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
+    if job.intent.review.required {
+        let problem=review_problem(job,plan)
+        if !problem.is_empty() {reject(problem)?}
+    }
+    let all = Vec.new<Vec<Section>>()
+    plan.counterbores.clear()
+    plan.hole_roofs.clear()
+    plan.pin_axes.clear()
+    if !job.pin_routes.is_empty() {reserve_axes(board,job,mut plan)?}
+    plan.finish_axis=track_opening(job,plan)?
+    let refs = 0u64
+    let top = 0u64
+    let scheduled = 0u64
+    for i in 0..plan.parts.len() {
+        let idx = schedule(board,plan,plan.parts[i],mut refs)?
+        let sections = cut_instance(idx,job,i)?
+        for s in sections {if s.recovered {plan.recovered_sections+=1}}
+        if job.intent.review.required {review_catalog(sections,job,plan.parts[i],plan.step)?}
+        if !job.intent.features.is_empty() {validate_features(sections,job.intent,plan.parts[i],plan.step)?}
+        if job.machine=="x1c" {
+            plan.parts[i].repaired_bottom = repair_contact(mut sections,job,plan)
+        }
+        let single = plan.parts.len()==1
+        let process = process_for(job,plan.parts[i].item)
+        prepare_contact(mut sections[0],idx,process,mut plan.parts[i],single)?
+        if process.experimental && process.base_detail=="retain" && sections.len()>1 && plan.parts[i].repaired_bottom==0 &&
+            retain_channel(sections[0].paths,process).walls==1 {
+            let origin=motion_origin(plan.parts[i],single)
+            origin.x+=plan.parts[i].arrange_shift.x
+            origin.y+=plan.parts[i].arrange_shift.y
+            let contour=closed_contour(idx,0,plan.parts[i])
+            retain_precise(mut sections[0],contour,origin,process)
+        }
+        if !job.roundness_holes.is_empty() {
+            prepare_hole_roofs(mut sections,board,job,mut plan)?
+        }
+        if !plan.tools.preview_only {recess_floors(mut sections,process)}
+        prepare_bore_seams(mut sections,idx,plan.parts[i],process)
+        prepare_slopes(mut sections,idx,process,plan.parts[i])
+        prepare_channels(mut sections,idx,process,plan.parts[i],single,plan.step)
+        plan.parts[i].trimmed += plan.parts[i].layers-sections.len()
+        scheduled = std.num.max(scheduled,sections.len())
+        let empty = terminal_layers(sections,job,!idx.solids.is_empty())
+        plan.parts[i].empty_top = empty
+        plan.parts[i].layers = sections.len()-empty
+        top = std.num.max(top,plan.parts[i].layers)
+        if job.preserve_support {remember_support(mut sections,job,plan)}
+        if job.counterbore_hole_bridging!="none" || named_seats(job.intent) {prepare_counterbores(board.assets[plan.parts[i].item.source],mut sections,job,mut plan,i)?}
+        all.push(move sections)
+    }
+    if job.counterbore_hole_bridging!="none" && plan.counterbores.is_empty() {reject("No eligible counterbore. Face the wider recess down and check the shaft exit, rim clearance and layer count.")?}
+    if job.sample_layers>0 && top!=job.sample_layers {reject("Empty or trimmed top on the bottom test. Choose a different layer count.")?}
+    check_brims(plan,job)?
+    plan.trimmed += plan.layers-scheduled
+    plan.empty_top = scheduled-top
+    plan.layers = top
+    let compact=plan.tools.compact.clone()
+    plan.tools = schedule_tools(plan.parts,top,job)?
+    plan.tools.compact=compact
+    move all
+}
+
+fn cut_instance(idx: Index,job: Job, number: u64) -> Vec<Section> needs { std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
+    cut_planes(idx,job,number,false)?
+}
+
+// A plane through air may separate two walls during a side scan. Only a
+// genuinely empty bin can split a run. A failed contour remains an error,
+// and printable sections still use the strict path above.
+fn cut_planes(idx:Index,job:Job,number:u64,side_scan:bool) -> Vec<Section> needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let sections = std.tasks.par_map_dynamic(idx.bins,4) { bin =>
+        indexed_section(idx,bin)
+    }
+    for s in sections {
+        if !s.valid && side_scan && idx.bins[s.index].faces.is_empty() {continue}
+        if !s.valid { reject("Open, ambiguous or empty section on part ${number+1} at layer ${s.index+1}")? }
+    }
+    if job.fixed_layers {
+        let count = sections.len()
+        while sections.len() > 1 && count-sections.len() < 3 {
+            let p = sections[sections.len()-1].paths.view_of()
+            if p.is_empty() || p.len() != 1+2*p[0].to_u64() { break }
+            let x = p[1]
+            let y = p[2]
+            let right = x
+            let back = y
+            for k in 0..p[0].to_u64() {
+                let xx = p[1+2*k]
+                let yy = p[2+2*k]
+                x = std.num.min(xx,x)
+                y = std.num.min(yy,y)
+                right = std.num.max(xx,right)
+                back = std.num.max(yy,back)
+            }
+            if std.num.max(right-x,back-y) > 200 { break }
+            sections.truncate(sections.len()-1)
+        }
+    }
+    move sections
+}
+
+// Near tangencies, several distinct cuts can round to one XY coordinate.
+// Only on these layers trace adjacency on the validated mesh itself. Keep
+// even zero-length projected links until the contours have been closed.
+@derive(Copy,Eq,Hash)
+struct Crossing { low: Key, high: Key }
+@derive(Copy)
+struct Continuation { next: Crossing, point: Point, end: Point }
+
+fn section_key(p: V) -> Key { Key { x:micron(p.x),y:micron(p.y),z:micron(p.z) } }
+
+// Grid welding can remove one end of a skinny facet. Recover only
+// ambiguous cuts from a verified closed source, matching exact 3D
+// endpoints before quantizing each intersection to the normal XY grid.
+fn recover_section(idx:Index,bin:Bin) -> Section {
+    let local=Bin{index:bin.index,z:bin.z,faces:[]}
+    let faces=Vec.with_capacity<Tri>(bin.faces.len())
+    for id in bin.faces {
+        local.faces.push(faces.len().to_u32())
+        faces.push(idx.faces[id.to_u64()])
+    }
+    for t in idx.fine {
+        if t.a.z.min(t.b.z).min(t.c.z)<=bin.z && t.a.z.max(t.b.z).max(t.c.z)>bin.z {
+            local.faces.push(faces.len().to_u32())
+            faces.push(t)
+        }
+    }
+    let s=trace_edges(faces,local,true)
+    s.recovered=s.valid
+    move s
+}
+
+fn cut_key(v:V,exact:bool) -> Key {
+    if !exact {return section_key(v)}
+    Key{x:std.f64.to_bits(v.x).to_i64(),y:std.f64.to_bits(v.y).to_i64(),z:std.f64.to_bits(v.z).to_i64()}
+}
+
+fn edge_section(faces: Vec<Tri>,bin: Bin) -> Section {
+    trace_edges(faces,bin,false)
+}
+
+fn trace_edges(faces: Vec<Tri>,bin: Bin,exact:bool) -> Section {
+    trace_contours(faces,bin,exact,false)
+}
+
+fn trace_contours(faces:Vec<Tri>,bin:Bin,exact:bool,solid:bool) -> Section {
+    let bad = Section { paths:[],valid:false,index:bin.index }
+    let links = Map.with_capacity<Crossing,Continuation>(bin.faces.len())
+    let z = bin.z
+    for id in bin.faces {
+        let t = faces[id.to_u64()]
+        let vertices = [t.a,t.b,t.c]
+        let up = 3u64
+        let down = 3u64
+        for i in 0..3u64 {
+            let a = vertices[i]
+            let b = vertices[(i+1)%3]
+            if a.z<=z && b.z>z { up = i }
+            if b.z<=z && a.z>z { down = i }
+        }
+        if up==3 || down==3 { return move bad }
+        let a = vertices[up]
+        let b = vertices[(up+1)%3]
+        let c = vertices[(down+1)%3]
+        let d = vertices[down]
+        let key = Crossing { low:cut_key(a,exact),high:cut_key(b,exact) }
+        let next = Crossing { low:cut_key(c,exact),high:cut_key(d,exact) }
+        if links.contains(key) { return move bad }
+        let p=if solid {solid_cut(a,b,z)} else {cut(a,b,z)}
+        let q=if solid {solid_cut(c,d,z)} else {cut(c,d,z)}
+        links.insert(key,Continuation {next,point:p,end:q})
+    }
+    let paths = Vec.new<i64>()
+    while !links.is_empty() {
+        let start = links.keys_view()[0]
+        let cursor = start
+        let ring = Vec.new<Point>()
+        loop {
+            let .Some(segment) = links.remove(cursor) else { return move bad }
+            ring.push(segment.point)
+            cursor = segment.next
+            let next = if cursor==start { ring[0] } else {
+                let .Some(step) = links.lookup(cursor) else { return move bad }
+                step.point
+            }
+            if (next.x-segment.end.x).abs()>1 || (next.y-segment.end.y).abs()>1 { return move bad }
+            if cursor==start { break }
+        }
+        if solid {
+            // Outward triangles run from an upward crossing to a downward
+            // crossing with matter on the right. Reverse this loop to keep
+            // cavities negative, even when the first edge is tangent.
+            let reverse=Vec.with_capacity<Point>(ring.len())
+            for k in 0..ring.len() {reverse.push(ring[ring.len()-1-k])}
+            append_ring(mut paths,reverse)
+        } else {append_ring(mut paths,ring)}
+    }
+    if solid {return Section{valid:!paths.is_empty(),paths:move paths,index:bin.index}}
+    let clean = normalize(paths)
+    Section { valid:!clean.is_empty(),paths:move clean,index:bin.index }
+}
+
+test "touching rounded cuts follow mesh adjacency without closing open contours" {
+    let faces = Vec.new<Tri>()
+    for sign in [1.0f64,-1.0] {
+        let z = if sign>0.0 { 0.0f64 } else { -1.0f64 }
+        let a = V { x:0.0,y:0.0,z }
+        let b = V { x:sign*10.0,y:0.0,z }
+        let c = V { x:0.0,y:sign*10.0,z }
+        let d = V { x:0.0,y:0.0,z:2.0-z }
+        faces.push(Tri { a,b,c:d })
+        faces.push(Tri { a:b,b:c,c:d })
+        faces.push(Tri { a:c,b:a,c:d })
+    }
+    let bin = Bin { index:0,z:1.0,faces:[0,1,2,3,4,5] }
+    assert !point_section(faces,bin).valid
+    let s = section(faces,bin)
+    assert s.valid && s.paths.len()==14
+    bin.faces.truncate(5)
+    assert !section(faces,bin).valid
+}
+
+// Studio checks whether the initial island can contain an outer perimeter.
+// Only the initial run below one millimetre is eligible. A broken contour
+// remains a hard error in cut_instance and cannot reach this step.
+fn repair_contact(mut sections: Vec<Section>,job: Job,plan: Plan) -> u64 {
+    let width = job.outer_width.max(job.first_width)
+    let i = 0u64
+    while i<sections.len() {
+        if !offset(sections[i].paths,-width*0.5).is_empty() {
+            for j in 0..i {
+                let geometry = sections[i].paths.clone()
+                sections[j].paths = move geometry
+            }
+            return i
+        }
+        if layer_z(plan,i)>=1.0 { break }
+        i += 1
+    }
+    0
+}
+
+test "stock contact repair is confined to leading sub-millimeter layers" {
+    provide { std.sys.Host } {
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        let tiny = Section { index:0,valid:true,paths:[3,137838,127018,137299,125387,137838,125182] }
+        let good = Section { index:1,valid:true,paths:[4,137405,128857,136259,125387,137876,124772,137876,128997] }
+        let sections: Vec<Section> = [tiny.clone(),good.clone(),tiny.clone()]
+        assert repair_contact(mut sections,d.job,d.plan)==1
+        assert sections[0].paths==good.paths && sections[2].paths==tiny.paths
+        let many = Vec.new<Section>()
+        for _ in 0..6u64 { many.push(tiny.clone()) }
+        many.push(good.clone())
+        assert repair_contact(mut many,d.job,d.plan)==0
+    }
+}

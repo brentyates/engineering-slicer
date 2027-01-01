@@ -1,0 +1,70 @@
+namespace engineering_slicer
+
+fn contact_case(upper:str) -> str {
+    "M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\n; FEATURE: Inner wall\n; LINE_WIDTH: 0.45\nG1 X10 Y10 Z0.2\nG1 X20 E1\n; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; LAYER_HEIGHT: 0.2\nG1 X10 Y10 Z0.4\n$upper\n; MACHINE_END_GCODE_START\n"
+}
+
+fn contact_probe(src:str) -> WallAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let code=std.bytes.Bytes.new()
+    code.push_str(src)
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.2}
+    let report=scan_support(code,mut scene)?
+    move report.walls
+}
+
+test "wall audit rechecks only distance flags with declared widths including modal inheritance" {
+    provide {std.sys.Host} {
+        let src=contact_case("G1 Y10.405\nG1 X20 E1")
+        let a=contact_probe(src)?
+        assert a.contact_checked && (a.without_either_mm-10.0).abs()<0.001
+        assert (a.worst.contact.original.lower_mm-10.0).abs()<0.001
+        assert a.contact_totals.isolated_mm==0.0 && a.contact_totals.side_mm==0.0
+        let thin=contact_probe(src.replace("0.45","0.40"))?
+        assert (thin.worst_isolated.longest.length_mm-10.0).abs()<0.001
+        for bad in [src.replace("; LINE_WIDTH: 0.45",""),src.replace("0.45","0"),src.replace("0.45","1.1")] {
+            let r:Option<WallAudit>=try contact_probe(bad)
+            assert r.is_none()
+        }
+        let b=wall_probe(src.replace("; LINE_WIDTH: 0.45",""),0.2,0.0)?
+        assert !b.contact_checked && a.without_either_mm==b.without_either_mm
+    }
+}
+
+test "wall audit excludes future, crossing, same stroke and weakly backed neighbors" {
+    provide {std.sys.Host} {
+        let early="; FEATURE: Inner wall\n; LINE_WIDTH: 0.45\nG1 X10 Y10.16\nG1 X20 E1"
+        let late="; FEATURE: Outer wall\n; LINE_WIDTH: 0.42\nG1 X10 Y10.552\nG1 X20 E1"
+        let a=contact_probe(contact_case("$early\n$late"))?
+        assert (a.worst.contact.original.side_mm-10.0).abs()<0.001 && a.contact_totals.isolated_mm==0.0
+        let cross="G1 X15 Y10\nG1 Y10.32 E1"
+        let same="$early\nG1 Y10.552 E0.1\nG1 X10 E1"
+        for path in ["$late\n$early","$cross\n$late",same,"$early\n$late".replace("Y10.16","Y10.39"),"$early\n$late".replace("Y10.552","Y10.605")] {
+            let b=contact_probe(contact_case(path))?
+            assert b.contact_totals.side_mm==0.0 && b.worst_isolated.longest.length_mm>9.99
+        }
+    }
+}
+
+test "wall audit maps partial overlap through upload and keeps support precedence" {
+    provide {std.sys.Host} {
+        let src=contact_case("G1 X12 Y10.16\nG1 X16 E1\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.42\nG1 X10 Y10.552\nG1 X20 E1")
+        let file=fixture_file("test.gcode",src)
+        let r=support_review(move file,0.0,"",false,true)?
+        let w=r.audit.walls
+        assert w.worst_isolated.role=="Outer wall" && w.focus.contact.layer==2
+        assert (w.contact_totals.side_mm-4.0).abs()<0.001 && (w.contact_totals.isolated_mm-6.0).abs()<0.001
+        assert (w.focus.contact.longest.start.x-16.0).abs()<0.001 && (w.focus.contact.longest.length_mm-4.0).abs()<0.001
+        assert r.svg.contains("Isolated wall span") && tools_list().contains("wall_contact")
+        let b=contact_probe(src.replace("G1 X20 E1\n; CHANGE_LAYER","G1 X20 E1\n; FEATURE: Support\nG1 X10 Y10.552\nG1 X20 E1\n; FEATURE: Inner wall\n; CHANGE_LAYER"))?
+        assert b.without_model_mm>9.99 && b.without_either_mm==0.0 && b.contact_totals.side_mm==0.0 && b.contact_totals.isolated_mm==0.0
+    }
+}
+
+test "wall audit retains arc widths and splits partial marks without changing length" {
+    provide {std.sys.Host} {
+        let a=contact_probe(contact_case("G3 X20 Y10 I5 J0 E1"))?
+        let t=a.contact_totals
+        assert a.worst_isolated.longest.bow_mm>4.4 && t.lower_mm>0.0
+        assert (t.lower_mm+t.side_mm+t.isolated_mm-a.without_either_mm).abs()<0.00001
+    }
+}

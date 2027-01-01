@@ -1,0 +1,59 @@
+namespace engineering_slicer
+
+// Studio may import an external 3MF as geometry only. Give its viewer the
+// unchanged program, including the machine cycle, after a saved-file match.
+fn viewer_program(r:ProjectCheck,move archive:Vec<u8>) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if !r.passed || !r.checked_export_available || !r.download.matched || r.download.program_sha256!=r.program_sha256 {
+        reject_input("Verify the saved plate against the current project first.")?
+    }
+    let raw=checked_plate(move archive)?
+    if raw.len()!=r.program_bytes || hex_digest(std.crypto.sha256(raw))!=r.program_sha256 {
+        reject_input("The viewer program differs from the reviewed G-code.")?
+    }
+    move raw
+}
+
+fn viewer_command(o:Options,root:str) -> ProjectCheck needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let timer=std.time.Timer.start()
+    let name=opt(o,"output","")
+    if !o.data.contains("download") || !o.data.contains("expect_sha256") || !name.ends_with(".gcode") {
+        reject_input("Supply the saved 3MF with --download, --expect-sha256 from the review and a new .gcode output.")?
+    }
+    let dest=scoped(root,name)?
+    if std.sys.Fs.exists(dest)? {reject_input("Choose a new .gcode path.")?}
+    let settings=o.clone()
+    let _=settings.data.remove("output")
+    let r=project_command(settings,root)?
+    if r.passed {
+        let archive=std.sys.Fs.read(scoped(root,opt(o,"download",""))?)?
+        if hex_digest(std.crypto.sha256(archive))!=r.download.archive_sha256 {reject_input("Saved 3MF changed during verification.")?}
+        let raw=viewer_program(r,move archive)?
+        if std.sys.Fs.exists(dest)? {reject_input("Choose a new .gcode path.")?}
+        write_viewer_file(mut r,dest,raw)?
+        r.passed=r.viewer_saved
+        r.stage="viewer"
+        r.message=if r.viewer_saved {"Verified G-code copy for offline inspection. Drag into Studio Preview. Hardware untested. Do not print."} else {"Viewer file readback failed. Discard the copy."}
+    }
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move r
+}
+
+fn write_viewer_file(mut r:ProjectCheck,path:str,raw:Vec<u8>) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_atomic(path,raw)?
+    r.viewer_saved=false
+    r.viewer_sha256=""
+    let content:Option<Vec<u8>>=try std.sys.Fs.read(path)
+    let .Some(actual)=move content else {return}
+    r.viewer_sha256=hex_digest(std.crypto.sha256(actual))
+    r.viewer_saved=r.viewer_sha256==r.program_sha256 && std.bytes.eq(raw,actual)
+}
+
+fn viewer_download(d:Desk,digest:str,archive:str) -> Vec<u8> needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let r=d.project_check
+    if !r.download.matched || digest!=r.program_sha256 || archive!=r.download.archive_sha256 {
+        reject_input("Compare the saved file again.")?
+    }
+    // The editor keeps a digest, never an untrusted uploaded program.
+    let fresh=checked_download(d,r.program_sha256,r.plate)?
+    viewer_program(r,move fresh)?
+}

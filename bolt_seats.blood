@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+// Both tracks belong to one physical fastener. Coordinates stay in the
+// model frame until placement, names are for display and never establish fit.
+@derive(std.Json)
+struct SeatOption {
+    pocket:HeadPocket
+    exit_layer:u64, mesh_passage_mm:f64, section_passage_mm:f64
+    head:str, passage:str, first_layer:u64, open:bool, film:bool
+}
+
+fn bridge_count(mode:str) -> u64 {
+    if mode=="partiallybridge" {2u64} else if mode=="sacrificiallayer" {1u64} else {0u64}
+}
+
+fn named_seats(design:Intent) -> bool {
+    for f in design.features {if f.bridge!="none" {return true}}
+    false
+}
+
+fn bridge_slot(f:Feature,i:u64) -> bool {
+    i+1>=f.first_layer && i+1-f.first_layer<bridge_count(f.bridge)
+}
+
+// Require complete stationary tracks on both sides of exactly one step.
+// Recognition alone never assigns a bolt role or removes support.
+fn head_track(design:Intent,k:u64,scale:f64,top:u64) -> u64 {
+    let n=design.features.len()
+    let f=design.features[k]
+    let r=f.diameter*scale*0.5
+    if f.first_layer<3 || f.last_layer>top || f.last_layer<f.first_layer+2 || f.shift_x!=0.0 || f.shift_y!=0.0 ||
+       f.role=="anchor" || r<1.2 || r>3.5 {return n}
+    let id=n
+    for j in 0..n {
+        let h=design.features[j]
+        if h.role=="anchor" || h.first_layer!=1 || h.last_layer!=f.first_layer-1 ||
+           h.shift_x!=0.0 || h.shift_y!=0.0 || h.diameter*scale*0.5>7.0 ||
+           (h.diameter-f.diameter)*scale*0.5<0.8 {continue}
+        if dist(XY{x:h.x,y:h.y},XY{x:f.x,y:f.y})*scale>0.025 {continue}
+        if id!=n {return n}
+        id=j
+    }
+    id
+}
+
+fn named_seat(mesh:Mesh,sections:Vec<Section>,design:Intent,p:Placement,k:u64,count:u64,index:SeatLookup,plan:Plan) -> Option<Counterbore> {
+    let h=head_track(design,k,p.item.scale,sections.len())
+    if h>=design.features.len() {return .None}
+    let f=design.features[k]
+    if f.first_layer+count+1>f.last_layer {return .None}
+    let c=placed_feature(f,p)
+    // Use measured radii, not the rounded dimensions in a design file.
+    let above=sections[f.first_layer-1].paths
+    let below=sections[f.first_layer-2].paths
+    let .Some(a)=bore_at(above,c,f.diameter*p.item.scale*0.5,0.03) else {return .None}
+    let .Some(b)=bore_at(below,c,design.features[h].diameter*p.item.scale*0.5,0.03) else {return .None}
+    let .Some(small)=ring_bore(above,a) else {return .None}
+    let .Some(big)=ring_bore(below,b) else {return .None}
+    if small.radius<1.2 || small.radius>3.5 || big.radius>7.0 || big.radius-small.radius<0.8 {return .None}
+    let s=seat_geometry(1,f.first_layer,count,small,big)
+    if !indexed_seat(mesh,p,sections,mut s,index,plan) || s.exit_layer!=f.last_layer {return .None}
+    s.passage=k+1
+    s.head=h+1
+    .Some(s)
+}
+
+fn seat_options(mesh:Mesh,sections:Vec<Section>,design:Intent,p:Placement,plan:Plan) -> Vec<SeatOption> {
+    let options=Vec.new<SeatOption>()
+    let count=0u64
+    for k in 0..design.features.len() {if head_track(design,k,p.item.scale,sections.len())<design.features.len() {count+=1}}
+    let index=seat_lookup(mesh,p,sections,count)
+    for i in 0..design.features.len() {
+        let h=head_track(design,i,p.item.scale,sections.len())
+        if h>=design.features.len() {continue}
+        // Film uses a smaller rim window and one fewer layer. The
+        // shaft and mesh measurements are identical for both choices.
+        let both=named_seat(mesh,sections,design,p,i,2,index,plan)
+        let open=both.is_some()
+        let .Some(s)=(if open {both} else {named_seat(mesh,sections,design,p,i,1,index,plan)}) else {continue}
+        options.push(SeatOption{pocket:s.pocket,head:design.features[h].name.clone(),passage:design.features[i].name.clone(),
+            first_layer:s.first_layer,exit_layer:s.exit_layer,mesh_passage_mm:s.mesh_passage_mm,
+            section_passage_mm:s.section_passage_mm,open,film:true})
+    }
+    move options
+}
+
+fn check_named_seats(design:Intent,plan:Plan,stats:Stats) needs {std.sys.Stdio} fails {std.Malformed} {
+    for seat in plan.counterbores {
+        if seat.passage==0 {continue}
+        let i=seat.passage-1
+        let f=design.features[i]
+        let count=bridge_count(f.bridge)
+        let expected=if count==2 {6*seat.rows} else {(2.0*seat.half_window_mm/0.38).round().to_u64()}
+        if i>=stats.effects.len() || stats.effects[i].bridge_layers!=count ||
+           stats.effects[i].bridge_moves!=expected || stats.effects[i].last_bridge_layer!=seat.last_layer {
+            reject("Bridge incomplete on ${f.name}. Inspect the shoulder before continuing.")?
+        }
+    }
+}

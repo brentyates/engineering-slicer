@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+// A block replaces three 200 micron layers with five 120 micron layers.
+// "after" is a count of unchanged base layers. Indices here are zero based.
+@derive(Copy,std.Json)
+struct MixedGrid {after:u64=0,blocks:u64=0}
+
+fn fine_plane(g:MixedGrid,i:u64) -> bool {
+    g.blocks>0 && i>=g.after && i-g.after<5*g.blocks
+}
+
+fn mixed_z(g:MixedGrid,i:u64) -> f64 {
+    if i<g.after {return 0.20+i.to_f64()*0.20}
+    if fine_plane(g,i) {return (200*g.after+120*(i+1-g.after)).to_f64()/1000.0}
+    0.20+(i-2*g.blocks).to_f64()*0.20
+}
+
+// Independent readback by counting the shorter intervals above the bed.
+fn replay_z(g:MixedGrid,n:u64,step:f64) -> f64 {
+    if g.blocks==0 || n<=g.after {return x1c_z(n,step)}
+    let short=std.num.min(n-g.after,g.blocks*5)
+    (n*200-short*80).to_f64()/1000.0
+}
+
+fn apply_band(mut p:Plan,g:MixedGrid) needs {std.sys.Stdio} fails {std.Malformed} {
+    if g.after<1 || g.blocks<1 || g.blocks>5 || p.band.blocks!=0 || p.first!=0.20 ||
+       p.step!=0.20 || p.parts.len()!=1 || p.parts[0].layers!=p.layers || g.after>=p.layers ||
+       p.layers-g.after<=3*g.blocks || p.tools.preview_only {
+        reject("Choose a band above the first layer with a full return layer on one standard X1C part")?
+    }
+    p.band=g
+    p.layers+=g.blocks*2
+    p.parts[0].layers=p.layers
+}
+
+// Face coverage uses the physical midplanes, including triangles exactly
+// on the transition. The top endpoint of a triangle remains exclusive.
+fn first_midplane(bins:Vec<Bin>,z:f64) -> u64 {
+    let lo=0u64
+    let hi=bins.len()
+    while lo<hi {
+        let k=(lo+hi)/2
+        if bins[k].z<z {lo=k+1} else {hi=k}
+    }
+    lo
+}
+
+// Roof index j needs an entirely empty layer below it. If that layer
+// is 120 microns, skip one more. The same condition applies under stems.
+fn gap_steps(g:MixedGrid,j:u64) -> u64 {
+    if j>0 && fine_plane(g,j-1) {3u64} else {2u64}
+}
+
+fn mixed_room(sections:[Section],g:MixedGrid,i:u64,side:i64) -> StrandSlice {
+    let start=if i>=2 && fine_plane(g,i-1) {i-2} else if i>=1 {i-1} else {0u64}
+    let stop=if fine_plane(g,i+1) {i+3} else {i+2}
+    strand_window(sections,i,side,start,std.num.min(stop,sections.len()))
+}
+
+fn mixed_support(sections:Vec<Section>,plan:Plan,job:Job) -> SupportPlan needs {std.tasks.Tasks} {
+    let stack=sections.view_of()[..plan.layers]
+    let g=plan.band
+    let roofs=std.tasks.par_map_dynamic(stack,2) { s =>
+        let j=s.index
+        let pitch=if j+1<stack.len() {(layer_h(plan,j)+layer_h(plan,j+1))*0.5} else {0.20f64}
+        let c=clearance(stack,job,pitch,j)
+        let unused=FoldField{top:[],stop:[]}
+        fold_scan(c.need,mut unused,false)
+    }
+    let mask=route_mixed(stack,job,g,roofs,0,[])
+    let result=SupportPlan{air:air_map(sections,plan.layers),mixed_roofs:move roofs,overhang_layers:mask.overhangs.len()}
+    result.masks.push(move mask)
+    move result
+}
+
+// Check actual support strokes with physical Z distances. This deliberately
+// does not reuse the index rule used to construct obstacles or route tips.
+fn mixed_clear(lines:Vec<Stroke>,sections:Vec<Section>,plan:Plan,i:u64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=if i==0 {0.25f64} else {0.21f64}
+    let count=check_lane_clearance(lines,sections.view_of(),i,r,0.42,1)?
+    if count==0 {return 0}
+    let start=if i>=2 {i-2} else {0u64}
+    for j in start..std.num.min(plan.layers,i+3) {
+        if j+1>=i && i+1>=j {continue}
+        let gap=micron(layer_z(plan,std.num.max(i,j)-1))-micron(layer_z(plan,std.num.min(i,j)))
+        if gap>=200 {continue}
+        for line in lines {
+            if line.kind==.Support && !line.dry &&
+               !strand_clear_section(reach_point(line.a),reach_point(line.b),sections[j].paths,r) {
+                reject("Support at layer ${i+1} enters the 0.20 mm release zone of layer ${j+1}")?
+            }
+        }
+    }
+    count
+}
+
+fn route_mixed(stack:[Section],job:Job,g:MixedGrid,roofs:Vec<Vec<RoofStrip>>,plane:u64,blocked:Vec<WallMark>) -> Supports needs {std.tasks.Tasks} {
+    let request=Supports{masks:[],overhangs:[]}
+    for _ in stack {
+        request.masks.push([])
+        request.folds.push([])
+        request.targets.push([])
+    }
+    for j in 1..stack.len() {
+        if roofs[j-1].is_empty() {continue}
+        request.overhangs.push(j-1)
+        let steps=gap_steps(g,j)
+        if j>=steps {
+            for strip in roofs[j-1] {request.targets[j-steps].push(strip.clone())}
+        }
+    }
+    let fields=std.tasks.par_map_dynamic(stack,3) { s => mixed_room(stack,g,s.index,0) }
+    let sides=std.tasks.par_map_dynamic(stack,2) { s =>
+        let i=s.index
+        if i>0 && (!request.targets[i].is_empty() || (i+1<stack.len() && !request.targets[i+1].is_empty())) {
+            StrandSides{left:mixed_room(stack,g,i,-1),right:mixed_room(stack,g,i,1)}
+        } else {StrandSides{left:StrandSlice{},right:StrandSlice{}}}
+    }
+    if !blocked.is_empty() {block_lanes(mut fields[plane],blocked)}
+    trace_strands(stack,job,[],move request,move fields,sides)
+}

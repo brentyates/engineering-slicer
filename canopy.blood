@@ -1,0 +1,330 @@
+namespace engineering_slicer
+
+// Even slots receive contact demands. Odd slots are one-layer transitions
+// between a side line and the central stem of a five-line group.
+fn canopy_grid(cross:bool,phase:i64,pitch:i64) -> LaneGrid {
+    let start=if cross {22700i64} else {5600i64}
+    let span=if cross {225600u64} else {243000u64}
+    let count=span/pitch.to_u64()/10*10
+    LaneGrid{origin:start+phase,pitch,count,round:true,cross}
+}
+
+fn canopy_stems(g:LaneGrid) -> LaneGrid {
+    LaneGrid{origin:lane_x(g,4),pitch:g.pitch*10,count:g.count/10,cross:g.cross}
+}
+
+fn canopy_contacts(g:LaneGrid,targets:Vec<RoofStrip>) -> StrandSlice {
+    let need=lane_slice(g)
+    for t in targets {
+        let y=t.row.to_i64()*250+125
+        let low=if g.cross {y-125} else {micron(t.left)}
+        let high=if g.cross {y+125} else {micron(t.right)}
+        let lo=if g.cross {micron(t.left)-650} else {y-650}
+        let hi=if g.cross {micron(t.right)+650} else {y+650}
+        for k in lane_start(g,low-650)..lane_start(g,high+651) {
+            if k%2==0 {need.rows[k].push(StrandSpan{lo,hi})}
+        }
+    }
+    move need
+}
+
+fn canopy_link(s:StrandSpan,open:Vec<StrandSpan>) -> Option<StrandSpan> {
+    for r in open {
+        if r.lo>s.lo+150 {break}
+        if r.hi<s.hi-150 {continue}
+        let lo=std.num.max(s.lo,r.lo)
+        let hi=std.num.min(s.hi,r.hi)
+        if hi-lo>=800 {return .Some(StrandSpan{lo,hi})}
+    }
+    .None
+}
+
+fn canopy_overlap(s:StrandSpan,need:Vec<StrandSpan>) -> bool {
+    for r in need {
+        if s.hi+450>=r.lo && s.lo<=r.hi+450 {return true}
+    }
+    false
+}
+
+fn canopy_mark(g:LaneGrid,k:u64,r:StrandSpan) -> WallMark {
+    let x=lane_x(g,k).to_f64()*0.001
+    if g.cross {return WallMark{a:XY{x:r.lo.to_f64()*0.001,y:x},b:XY{x:r.hi.to_f64()*0.001,y:x}}}
+    WallMark{a:XY{x,y:r.lo.to_f64()*0.001},b:XY{x,y:r.hi.to_f64()*0.001}}
+}
+
+fn canopy_candidate(sections:[Section],checks:Vec<Clearance>,job:Job,g:LaneGrid,fit:TipFit) -> Supports needs {std.tasks.Tasks} {
+    let result=Supports{masks:[],overhangs:[]}
+    let unused=FoldField{top:[],stop:[]}
+    let fields=std.tasks.par_map_dynamic(sections,3) { s => lane_field(g,sections,s.index,0) }
+    // With a connector allowance, preserve the unconstrained support
+    // solution and let the tab search find a path around its roots.
+    if job.brim_type=="tabs" && job.tab_overlap_mm2==0.0 && !sections.is_empty() {
+        let reserved=lane_barriers(g,sections[0].paths,micron(job.brim_width)+772,0)
+        for k in 0..g.count {
+            for span in reserved.rows[k] {fields[0].rows[k].push(span)}
+            strand_sort(mut fields[0].rows[k])
+        }
+    }
+    // Move terminal lanes only at the contact plane. Compute clearance
+    // at their actual coordinates, including the next model section.
+    let adjustment=Vec.new<i64>()
+    let step=Vec.new<i64>()
+    for k in 0..g.count {adjustment.push(0);step.push(200)}
+    for row in fit.rows {
+        let k=lane_start(g,row.normal)
+        if k>=g.count || lane_x(g,k)!=row.normal || k%2!=0 {continue}
+        step[k]=fit.advance
+        adjustment[k]=row.end-row.normal
+        if adjustment[k]!=0 {
+            let exact=LaneGrid{origin:row.end,count:1,cross:g.cross,round:true}
+            let mask=lane_field(exact,sections,fit.layer-3,0)
+            fields[fit.layer-3].rows[k]=mask.rows[0].clone()
+        }
+    }
+    for i in 0..sections.len() {
+        result.masks.push([])
+        result.folds.push([])
+        if !checks[i].need.is_empty() {result.overhangs.push(i)}
+        if i+1<sections.len() {result.targets.push(fold_scan(checks[i+1].need,mut unused,false))}
+        else {result.targets.push([])}
+        for k in 0..g.count {
+            let start=lane_low(g,k)
+            let advance=if i+3<=fit.layer {step[k]} else {200i64}
+            if i+3==fit.layer && adjustment[k]!=0 {
+                advance=tip_end_advance(advance,adjustment[k])
+                let place=g
+                place.origin+=adjustment[k]
+                start=std.num.max(start,lane_low(place,k))
+            }
+            let next=if i==0 {
+                strand_grow([StrandSpan{lo:start,hi:248250}],fields[i].rows[k],start)
+            } else {lane_grow(fields[i-1].rows[k],fields[i].rows[k],start,advance)}
+            fields[i].rows[k]=move next
+        }
+    }
+    let needed=lane_slice(g)
+    let pending=lane_slice(g)
+    let z=sections.len()
+    while z>0 {
+        z-=1
+        let next=if z==0 {lane_slice(g)} else {canopy_contacts(g,result.targets[z-1])}
+        let later=lane_slice(g)
+        for k in 0..g.count {
+            if k%2==1 {continue}
+            for q in pending.rows[k] {next.rows[k].push(q)}
+            if needed.rows[k].is_empty() {continue}
+            strand_sort(mut needed.rows[k])
+            let place=g
+            if z+3==fit.layer {place.origin+=adjustment[k]}
+            let rails=strand_trace(fields[z].rows[k],needed.rows[k])
+            for r in rails {
+                result.folds[z].push(canopy_mark(place,k,r))
+                if z==0 {continue}
+                // Only hand off if the full stroke can reach its parent
+                // via two steps, with no intervening contact obligation.
+                let custom=fit.layer!=0 && z+3>=fit.layer && z<=fit.layer
+                if !custom && z>=3 && k%10!=4 && !canopy_overlap(r,next.rows[k]) {
+                    let parent=if k%10<4 {k+2} else {k-2}
+                    let mid=(k+parent)/2
+                    if canopy_link(r,fields[z-1].rows[mid]) is .Some(bridge) {
+                        if canopy_link(bridge,fields[z-2].rows[parent]) is .Some(root) {
+                            result.folds[z-1].push(canopy_mark(g,mid,bridge))
+                            later.rows[parent].push(StrandSpan{lo:root.lo-185,hi:root.hi+185})
+                            continue
+                        }
+                    }
+                }
+                next.rows[k].push(r)
+            }
+        }
+        needed=move next
+        pending=move later
+    }
+    // The column grid follows the actual overhangs. Fit and score the
+    // protected planes in the source order, including the final audit.
+    for p in job.roof_pins {
+        if p.rotation!=0 && p.layer<=sections.len() {
+            result.targets[p.layer-3]=checks[p.layer-2].source.clone()
+        }
+    }
+    move result
+}
+
+@derive(Copy,std.Json)
+struct CanopyChoice {
+    cross:bool=false, phase_um:i64=0, pitch_um:i64=600
+    sites:TipSites=TipSites{}
+    fitted_layer:u64=0, fitted_rows:u64=0, advance_um:i64=200, shift_um:i64=0
+    near_mm2:f64=0.0, far_mm2:f64=0.0, deficit_mm2:f64=0.0
+    length_mm:f64=0.0, empty_layers:u64=0
+    lost_samples:u64=0, continuous:bool=false, stale_roof:u64=0, roof_loss_mm2:f64=0.0
+}
+
+@derive(std.Json)
+struct CanopyReport {
+    ring:RingTip=RingTip{}
+    oblique:ObliqueReport=ObliqueReport{}
+    axis:str="", selected:u64=0, trials:Vec<CanopyChoice> = []
+}
+
+fn canopy_score(s:Supports,g:LaneGrid,phase:i64,job:Job) -> CanopyChoice {
+    let reach=SupportReach{}
+    let length=0.0f64
+    let audit=verify_canopy(s.folds,canopy_stems(g),s.canopy.oblique,s.canopy.ring)
+    for i in 0..s.folds.len() {
+        let layer=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+        for m in s.folds[i] {
+            length+=dist(m.a,m.b)
+            if !s.targets[i].is_empty() {layer.lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+        }
+        if !s.targets[i].is_empty() {measure_roof(mut reach,s.targets[i],layer,i,job.roof_pins,false)}
+    }
+    let close=(job.min_near_mm2-reach.near_mm2).max(0.0)
+    let far=if job.reach_limit_mm2>=0.0 {(reach.far_mm2-job.reach_limit_mm2).max(0.0)} else {0.0}
+    let lost=0u64
+    for r in reach.roofs {lost+=r.lost_samples}
+    CanopyChoice{lost_samples:lost,cross:g.cross,phase_um:phase,pitch_um:2*g.pitch,continuous:audit.unsupported_layer==0,
+        stale_roof:roof_stale(job.roof_pins,reach),roof_loss_mm2:roof_loss(reach),
+        near_mm2:reach.near_mm2,far_mm2:reach.far_mm2,deficit_mm2:(if close<=1e-8 {0.0} else {close})+(if far<=1e-8 {0.0} else {far}),length_mm:length,empty_layers:reach.empty_layers}
+}
+
+fn canopy_prefer(a:CanopyChoice,b:CanopyChoice) -> bool {
+    if a.continuous!=b.continuous {return a.continuous}
+    if (a.stale_roof==0)!=(b.stale_roof==0) {return a.stale_roof==0}
+    if a.roof_loss_mm2!=b.roof_loss_mm2 {return a.roof_loss_mm2<b.roof_loss_mm2}
+    if (a.deficit_mm2-b.deficit_mm2).abs()>1e-8 {return a.deficit_mm2<b.deficit_mm2}
+    if (a.far_mm2-b.far_mm2).abs()>1e-8 {return a.far_mm2<b.far_mm2}
+    if (a.near_mm2-b.near_mm2).abs()>1e-8 {return a.near_mm2>b.near_mm2}
+    a.length_mm<b.length_mm
+}
+
+// As a last attempt for a pinned roof, center half-millimeter lines
+// across the target's extent. Do not change unconstrained searches.
+fn roof_phase(s:Supports,pins:Vec<RoofPin>,cross:bool) -> i64 {
+    let low=256000i64
+    let high=0i64
+    for p in pins {
+        if p.layer<3 || p.layer-3>=s.targets.len() {continue}
+        for strip in s.targets[p.layer-3] {
+            let y=strip.row.to_i64()*250
+            let a=roof_turn(XY{x:strip.left,y:y.to_f64()*0.001},p.rotation)
+            let b=roof_turn(XY{x:strip.right,y:(y+250).to_f64()*0.001},p.rotation)
+            low=std.num.min(low,micron(if cross {a.y.min(b.y)} else {a.x.min(b.x)}))
+            high=std.num.max(high,micron(if cross {a.y.max(b.y)} else {a.x.max(b.x)}))
+        }
+    }
+    let origin=canopy_grid(cross,0,250).origin
+    ((low+high)/2+250+256000-origin)%500
+}
+
+fn canopy_trial(mut best:Supports,mut report:CanopyReport,sections:[Section],checks:Vec<Clearance>,job:Job,grid:LaneGrid,phase:i64,fit:TipFit) needs {std.tasks.Tasks} {
+    let candidate=canopy_candidate(sections,checks,job,grid,fit)
+    let trial=canopy_score(candidate,grid,phase,job)
+    if ring_requested(job) && trial.continuous && trial.stale_roof==0 && trial.roof_loss_mm2>0.0 {
+        let extra=candidate.clone()
+        let ring=fit_ring(mut extra,sections,job.roof_pins[0])
+        if ring.first_layer>0 {
+            extra.canopy.ring=ring
+            let checked=canopy_score(extra,grid,phase,job)
+            if canopy_pass(checked) && checked.empty_layers<trial.empty_layers {
+                candidate=move extra
+                trial=checked
+            }
+        }
+    }
+    trial.sites=fit.sites
+    trial.fitted_layer=fit.layer
+    trial.fitted_rows=fit.rows.len()
+    trial.advance_um=fit.advance
+    for r in fit.rows {trial.shift_um=std.num.max(trial.shift_um,(r.normal-r.end).abs())}
+    if report.trials.is_empty() || canopy_prefer(trial,report.trials[report.selected]) {
+        report.ring=candidate.canopy.ring
+        best=move candidate
+        report.selected=report.trials.len()
+        report.axis=if grid.cross {"X"} else {"Y"}
+    }
+    report.trials.push(trial)
+}
+
+fn canopy_pass(t:CanopyChoice) -> bool {
+    t.continuous && t.stale_roof==0 && t.roof_loss_mm2==0.0 && t.deficit_mm2<=1e-8
+}
+
+// Test a channel against the initial grid before sweeping thousands
+// of individual offsets. A partial shortcut cannot change later trials.
+fn early_slot(mut best:Supports,mut report:CanopyReport,sections:[Section],job:Job,pin:RoofPin) -> bool {
+    let winner=report.trials[report.selected]
+    if !winner.continuous || pin.layer>258 || pin.bands.len()<=64 {return false}
+    if pin.surface=="concealed" && isolated_channel(mut best,mut report,sections,job,pin,winner) {return true}
+    let slots=fit_oblique(mut best,sections,job,pin,false)
+    if slots.strokes.is_empty() {return false}
+    let top=pin.layer-3
+    best.canopy.oblique=slots.clone()
+    let g=canopy_grid(winner.cross,winner.phase_um,winner.pitch_um/2)
+    let trial=canopy_score(best,g,winner.phase_um,job)
+    if canopy_pass(trial) {
+        slots.clearance=tip_gap(best.folds[top],sections,top)
+        report.oblique=move slots
+        report.selected=report.trials.len()
+        report.trials.push(trial)
+        return true
+    }
+    best.canopy.oblique=ObliqueReport{}
+    for z in 0..=top {
+        let n=if z==top && !slots.split.is_empty() {slots.split.len()} else {slots.strokes.len()}
+        let before=best.folds[z].len()-n
+        best.folds[z].truncate(before)
+    }
+    false
+}
+
+fn canopy_supports(sections:[Section],checks:Vec<Clearance>,job:Job) -> Supports needs {std.tasks.Tasks} {
+    let best=Supports{masks:[],overhangs:[]}
+    let report=CanopyReport{}
+    let rounds=if job.roof_pins.is_empty() {4u64} else {5u64}
+    for round in 0..rounds {
+        let pitch=if round==4 {250i64} else if round==3 {260i64} else {300i64}
+        for cross in [false,true] {
+            let phase=if round==4 {roof_phase(best,job.roof_pins,cross)} else if round==3 {0i64} else {round.to_i64()*200}
+            canopy_trial(mut best,mut report,sections,checks,job,canopy_grid(cross,phase,pitch),phase,TipFit{})
+        }
+        let winner=report.trials[report.selected]
+        // The overhang geometry is identical for all layouts.
+        if winner.stale_roof>0 || canopy_pass(winner) {break}
+        // Fit compact pins before repeating whole-part grid searches.
+        if round==0 && job.roof_pins.len()==1 && winner.roof_loss_mm2>0.0 {
+            let pin=job.roof_pins[0]
+            if early_slot(mut best,mut report,sections,job,pin) {break}
+            for cross in [true,false] {
+                let fit=tip_search(sections,job,pin,best.targets[pin.layer-3],cross)
+                if fit.layer==0 && pin.bands.len()>64 {
+                    fit=tip_wide(sections,job,pin,best.targets[pin.layer-3],cross)
+                }
+                if fit.layer==0 {continue}
+                canopy_trial(mut best,mut report,sections,checks,job,canopy_grid(cross,fit.phase,250),fit.phase,fit)
+                if canopy_pass(report.trials[report.selected]) {break}
+            }
+            if canopy_pass(report.trials[report.selected]) {break}
+        }
+    }
+    let winner=report.trials[report.selected]
+    if job.roof_pins.len()==1 && winner.continuous && winner.stale_roof==0 && winner.roof_loss_mm2>0.0 {
+        let pin=job.roof_pins[0]
+        report.oblique=fit_oblique(mut best,sections,job,pin,true)
+        if report.oblique.layer!=0 {report.oblique.clearance=tip_gap(best.folds[pin.layer-3],sections,pin.layer-3)}
+        if !report.oblique.strokes.is_empty() {
+            best.canopy.oblique=report.oblique.clone()
+            let g=canopy_grid(winner.cross,winner.phase_um,winner.pitch_um/2)
+            let updated=canopy_score(best,g,winner.phase_um,job)
+            updated.fitted_layer=winner.fitted_layer
+            updated.fitted_rows=winner.fitted_rows
+            updated.advance_um=winner.advance_um
+            updated.shift_um=winner.shift_um
+            updated.sites=winner.sites
+            report.selected=report.trials.len()
+            report.trials.push(updated)
+        }
+    }
+    best.canopy=move report
+    move best
+}

@@ -1,0 +1,279 @@
+namespace engineering_slicer
+
+// Fixed corrugated lanes. Each cell is one 0.25 mm step along Y.
+// A cell remembers only the highest request seen before its first
+// obstruction. Every resulting segment runs continuously down to the bed.
+struct FoldField { stop:Vec<u8>, top:Vec<u64>, first:Vec<u64> = [], span:Vec<u64> = [], left:Vec<u64> = [], right:Vec<u64> = [], split:Vec<u64> = [], z:u64=0 }
+struct RoofStrip {row:u64,left:f64,right:f64}
+
+fn fold_x(row:u64) -> f64 {
+    0.5+(row%32).to_f64().min(32.0-(row%32).to_f64())*0.125
+}
+
+fn fold_point(lane:u64,row:u64) -> XY {
+    XY{x:lane.to_f64()*2.8+fold_x(row),y:row.to_f64()*0.25}
+}
+
+fn fold_center(row:u64) -> f64 {(fold_x(row)+fold_x(row+1))*0.5}
+
+fn fold_clear(x:f64,y:f64) -> bool {
+    x>=4.5 && x<=249.5 && y>=22.5 && y<=248.25 && (x>=18.5 || y>=30.5)
+}
+
+fn folded_field() -> FoldField {
+    let field=FoldField{stop:Vec.with_capacity<u8>(92*1024),top:Vec.with_capacity<u64>(92*1024)}
+    for lane in 0..92u64 {
+        for j in 0..1024u64 {
+            let x=lane.to_f64()*2.8+fold_center(j)
+            let y=j.to_f64()*0.25
+            let avoid= !fold_clear(x,y)
+            field.stop.push(if avoid {1u8} else {0u8})
+            field.top.push(0)
+            field.first.push(0)
+            field.split.push(0)
+            field.left.push(if avoid {0u64} else {10000u64})
+            field.right.push(if avoid {0u64} else {10000u64})
+            field.span.push(if avoid {0u64} else {10000u64})
+        }
+    }
+    move field
+}
+
+fn fold_limit(y:f64) -> u64 {((y-0.125)*4.0).ceil().clamp(0.0,1024.0).to_u64()}
+
+fn fold_block(mut field:FoldField,j:u64,left:f64,right:f64) {
+    let x=fold_center(j)
+    let a=((left-x)/2.8).ceil().clamp(0.0,92.0).to_u64()
+    let b=(((right-x)/2.8).floor()+1.0).clamp(0.0,92.0).to_u64()
+    if a<b {for k in a..b {field.stop[k*1024+j]=1}}
+    // Span k covers all positions between k and k+1, including solids
+    // between two clear cells. Save the unobstructed height of that strip.
+    // A tip sweeps only 0.94 mm from its parent. Full-lane clearance
+    // would unnecessarily suppress a shoulder near a model edge.
+    if a>0 && x+(a-1).to_f64()*2.8+0.94>=left {
+        let id=(a-1)*1024+j
+        field.right[id]=std.num.min(field.right[id],field.z)
+    }
+    if b<92 && x+b.to_f64()*2.8-0.94<=right {
+        let id=b*1024+j
+        field.left[id]=std.num.min(field.left[id],field.z)
+    }
+    let begin=if a>0 {a-1} else {0u64}
+    for k in begin..b {
+        let id=k*1024+j
+        field.span[id]=std.num.min(field.span[id],field.z)
+    }
+}
+
+// Use half-open polygon crossings for the interior. The edge band is a
+// conservative rectangular sweep. It covers the full cell, 0.42 mm XY
+// clearance, the half-width of a first-layer bead and rounding.
+fn fold_scan(p:Vec<i64>,mut field:FoldField,barrier:bool) -> Vec<RoofStrip> {
+    let spans=Vec.new<RoofStrip>()
+    if p.is_empty() {return move spans}
+    let hits=Vec.new<Vec<f64>>()
+    for _ in 0..1024u64 {hits.push([])}
+    let i=0u64
+    while i<p.len() {
+        let end=i+1+2*p[i].to_u64()
+        let prev=point(p,end-2)
+        i+=1
+        while i<end {
+            let cur=point(p,i)
+            let a=if prev.y<cur.y {prev} else {cur}
+            let b=if prev.y<cur.y {cur} else {prev}
+            let slope=if b.y==a.y {0.0} else {(b.x-a.x)/(b.y-a.y)}
+            if barrier {
+                for j in fold_limit(a.y-0.80)..fold_limit(b.y+0.80) {
+                    let y=j.to_f64()*0.25+0.125
+                    let x0=a.x+(y-0.80-a.y).max(0.0)*slope
+                    let x1=b.x-(b.y-y-0.80).max(0.0)*slope
+                    fold_block(mut field,j,x0.min(x1)-0.74,x0.max(x1)+0.74)
+                }
+            }
+            for j in fold_limit(a.y)..fold_limit(b.y) {
+                hits[j].push(a.x+(j.to_f64()*0.25+0.125-a.y)*slope)
+            }
+            prev=cur
+            i+=2
+        }
+    }
+    for j in 0..1024u64 {
+        if hits[j].is_empty() {continue}
+        hits[j].sort()
+        for k in 0..hits[j].len()/2 {
+            let left=hits[j][k*2]
+            let right=hits[j][k*2+1]
+            if right<=left {continue}
+            if barrier {fold_block(mut field,j,left,right)}
+            else {spans.push(RoofStrip{row:j,left,right})}
+        }
+    }
+    move spans
+}
+
+fn fold_request(mut field:FoldField,spans:Vec<RoofStrip>,layer:u64) {
+    for strip in spans {
+        let row=strip.row
+        let x=fold_center(row)
+        let a=((strip.left-1.4-x)/2.8).ceil().clamp(0.0,92.0).to_u64()
+        let b=(((strip.right+1.4-x)/2.8).floor()+1.0).clamp(0.0,92.0).to_u64()
+        if a>=b || row<3 || row>=1021 {continue}
+        for k in a..b {
+            let id=k*1024+row
+            if field.stop[id]!=0 {continue}
+            fold_raise(mut field,id,layer)
+            for n in 1..=2u64 {
+                if field.stop[id-n]!=0 {break}
+                fold_raise(mut field,id-n,layer)
+            }
+            for n in 1..=2u64 {
+                if field.stop[id+n]!=0 {break}
+                fold_raise(mut field,id+n,layer)
+            }
+        }
+    }
+}
+
+fn fold_raise(mut field:FoldField,id:u64,layer:u64) {
+    if field.first[id]==0 {field.first[id]=layer}
+    field.top[id]=layer
+}
+
+// A shared stem needs a continuous clear corridor to the sibling lane.
+// Split heights are rounded down so adjacent runs share long paths.
+fn fold_branches(mut field:FoldField) {
+    for k in 0..92u64 {
+        if k%3==1 {continue}
+        let base=k*1024
+        let other=if k%3==0 {base+1024} else {base-1024}
+        let span=std.num.min(base,other)
+        let stop=Vec.with_capacity<u64>(1024)
+        for j in 0..1024u64 {
+            let h=std.num.min(field.first[base+j],field.span[span+j])
+            let rise=std.num.min(h,field.top[other+j])
+            stop.push(if rise>6 {((rise-6)/32)*32} else {0})
+        }
+        let j=0u64
+        while j<1024 {
+            let start=j
+            let rise=stop[j]
+            while j<1024 && stop[j]==rise {j+=1}
+            if rise<64 || j-start<9 {continue}
+            for y in start..j {field.split[base+y]=rise}
+        }
+        // At the layer where a branch rejoins its original lane, a
+        // neighboring stub can become printable for the first time. Keep
+        // three cells on the bed if that neighbor would be shorter than
+        // the three-cell minimum immediately below the join.
+        j=0
+        while j<1024 {
+            let start=j
+            let rise=field.split[base+j]
+            while j<1024 && field.split[base+j]==rise {j+=1}
+            if rise==0 {continue}
+            if start>=3 && fold_shift(field,base+start-1,rise-1)==0 &&
+                (fold_shift(field,base+start-2,rise-1)!=0 || fold_shift(field,base+start-3,rise-1)!=0) {
+                for u in start..start+3 {field.split[base+u]=0}
+            }
+            if j+2<1024 && fold_shift(field,base+j,rise-1)==0 &&
+                (fold_shift(field,base+j+1,rise-1)!=0 || fold_shift(field,base+j+2,rise-1)!=0) {
+                for u in j-3..j {field.split[base+u]=0}
+            }
+        }
+    }
+}
+
+fn fold_shift(field:FoldField,id:u64,z:u64) -> i64 {
+    if field.top[id]<z {return 9999}
+    let rise=field.split[id]
+    if rise<=z {return 0}
+    if z+16<rise {return 9999}
+    let amount=(rise-z).to_i64()*155
+    if (id/1024)%3==0 {amount} else {-amount}
+}
+
+fn fold_lines(field:FoldField,layer:u64) -> Vec<WallMark> {
+    let result=Vec.new<WallMark>()
+    for k in 0..92u64 {
+        let j=0u64
+        let base=k*1024
+        while j<1024 {
+            let shift=fold_shift(field,base+j,layer)
+            if shift==9999 {j+=1;continue}
+            let start=j
+            while j<1024 && fold_shift(field,base+j,layer)==shift {j+=1}
+            if j-start<3 {continue}
+            let at=start
+            while at<j {
+                let stop=std.num.min(j,(at/16+1)*16)
+                let a=fold_point(k,at)
+                let b=fold_point(k,stop)
+                a.x+=shift.to_f64()*0.001
+                b.x+=shift.to_f64()*0.001
+                result.push(WallMark{a,b})
+                at=stop
+            }
+        }
+    }
+    move result
+}
+
+// Local shoulders branch only in the last five layers of a flat ledge.
+// A neighboring moving stem or an obstruction anywhere in the swept
+// strip vetoes that side. Require the same window for the entire fan.
+fn fold_cap(field:FoldField,id:u64,other:u64,height:u64) -> bool {
+    height>=8 && field.top[id]==height && (if id<other {field.right[id]} else {field.left[id]})>=height &&
+        field.split[id]+5<=height && field.split[other]+5<=height &&
+        fold_clear((id/1024).to_f64()*2.8+fold_center(id%1024)+(if id<other {0.94} else {-0.94}),(id%1024).to_f64()*0.25)
+}
+
+fn fold_canopy(field:FoldField,mut layers:Vec<Vec<WallMark>>) {
+    for k in 1..91u64 {
+        let base=k*1024
+        for right in [true,false] {
+            let other=if right {base+1024} else {base-1024}
+            let j=0u64
+            while j<1024 {
+                let h=field.top[base+j]
+                let start=j
+                while j<1024 && fold_cap(field,base+j,other+j,h) {j+=1}
+                if start==j {j+=1;continue}
+                if j-start<3 {continue}
+                for n in 0..5u64 {
+                    let dx=(0.32+0.155*n.to_f64())*if right {1.0} else {-1.0}
+                    let at=start
+                    while at<j {
+                        let stop=std.num.min(j,(at/16+1)*16)
+                        let a=fold_point(k,at)
+                        let b=fold_point(k,stop)
+                        a.x+=dx
+                        b.x+=dx
+                        layers[h-5+n].push(WallMark{a,b})
+                        at=stop
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn folded_supports(sections:[Section],checks:Vec<Clearance>) -> Supports {
+    let result=Supports{masks:[],overhangs:[]}
+    let field=folded_field()
+    for i in 0..sections.len() {
+        field.z=i
+        result.masks.push([])
+        if !checks[i].need.is_empty() {result.overhangs.push(i)}
+        if i==0 || sections[i].paths!=sections[i-1].paths {
+            let _edge=fold_scan(sections[i].paths,mut field,true)
+        }
+        let spans=if i+1<sections.len() {fold_scan(checks[i+1].need,mut field,false)} else {Vec.new<RoofStrip>()}
+        fold_request(mut field,spans,i+1)
+        result.targets.push(move spans)
+    }
+    fold_branches(mut field)
+    for i in 0..sections.len() {result.folds.push(fold_lines(field,i+1))}
+    fold_canopy(field,mut result.folds)
+    move result
+}

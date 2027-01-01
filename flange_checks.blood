@@ -1,0 +1,160 @@
+namespace engineering_slicer
+
+test "flange fixture has three stepped holes below a taller web" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bracket")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"angle.obj")
+        let obj=test_rail(true)
+        std.sys.Fs.write_atomic(path,obj)?
+        if std.sys.Env.var("ENGINEERING_SLICER_WRITE_ANGLE") is .Some(dest) {std.sys.Fs.write_atomic(dest,obj)?}
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental"])?
+        let scan=features(o,"")?
+        assert scan.layers==120 && scan.intent.features.len()==6
+        for j in 0..3u64 {
+            let f=scan.intent.features[2*j+1]
+            assert f.first_layer==16+5*j && f.last_layer==40
+        }
+    }
+}
+test "flange scan, automatic bridges, named pairs and individual UI focus" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-angle.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental"])?
+        let scan=features(o,"")?
+        assert scan.counterbore_options.len()==3
+        for j in 0..3u64 {
+            let b=scan.counterbore_options[j]
+            let diameter=scan.intent.features[2*j+1].diameter
+            assert b.open && b.film && b.first_layer==16+5*j && b.exit_layer==40
+            assert b.mesh_passage_mm>diameter-0.01 && b.mesh_passage_mm<diameter
+            let inscribed=diameter*std.f64.cos(std.f64.PI/64.0)
+            assert (b.mesh_passage_mm-inscribed).abs()<0.00002
+            assert (b.section_passage_mm-inscribed).abs()<0.003
+        }
+        let control=workspace_for(path,o)?
+        slice_plate(mut control)?
+        assert control.stats.support_mm3>0.0
+        for mode in ["partiallybridge","sacrificiallayer"] {
+            let opts=o.clone()
+            opts.data.insert("counterbore_hole_bridging",mode.clone())
+            let run=execute("plan",opts,"")?
+            assert run.plan.counterbores.len()==3 && run.stats.support_mm3==0.0
+            for b in run.plan.counterbores {
+                assert b.exit_layer==40 && b.last_layer+1==b.first_layer+bridge_count(mode)
+            }
+        }
+        let named=arguments(["plan",path.clone(),"--recipe","examples/bolt-angle.json","--orientation","z","--plate","supertack","--support","--experimental"])?
+        let d=workspace_for(path,named)?
+        slice_plate(mut d)?
+        assert d.plan.counterbores.len()==3 && d.stats.support_mm3==0.0
+        for b in d.plan.counterbores {
+            let effect=d.stats.effects[b.passage-1]
+            assert effect.bridge_layers==2 && effect.bridge_moves==6*b.rows && effect.layers==40-b.last_layer
+        }
+        command(mut d,"focus-seat-3")?
+        assert d.current==25 && d.camera.seat==3
+        let center=d.plan.counterbores[2]
+        let cam=seat_view(d,projection(d.camera,d.job,d.plan,true))
+        let point_on_screen=screen_point(cam,center.x,center.y)
+        assert dist(point_on_screen,XY{x:720.0,y:540.0})<1e-6
+        command(mut d,"exit-seat-2")?
+        assert d.current==39 && d.camera.seat==2
+        command(mut d,"focus-seat-99")?
+        assert d.current==39 && d.camera.seat==2
+        let rotated=named.clone()
+        rotated.data.insert("edits",r#"[{"part":1,"rotate":90,"x":0,"y":0,"scale":1.0}]"#)
+        let run=execute("plan",rotated,"")?
+        assert run.plan.counterbores.len()==3 && run.stats.support_mm3==0.0
+        assert (run.plan.counterbores[0].x-run.plan.parts[0].center_x-2.0).abs()<0.002
+    }
+}
+
+test "flange blocks blind floors, upper bores, intrusions above and below the local exit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-angle.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--experimental"])?
+        let d=workspace_for(path,o)?
+        let scan=features(o,"")?
+        let stack=sections_for(d.board,d.job,mut d.plan)?
+        let p=d.plan.parts[0]
+        let mesh=d.board.assets[0]
+        let parts=stack[0].clone()
+        let .Some(s)=named_seat(mesh,parts,scan.intent,p,3,2,SeatLookup{},d.plan) else {assert false;return}
+        assert s.exit_layer==40 && s.first_layer==21 && s.section_passage_mm>4.39
+        scan.intent.features[3].last_layer=39
+        assert named_seat(mesh,parts,scan.intent,p,3,2,SeatLookup{},d.plan).is_none()
+        let block=seat_window(s,1.0)
+        let upper=diff(seat_window(s,4.0),block)
+        for j in [40u64,75,119] {
+            let saved=parts[j].paths.clone()
+            parts[j].paths=block.clone()
+            assert !seat_track(mesh,p,parts,mut s)
+            parts[j].paths=upper.clone()
+            assert !seat_track(mesh,p,parts,mut s)
+            parts[j].paths=move saved
+        }
+        let masks=Vec.new<Vec<i64>>()
+        for _ in 0..120u64 {masks.push([])}
+        assert seat_support_clear(s,masks)
+        masks[80]=block.clone()
+        assert !seat_support_clear(s,masks)
+        masks[80]=move upper
+        assert seat_support_clear(s,masks)
+        masks[0]=block.clone()
+        assert !seat_support_clear(s,masks)
+        // A horizontal shelf between samples never appears in the stack.
+        // A mesh-only obstruction must invalidate the candidate too.
+        let center=XY{x:s.x,y:s.y}
+        let x=s.x-p.translation.x
+        let y=s.y-p.translation.y
+        let z=10.05-p.translation.z
+        mesh.fine.push(Tri{a:V{x:x-6.0,y:y-5.0,z},b:V{x:x+6.0,y:y-5.0,z},c:V{x,y:y+6.0,z}})
+        assert seat_mesh_passage(mesh,p,center)==0.0 && !seat_track(mesh,p,parts,mut s)
+    }
+}
+
+
+test "flange three open shafts stay clear in final X1C motion with supports on" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-angle.obj"
+        let opts=arguments(["package",path.clone(),"--recipe","examples/bolt-angle.json","--plate","supertack","--orientation","z","--support","--experimental"])?
+        let d=workspace_for(path,opts)?
+        slice_plate(mut d)?
+        let data=Vec.new<u8>()
+        let run=execute_job("package",opts,"",true,mut data)?
+        let code=checked_plate(data.clone())?
+        assert code==checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        let ranges=deposit_ranges(code.view_of())?
+        assert ranges.len()==120 && run.plan.counterbores.len()==3
+        let cursor=DepositCursor{}
+        let nearest:Vec<f64>=[1e9f64,1e9,1e9]
+        let banks:Vec<u64>=[0u64,0,0]
+        for i in 0..ranges.len() {
+            let layer=deposit_layer(code.view_of()[ranges[i].begin..ranges[i].end],mut cursor,i+1)?
+            assert layer.support.is_empty()
+            for mark in layer.model {
+                let fields=mark.split(" ")
+                let a=seat_deposit(fields[fields.len()-5])
+                let b=seat_deposit(fields[fields.len()-4])
+                let offset=XY{x:(std.num.parse_i64(fields[fields.len()-3]) ?? 0).to_f64()*0.001,y:(std.num.parse_i64(fields[fields.len()-2]) ?? 0).to_f64()*0.001}
+                for j in 0..3u64 {
+                    let s=run.plan.counterbores[j]
+                    let center=XY{x:s.x,y:s.y-2.0}
+                    let clearance=shaft_distance(center,a,b,offset,fields[fields.len()-6]=="50")
+                    nearest[j]=nearest[j].min(clearance)
+                    if mark.starts_with("Bridge ") && clearance<s.half_window_mm && i+1>=s.first_layer && i+1<=s.last_layer {
+                        assert clearance>=s.bore_mm*0.5+0.209
+                        banks[j]+=1
+                    }
+                }
+            }
+        }
+        for j in 0..3u64 {
+            let s=run.plan.counterbores[j]
+            std.sys.Stdio.write_out("Shaft ${s.bore_mm} nearest centerline ${nearest[j]} mm · ${banks[j]} bridge moves\n")?
+            assert nearest[j]>=s.bore_mm*0.5+0.205 && banks[j]==s.rows*6
+        }
+    }
+}

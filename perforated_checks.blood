@@ -1,0 +1,207 @@
+namespace engineering_slicer
+
+test "two bore grid joins every clipped diagonal on its own contour" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone()])?)?
+        let stack=sections_for(d.board,d.job,mut d.plan)?
+        let sec=stack[0][6]
+        assert sec.bores.len()==2
+        let .Some(raw)=plate_box(sec.paths,sec.bores) else {assert false;return}
+        let (box,origin)=placed_fill(raw,d.plan,0)
+        let correction=0.2*(1.0-std.f64.PI/4.0)
+        let sparse=0.45-correction
+        let pitch=d.job.solid_line_width-correction
+        let inset=solid_inset(0.42,0.45,pitch,correction,2,0.0,false)+(sparse*50000.0).floor()
+        let fields=plate_fields(box,origin,sec.bores,inset,0.42,sparse*100000.0)
+        assert fields.len()==3
+        let cuts=plate_cuts(fields,sparse*100000.0,0.15)
+        assert cuts.ends.len()>=60
+        let walks=plate_walks(fields,cuts)
+        assert walks.len()==cuts.ends.len()
+        for i in 0..walks.len() {
+            assert cuts.owners[walks[i].to]==cuts.owners[i]
+        }
+        let total=0u64
+        let hits=0u64
+        let tight=0u64
+        let worst=0.0f64
+        let target=Vec.new<Stroke>()
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let ref=std.sys.Fs.read_text(std.path.join(pack,"pinned05/coupon-1/plate_1.gcode"))?
+            target=coupon_diagonals(ref)?
+            assert target.len()==1088
+        }
+        for k in 3..35u64 {
+            let layer=generate(d.job,d.plan,0,stack[0],[],k)
+            let arcs=0u64
+            let extra=if k==34 {(pitch*100000.0).floor()+10.0} else {0.0}
+            let boundary=plate_fields(box,origin,stack[0][k].bores,inset+extra,0.42,sparse*100000.0)
+            let chords=plate_cuts(boundary,sparse*100000.0,0.15)
+            let shells=0u64
+            let rim=0u64
+            let travel=0u64
+            let last=origin
+            let claimed=Set.new<u64>()
+            let used=Set.new<u64>()
+            for edge in layer.lines {
+                if edge.kind==.Floating {
+                    assert k==34
+                    if edge.width==0.0f32 {rim+=1}
+                    else {
+                        assert edge.fixed_speed && (edge.width.to_f64()-0.38292).abs()<0.00001
+                        if edge.wipe>0 {
+                            let trace=layer.wipes[edge.wipe.to_u64()-1]
+                            assert dist(edge.b,trace.end)<1e-8 && trace.points.len()>=3
+                            shells+=1
+                        }
+                        let aim=if edge.a.x>origin.x {XY{x:148.0,y:128.0}} else {XY{x:108.0,y:128.0}}
+                        for j in 0..=128u64 {
+                            let f=j.to_f64()/128.0
+                            let point=if edge.arc==0 {tower_between(edge.a,edge.b,f)} else {arc_point(edge.a,layer.arcs[edge.arc.to_u64()-1],f)}
+                            assert (dist(point,aim)-5.965).abs()<0.025
+                        }
+                    }
+                }
+                if edge.kind!=.Core {continue}
+                if dist(last,edge.a)>0.001 {travel+=1}
+                last=edge.b
+                if edge.arc>0 {
+                    let bend=layer.arcs[edge.arc.to_u64()-1]
+                    assert bend.error_mm<=0.012
+                    let (a,b)=(edge.a,edge.b)
+                    let center=XY{x:a.x+bend.offset.x,y:a.y+bend.offset.y}
+                    let angle=std.f64.atan2(a.y-center.y,a.x-center.x)
+                    for j in 0..=128u64 {
+                        let (s,c)=std.f64.sin_cos(angle+bend.sweep*j.to_f64()/128.0)
+                        let q=XY{x:center.x+bend.radius*c,y:center.y+bend.radius*s}
+                        if j==128 {assert dist(q,b)<0.003}
+                        for aim in sec.bores {assert dist(q,aim.center)>aim.radius+(inset+extra)*0.00001-0.06}
+                    }
+                    arcs+=1
+                } else {
+                    if !target.is_empty() && diagonal_edge(edge.a,edge.b) {
+                        for m in (k-3)*34..(k-2)*34 {
+                            if claimed.contains(m) {continue}
+                            let x=target[m].a
+                            // X1C output uses a 2 mm Y origin shift.
+                            x.y+=2.0
+                            let y=target[m].b
+                            y.y+=2.0
+                            let err=dist(edge.a,x).max(dist(edge.b,y)).min(dist(edge.a,y).max(dist(edge.b,x)))
+                            if err<0.1 {
+                                worst=worst.max(err)
+                                if err<0.01 {tight+=1}
+                                let _=claimed.insert(m)
+                                let a=XY{x:arc_component(edge.a.x),y:arc_component(edge.a.y)}
+                                let b=XY{x:arc_component(edge.b.x),y:arc_component(edge.b.y)}
+                                if (dist(a,x)+dist(b,y)).min(dist(a,y)+dist(b,x))<1e-8 {hits+=1}
+                                break
+                            }
+                        }
+                    }
+                    for m in 0..chords.ends.len()/2 {
+                        let x=brim_point(origin,chords.ends[m*2])
+                        let y=brim_point(origin,chords.ends[m*2+1])
+                        if (dist(edge.a,x)+dist(edge.b,y)).min(dist(edge.a,y)+dist(edge.b,x))<0.01 {
+                            assert !used.contains(m)
+                            let _=used.insert(m)
+                            break
+                        }
+                    }
+                    for aim in sec.bores {
+                        let r=aim.radius+(inset+extra)*0.00001-0.05
+                        assert segment_distance_sq(aim.center,edge.a,edge.b)>=r*r
+                    }
+                }
+            }
+            if k==34 {
+                std.sys.Stdio.write_out("Roof rim $rim, shells $shells, chords ${used.len()}, matched ${claimed.len()}, arcs $arcs, runs $travel\n")?
+                assert rim==12 && shells==2
+            }
+            assert used.len()==34 && arcs==(if k==34 {9u64} else {8u64}) && travel<=6
+            if !target.is_empty() {assert claimed.len()==34}
+            total+=claimed.len()
+        }
+        std.sys.Stdio.write_out("Studio diagonals $total, within 10 microns $tight, same rounded endpoints $hits, max error $worst mm\n")?
+        if !target.is_empty() {assert total==1088 && hits==1074 && worst<0.024}
+        let extra=sec.paths.clone()
+        for x in [3i64,0,0,0,1000,1000,0] {extra.push(x)}
+        assert plate_box(extra,sec.bores).is_none()
+        let incomplete=sec.bores.clone()
+        incomplete[0].profile=[]
+        assert plate_fields(box,origin,incomplete,inset,0.42,sparse*100000.0).is_empty()
+        assert plate_fields(box,origin,sec.bores,1200000.0,0.42,sparse*100000.0).is_empty()
+        assert plate_cuts(fields,sparse*100000.0,0.99).ends.is_empty()
+    }
+}
+
+test "perforated roof rejects a changed outline and preserves unfitted shell wipes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone()])?)?
+        let stack=sections_for(d.board,d.job,mut d.plan)?
+        let .Some(box)=plate_box(stack[0][34].paths,stack[0][34].bores) else {assert false;return}
+        assert straight_roof(stack[0],34,box)
+        let job=d.job.clone()
+        job.roof_shell=false
+        let disabled=generate(job,d.plan,0,stack[0],[],34)
+        let core=0u64
+        for e in disabled.lines {
+            if e.kind==.Core {core+=1}
+            assert e.kind!=.Floating
+        }
+        assert core==74
+        job.roof_shell=true
+        job.arc_fitting=false
+        job.roof_path="cooled"
+        let linear=generate(job,d.plan,0,stack[0],[],34)
+        let traced=0u64
+        let length=0.0f64
+        for j in 0..linear.lines.len() {
+            let e=linear.lines[j]
+            assert e.arc==0
+            if e.kind!=.Floating || e.width==0.0f32 {continue}
+            length+=dist(e.a,e.b)
+            if e.wipe==0 {continue}
+            let start=j
+            while start>0 && dist(linear.lines[start-1].b,linear.lines[start].a)<0.001 {start-=1}
+            let last=e.b
+            assert (dist(linear.lines[start].a,last)-0.06).abs()<0.001
+            let trace=run_wipe(linear.lines.view_of()[start..j+1],XY{x:128.0,y:128.0},linear.wipes)
+            let total=0.0f64
+            for q in trace {total+=dist(last,q);last=q}
+            assert (total-2.0).abs()<0.00003
+            traced+=1
+        }
+        assert traced==2 && length>74.7 && length<75.0
+        // A new cutout just above the sparse layer invalidates the entire
+        // candidate before its inset, wipe list or bends can be committed.
+        for x in [3i64,92000,114000,92000,116000,94000,114000] {stack[0][36].paths.push(x)}
+        assert !straight_roof(stack[0],34,box)
+        let fallback=generate(d.job,d.plan,0,stack[0],[],34)
+        for e in fallback.lines {assert e.kind!=.Floating}
+    }
+}
+
+fn diagonal_edge(a:XY,b:XY) -> bool {
+    dist(a,b)>1.0 && ((a.x-b.x).abs()-(a.y-b.y).abs()).abs()<0.0025*dist(a,b)
+}
+
+fn coupon_diagonals(text:str) -> Vec<Stroke> fails {std.Malformed} {
+    let out=Vec.new<Stroke>()
+    let sparse=false
+    let at=XY{x:0.0,y:0.0}
+    for row in text.lines() {
+        if row.starts_with("; FEATURE: ") || row=="; CHANGE_LAYER" {sparse=row=="; FEATURE: Sparse infill"}
+        if !row.starts_with("G1 X") && !row.starts_with("G2 X") && !row.starts_with("G3 X") {continue}
+        let w=row.split(" ")
+        if w.len()<3 || !w[2].starts_with("Y") {continue}
+        let q=XY{x:std.num.parse_f64(w[1][1..]) ?? 0.0,y:std.num.parse_f64(w[2][1..]) ?? 0.0}
+        if sparse && row.starts_with("G1 X") && row.contains(" E") && !row.contains(" E-") && diagonal_edge(at,q) {
+            out.push(Stroke{a:at,b:q,kind:.Core})
+        }
+        at=q
+    }
+    move out
+}

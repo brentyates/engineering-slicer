@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+test "layer choice pins retain axes and adjust cover for both grids" {
+    provide {std.sys.Host} {
+        assert side_cover(3.160000001,0.12)==3.401
+        assert side_cover(3.16,0.12)==3.4
+        let c=joint_fixture()
+        c.openings[0].high_mm=2.917
+        c.openings[1].high_mm=3.16
+        let opt=joint_options("group=pins&d-X8-test=1.50&g-X8-test=0.1&d-X9-test=1.50&g-X9-test=0.1&layer_choice=fine",c)?
+        let g=detail_goal(opt,c)?
+        let a=on_grid(g,0.12)
+        let b=on_grid(g,0.20)
+        assert g.layer_choice=="fine" && a.through_mm==3.4 && b.through_mm==3.56
+        assert detail_layer(a,0.12)?==28 && detail_layer(b,0.20)?==18
+        assert a.pins[0].opening.id==b.pins[0].opening.id && a.pins[0].opening.gauge_mm==b.pins[0].opening.gauge_mm
+        assert a.pins[0].opening.through_mm==3.157 && b.pins[0].opening.through_mm==3.317
+        let single=arguments(["test-detail","input.3mf","--opening","X9-test","--purpose","pin","--pin-mm","1.5","--radial-mm","0.1","--layer-choice","time"])?
+        let target=on_grid(detail_goal(single,c)?,0.20)
+        assert target.through_mm==3.56 && target.target.opening.through_mm==3.56 && target.layer_choice=="time"
+    }
+}
+
+test "layer choice gates every ranking on verified samples and preserves ties" {
+    let f=LayerOption{passed:true,layer_mm:0.12,margin_mm:0.01,full_seconds:300.0}
+    let s=LayerOption{passed:true,layer_mm:0.20,margin_mm:0.03,full_seconds:450.0}
+    assert prefer_fine(f,s,"fine",0.20) && prefer_fine(f,s,"time",0.20)
+    assert !prefer_fine(f,s,"clearance",0.12)
+    s.full_seconds=f.full_seconds
+    s.margin_mm=f.margin_mm
+    for policy in ["clearance","time"] {
+        assert prefer_fine(f,s,policy,0.12) && !prefer_fine(f,s,policy,0.20)
+    }
+    for policy in ["clearance","time","fine"] {
+        f.passed=false
+        s.passed=true
+        assert !prefer_fine(f,s,policy,0.12)
+        f.passed=true
+        s.passed=false
+        assert prefer_fine(f,s,policy,0.20)
+        f.passed=false
+        assert !prefer_fine(f,s,policy,0.20)
+        assert layer_decision(f,s,policy).contains("Neither")
+    }
+}
+
+test "layer choice clearance uses the worse of test and full radial margins" {
+    let report=DetailReport{passed:true,reference_pin:PinAudit{checked:true,label:"X2",margin_mm:0.04}}
+    report.chosen.pin=PinAudit{checked:true,label:"Y2",margin_mm:0.01}
+    let row=layer_option(report,0.12)
+    assert row.limiting_opening=="Y2" && row.margin_mm==0.01
+    assert row.test_pins.len()==1 && row.full_pins.len()==1
+    report.chosen.pin.margin_mm=0.05
+    assert layer_option(report,0.12).limiting_opening=="X2"
+}
+
+test "layer choice refuses invalid purposes and protected bands" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=joint_fixture()
+        for args in ["--through-mm 2 --layer-choice fine","--opening X8-test --purpose visual --layer-choice time","--opening X8-test --purpose pin --pin-mm 1.50 --radial-mm 0.1 --layer-choice fastest"] {
+            let v:Vec<str>=["test-detail","any.3mf"]
+            for item in args.split(" ") {v.push(item.clone())}
+            let o=arguments(v)?
+            let invalid:Option<DetailGoal>=try detail_goal(o,c)
+            assert invalid.is_none()
+        }
+        let file="examples/ledge.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack","--orientation","z"])?)?
+        d.job.finish.end=5
+        d.job.bottom=5
+        let g=detail_goal(joint_options("group=pins&d-X8-test=1.85&g-X8-test=0.1&d-X9-test=1.50&g-X9-test=0.1&layer_choice=clearance",c)?,c)?
+        let band:Option<DetailResult>=try detail_search(d.board,d.job,MachineScripts{},g)
+        assert band.is_none()
+        d.job.finish=WallLimit{}
+        let failed=detail_search(d.board,d.job,MachineScripts{},g)?
+        assert !failed.report.passed && failed.report.comparison.len()==2 && failed.report.selected_layer_mm==0.0
+        assert failed.archive.is_empty() && failed.report.reason=="insufficient_sampled_clearance"
+    }
+}
+
+test "layer choice Cab connector moves only after all four openings clear" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_GRID_CONNECTOR") else {return}
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack"])?)?
+        d.sides=side_catalog(d)?
+        let form="group=pins&layer_choice=fine"
+        for row in d.sides.openings {
+            if row.through_mm<9.0 {form.push("&d-${row.id}=1.4&g-${row.id}=0.05")}
+        }
+        detail_form(mut d,form,x1c_scripts()?)?
+        assert d.job.layer==0.20 && d.detail.source_layer_mm==0.12 && d.detail.selected_layer_mm==0.20
+        assert d.detail.comparison.len()==2 && d.detail.comparison[0].reason=="full_pin_conflict"
+        assert d.detail.comparison[1].passed && d.detail.comparison[1].full_pins.len()==4
+        assert d.detail.chosen.layers==47 && d.detail.required_layers==42
+        assert d.detail.chosen.command_count==9172 && d.detail.chosen.pins.len()==4
+        history(mut d,true)?
+        assert d.job.layer==0.12 && d.job.sample_layers==0 && !d.detail.passed
+    }
+}
+
+test "layer choice Cab fascia rejects incomplete tips before emission" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_GRID_FASCIA") else {return}
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack"])?)?
+        let catalog=side_catalog(d)?
+        let form="group=pins&layer_choice=fine"
+        for row in catalog.openings {
+            if row.label=="X8" || row.label=="X9" {form.push("&d-${row.id}=1.5&g-${row.id}=0.1")}
+        }
+        let g=detail_goal(joint_options(form,catalog)?,catalog)?
+        let result=detail_search(d.board,d.job,x1c_scripts()?,g)?
+        let r=result.report
+        assert !r.passed && result.archive.is_empty() && r.comparison.len()==2
+        assert r.comparison[0].reason=="full_pin_conflict" && !r.comparison[0].full_sha256.is_empty()
+        assert r.comparison[1].reason=="missing_top_sections" && r.comparison[1].missing_top_sections>0
+        assert r.comparison[1].full_sha256.is_empty() && r.comparison[1].test_pins.is_empty()
+    }
+}

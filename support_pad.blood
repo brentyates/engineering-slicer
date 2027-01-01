@@ -1,0 +1,204 @@
+namespace engineering_slicer
+
+fn support_grid(p:Vec<i64>) -> Vec<i64> {
+    let out=p.clone()
+    let i=0u64
+    while i<out.len() {
+        let next=i+1+2*out[i].to_u64()
+        for j in i+1..next {out[j]*=32}
+        i=next
+    }
+    move out
+}
+
+fn support_rounded(p:Vec<i64>) -> Vec<i64> {
+    let out=Vec.new<i64>()
+    let i=0u64
+    while i<p.len() {
+        let next=i+1+2*p[i].to_u64()
+        i+=1
+        let ring=Vec.new<Point>()
+        while i<next {
+            ring.push(Point{x:(p[i].to_f64()/32.0).round().to_i64(),y:(p[i+1].to_f64()/32.0).round().to_i64()})
+            i+=2
+        }
+        append_ring(mut out,ring)
+    }
+    move out
+}
+
+// Coordinates below are in the internal plate frame (machine Y + 2).
+// Use half a lane per cell so eligible paths can be tested at two offsets.
+@derive(std.Json)
+struct SupportPad {
+    active:bool=false,axis:str="",pitch_mm:f64=0.0,lanes:u64=0
+    before:Bearing=Bearing{},after:Bearing=Bearing{}
+    original_mm:f64=0.0,pad_mm:f64=0.0,tab_distance_mm:f64=0.0
+}
+
+fn pad_index(p:f64) -> u64 {(p/0.23).round().clamp(0.0,1119.0).to_u64()}
+
+fn pad_ink(mut grid:Vec<u8>,a:XY,b:XY,r:f64,value:u8) {
+    let count=(dist(a,b)/1.5).ceil().clamp(1.0,300.0).to_u64()
+    let prev=a
+    for i in 1..=count {
+        let next=tower_between(a,b,i.to_f64()/count.to_f64())
+        let start=pad_index(prev.x.min(next.x)-r)
+        let stop=pad_index(prev.x.max(next.x)+r)
+        for y in pad_index(prev.y.min(next.y)-r)..=pad_index(prev.y.max(next.y)+r) {
+            for x in start..=stop {
+                let k=y*1120+x
+                if grid[k]>=value {continue}
+                if segment_distance_sq(XY{x:x.to_f64()*0.23,y:y.to_f64()*0.23},prev,next)<=r*r {grid[k]=value}
+            }
+        }
+        prev=next
+    }
+}
+
+fn pad_outline(mut field:Vec<u8>,p:Vec<i64>,margin:f64) -> Slabs {
+    let lines=edges(p)
+    for e in lines {
+        let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+        let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+        pad_ink(mut field,a,b,margin,255)
+    }
+    index_edges(move lines)
+}
+
+fn pad_field(base:WallTrace,upper:WallTrace,brim:WallTrace,model:WallTrace,sections:Vec<Section>) -> Vec<u8> {
+    let field=Vec.with_capacity<u8>(1120*1120)
+    for _ in 0..1120*1120u64 {field.push(0)}
+    // Exclude contour interiors and thicken the boundary by at least
+    // half a cell beyond the required clearance for joined lane segments.
+    let low=pad_outline(mut field,sections[0].paths,0.73)
+    let high=pad_outline(mut field,sections[1].paths,0.40)
+    for e in brim.marks {pad_ink(mut field,e.a,e.b,0.65,255)}
+    for e in model.marks {pad_ink(mut field,e.a,e.b,0.89,255)}
+    for e in base.marks {pad_ink(mut field,e.a,e.b,0.23,1)}
+    for e in upper.marks {pad_ink(mut field,e.a,e.b,0.23,1)}
+    let q=Vec.new<u64>()
+    for i in 0..field.len() {
+        if field[i]!=1 {continue}
+        let x=(i%1120).to_f64()*230.0
+        let y=(i/1120).to_f64()*230.0
+        if ray(low,x,y)!=0 || ray(high,x,y)!=0 {field[i]=255;continue}
+        q.push(i)
+    }
+    // Bounded flood prevents material jumping through walls or tabs.
+    let pos=0u64
+    while pos<q.len() {
+        let i=q[pos]
+        pos+=1
+        let level=field[i]
+        if level>=9 || i<1121 || i+1121>=field.len() || i%1120==0 || i%1120==1119 {continue}
+        for j in [i-1,i+1,i-1120,i+1120] {
+            if field[j]==0 {field[j]=level+1;q.push(j)}
+        }
+        if level%2==0 {
+            for j in [i-1121,i-1119,i+1119,i+1121] {
+                if field[j]==0 {field[j]=level+1;q.push(j)}
+            }
+        }
+    }
+    move field
+}
+
+fn pad_lanes(field:Vec<u8>,vertical:bool,phase:u64) -> WallTrace {
+    let result=WallTrace{}
+    let y=phase
+    let flip=false
+    while y<1120 {
+        let x=0u64
+        let start=0u64
+        while x<=1120 {
+            let v=if x==1120 {0u8} else if vertical {field[x*1120+y]} else {field[y*1120+x]}
+            if v==0 || v==255 {
+                if x>=start+4 {
+                    let t=y.to_f64()*0.23
+                    let lo=start.to_f64()*0.23
+                    let hi=(x-1).to_f64()*0.23
+                    let a=if vertical {XY{x:t,y:lo}} else {XY{x:lo,y:t}}
+                    let b=if vertical {XY{x:t,y:hi}} else {XY{x:hi,y:t}}
+                    result.marks.push(if flip {WallMark{a:b,b:a}} else {WallMark{a,b}})
+                    flip= !flip
+                }
+                start=x+1
+            }
+            x+=1
+        }
+        y+=2
+    }
+    move result
+}
+
+fn pad_length(paths:WallTrace) -> f64 {
+    let length=0.0f64
+    for e in paths.marks {length+=dist(e.a,e.b)}
+    length
+}
+
+fn lay_pad(mut base:Layer,upper:WallTrace,sections:Vec<Section>,job:Job) -> SupportPad needs {std.sys.Stdio} fails {std.Malformed} {
+    let old=WallTrace{marks:tab_marks(base,true)}
+    if upper.marks.is_empty() || old.marks.is_empty() {reject("A support pad needs support on the first two layers")?}
+    let model=WallTrace{marks:tab_marks(base,false)}
+    let brim=WallTrace{}
+    for line in base.lines {
+        if line.kind==.Brim {
+            if line.arc!=0 {reject("Support pad requires straight brim segments")?}
+            brim.marks.push(WallMark{a:line.a,b:line.b})
+        }
+    }
+    let field=pad_field(old,upper,brim,model,sections)
+    let original=bearing_score(old,upper,2,0.4,0.2)
+    let report=SupportPad{before:original,original_mm:pad_length(old)}
+    let rank=1e30f64
+    let best=WallTrace{}
+    for vertical in [true,false] {
+        for phase in 0..2u64 {
+            let paths=pad_lanes(field,vertical,phase)
+            if paths.marks.is_empty() {continue}
+            let score=bearing_score(paths,upper,2,0.4,0.2)
+            if score.miss_mm>original.miss_mm+1e-6 || score.longest_mm>original.longest_mm+1e-6 {continue}
+            let value=score.miss_mm+score.longest_mm+paths.marks.len().to_f64()*0.001
+            if value>=rank {continue}
+            rank=value
+            best=move paths
+            report.after=score
+            report.axis=if vertical {"y"} else {"x"}
+        }
+    }
+    if best.marks.is_empty() && job.support_base=="fold" && original.miss_mm==0.0 {
+        // Keep the continuous stem footprint when a wide pad would
+        // reduce alignment around model or tab clearances.
+        if job.support_route=="short" {base.support_route=route_support(mut base.lines,true)}
+        return SupportPad{}
+    }
+    if best.marks.is_empty() {reject("No support pad preserved the original layer-two coverage. Keep Standard.")?}
+    let min_gap=1e6f64
+    let lines=Vec.new<Stroke>()
+    for e in best.marks {
+        if e.a.x.min(e.b.x)<4.3 || e.a.x.max(e.b.x)>249.7 || e.a.y.min(e.b.y)<22.3 || e.a.y.max(e.b.y)>248.7 ||
+            (e.a.x.min(e.b.x)<18.3 && e.a.y.min(e.b.y)<30.3) {reject("Support pad reaches the X1C margin. Move the part or keep Standard.")?}
+        if !brim.marks.is_empty() {min_gap=min_gap.min(tab_clearance(e.a,e.b,brim.marks))}
+        lines.push(Stroke{a:e.a,b:e.b,kind:.Support})
+    }
+    if min_gap<0.52 {reject("Support pad violates tab clearance")?}
+    if !brim.marks.is_empty() {report.tab_distance_mm=min_gap}
+    // Align reported locations with the coordinates in machine G-code.
+    if report.before.longest_mm>0.0 {report.before.start_y-=2.0}
+    if report.after.longest_mm>0.0 {report.after.start_y-=2.0}
+    report.active=true
+    report.lanes=lines.len()
+    report.pitch_mm=0.46
+    report.pad_mm=pad_length(best)
+    if job.support_route=="short" {base.support_route=shorten_support(mut lines)}
+    let result=Vec.new<Stroke>()
+    let placed=false
+    for s in base.lines {
+        if s.kind!=.Support {result.push(s);continue}
+        if !placed {for line in lines {result.push(line)};placed=true}
+    }
+    base.lines=move result
+    move report
+}

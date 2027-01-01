@@ -1,0 +1,895 @@
+namespace engineering_slicer
+
+@derive(Copy, std.Json)
+struct Zone {
+    x: f64, y: f64, radius: f64, z0: f64, z1: f64, density: f64, angle: f64
+}
+
+@derive(std.Json)
+struct Job {
+    nozzle_mm:f64=0.4
+    slot_gap_mm:f64=0.0
+    tab_margin_mm:f64=0.0,fixed_tabs:bool=false,root_target_mm:u64=0,fit_root_tabs:bool=false,tapered_edges:bool=false,edge_allowance_mm:f64=0.0, pin_routes:Vec<GaugeSpec> = [], roundness_holes:Vec<str> = [], preserve_support:bool=false, limit_wipes:bool=false, limit_flow:bool=false, support_cap:u64=0, bridge_backing:bool=false, auto_backing:bool=false
+    counterbore_hole_bridging:str="none"
+    sample_layers:u64=0
+    sample_support:str="local"
+    finish:WallLimit=WallLimit{},finish_opening:str=""
+    roof_pins:Vec<RoofPin> = [], record_roofs:bool=false
+    min_near_mm2:f64= -1.0
+    reach_limit_mm2:f64= -1.0
+    support_base:str="standard"
+    base_detail:str="standard"
+    tab_overlap_mm2:f64=0.0
+    support_route:str="local"
+    intent:Intent=Intent{}
+    build_plate:str = "textured-pei", stock_pla:bool = true
+    ams_profile:str=""
+    ams_order:str="studio"
+    ams_fit_tower:bool=false
+    palette:Palette = Palette {}
+    project_top:bool = true
+    brim_type:str = "no_brim", brim_width:f64 = 5.0, brim_object_gap:f64 = 0.1, support_speed:f64 = 150.0
+    velocity_factor:f64 = 1.0, overhang_cooling:u64 = 5
+    detect_overhang_wall:bool = true, enable_overhang_speed:bool = true, smooth_speed_discontinuity_area:bool = true
+    overhang_1_4_speed:f64 = 0.0, overhang_2_4_speed:f64 = 50.0, overhang_3_4_speed:f64 = 30.0, overhang_4_4_speed:f64 = 10.0, overhang_totally_speed:f64 = 10.0, smooth_coefficient:f64 = 150.0
+    reduce_infill_retraction:bool = true
+    gap_speed:f64 = 250.0, monotonic_line:bool = true, filter_out_gap_fill:f64 = 0.0
+    cooling_seconds:f64 = 0.0, minimum_speed:f64 = 20.0
+    travel_short_distance_acceleration:u64 = 250, retraction_minimum_travel:f64 = 1.0
+    foot_compensation: f64 = 0.0
+    experimental: bool = false, classic_walls: bool = true, print_in_clockwise:bool = false
+    seam_position: str = "source", seam_gap: f64 = 0.0
+    arc_fitting: bool = false, arc_tolerance: f64 = 0.012
+    machine: str, body_only: bool, mesh: str, output: str, mode: str, bed: f64, height: f64
+    orientation: i64, load: Vec<f64>, strength: bool, layer: f64, width: f64
+    walls: u64, top: u64, bottom: u64, density: f64, angles: Vec<f64>, zones: Vec<Zone>
+    collar: f64, ties: f64, support: bool, speed: f64, flow: f64, nozzle_temp: u64, bed_temp: u64
+    solid_line_width:f64 = 0.0, sparse_width: f64, solid_speed: f64, top_speed: f64, first_fill_speed: f64, fixed_layers: bool, single_top: bool, roof_shell: bool, roof_path: str = "bridge", vertical_shell_speed: f64 = 200.0, bridge_speed: f64, inner_first: bool, pattern: str, direction: f64, initial_height: f64, first_width: f64, outer_width: f64, inner_width: f64
+    outer_speed: f64, inner_speed: f64, initial_speed: f64, flow_ratio: f64, skirts: u64, skirt_distance: f64
+}
+
+fn reject(reason: str) needs { std.sys.Stdio } fails { std.Malformed } {
+    std.sys.Stdio.eprintln(reason)
+    fail std.Malformed { at: 0 }
+}
+
+@derive(std.Json)
+struct Timing {
+    parallel_archive:bool=false,packing_ms:f64=0.0
+    search_ms:f64 = 0.0, template_ms:f64 = 0.0, archive_ms:f64 = 0.0
+    mesh_ms: f64 = 0.0, validation_ms: f64 = 0.0, orientation_ms: f64 = 0.0
+    section_ms: f64 = 0.0, support_ms: f64 = 0.0, paths_ms: f64 = 0.0, gcode_ms: f64 = 0.0
+}
+
+@derive(std.Json)
+struct Trial {
+    strategy: str, density: f64, grams: f64, minutes: f64, feasible: bool
+}
+@derive(std.Json)
+struct Report {
+    finish_guard:FinishGuard=FinishGuard{}
+    tuning:LocalReport=LocalReport{}
+    colour:Vec<ColourCheck> = []
+    other_roof_checks:Vec<PlateCheck> = []
+    parity: str = "unverified", checks: Vec<PlateCheck> = []
+    timings: Timing, plan: Plan, stats: Stats, elapsed_ms: f64, workers: u64
+    strategy: str, settings: Job, candidates: Vec<Trial>, warnings: Vec<str>, preview: str
+}
+
+fn sliced(board: Board, job: Job, mut plan: Plan, mut timings: Timing) -> Stats needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let timer = std.time.Timer.start()
+    let sections = sections_for(board,job,mut plan)?
+    timings.section_ms += timer.elapsed_ns().to_f64()/1e6
+    let stats = write_job(board,job,plan,sections,mut timings)?
+    stats
+}
+
+fn scoped(root: str, path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    if root.is_empty() { return path.clone() }
+    if std.path.is_abs(path) || path.split("/").contains("..") { reject_input("Use relative paths under the MCP root")? }
+    let dest = std.path.resolve(std.path.join(root,path))?
+    if root != "/" && !dest.starts_with("$root/") { reject_input("Path leaves MCP root")? }
+    dest
+}
+
+fn preset_for(opts: Options) -> str {
+    opt(opts,"preset",if opts.data.contains("load") { "strength" } else { "balanced" })
+}
+
+fn job_options(o: Options,root: str,input: str) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError, std.json.Bad, zip.Error } {
+    let opts = Options { data: Map.new<str,str>() }
+    let profiles = opt(o,"load_settings","")
+    if input.ends_with(".3mf") || input.ends_with(".3MF") {
+        let archive = zip.Archive.from_bytes(std.sys.Fs.read(input)?)?
+        let path = "Metadata/project_settings.config"
+        if archive.find(project_metadata()).is_some() {
+            let p=project_info(archive)?
+            if p.settings.experimental && !flag(o,"experimental",false)? {reject_input("Confirm --experimental to load this saved experiment.")?}
+            project_settings(mut opts,p.settings)?
+            opts.data.insert("project_restored","true")
+        }
+        else if archive.find(path).is_some() {
+            set_profile(mut opts,std.text.from_utf8(archive.bytes(path,zip.Options.default())?)?)?
+            opts.data.insert("orientation","z")
+        }
+    }
+    let required_review=opts.data.contains("intent") && std.json.decode<Intent>(opt(opts,"intent","{}"))?.review.required
+    if !profiles.is_empty() {
+        for name in profiles.split(";") {
+            let p = scoped(root,name)?
+            if !p.ends_with(".json") { reject("Expected JSON settings")? }
+            set_profile(mut opts,std.sys.Fs.read_text(p)?)?
+        }
+    }
+    if profiles.contains(";") { opts.studio_config = "";opts.ams_profile="" }
+    for k in o.data.keys_view() {
+        // MCP clients may echo numeric controls (e.g. 30.0 for "30").
+        // Only keep the resolved header for an explicitly imported value.
+        if (k=="gap_speed" || k=="filter_out_gap_fill" || k=="solid_line_width") && opts.data.contains(k) {
+            let limit = if k=="gap_speed" { 600.0 } else { 1000.0 }
+            if real(opts,k,0.0,0.0,limit)?==real(o,k,0.0,0.0,limit)? { continue }
+        }
+        if !among(["roof_path","model","output","filament_ids","load_settings","add","orientation","machine","force","plate","reference","preview","preview_layer"],k) { opts.studio_config = "" }
+        if !among(["slot_gap_mm","fit_root_tabs","root_target_mm","tab_margin_mm","fixed_tabs","edge_allowance_mm","tapered_edges","pin_routes","roundness_holes","preserve_support","auto_backing","bridge_backing","limit_wipes","limit_flow","support_cap","cancel_opposed","counterbore_hole_bridging","ams_rehearsal","compact_plate","compare_counterbores","measure_paths","ams_fit_tower","ams_order","prime_tower_rib_wall","prime_tower_fillet_wall","prime_tower_skip_points","prime_tower_line_ironing","roof_path","model","output","filament_ids","load_settings","orientation","load","preset","machine","layer","bed","height","walls","skin","top","bottom","density","angles","zones","intent","collar","ties","support","sample_layers","sample_support","finish_speed","finish_start","finish_end","finish_x","finish_y","finish_radius","finish_opening","finish_crossings","tab_overlap_mm2","base_detail","support_base","roof_pins","record_roofs","min_near_mm2","reach_limit_mm2","support_route","speed","flow","width","temperature","pattern","direction","wall_order","initial_height","outer_width","inner_width","first_width","flow_ratio","initial_speed","outer_speed","inner_speed","skirts","skirt_distance","brim_type","brim_width","brim_object_gap","support_speed","gap_speed","filter_out_gap_fill","velocity_factor","overhang_cooling","detect_overhang_wall","enable_overhang_speed","smooth_speed_discontinuity_area","overhang_1_4_speed","overhang_2_4_speed","overhang_3_4_speed","overhang_4_4_speed","overhang_totally_speed","smooth_coefficient","max_grams","max_minutes","compare_seams","preview","preview_layer","force","reference","project_top","single_top","roof_shell","bridge_speed","sparse_width","solid_line_width","solid_speed","top_speed","first_fill_speed","add","copies","edits","overrides","arc_fitting","arc_tolerance","print_in_clockwise","seam_position","seam_gap","foot_compensation","cooling_seconds","minimum_speed","experimental","plate"],k) {
+            if short_label(k) {reject_input("Unknown option $k")?}
+            reject("Unknown option $k")?
+        }
+        opts.data.insert(k.clone(),o.data.get(k) ?? "")
+    }
+
+    let reviewed=opts.data.contains("intent") && std.json.decode<Intent>(opt(opts,"intent","{}"))?.review.required
+    if reviewed && !opts.data.contains("preset") {opts.data.insert("preset","balanced")}
+    if required_review && !reviewed {
+        reject_input("The saved project requires an engineering review. Keep the review when replacing intent.")?
+    }
+    move opts
+}
+
+fn execute(mode: str, o: Options, root: str) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError, std.json.Bad, zip.Error } {
+    let unused = Vec.new<u8>()
+    execute_job(mode,o,root,false,mut unused)?
+}
+
+fn execute_job(mode:str,o:Options,root:str,capture:bool,mut artifact:Vec<u8>) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError, std.json.Bad, zip.Error } {
+    if o.data.contains("copy_bridge") {
+        if !among(["plan","estimate","export","package","slice"],mode) || o.data.contains("reference") {
+            reject_input("Copy bridges in a separate experimental plan, estimate, slice or export.")?
+        }
+        let parsed=o.clone()
+        let names=opt(o,"copy_bridge","")
+        let _=parsed.data.remove("copy_bridge")
+        return resolved_job(mode,parsed,root,capture,mut artifact,.Some(move names))?
+    }
+    resolved_job(mode,o,root,capture,mut artifact,.None)?
+}
+
+fn resolved_job(mode:str,o:Options,root:str,capture:bool,mut artifact:Vec<u8>,pattern:Option<str>) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError, std.json.Bad, zip.Error } {
+    if capture && mode!="package" { reject("Only X1C packages support in-memory benchmarking")? }
+    let timer = std.time.Timer.start()
+    let input = scoped(root,opt(o,"model",""))?
+    let profiles = opt(o,"load_settings","")
+    let local=o.data.contains("tune_bolt") || o.data.contains("tune_path")
+    let wide=o.data.contains("process")
+    let opts=if wide {wide_options(mode,o,input)?} else if local {
+        if !among(["estimate","package","export"],mode) || o.data.contains("reference") || o.data.contains("compare_seams") {
+            reject("Tune only with estimate, package or export and without a reference or seam comparison")?
+        }
+        if mode!="estimate" && !o.data.contains("max_grams") && !o.data.contains("max_minutes") {
+            reject("Set a time or PLA budget before writing a tuned result")?
+        }
+        let parsed=o.clone()
+        let _bolt=parsed.data.remove("tune_bolt")
+        let _path=parsed.data.remove("tune_path")
+        job_options(parsed,root,input)?
+    } else if mode=="package" && o.data.contains("finish_control") {
+        let parsed=o.clone()
+        let _=parsed.data.remove("finish_control")
+        job_options(parsed,root,input)?
+    } else {job_options(o,root,input)?}
+    if o.data.contains("compare_seams") && mode!="estimate" { reject("Use compare_seams only with estimate")? }
+    let preset = preset_for(opts)
+    let job = to_job(opts,mode,preset)?
+    if wide {job.nozzle_mm=0.6}
+    if job.support_cap>0 && (!among(["estimate","package","plan","export"],mode) || o.data.contains("reference") || wide) {
+        reject_input("Use support_cap with a separate 0.4 mm X1C estimate, package or editable project.")?
+    }
+    if job.limit_flow && !among(["estimate","package","plan","export"],mode) {reject_input("Use limit_flow with an X1C package, estimate or editable project.")?}
+    if job.root_target_mm!=0 && (!among(["package","export","estimate","plan"],mode) || o.data.contains("reference")) {
+        reject("Use support root extensions in a separate experimental plate without a Studio reference")?
+    }
+    if job.slot_gap_mm>0.0 && (!among(["package","export","estimate","plan"],mode) || o.data.contains("reference")) {reject("Set slot clearance on a separate experimental X1C project")?}
+    if job.fixed_tabs && (!among(["package","export","estimate","plan"],mode) || o.data.contains("reference")) {reject("Use fixed tabs in a separate experimental X1C project")?}
+    if job.tapered_edges && (!among(["package","export","estimate","plan"],mode) || o.data.contains("reference")) {reject("Use taper recovery in a separate experimental X1C project without a Studio reference")?}
+    if !job.pin_routes.is_empty() && !among(["package","export","estimate","plan"],mode) {
+        reject("Use an editable project or an audited X1C package with pin routes")?
+    }
+    job.mesh = input.clone()
+    if !capture && mode!="estimate" { job.output = scoped(root,job.output)? }
+    if !capture && (mode == "export" || mode == "package") && std.path.resolve(job.output)? == std.path.resolve(input)? { reject("Choose a separate 3MF output file")? }
+    if !capture && (mode == "export" || mode == "package") && opts.data.contains("add") {
+        for path in std.json.decode<Vec<str>>(opt(opts,"add","[]"))? {
+            if std.path.resolve(job.output)? == std.path.resolve(scoped(root,path)?)? { reject("Cannot overwrite a source model")? }
+        }
+    }
+    let guard=FinishGuard{}
+    let control=opt(o,"finish_control","")
+    if o.data.contains("finish_control") {
+        if mode!="package" || job.finish.speed==0 || control.is_empty() || o.data.contains("reference") {
+            reject("Use finish_control for a package with an experimental wall limit and no Studio reference")?
+        }
+        if control!="auto" {
+            control=scoped(root,control)?
+            if !capture && std.path.resolve(control)?==std.path.resolve(job.output)? {reject("Cannot overwrite the finish control")?}
+        }
+    }
+    let force = root.is_empty() && flag(o,"force",false)?
+    let preview = if flag(o,"preview",false)? && mode != "plan" && mode != "export" && mode != "package" { std.path.with_extension(job.output,"svg") ?? "" } else { "" }
+    if !capture && !force && mode != "plan" && mode!="estimate" {
+        if std.sys.Fs.exists(job.output)? { reject_input("Output already exists")? }
+        if !preview.is_empty() && std.sys.Fs.exists(preview)? { reject_input("Preview already exists")? }
+    }
+    let board = open_board(input,opts,root)?
+    if wide {
+        if board.items.len()!=1 || board.assets.len()!=1 {reject("A single model is required for the 0.6 mm study.")?}
+        board.items[0].filament=1
+        board.items[0].keep_center=false
+    }
+    // Explicit one-part axis selection also applies to a saved project
+    // with a local orientation override. Preserve it when not specified.
+    if board.items.len()==1 && o.data.contains("orientation") {board.items[0].axis= -2}
+    if pattern is .Some(names) {
+        expand_bridges(mut job,board.items,names)?
+        opts.data.insert("intent",std.json.encode(job.intent))
+        opts.studio_config=""
+    }
+    let timings = Timing { mesh_ms: timer.elapsed_ns().to_f64()/1e6 }
+    for m in board.assets { validate(m)? }
+    timings.validation_ms = timer.elapsed_ns().to_f64()/1e6-timings.mesh_ms
+    let plan = arrange(board.assets,board.items,job)?
+    compact_request(mut board,mut plan,job,opts,mode)?
+    if (job.limit_flow || job.limit_wipes) && o.data.contains("reference") {reject_input("Motion limiting requires a separate run without a Studio reference.")?}
+    if named_seats(job.intent) && o.data.contains("reference") {reject("Assigned bridges require a separate experiment without a Studio reference")?}
+    let compare_seats=flag(o,"compare_counterbores",false)?
+    let measure=flag(o,"measure_paths",false)?
+    if (compare_seats || measure) && mode!="plan" {reject("Use compare_counterbores or measure_paths with plan")?}
+    if compare_seats && !seat_compare_allowed(job,plan) {reject("Compare one X1C bridge experiment with support enabled and no fit minimum or mandatory review")?}
+    let rehearsal=flag(o,"ams_rehearsal",false)?
+    if rehearsal && (mode!="plan" || !plan.tools.preview_only) {reject("Use AMS rehearsal with a two-slot plan")?}
+    if job.ams_fit_tower && (!plan.tools.order.available || !among(["plan","export"],mode) || o.data.contains("reference")) {reject("Tower fitting needs a two-slot X1C plan or editable project without a reference")?}
+    if job.ams_order=="auto" {
+        if !plan.tools.order.available || !among(["plan","export"],mode) {reject("Auto order needs a two-slot X1C plan or editable export")?}
+        if o.data.contains("reference") {reject("Use --ams-order studio to compare a reference")?}
+    }
+    if plan.tools.preview_only && mode!="plan" && mode!="export" { reject_input("Two-colour X1C plates support plan, studio preview and editable 3MF export only. Machine output requires a complete purge and tool-change sequence.")? }
+    timings.orientation_ms = timer.elapsed_ns().to_f64()/1e6-timings.mesh_ms-timings.validation_ms
+    let trials = Vec.new<Trial>()
+    let strategy = preset.clone()
+    let budgeted=(mode=="package" || mode=="estimate") && (o.data.contains("max_grams") || o.data.contains("max_minutes"))
+    let grams = real(o,"max_grams",1e9,0.01,50000.0)?
+    let minutes = real(o,"max_minutes",1e9,0.01,50000.0)?
+    if budgeted && (!job.experimental || o.data.contains("reference")) {
+        reject("X1C budget search requires --experimental and cannot use a reference")?
+    }
+    if mode=="export" && !local && (o.data.contains("max_minutes") || o.data.contains("max_grams")) {
+        reject("For editable export with a budget select tune_bolt or tune_path")?
+    }
+    let stats = Stats {}
+    let winner=PricedProgram {bytes:std.bytes.Bytes.new()}
+    let tuning=LocalReport{}
+    if local {
+        let search_timer=std.time.Timer.start()
+        let id=local_target(job.intent,o)?
+        let selected=tune_local(board,job,mut plan,id,grams,minutes,mode=="package")?
+        tuning=move selected.report
+        stats=move selected.stats
+        winner=move selected.program
+        strategy="local"
+        if tuning.selected<0 {
+            if mode!="estimate" {reject("No local option satisfies the limits and coverage checks. Use estimate to inspect the candidates.")?}
+        } else if tuning.selected>0 {
+            set_local_value(mut job.intent,id,tuning.rows[tuning.selected.to_u64()].value)
+        }
+        timings.search_ms=search_timer.elapsed_ns().to_f64()/1e6
+    } else if mode == "optimize" || budgeted {
+        let search_timer=std.time.Timer.start()
+        let templates=if budgeted {x1c_scripts()?} else {MachineScripts{}}
+        let search = (o.data.contains("max_grams") || o.data.contains("max_minutes")) && !opts.data.contains("density")
+        let names: Vec<str> = [preset.clone()]
+        if preset == "strength" { names.push("targeted"); names.push("lean") }
+        // A machine experiment must never silently drop its reinforcement
+        // to meet a budget. Stay in the requested family of recipes.
+        if !budgeted {
+            for name in ["balanced","fast","strength"] { if name != preset { names.push(name.clone()) } }
+        }
+        let found = false
+        let fastest: f64 = 1e12
+        for name in names {
+            let candidate = to_job(opts,if budgeted {mode.clone()} else {"measure"},name)?
+            candidate.output = job.output.clone()
+            let initial = arrange(board.assets,board.items,candidate)?
+            // Only sparse density changes within a family. Recut when the
+            // strategy changes, since wall counts and contact paths may differ.
+            let sections=if budgeted {
+                let _bounds=x1c_bounds(initial,candidate)?
+                sections_for(board,candidate,mut initial)?
+            } else {Vec.new<Vec<Section>>()}
+            let cache=if budgeted {slice_support(board,candidate,initial,sections)?} else {SupportPlan{}}
+            let low: f64 = 0.08
+            let high: f64 = 0.90
+            let refine = search && (candidate.strength || budgeted) && !found
+            let steps = if refine { 7u64 } else { 1u64 }
+            for j in 0..steps {
+                let t = Timing {}
+                let pose=initial.clone()
+                let priced=PricedProgram {bytes:std.bytes.Bytes.new()}
+                let result=if budgeted {
+                    let body=std.bytes.Bytes.new()
+                    let layers=Vec.new<PlateLayer>()
+                    let issue=WallIssue{}
+                    let trial=run_supported(candidate,pose,sections,cache,mut issue,mut t,mut layers,mut body,true,templates,false)?
+                    priced=price_program(pose,candidate,templates,body,mut trial)?
+                    apply_prediction(mut trial,priced.schedule)
+                    move trial
+                } else {sliced(board,candidate,mut pose,mut t)?}
+                let mass=if budgeted {result.estimated_grams_pla} else {result.volume_mm3*0.00124}
+                let seconds=if budgeted {result.estimated_total_seconds} else {result.seconds}
+                let ok = mass <= grams && seconds <= minutes*60.0
+                trials.push(Trial { strategy: name.clone(), density: candidate.density, grams: mass, minutes: seconds/60.0, feasible: ok })
+                let better = if preset == "fast" { seconds < fastest } else { !found || (strategy == name && job.density < candidate.density) }
+                if ok && better {
+                    strategy = name.clone()
+                    job = candidate.clone()
+                    job.mode = mode.clone()
+                    job.mesh = input.clone()
+                    if budgeted {
+                        plan=move pose
+                        stats=move result
+                        if mode=="package" { winner=move priced }
+                    } else { plan = arrange(board.assets,board.items,job)? }
+                    fastest = seconds
+                    found = true
+                }
+                if budgeted && (!refine || (j==1 && !ok && candidate.density==low)) {break}
+                if ok { low = candidate.density } else { high = candidate.density }
+                if j == 0 && !ok { candidate.density = low }
+                else if !ok && j == 1 && candidate.density == low { break }
+                else { candidate.density = ((low+high)*5000.0).round()/10000.0 }
+            }
+            if budgeted && found {break}
+        }
+        if !found { reject("No strategy meets the budgets")? }
+        timings.search_ms=search_timer.elapsed_ns().to_f64()/1e6
+    }
+    let colour = Vec.new<ColourCheck>()
+    let diagnostic = mode=="plan" && o.data.contains("reference")
+    if diagnostic && !plan.tools.preview_only { reject("A plan reference requires a two-colour project. Use package --reference for single-colour G-code.")? }
+    let checking = o.data.contains("reference") && (mode=="package" || mode=="slice")
+    if checking && job.experimental { reject_input("Experimental output cannot be submitted for baseline verification")? }
+    let parity = if job.experimental || job.ams_fit_tower || job.ams_order=="auto" { "experimental" } else { "unverified" }
+    let checks = Vec.new<PlateCheck>()
+    let other_roof_checks = Vec.new<PlateCheck>()
+    let guarded = if checking { scoped(root,opt(o,"reference",""))? } else { "" }
+    if checking && std.path.resolve(guarded)?==std.path.resolve(job.output)? { reject("Cannot overwrite the reference")? }
+    if mode == "export" {
+        if !job.pin_routes.is_empty() || !job.roundness_holes.is_empty() {let _=sections_for(board,job,mut plan)?}
+        std.sys.Fs.write_atomic(job.output,model_archive(board,plan,job)?)?
+    } else if budgeted || local {
+        if (!local || tuning.selected>=0) && (stats.estimated_grams_pla>grams || stats.estimated_total_seconds>minutes*60.0) {
+            reject("Final machine estimate exceeds the requested budget")?
+        }
+        if mode=="package" {
+            let archive_timer=std.time.Timer.start()
+            let payload=build_archive(board,plan,job,winner.bytes,winner.schedule,stats,opts.studio_config,winner.leveling,o.serial_archive,mut timings.parallel_archive)?
+            timings.packing_ms=archive_timer.elapsed_ns().to_f64()/1e6
+            timings.archive_ms=archive_timer.elapsed_ns().to_f64()/1e6
+            if !control.is_empty() {guard=finish_control(board,job,plan.finish_axis,x1c_scripts()?,control,payload)?}
+            if !finish_blocked(guard) {
+                if capture {artifact=move payload}
+                else {std.sys.Fs.write_atomic(job.output,payload)?}
+            }
+        }
+        job.body_only=false
+    } else if mode == "package" || mode=="estimate" {
+        let template_timer=std.time.Timer.start()
+        let scripts = x1c_scripts()?
+        timings.template_ms=template_timer.elapsed_ns().to_f64()/1e6
+        let spool = std.bytes.Bytes.new()
+        let (made,sections)=build_spool(board,job,mut plan,mut timings,mut spool,scripts)?
+        stats=move made
+        if mode=="estimate" {
+            let schedule = estimate_program(plan,job,scripts,spool,mut stats)?
+            apply_prediction(mut stats,schedule)
+        } else {
+            let archive_timer=std.time.Timer.start()
+            let priced=price_program(plan,job,scripts,spool,mut stats)?
+            apply_prediction(mut stats,priced.schedule)
+            let pack_timer=std.time.Timer.start()
+            let payload=build_archive(board,plan,job,priced.bytes,priced.schedule,stats,opts.studio_config,priced.leveling,o.serial_archive,mut timings.parallel_archive)?
+            timings.packing_ms=pack_timer.elapsed_ns().to_f64()/1e6
+            timings.archive_ms=archive_timer.elapsed_ns().to_f64()/1e6
+            if checking {
+                let layers=Vec.new<PlateLayer>()
+                let actual = parse_programs(job.output,payload.clone())?
+                let expected = programs(guarded)?
+                let result = verify_programs(expected,actual)
+                // Studio can choose either winding for this shell. Reuse
+                // sections, regenerate motion and timing, compare whole files.
+                if !result.exact && stats.has_roof_variant && !opts.data.contains("roof_path") {
+                    let alt = job.clone()
+                    alt.roof_path = "cooled"
+                    layers.clear()
+                    spool.clear()
+                    let pass = Timing {}
+                    let alt_stats = run_layers(board,alt,plan,sections,mut pass,mut layers,mut spool,true,scripts)?
+                    timings.support_ms += pass.support_ms
+                    timings.paths_ms += pass.paths_ms
+                    timings.gcode_ms += pass.gcode_ms
+                    let alt_timer=std.time.Timer.start()
+                    let candidate = plate_archive(board,plan,alt,scripts,spool,mut alt_stats,opts.studio_config)?
+                    timings.archive_ms+=alt_timer.elapsed_ns().to_f64()/1e6
+                    let second = verify_programs(expected,parse_programs(alt.output,candidate.clone())?)
+                    if second.exact {
+                        other_roof_checks = move result.plates
+                        result = move second
+                        payload = move candidate
+                        stats = move alt_stats
+                        job = move alt
+                    } else { other_roof_checks = move second.plates }
+                }
+                parity = if result.exact { "exact" } else { "mismatch" }
+                checks = move result.plates
+            }
+            if !control.is_empty() {guard=finish_control(board,job,plan.finish_axis,scripts,control,payload)?}
+            if !finish_blocked(guard) {
+                if capture { artifact=move payload }
+                else if parity!="mismatch" { std.sys.Fs.write_atomic(job.output,payload)? }
+            }
+        }
+        job.body_only = false
+    } else if mode=="plan" && (measure || job.root_target_mm!=0 || !job.pin_routes.is_empty() || !job.roundness_holes.is_empty() || plan.tools.preview_only || job.counterbore_hole_bridging!="none" || named_seats(job.intent)) {
+        let preview_job = job.clone()
+        preview_job.mode = "measure"
+        if diagnostic || rehearsal || compare_seats {
+            let sections = sections_for(board,preview_job,mut plan)?
+            let layers = Vec.new<PlateLayer>()
+            let spool = std.bytes.Bytes.new()
+            stats = run_layers(board,preview_job,plan,sections,mut timings,mut layers,mut spool,true,MachineScripts {})?
+            if diagnostic {
+                let files = programs(scoped(root,opt(o,"reference",""))?)?
+                colour.push(colour_reference(plan,job,layers,opts.change_script,files)?)
+                parity = "multicolour_preview_only"
+                if rehearsal {
+                    let .Some(src)=files.data.get_view(files.names[0]) else {fail std.Malformed {at:0}}
+                    stats.ams=rehearse(plan,job,layers,opts.change_script,std.text.from_utf8_slice(src.view_of())?)?
+                }
+            } else if compare_seats {
+                let check=compare_seat_support(board,preview_job,plan,layers,stats,spool)?
+                stats.seat_support=check
+            } else if rehearsal {stats.ams=rehearse(plan,job,layers,opts.change_script,"")?}
+        } else { stats = sliced(board,preview_job,mut plan,mut timings)? }
+    } else if mode=="plan" && ring_requested(job) {
+        let sections=sections_for(board,job,mut plan)?
+        let timer=std.time.Timer.start()
+        let cached=slice_support(board,job,plan,sections)?
+        stats.canopy=cached.masks[0].canopy.clone()
+        stats.support_reach.pull=cached.pull
+        timings.support_ms=timer.elapsed_ns().to_f64()/1e6
+    } else if mode != "plan" {
+        let middle = plan.layers/2+1
+        for p in plan.parts { middle = std.num.min(middle,p.layers/2+1) }
+        let layer = integer(o,"preview_layer",middle,1,plan.layers)?
+        if checking {
+            let tmp = std.r#test.TempDir.with_prefix("verify")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let candidate = job.clone()
+            candidate.output = std.path.join(tmp.path(),"candidate.gcode")
+            stats = sliced(board,candidate,mut plan,mut timings)?
+            let result = verify_paths(guarded,candidate.output)?
+            parity = if result.exact { "exact" } else { "mismatch" }
+            checks = move result.plates
+            if result.exact { std.sys.Fs.write_atomic(job.output,std.sys.Fs.read(candidate.output)?)? }
+        } else { stats = sliced(board,job,mut plan,mut timings)? }
+        if parity!="mismatch" && !preview.is_empty() { preview_svg(job.output,preview,plan.selected,std.num.min(layer,plan.layers))? }
+    }
+    if flag(o,"compare_seams",false)? {
+        let comparison=compare_seams(board,job,stats)?
+        stats.aligned_control=move comparison
+    }
+    let warnings = Vec.new<str>()
+    if job.support_base=="edge_ribs" {warnings.push(edge_summary(stats.strand))}
+    if job.support_base=="slim_ribs" {warnings.push("Slim ribs shorten stems between the bed and roofs. Check tall supports for flex.")}
+    if rib_base(job.support_base) {warnings.push("Straight ribs grow only from the bed. Inspect openings for trapped support, tall stems, short feet and uncovered roofs before use.")}
+    if job.support_base=="release" {warnings.push("Release removes support immediately above model shelves for a 0.30 mm lower gap. Check restart adhesion and roof coverage.")}
+    if stats.outline.missing_planes>0 || stats.outline.unmeasured>0 {
+        warnings.push("${outline_summary(stats.outline)} Inspect the model and paths. See stats.outline.")
+    } else if stats.folded_walls>0 {warnings.push("Skipped ${stats.folded_walls} small wall loops without room for their inset. Check small features starting on layer ${stats.folded_layers[0]}. See stats.folded_layers.")}
+    if wide {warnings.push("Exterior wall feed is reserved before cooling other moves. Check minimum layer time and cooling on short layers.")}
+    if wide {warnings.push("Offline 0.6 mm X1C study. Recentered geometry only, one PLA spool, grid infill. Imported settings and tool assignments are ignored. No machine cycle.")}
+    if job.tapered_edges {warnings.push("Experimental tapered edges · ${stats.tapered_edges.lines} narrow extensions in this calculation. Inspect thin ends and adhesion. Exported settings alone do not confirm recovery.")}
+    if job.edge_allowance_mm>0.0 {warnings.push("Edge allowance up to ${mm3dp(job.edge_allowance_mm)} mm per side on all recovered tips. Review mating surfaces.")}
+    if !job.pin_routes.is_empty() {warnings.push("Experimental support routing. Check underside coverage, adhesion and physical pin fit before use.")}
+    for part in plan.parts {
+        for r in part.cleanup {
+            let label=if r.from_project {"Saved cleanup history, current geometry matched"} else {"In-memory STL cleanup, source unchanged"}
+            warnings.push("${part.item.name} · $label · ${r.opposed_pairs} opposed pairs removed. Inspect thin details and mating surfaces.")
+        }
+    }
+    for f in job.intent.features {
+        if f.bridge=="sacrificiallayer" {warnings.push("${f.name} · Punch out the bridge film before fitting the bolt.")}
+        if f.bridge=="partiallybridge" {warnings.push("${f.name} · Check the open passage and shoulder for sag before fitting the bolt.")}
+    }
+    for j in 0..stats.passage_checks.len() {
+        let a=stats.passage_checks[j].landing
+        if a.under_target>0 {
+            warnings.push("Counterbore ${j+1} · ${a.under_target} of ${a.ends} bridge ends below ${a.target_mm} mm nominal overlap on layer ${a.layer}. Inspect backing and compare another slice.")
+        }
+    }
+    if job.counterbore_hole_bridging=="sacrificiallayer" {warnings.push("Punch out the thin bridge membrane before fitting bolts. Test on scrap first.")}
+    if job.support_cap>0 {warnings.push("Experimental support deposits capped at ${job.support_cap} mm/s including the first layer. Check stats.x1c_motion.support_feed in the estimate or package. Wipes and travel have separate feeds.")}
+    if job.limit_flow {warnings.push("Model flow limit applies to packaged X1C motion. Check stats.flow_limited_moves and stats.x1c_motion.flow in estimate or package. Hardware untested.")}
+    if job.limit_wipes {warnings.push("Wipe limits apply to single-spool model motion in X1C packages and estimates. Printer behavior remains untested.")}
+    if job.counterbore_hole_bridging=="partiallybridge" {warnings.push("Experimental open bridges. Check sag, bolt clearance and shoulder seating on a test print.")}
+    if job.sample_support=="full" {warnings.push("Bottom test only · ${plan.layers} of ${plan.source_layers} layers. Full-height support projection retained. Expect extra freestanding stems. Compare motion and inspect removal before use.")}
+    else if job.sample_layers>0 {warnings.push("Bottom test only · ${plan.layers} of ${plan.source_layers} layers. Supports and top shells replanned. Compare the first three layers against the full slice.")}
+    if plan.tools.preview_only {
+        if job.ams_fit_tower {warnings.push("Experimental tower fit. Inspect plan.tools.tower.shift_mm and verify the return route before relying on this layout.")}
+        if job.ams_order=="auto" {warnings.push("Experimental AMS order. Model slots stay fixed. Engineering Slicer saves this setting in the editable project. Other slicers may choose a different order.")}
+        warnings.push("Two-colour preview only. Time and model material exclude swaps and tower paths. Separate tower volumes are in plan.tools.tower.")
+        if !plan.tools.priced { warnings.push("Flush cost is unknown. Load a two-colour Studio profile to calculate it.") }
+    }
+    if !other_roof_checks.is_empty() && parity=="exact" {
+        warnings.push("The default bridge shell differed. The cooled shell matched all reference bytes.")
+    }
+    if mode=="plan" { job.output = "" }
+    if finish_blocked(guard) {
+        warnings.push("Wall feed comparison failed. No output was written.")
+        job.output=""
+    }
+    if parity=="mismatch" {
+        warnings.push("G-code mismatch. No output or preview was written.")
+        preview = ""
+        job.output = ""
+    }
+    if mode=="package" && studio_motion(job) && !opts.studio_config.is_empty() { warnings.push("Engineering Slicer generated the program using the BambuStudio 02.09.02.65 compatibility header. The header does not establish parity or printer safety.") }
+    if local && tuning.selected<0 {warnings.push("No feasible option. Stats and settings show the starting design for diagnosis only.")}
+    if budgeted && !local {warnings.push("Candidate budgets include X1C setup and calibration. Strategy ranks recipes. Strength remains untested.")}
+    if job.seam_position=="distributed" && mode!="export" && mode!="plan" {
+        warnings.push(if stats.bore_seams.starts==0 {"No eligible round bore walls. Ordinary seams were used."} else {"Distributed bore starts are a geometry experiment. No strength gain has been measured."})
+    }
+    for e in stats.effects {
+        if e.role=="load_path" && e.direct_layers<e.layers {
+            warnings.push("${e.name} has a direct road on ${e.direct_layers} of ${e.layers} active layers. Inspect interruptions and move anchors if needed.")
+        }
+    }
+    if job.intent.review.required {
+        if !stats.review.checked {
+            stats.review.loads=screen_loads(job,plan.parts[0].axis)
+            stats.review.load_z_fraction=plan.selected.load_z_fraction
+            stats.review.next_action=review_problem(job,plan)
+            if stats.review.next_action.is_empty() {stats.review.next_action="Run estimate to check the full geometry, support placement and reinforcement."}
+        }
+        warnings.push(if stats.review.checked {"Engineering constraints checked against the configured geometry and paths. Strength and support removal are unverified."} else {"Design review pending. An editable plan is not a completed check."})
+    }
+    if !job.intent.features.is_empty() {warnings.push("Part intent uses local toolpaths. Confirm fit, remaining stock and load path coverage. No strength or drilling performance is proven.")}
+    if job.experimental { warnings.push("Experimental settings enabled. Excluded from Studio parity.") }
+    if mode == "export" { warnings.push("Engineering Slicer project saved. In Bambu Studio, select printer, filament and process again.") }
+    else if mode=="estimate" { warnings.push("Offline X1C estimate assumes ${plate_label(job.build_plate)} and Generic PLA. No output written. Hardware unverified.") }
+    else if mode == "package" { warnings.push("Experimental offline X1C archive for ${plate_label(job.build_plate)} and Generic PLA. Hardware unverified. Estimated total includes setup and shutdown. Estimated material includes calibration lines.") }
+    else if mode=="plan" {
+        if !stats.paths_measured {warnings.push("Toolpaths were not measured. Ignore zero motion and material fields. Use --measure-paths true for a full plan.")}
+        warnings.push("Plan only. No machine output written.")
+    }
+    else if job.body_only { warnings.push("Motion body only. Do not print directly. Machine setup, priming and shutdown are absent.") }
+    else { warnings.push("Experimental generic Marlin profile. Review before use.") }
+    for i in 0..plan.parts.len() {
+        if plan.parts[i].brim_skipped { warnings.push("Automatic brim skipped on part ${i+1}. Inspect contact outline and supports.") }
+        if plan.parts[i].repaired_bottom>0 { warnings.push("Part ${i+1} reused the next printable cross-section for ${plan.parts[i].repaired_bottom} thin bottom layers. Inspect the contact area.") }
+        if plan.parts[i].empty_top>0 { warnings.push("Part ${i+1} has ${plan.parts[i].empty_top} terminal sections too narrow for a Classic wall. Inspect the top of the part.") }
+        if plan.parts[i].trimmed > 0 { warnings.push("Part ${i+1} omitted ${plan.parts[i].trimmed} terminal layers below minimum width") }
+    }
+    if stats.base_model_mm3>0.0 && stats.base_model_mm3/job.initial_height<1.0 {
+        warnings.push("Less than 1 mm² of nominal first-layer model material. Inspect adhesion and orientation.")
+    }
+    if job.finish.speed>0 {warnings.push("Experimental wall feed ceiling of ${job.finish.speed} mm/s on ${finish_description(job)}. Review cooling, seam appearance and actual surface finish.")}
+    if contact_brim(job.brim_type) {
+        warnings.push("Contact landings intentionally touch layer two. Inspect fusion, removal and loose lines. Each exposed end needs bed adhesion.")
+        if job.brim_type=="slotted_landings" {
+            let gap=job.slot_gap_mm.max(0.06)
+            warnings.push("Slotted tabs target ${fixed2(gap)} mm air per side with ${fixed2(slot_width(gap))} mm lines. Inspect adhesion, joined lines and torn walls.")
+            if job.slot_gap_mm>0.0 && stats.landings.checked && stats.landings.slotted==0 {warnings.push("No slotted tab was placed. Slot clearance did not change any line.")}
+        }
+        if stats.landings.checked && stats.landings.tabs.is_empty() {warnings.push("No eligible contact tab. Review the original wall gaps.")}
+    }
+    if job.brim_type=="tabs" {
+        if job.tab_margin_mm>0.0 {warnings.push("Tab margin is a combined XY edge allowance for a pair of lines. The connector footprint budget uses nominal width. Tighter spacing can cause ridges and marks. Inspect layer two and removal.")}
+        if job.fixed_tabs {warnings.push("Strand routes take priority over tab area. Check the narrow joint for detachment and scarring. Nominal clearance cannot predict material spread.")}
+        if stats.tabs.under_flare {warnings.push("The tab connector centerline can lie under layer two. Check for fusion and surface marks. Do not rely on this narrow connection for stability.")}
+        else if stats.tabs.neck_bound_mm2>0.0 {warnings.push("One tab connection lies under the flare. Inspect for fusion before removal.")}
+        warnings.push("Experimental first-layer tabs use zero gap. Inspect contact, removal and the layer above. Tab paths leave model and support untrimmed.")
+    }
+    if stats.strand.root_study.target_mm!=0 {
+        let r=stats.strand.root_study
+        warnings.push("Experimental support roots · ${r.extended} extended, ${r.short_after} below the ${r.target_mm} mm target. Inspect adhesion and removal.")
+    }
+    if job.brim_type=="anchor" {
+        warnings.push("Experimental anchor surrounds the convex footprint and trims first-layer support. Check bonding, support continuity and removal.")
+        if stats.anchor_brim.layer2_overlap_mm2>0.01 { warnings.push("Layer 2 extends over the anchor. Check for fusion before relying on clean removal.") }
+        if job.brim_object_gap>0.0 { warnings.push("Positive brim gap can leave the anchor detached.") }
+    }
+    if job.support_base=="canopy" {
+        warnings.push("Experimental Canopy supports. Check tip overlap, slender stems, removal access and local gaps even if total area limits pass.")
+        if ring_requested(job) && !stats.support_reach.pull.clear {warnings.push("No ring exit demonstrated at this margin. Inspect both routes in roofs before printing.")}
+        if stats.canopy.ring.first_layer>0 {warnings.push("Ring support in a narrow opening. Confirm a removal path and clearance before use. Inspect layers ${stats.canopy.ring.first_layer}–${stats.canopy.ring.last_layer}.")}
+    }
+    if stats.support_reach.empty_layers>0 {
+        warnings.push("No support lines below ${stats.support_reach.empty_layers} requested roof layers. Inspect model layer ${stats.support_reach.first_empty_model_layer}.")
+    }
+    if job.support_base=="strand" {
+        warnings.push("Experimental tapered supports. Check slender roots, overhang reach, tip overlap and removal. Continuity alone cannot establish stiffness or print quality.")
+    }
+    if job.support_base=="hybrid" {
+        if stats.hybrid.branches==0 {warnings.push("No clear span for shared stems. Kept Standard support.")}
+        else {warnings.push("Experimental shared support stems. Inspect fork continuity, stiffness and removal. Original support gaps may remain.")}
+    }
+    if job.support_base=="fold" {
+        warnings.push("Experimental folded supports grow from the bed only. Review unreachable overhangs, thin stems, branches and adhesion.")
+        if !stats.support_pad.active {warnings.push("Kept the folded first layer because a wider pad would reduce alignment.")}
+    }
+    if stats.support_reach.model_layer>0 {
+        let r=stats.support_reach
+        let delta=if fine_strand(job) {3u64} else {2u64}
+        let plane=if r.model_layer>delta {" and support layer ${r.model_layer-delta}"} else {""}
+        warnings.push("Approximately ${fixed2(r.far_mm2)} mm² of overhang targets lie over 1.68 mm from support at the planned gap. Inspect model layer ${r.model_layer}${plane}.")
+        if r.below_gap_mm2>0.0 {warnings.push("Includes ${fixed2(r.below_gap_mm2)} mm² on model layers 2–3 with too little space for the release gap.")}
+    }
+    if stats.support_pad.active {
+        warnings.push("Experimental support pad. Check bed contact and support removal. Use inspect --support-audit true for higher layers.")
+        if job.support_base=="column" {warnings.push("Column also changes support projections and hatching above the bed.")}
+    }
+    if job.base_detail=="retain" {
+        if stats.retained_base {warnings.push("Narrow rectangular base retained with a center fill. Check first-layer spread and fit.")}
+        else {warnings.push("No eligible narrow rectangular base. First-layer process unchanged.")}
+    }
+    if !stats.skin_repairs.is_empty() {warnings.push("Rebuilt ${stats.skin_repairs.len()} solid fill regions after an area mismatch. Check the fill and bridges starting on layer ${stats.skin_repairs[0].layer}.")}
+    if !stats.fine_wall_layers.is_empty() {warnings.push("Recovered wall contours on ${stats.fine_wall_layers.len()} layers with a finer inset grid. Inspect layer ${stats.fine_wall_layers[0]}.")}
+    if plan.recovered_sections>0 {warnings.push("Recovered ${plan.recovered_sections} sections from closed source geometry before XY rounding")}
+    if plan.skipped_degenerate > 0 { warnings.push("Collapsed facets discarded") }
+    let issue_text=access_conflict(stats.support_access,true)
+    if !issue_text.is_empty() {warnings.push(move issue_text)}
+    if stats.support_access.checked && stats.support_layers>0 {
+        warnings.push("Air connectivity uses the sliced model after bed removal. It cannot prove tool clearance or support removal.")
+    }
+    if stats.overhang_layers > 0 { warnings.push("Inspect supports and overhangs") }
+    if !wide && (((input.ends_with(".3mf") || input.ends_with(".3MF")) && !opts.data.contains("project_restored")) || !profiles.is_empty()) { warnings.push("Partial settings import. Placement, modifiers, materials and machine macros require review.") }
+    Report { finish_guard:move guard,tuning:move tuning,other_roof_checks:move other_roof_checks,colour:move colour,parity:move parity,checks:move checks,timings: move timings, plan: move plan, stats: move stats, elapsed_ms: timer.elapsed_ns().to_f64()/1e6, workers: std.tasks.Tasks.width(), candidates: move trials, settings: move job, strategy: move strategy, warnings: move warnings, preview: move preview }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.json.Bad, zip.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0]=="live" {return live_cli(args)?}
+        if !args.is_empty() && args[0]=="live-mcp" {serve("",true)?;return 0}
+        if args.is_empty() || args[0] == "studio" || args[0].starts_with("-psn_") {
+            let starter=starter_model()?
+            let inputs: Vec<str> = ["studio",move starter]
+            if args.len() > 1 && args[1].starts_with("--") {
+                for i in 1..args.len() { inputs.push(args[i].clone()) }
+            }
+            let starter_only=args.len()<2 || inputs.len()>2
+            let opts = if starter_only { arguments(inputs)? } else { arguments(args)? }
+            if starter_only && !opts.data.contains("plate") && !opts.data.contains("load_settings") && opt(opts,"machine","x1c")=="x1c" {
+                opts.data.insert("plate","supertack")
+            }
+            provide {ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+                return desktop(opts)?
+            }
+        }
+        if args[0] == "--help" {
+            std.sys.Stdio.write_out("Engineering Slicer | Blood slicing workbench\n  engineering-slicer studio [MODEL] (native window)\n  engineering-slicer live status | live inspect [PAGE] | live find [WORDS] | live ACTION [VALUE] [REVISION] | live-mcp\n  engineering-slicer preflight\n  engineering-slicer compare-walls CANDIDATE.gcode.3mf --reference STUDIO.gcode\n  engineering-slicer prepare-project MODEL.stl --plate supertack [-o REVIEW.3mf] [--support] [--max-minutes N] [--max-grams N]\n  engineering-slicer viewer-copy PROJECT.3mf --plate supertack [--experimental] --download SAVED.gcode.3mf --expect-sha256 PROGRAM_SHA256 [--expect-archive-sha256 HEX] -o NEW.gcode (offline review only)\n  engineering-slicer package-checked PROJECT.3mf --plate supertack [--experimental] --expect-sha256 PROGRAM_SHA256 -o NEW.gcode.3mf\n  engineering-slicer channel-sample PART.stl --experimental --x MM --y MM --radius MM --base-z MM --top-z MM --access-diameter-mm MM [--brace-supports true [--coupon-layer N]] [--expect-sha256 HEX -o FILE.gcode.3mf]\n  engineering-slicer wall-sample PART.stl --experimental --x MM --y MM --z MM --base-z MM [--radius MM] [--centered true | --search-grid true] [--trim-tip true] [--crossing-speed 10..60] [--expect-sha256 HEX -o SAMPLE.gcode.3mf]\n  engineering-slicer auto-anchor PART.stl --experimental [--max-branches 1|2] [--route-access true [--access-diameter-mm 0.5..2] | --crossing-speed 10..60 --crossing-z MM] [--start-z MM --blocks N] [--expect-sha256 ARCHIVE_HASH -o NEW.gcode.3mf] (offline only)\n  engineering-slicer mixed-package PART.stl --experimental [--anchor-x X --anchor-y Y --anchor-z Z] --start-z MM --x X --y Y --radius R [--blocks N] --expect-sha256 TRIAL_HASH -o NEW.gcode.3mf (offline only)\n  engineering-slicer mixed-band PART.stl --experimental [--anchor-x X --anchor-y Y --anchor-z Z] --start-z MM --x MM --y MM --radius MM [--blocks 1..5]\n  engineering-slicer layer-band STANDARD.gcode.3mf --fine FINE.gcode.3mf --start-z MM --x MM --y MM --radius MM [--blocks 1..5]\n  engineering-slicer check-project PROJECT.3mf --plate supertack [--experimental] [--expect-sha256 HEX] [--pin-edge-mm MM] [--download SAVED.gcode.3mf [--expect-archive-sha256 HEX]]\n  engineering-slicer review-holes MODEL --experimental --plate supertack\n  engineering-slicer side-openings MODEL --experimental --plate supertack\n  engineering-slicer test-detail MODEL --experimental --plate supertack --pins JSON_ARRAY [--pitch-mm MM] [--layer-choice fine|clearance|time] [--bridge-fit] [--full-part]\n  engineering-slicer test-detail MODEL --experimental --plate supertack --opening ID --purpose pin --pin-mm 1.5 --radial-mm 0.1 [--layer-choice fine|clearance|time] [--bridge-fit] [--full-part]\n  engineering-slicer test-detail MODEL --experimental --plate supertack --through-mm 3.0 [-o test.gcode.3mf]\n  engineering-slicer package MODEL --experimental --plate supertack --layer 0.12 --support --support-base strand --sample-layers 21 --sample-support full -o test.gcode.3mf\n  engineering-slicer deposits test.gcode.3mf --reference full.gcode.3mf --require-prefix 16\n  engineering-slicer package MODEL --experimental --orientation z --plate supertack --sample-layers 21 -o bottom-test.gcode.3mf\n  engineering-slicer package MODEL --experimental --plate supertack --layer 0.12 --top 5 --bottom 5 -o fine.gcode.3mf\n  engineering-slicer check-finish CANDIDATE --reference CONTROL --finish-speed 40 [--finish-start N --finish-end M]\n  engineering-slicer package MODEL --experimental --plate supertack --finish-speed 40 --finish-control auto -o plate.gcode.3mf\n  engineering-slicer estimate MODEL.stl --experimental --support --support-route short [--support-base standard|pad|column|fold|hybrid|strand|canopy] [--reach-limit-mm2 AREA] [--min-near-mm2 AREA] [--record-roofs true] [--roof-pins JSON]\n  engineering-slicer roofs MODEL --experimental --support [--roof-layer N [--reference ALIGNED.gcode]] [--roof-pins JSON]\n  engineering-slicer inspect PLATE.gcode.3mf --bed-audit true --bed-map backing.svg [--bed-reference FULL.gcode.3mf]\n  engineering-slicer inspect PLATE.gcode.3mf --preview first.svg --support-audit true --x1c-audit true\n  engineering-slicer deposits SHORT.gcode.3mf --reference LOCAL.gcode.3mf\n  engineering-slicer pin-sample PROJECT.3mf --experimental --opening ID [--span-mm 26.5] -o sample.stl|sample.3mf\n  engineering-slicer tune-pins PROJECT.3mf --experimental [--max-loss-mm2 0] [--refine false] [-o tuned.3mf]\n  engineering-slicer specimen UPRIGHT.stl --height-mm 2.60 -o sample.stl\n  engineering-slicer tilt MODEL.stl [--layer 0.20|0.12] [--plane all --step-deg 5 --min-base-mm2 5 --max-height-mm 250 --margin-mm 7 --threshold-deg 30] [--protect x --max-protected-mm2 0] [--load X Y Z --max-load-z 0.2] [--all-poses true] [--min-tip-mm 0.17] [--max-low-mm2 50] [-o tilted.stl]\n  engineering-slicer tilt MODEL.stl --plane xy --degrees 134 --window-deg 0.5 --min-tip-mm 0.17\n  engineering-slicer finish NEW.gcode --reference OLD.gcode [--max-shift-mm 0.05] [--max-outer-speed 40] [--chart finish.svg]\n  engineering-slicer contour MODEL.stl --reference PLATE.gcode.3mf [--layer 0.12|0.20] [--orientation z] [--shift-x MM --shift-y MM]\n  engineering-slicer joint PART.stl --add MATE.stl\n  engineering-slicer clean MODEL.stl -o NEW.stl\n  engineering-slicer studio-parts PROJECT.3mf [--source-plate N --item N [--pose saved|model] [--source-sha256 SHA256] [-o NEW.3mf]]\n  engineering-slicer features MODEL [--orientation z]\n  engineering-slicer estimate|package|export MODEL --experimental [--recipe FILE] (--tune-bolt NAME | --tune-path NUMBER) [--max-grams N] [--max-minutes N]\n  engineering-slicer orient MODEL [--plate supertack] [--support] [--wall-contact true] [--limit-flow true --limit-wipes true] [--experimental --pins JSON] [--max-grams N] [--max-minutes N]\n  engineering-slicer plan|slice MODEL [--add MODEL] [--copies N] [--filament-ids JSON] [--edits JSON] [--overrides JSON] [--machine x1c] [--seam-position aligned|back|nearest|random|source|distributed] [--seam-gap 15] [--filter-out-gap-fill MM] [--roof-path bridge|cooled] [--foot-compensation 0.15] [--arc-fitting true|false] [--arc-tolerance 0.012] [--load-settings FILE] [-o FILE.gcode] [--preview] [--reference ORACLE.gcode] [--force]\n  engineering-slicer estimate MODEL --experimental --plate supertack --load 1 0 0 --seam-position distributed [--compare-seams]\n  engineering-slicer optimize MODEL --experimental [--max-grams N]\n  engineering-slicer export MODEL -o plate.3mf\n  engineering-slicer estimate MODEL [--plate supertack|textured-pei] [--experimental --brim-type anchor --brim-width 5 --brim-object-gap 0]\n  engineering-slicer package MODEL --plate supertack|textured-pei [--experimental --recipe FILE --max-grams N --max-minutes N] [-o plate.gcode.3mf] [--reference ORACLE.gcode]\n  engineering-slicer mcp --root DIR\n  engineering-slicer inspect FILE.gcode.3mf --support-map support.svg [--support-z 3.44] [--support-gap-mm 0.24]\n  engineering-slicer benchmark MODEL --plate supertack|textured-pei [--runs 5] [--experimental --recipe FILE]\n  engineering-slicer repeatability FIRST.gcode --add SECOND.gcode [--add THIRD.gcode]\n  engineering-slicer parity FIXTURE_DIRECTORY\n  engineering-slicer verify CANDIDATE --reference ORACLE.gcode\n  engineering-slicer compare MODEL --reference STUDIO.gcode --load-settings SETTINGS.json\n")?
+            return 0
+        }
+        if args[0]=="preflight" {
+            if args.len()!=1 {reject("preflight takes no arguments.")?}
+            let report=preflight()
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.passed {0} else {1}
+        }
+        let opts = arguments(args)?
+        if args[0] == "mcp" { serve(std.path.resolve(opt(opts,"root","."))?)?; return 0 }
+        if args[0]=="compare-walls" {
+            let result=compare_walls_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            std.sys.Stdio.write_out("\n")?
+            return if result.aligned {0} else {1}
+        }
+        if args[0]=="studio-parts" {
+            std.sys.Stdio.write_out(std.json.encode(parts_command(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="prepare-project" {
+            let report=prepare_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.passed {0} else {1}
+        }
+        if args[0]=="check-project" || args[0]=="package-checked" || args[0]=="viewer-copy" {
+            let report=if args[0]=="package-checked" {checked_command(opts,"")?} else if args[0]=="viewer-copy" {viewer_command(opts,"")?} else {project_command(opts,"")?}
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.passed {0} else {1}
+        }
+        if args[0]=="roofs" {
+            let report=inspect_roofs(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.passed {0} else {1}
+        }
+        if args[0]=="review-holes" {
+            let report=review_holes_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="side-openings" {
+            let report=side_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="test-detail" {
+            let report=detail_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.passed {0} else {1}
+        }
+        if args[0]=="tune-pins" {
+            let r=tune_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(r))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="pin-sample" {
+            let report=pin_sample_command(opts,"")?
+            std.sys.Stdio.write_out(report)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="specimen" {
+            let report=specimen_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="tilt" {
+            let report=tilt_command(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.found {0} else {1}
+        }
+        if args[0]=="finish" {
+            let check=finish_check(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(check))?
+            std.sys.Stdio.write_out("\n")?
+            return if check.passed {0} else {1}
+        }
+        if args[0]=="check-finish" {
+            let check=check_feed_files(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(check))?
+            std.sys.Stdio.write_out("\n")?
+            return if check.passed {0} else {1}
+        }
+        if args[0]=="channel-sample" {
+            std.sys.Stdio.write_out(std.json.encode(channel_sample(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="wall-sample" {
+            std.sys.Stdio.write_out(std.json.encode(wall_sample(opts,""))?)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="auto-anchor" {
+            std.sys.Stdio.write_out(std.json.encode(auto_anchor(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="mixed-package" {
+            std.sys.Stdio.write_out(std.json.encode(mixed_package(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="mixed-band" {
+            std.sys.Stdio.write_out(std.json.encode(mixed_band(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="layer-band" {
+            std.sys.Stdio.write_out(std.json.encode(layer_band(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="deposits" {
+            let check=deposits(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(check))?
+            std.sys.Stdio.write_out("\n")?
+            return if deposit_pass(check) {0} else {1}
+        }
+        if args[0]=="contour" {
+            std.sys.Stdio.write_out(std.json.encode(contour(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="joint" {
+            std.sys.Stdio.write_out(std.json.encode(joint(opts,"")?))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="clean" {
+            let report=clean_copy(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="features" {
+            let report=features(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if args[0]=="orient" {
+            let result=orient(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(result))?
+            std.sys.Stdio.write_out("\n")?
+            return if pose_failed(result) {1} else {0}
+        }
+        if args[0]=="benchmark" {
+            let report=benchmark(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.repeatable { 0 } else { 1 }
+        }
+        if args[0]=="repeatability" {
+            let report = repeatability(opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            std.sys.Stdio.write_out("\n")?
+            return if report.repeatable { 0 } else { 1 }
+        }
+        if args[0]=="parity" {
+            let results = check_suite(std.path.resolve(opt(opts,"model",""))?)?
+            std.sys.Stdio.write_out(std.json.encode(results))?
+            std.sys.Stdio.write_out("\n")?
+            return if results.exact { 0 } else { 1 }
+        }
+        if !among(["plan","estimate","slice","optimize","export","package","inspect","verify","compare"],args[0]) { reject("Unknown operation")? }
+        if args[0]=="verify" {
+            let check = verify_paths(opt(opts,"reference",""),opt(opts,"model",""))?
+            std.sys.Stdio.write_out(std.json.encode(check))?
+            std.sys.Stdio.write_out("\n")?
+            return if check.exact { 0 } else { 1 }
+        }
+        if args[0] == "inspect" {
+            std.sys.Stdio.write_out(std.json.encode(inspect_plate(opts,"")?))?
+        } else if args[0] == "compare" {
+            let path = opt(opts,"reference","")
+            if flag(opts,"experimental",false)? { reject("Experiments cannot run as a parity comparison")? }
+            let mode = if opts.data.contains("plate") { "package" } else { "compare" }
+            let dest = to_job(opts,mode,preset_for(opts))?.output
+            if std.path.resolve(path)?==std.path.resolve(dest)? { reject("Keep the Studio reference separate")? }
+            let reference = evidence(path,0.0)?
+            let _ref = opts.data.remove("reference")
+            let report = execute(mode,opts,"")?
+            let check = verify_paths(path,report.settings.output)?
+            let measurements = comparison(report,reference)?
+            std.sys.Stdio.write_out("{\"exact\":${check.exact},\"plates\":${std.json.encode(check.plates)},\"diagnostics\":${std.json.encode(measurements)}}\n")?
+            return if check.exact { 0 } else { 1 }
+        } else {
+            let report = execute(args[0],opts,"")?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            if finish_blocked(report.finish_guard) || report.parity=="mismatch" || (!report.tuning.rows.is_empty() && report.tuning.selected<0) { std.sys.Stdio.write_out("\n")?; return 1 }
+        }
+        std.sys.Stdio.write_out("\n")?
+        0
+    }
+}

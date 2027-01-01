@@ -1,0 +1,90 @@
+# Work in the open Engineering Slicer window
+
+Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Slice and review run synchronously. The footer identifies the operation while the engine is busy.
+
+From the checkout, inspect the current document first.
+
+```sh
+build/engineering-slicer live status
+build/engineering-slicer live inspect
+build/engineering-slicer live find orientation
+```
+
+Use the revision in each reply for the next edit. For example, on a fresh coupon at revision 1, the following sequence changes the walls and shows layer 21. Stop if a command fails or the revision differs.
+
+```sh
+build/engineering-slicer live set walls=3 1
+build/engineering-slicer live slice '' 2
+build/engineering-slicer live layer 21 3
+```
+
+The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for every agent edit. Placement and object process changes require it, including through the CLI. On a conflict, read status again and reconsider the change. Check the actual returned values. A processed request does not imply that project checks passed.
+
+| Action | Value or behavior |
+|---|---|
+| status | Read the current state without changing the revision |
+| inspect | Optional page number starting at 1. Shows object dimensions, estimated material and time, review findings, openings and any orientation comparison. |
+| find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
+| compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
+| apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
+| open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
+| compare-file | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
+| compare-walls | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
+| reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
+| wall-extent, wall-increase | Jump to the largest span change or increase in isolated wall length when the corresponding target exists and placement checks pass. |
+| outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
+| difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. |
+| set | One assignment such as walls=3, infill=25 (percent), height=0.20 (mm), top-shell=4, bottom-shell=3 or speed-limit=60 |
+| increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
+| object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
+| fit-object | Center the top view on the selected part. Select another part to move the focus. |
+| show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
+| place | In Prepare, set the selected part’s absolute center in plate mm. Supply X,Y as a single string and the current revision. |
+| select, layer, bore | One-based index. Slice before choosing layers. Check the project before inspecting measured bores. |
+| turn, orient, larger, smaller, east, west, north, south | Transform the selected part |
+| duplicate, remove, arrange, reset, undo, redo | Edit the plate or restore a prior edit |
+| prepare, slice, prepare-project, check-project, apply-motion-limits, preflight | Prepare, preview or review the plate |
+| fit, bed, top, front, left, right, zin, zout | Camera controls |
+| next, prev, type, flow, speed, seams, travel, retract, contact, wall-layer, outline-layer | Inspect toolpaths and available warnings |
+
+Read `objects[].process` in `slicer_inspect` for the effective wall count, infill percentage and per-field override flags. The short status always shows plate defaults. When `process_pending` is true, allow the user to finish editing in the window. A committed change consumes one undo step, invalidates the slice and clears the prior review. After slicing, `objects[].usage` reports planned material volumes and peak infill layer. A missing usage record means no current measurements. `focused_object` is one-based or zero for a general camera view. See the [two-rail example](validation/process207/README.md).
+
+For a placement, inspect `objects` to verify the part number and current `center_x_mm` and `center_y_mm`. If `placement_pending` is true the user has a drag or coordinate entry in progress. Reads still describe the last committed position. Wait for the user to finish. In Prepare, after selecting the target and obtaining a fresh revision, run `build/engineering-slicer live place 86.25,92.75 REVISION` or send `{"action":"place","value":"86.25,92.75","revision":3}` to `slicer_live` with the actual revision. Read the resulting position with `slicer_inspect`. The fields `dx` and `dy` in status are offsets. A successful move uses one undo step and invalidates the previous slice. Check again after arranging, changing geometry or adding objects because these can shift the automatic layout.
+
+After **Compare wall contact**, read `wall_reference`. The two layer numbers can differ when support adds layers. Check `aligned` and `placement_warning` before interpreting lengths. Use `reference_visible` and `reference_segments` to confirm what the current layer shows. The overlay omits the bed plane and is unavailable above 500,000 reference wall segments. A pose warning disables the overlay and comparison jumps. A matching envelope cannot prove model identity. File selection stays outside live MCP.
+
+Use `outline-layer` for the worst missing edge or first finding. Check `outline_focus` and `outline_total` after navigating. A skipped loop marker identifies a vertex of the loop. A missing edge reports a projected extent along one axis. These controls change only the view. A new slice can change the numbering.
+
+After **Compare G-code** or `live compare-file`, inspect `comparison` using `live inspect` or `slicer_inspect`. An empty status means there is no comparison for this preview. Check `status` for byte equality (`exact`) before looking at layer and deposit. Decimal strings preserve small extrusion differences. Missing axis words stay blank. The locator uses positive XY extrusion moves in marked relative-extrusion layers. It can miss changes in unmarked programs. No file path, arbitrary feature comment or G-code line is sent to MCP. A slice-changing edit clears the result. Switching tabs without editing preserves it.
+
+After a manual export or verification, `slicer_inspect` and `live inspect` show the latest `file_check`. The status is empty before any check, `archive` for the exact 3MF saved from this review, `program` for matching G-code without a confirmed archive match, and `failed` for rejected files. Inspect the hashes and `viewer_verified` separately. These results describe the last readback. Later changes on disk require another check. Review geometry warnings even when the saved file matches. File destinations and confirmation stay in the window.
+
+## MCP
+
+Use `live-mcp` for the visible document. The stdio adapter provides four tools.
+
+* `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
+* `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages.
+* `slicer_batch` runs 1–12 steps on the visible document. Each step checks the preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
+* `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3}` using the actual returned revision. The adapter requires a revision for every change. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
+
+For a fresh sample at revision 1, this batch displays the checked slice and compares all six axes.
+
+```json
+{"revision":1,"steps":[{"action":"slice"},{"action":"check-project"},{"action":"compare-axes"}]}
+```
+
+Read `slicer_inspect` again before selecting an axis. Check each candidate's warning and the suggested axis. No suggestion means that no orientation cleared the review. A successful replay can still flag unsupported wall paths. Check `review_warning`, `walls`, `openings` and `export_note`. All opening sizes describe computed paths. They do not establish physical fit.
+
+Example Codex configuration for a locally built executable, substituting the real absolute path
+
+```toml
+[mcp_servers.engineering_slicer_live]
+command = "/absolute/path/to/engineering-slicer/build/engineering-slicer"
+args = ["live-mcp"]
+tool_timeout_sec = 300
+```
+
+The [OpenCode example](examples/opencode.json) assumes an installation in Applications. The MCP client supplies the AI. No model or account is embedded in the app. Live access starts enabled. The session listens only on the owning user's socket at `~/Library/Caches/engineering-slicer.sock` with mode 0600. Local programs running as that user can access it. Pause blocks reads and changes until resumed. Closing the app ends the session. Save edits before quitting.
+
+Advanced experimental studies remain available through the headless tools. The window does not expose every research parameter.

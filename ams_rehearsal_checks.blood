@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+test "AMS rehearsal is opt in and requires a priced tower and resolved settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let args:Vec<str> = ["plan","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let opts=arguments(args)?
+        let ordinary=execute("plan",opts,"")?
+        assert !ordinary.stats.ams.assembled && ordinary.settings.output.is_empty()
+        opts.data.insert("ams_rehearsal","true")
+        let denied:Option<Report> = try execute("plan",opts,"")
+        assert denied.is_none()
+        let one=arguments(["plan","examples/coupon.stl","--ams-rehearsal","true"])?
+        let single:Option<Report> = try execute("plan",one,"")
+        assert single.is_none()
+    }
+}
+
+test "AMS rehearsal compares only matching layer intervals with all timing commands" {
+    provide {std.sys.Host} {
+        let head="; CHANGE_LAYER\n; FilamentChangeGCodeStart\n"
+        let end="; CP TOOLCHANGE END\n;------------------\n"
+        let a="${head}T1\nM73 P10 R2\n$end"
+        let f="; EXECUTABLE_BLOCK_START\n${a}; EXECUTABLE_BLOCK_END\n"
+        let same=Rehearsal{}
+        compare_rehearsal(mut same,a,f)?
+        assert same.reference_checked && same.timed_intervals_equal==1 && same.motion_intervals_equal==1
+        let changed=Rehearsal{}
+        compare_rehearsal(mut changed,a,f.replace("P10","P11"))?
+        assert changed.timed_intervals_equal==0 && changed.motion_intervals_equal==1 && changed.first_timed_difference==1
+        let shifted=Rehearsal{}
+        compare_rehearsal(mut shifted,"; CHANGE_LAYER\n$a",f)?
+        assert shifted.timed_intervals_equal==0 && shifted.motion_intervals_equal==0
+    }
+}
+
+test "AMS rehearsal generates every frozen change independently and catches tool and motion edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let args:Vec<str> = ["plan",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),"--filament-ids","[1,2]",
+            "--load-settings",std.path.join(dir,"two-1/settings.json"),"--ams-rehearsal","true"]
+        let opts=arguments(args)?
+        let before=execute("plan",opts,"")?
+        let a=before.stats.ams
+        assert a.assembled && a.layers==100 && a.changes==50 && a.flush_sections==175
+        assert a.tower_shells==50 && a.tower_wipes==50 && a.visits==150 && a.model_moves==before.stats.strokes
+        assert !a.reference_checked && before.settings.output.is_empty()
+        opts.data.insert("reference",std.path.join(dir,"two-1/plate_1.gcode"))
+        let compared=execute("plan",opts,"")?
+        let b=compared.stats.ams
+        assert b.reference_checked && b.motion_intervals_equal==50 && b.executable_sha256==a.executable_sha256
+        assert b.reference_executable_sha256!=b.executable_sha256 && compared.parity=="multicolour_preview_only"
+        let d=workspace_for(model,opts)?
+        slice_plate(mut d)?
+        command(mut d,"ams-rehearse")?
+        assert d.stats.ams.executable_sha256==a.executable_sha256 && d.spool.is_empty()
+        let program=build_rehearsal(d.plan,d.job,d.layers,d.change_script,x1c_scripts()?)?
+        let output=std.bytes.Bytes.new()
+        insert_progress(mut output,program,predict_tools(program,true))
+        let text=output.to_str()?
+        for bad in [text.replace("M73 E49","M73 E48"),text.replace("\nT1\n","\nT0\n"),text.replace("; FLUSH_END","; removed"),text.replace("; WIPE_TOWER_END","; removed"),
+            text.replace("; OBJECT_ID: ","; OBJECT_ID: 99"),text.replace("G1 Z.2\n","G1 Z.3\n")] {
+            let report:Option<Rehearsal> = try verify_dual(d.plan,d.job,d.layers,bad)
+            assert report.is_none()
+        }
+    }
+}
+
+test "AMS rehearsal supports boundary switches and an alternate first spool on both Cab plates" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_AMS_CAB") else {return}
+        let settings=std.path.join(pack,"pinned05/two-1/settings.json")
+        for id in ["1","2"] {
+            let path=std.path.join(root,"Roof-$id-Studio-order.3mf")
+            for mode in ["studio","auto"] {
+                let args:Vec<str> = ["plan",path.clone(),"--load-settings",settings.clone(),"--plate","supertack",
+                    "--ams-order",mode.clone(),"--ams-rehearsal","true"]
+                let report=execute("plan",arguments(args)?,"")?
+                let r=report.stats.ams
+                assert r.assembled && r.layers==165 && r.visits==169 && r.model_moves==report.stats.strokes
+                assert r.final_slot==2 && report.settings.output.is_empty()
+                if mode=="studio" {assert r.changes==3 && r.first_slot==1 && r.flush_sections==10}
+                else {assert r.changes==2 && r.first_slot==2 && r.flush_sections==7}
+            }
+        }
+    }
+}

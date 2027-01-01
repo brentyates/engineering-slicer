@@ -1,0 +1,87 @@
+namespace engineering_slicer
+
+test "short wall crossings select only interior projections on a micron grid" {
+    let l=WallLimit{start:2,end:2,speed:30,x_mm:67,y_mm:40,radius_mm:1,crossings:true}
+    let a=XY{x:66.564,y:39.672}
+    let b=XY{x:68.378,y:39.672}
+    assert finish_hit(l,a,b,false,false,0.0,0.0)
+    assert finish_hit(l,b,a,false,false,0.0,0.0)
+    assert !finish_hit(l,a,b,true,true,0.907,0.0)
+    assert finish_hit(l,XY{x:66.5,y:40.5},XY{x:67.5,y:40.5},false,false,0.0,0.0)
+    assert !finish_hit(l,XY{x:66.5,y:40.501},XY{x:67.5,y:40.501},false,false,0.0,0.0)
+    assert !finish_hit(l,XY{x:66.501,y:40.0},XY{x:67.5,y:40.0},false,false,0.0,0.0)
+    assert !finish_hit(l,XY{x:67.0,y:40.0},XY{x:67.0,y:41.2},false,false,0.0,0.0)
+    assert finish_hit(l,XY{x:67.0,y:39.0},XY{x:67.0,y:41.0},false,false,0.0,0.0)
+    assert !finish_hit(l,XY{x:67.0,y:38.999},XY{x:67.0,y:41.0},false,false,0.0,0.0)
+    assert !finish_hit(l,a,a,false,false,0.0,0.0)
+}
+
+test "short wall crossings protect inner and outer walls while detecting leaks and missed restores" {
+    provide {std.sys.Host} {
+        let a="; Engineering Slicer test experimental X1C export. Hardware untested.\nM83 ; use relative distances for extrusion\n; CHANGE_LAYER\nG1 X66.564 Y39.672 Z.2 F18000\n; FEATURE: Inner wall\nG1 F8843.478\nG1 X68.378 Y39.672 E.06017\nG1 X68.69 Y40.489 E.02901\n; FEATURE: Outer wall\nG1 X66.813 Y40.064 F30000\nG1 F9547.055\nG1 X68.108 Y40.064 E.03979\n; FEATURE: Bridge\nG1 X66.557 Y39.297 E.09247 F3000\n; MACHINE_END_GCODE_START\n"
+        let b=a.replace("G1 F8843.478","G1 F1800").replace("G1 X68.69","G1 F8843.478\nG1 X68.69").replace("G1 F9547.055","G1 F1800")
+        let l=WallLimit{start:1,end:1,speed:30,x_mm:67,y_mm:40,radius_mm:1,crossings:true}
+        let result=compare_wall_feeds(a,b,l)?
+        assert result.passed && result.selected==2 && result.slower==2 && result.compared==4
+        assert !compare_wall_feeds(a,b.replace("G1 F8843.478\n",""),l)?.passed
+        assert !compare_wall_feeds(a,b.replace(" E.09247 F3000"," E.09247 F1800"),l)?.passed
+        assert !compare_wall_feeds(a,b.replace(" E.06017"," E.06018"),l)?.passed
+        assert !compare_wall_feeds(a,a,l)?.passed
+        l.crossings=false
+        assert !compare_wall_feeds(a,b,l)?.passed
+    }
+}
+
+test "short wall crossings require a bounded fixed region and round trip through Prepare" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z"])?)?
+        assert tools_list().contains("finish_crossings")
+        for bad in ["finish_x=108&finish_y=126&finish_radius=1","finish_start=5&finish_end=6","finish_start=5&finish_end=6&finish_radius=1&finish_opening=one"] {
+            let blocked:Option<()>=try wall_limit_form(mut d,"finish_speed=30&finish_crossings=true&$bad")
+            assert blocked.is_none() && d.job.finish.speed==0 && d.undo.is_empty()
+        }
+        wall_limit_form(mut d,"finish_speed=30&finish_start=5&finish_end=5&finish_x=108&finish_y=126&finish_radius=1&finish_crossings=true")?
+        assert d.job.finish.crossings
+        let saved=saved_job(model_archive(d.board,d.plan,d.job)?,true)?
+        assert saved.finish.crossings && saved.finish.speed==30 && saved.finish.end==5
+        wall_limit_form(mut d,"finish_speed=30&finish_start=5&finish_end=5&finish_x=108&finish_y=126&finish_radius=1")?
+        assert !d.job.finish.crossings
+        history(mut d,true)?
+        assert d.job.finish.crossings
+        wall_limit_form(mut d,"remove=yes")?
+        assert !d.job.finish.crossings && d.job.finish.speed==0
+    }
+}
+
+test "stepped blind bore preview alters two feeds on layer eleven and keeps the warning" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let f="validation/reach162/coupon/closure.obj"
+            let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack","--experimental","--support","--support-base","edge_ribs","--support-route","short"])?)?
+            let scripts=x1c_scripts()?
+            command(mut d,"slice")?
+            let a=checked_plate(preview_archive(d,scripts)?)?
+            command(mut d,"prepare")?
+            wall_limit_form(mut d,"finish_speed=30&finish_start=11&finish_end=11&finish_x=128&finish_y=126&finish_radius=1&finish_crossings=true")?
+            command(mut d,"slice")?
+            let b=checked_plate(preview_archive(d,scripts)?)?
+            assert d.stats.strand.lines==0 && d.stats.support_reach.first_empty_model_layer==11
+            assert d.stats.x1c_motion.walls.selected_moves==2
+            let r=compare_wall_feeds(a.view_of(),b.view_of(),d.job.finish)?
+            assert r.passed && r.changed_layers==1 && r.selected==2 && r.slower==2 && r.peak_after_mm_s==30.0
+            if std.sys.Env.var("EDGE_TRIAL") is .Some(dir) {
+                for name in ["plain","slow"] {
+                    let path="$dir/$name.3mf"
+                    let copy=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+                    assert copy.job.finish.crossings==(name=="slow")
+                    command(mut copy,"slice")?
+                    let code=checked_plate(preview_archive(copy,scripts)?)?
+                    let saved=checked_plate(std.sys.Fs.read("$dir/$name.gcode.3mf")?)?
+                    assert saved==code
+                    if name=="plain" {assert a==code} else {assert b==code}
+                }
+            }
+        }
+    }
+}

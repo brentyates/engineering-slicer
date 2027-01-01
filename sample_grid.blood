@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+// Search one period of the fixed 2 mm Strand lanes. X alone affects
+// the lane phase. Re-slice every placement, including model and support.
+@derive(std.Json)
+struct GridChoice {
+    method:str,dx_mm:f64,summary:BranchSummary,focus:WallContact
+    held:Vec<str> = []
+}
+
+@derive(std.Json)
+struct SampleGrid {
+    enabled:bool=false,choices:Vec<GridChoice> = [],selected:u64=0,archive_sha256:str=""
+    note:str="Sample only. Index zero is the original control. Compare an accepted extension and 15 X shifts at 0.125 mm intervals. Require shorter worst and total isolation with no loss in target-layer scores, bed roots, access, crowding or distant coverage. Prefer the shortest worst run, then total isolation, then target layer. A shifted sample no longer represents the full cab placement."
+}
+
+fn grid_holds(a:BranchSummary,base:WallContact,b:BranchSummary,focus:WallContact) -> Vec<str> {
+    let reasons=Vec.new<str>()
+    if a.layers!=b.layers || micron(a.top_mm)!=micron(b.top_mm) || focus.layer!=base.layer ||
+        micron(focus.z_mm)!=micron(base.z_mm) {reasons.push("layers")}
+    if b.worst.longest.length_mm>a.worst.longest.length_mm-0.50 {reasons.push("worst run")}
+    if b.isolated_mm>a.isolated_mm-0.50 {reasons.push("total isolation")}
+    if focus.longest.length_mm>base.longest.length_mm+0.001 ||
+        focus.total.isolated_mm>base.total.isolated_mm+0.001 {reasons.push("target layer")}
+    if !a.access_checked || !b.access_checked || b.indirect>a.indirect || b.enclosed>a.enclosed {reasons.push("access")}
+    if b.roots>a.roots {reasons.push("roots")}
+    if b.crowded_mm>a.crowded_mm+0.001 {reasons.push("crowding")}
+    if b.empty_layers>a.empty_layers || b.far_mm2>a.far_mm2+0.001 {reasons.push("coverage")}
+    move reasons
+}
+
+fn grid_prefer(c:GridChoice,prior:GridChoice) -> bool {
+    if !c.held.is_empty() {return false}
+    let a=c.summary
+    let b=prior.summary
+    let x=micron(a.worst.longest.length_mm)
+    let y=micron(b.worst.longest.length_mm)
+    if x!=y {return x<y}
+    if micron(a.isolated_mm)!=micron(b.isolated_mm) {return micron(a.isolated_mm)<micron(b.isolated_mm)}
+    let u=micron(c.focus.longest.length_mm)
+    let v=micron(prior.focus.longest.length_mm)
+    if u!=v {return u<v}
+    c.dx_mm.abs()<prior.dx_mm.abs()
+}
+
+fn grid_record(mut grid:SampleGrid,move c:GridChoice,hash:str) -> bool {
+    let base=grid.choices[0]
+    c.held=grid_holds(base.summary,base.focus,c.summary,c.focus)
+    let better=grid_prefer(c,grid.choices[grid.selected])
+    if better {
+        grid.selected=grid.choices.len()
+        grid.archive_sha256=hash.clone()
+    }
+    grid.choices.push(move c)
+    better
+}
+
+fn shift_sample(g:Mesh,offset:XY,t:WallTarget,dx:f64,mut plate:Vec<u8>) -> WallSample needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let row=WallSample{target:t}
+    row.target.x+=dx
+    let spare=Vec.new<u8>()
+    sample_trial(g.clone(),XY{x:offset.x+dx,y:offset.y},mut row,mut plate,mut spare,false)?
+    move row
+}
+
+fn search_sample(g:Mesh,offset:XY,mut r:WallSample,mut best:Vec<u8>) needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let grid=SampleGrid{enabled:true,archive_sha256:r.control_sha256.clone()}
+    grid.choices.push(GridChoice{method:"Original",dx_mm:0.0,summary:r.control.clone(),focus:r.focus.clone()})
+    if r.improved {
+        let ext=GridChoice{method:"Extension",dx_mm:0.0,summary:r.trial.clone(),focus:r.extension.planes[3].after.clone()}
+        let _=grid_record(mut grid,move ext,r.trial_sha256)
+    }
+    for i in 1..=15u64 {
+        let dx=if i<=8 {i.to_f64()*0.125} else {(i.to_f64()-16.0)*0.125}
+        let plate=Vec.new<u8>()
+        let result:Option<WallSample>=provide {std.sys.Stdio.Capture} {
+            let v:Option<WallSample>=try shift_sample(g,offset,r.target,dx,mut plate)
+            move v
+        }
+        let .Some(row)=move result else {
+            grid.choices.push(GridChoice{method:"Shift",dx_mm:dx,summary:BranchSummary{},focus:WallContact{},held:["slice or replay failed"]})
+            continue
+        }
+        let c=GridChoice{method:"Shift",dx_mm:dx,summary:move row.control,focus:move row.focus}
+        if grid_record(mut grid,move c,row.control_sha256) {best=move plate}
+    }
+    r.grid=move grid
+}

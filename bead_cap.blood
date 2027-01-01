@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+// Offset a convex roof corner along its angle bisector until the
+// inscribed circle reaches a segment or reflex vertex of the flank.
+fn fan_corner(p:Vec<XY>) -> Option<FanRib> {
+    if p.len()!=7 {return .None}
+    let before=p.len()-1
+    let corner=p[0]
+    let u=normal(p[before],corner)
+    let v=normal(corner,p[1])
+    let sum=1.0+u.x*v.x+u.y*v.y
+    if sum<=0.0 {return .None}
+    let dir=XY{x: -(u.x+v.x)/sum,y: -(u.y+v.y)/sum}
+    let stop=p.len()-2
+    let start=stop-3
+    let r:f64=1e30
+    let index=start
+    let point=false
+    for i in start..stop {
+        let a=p[i]
+        let b=p[i+1]
+        let w=normal(a,b)
+        let den=1.0+dir.x*w.x+dir.y*w.y
+        if den>0.0 {
+            let t=((a.x-corner.x)*w.x+(a.y-corner.y)*w.y)/den
+            let y=corner.y+t*(dir.y+w.y)
+            if t>0.0 && t<r && y<a.y && y>b.y {r=t;index=i;point=false}
+        }
+        if i==start {continue}
+        let s=dir.x*dir.x+dir.y*dir.y-1.0
+        let z=dir.x*(a.x-corner.x)+dir.y*(a.y-corner.y)
+        let det=z*z-s*bead_dist2(a,corner)
+        if s>0.0 && z>0.0 && det>0.0 {
+            let t=bead_dist2(a,corner)/(z+det.sqrt())
+            if t<r {r=t;index=i;point=true}
+        }
+    }
+    if r>1e9 {return .None}
+    let center=XY{x:(corner.x+r*dir.x).round(),y:(corner.y+r*dir.y).round()}
+    let left=if point {p[index]} else {bead_project(p[index],p[index+1],center)}
+    let radius=p[0].x-center.x
+    .Some(FanRib{center,left,right:corner,radius,roof:true})
+}
+
+fn capped_ribs(p:Vec<XY>) -> Vec<FanRib> {
+    if p.len()!=7 || p[0].x!=p[6].x {return []}
+    for i in 1..6u64 {
+        if p[i].x>=p[0].x || p[i].y>=p[i-1].y {return []}
+    }
+    let .Some(bottom)=gap_center(p[4],p[5],p[6],p[0]) else {return []}
+    let base=bottom.point
+    if p[6].y>=p[5].y || p[0].x<=p[1].x || p[1].x<=p[2].x {return []}
+    let u=normal(p[0],p[1])
+    let v=normal(p[1],p[2])
+    let sum=1.0+u.x*v.x+u.y*v.y
+    if sum<=0.0 || v.y<=0.0 || u.x<=v.x {return []}
+    let dir=XY{x: -(u.x+v.x)/sum,y: -(u.y+v.y)/sum}
+    let r=(p[0].x-p[1].x)/(1.0+dir.x)
+    let center=XY{x:p[0].x-r.round(),y:(p[1].y+r*dir.y).round()}
+    // The shallow roof bevel ends on the bisector of the right
+    // wall and the longer roof segment. Extend the latter to find
+    // the junction on the main axis independently of the bevel.
+    let left=FanRib{center,left:p[1],right:p[0],radius:p[0].x-center.x,bevel:true}
+    let virtual=p.clone()
+    virtual[0].y=p[1].y+(p[1].x-p[0].x)*v.x/v.y
+    let .Some(right)=fan_corner(virtual) else {return []}
+    let ribs:Vec<FanRib>=[FanRib{center:base,radius:p[0].x-base.x,left:bead_project(p[4],p[5],base),right:XY{x:p[0].x,y:base.y}},right,left]
+    for j in [4u64,3u64] {
+        for forward in [true,false] {
+            let other=if forward {p[j+1]} else {p[j-1]}
+            let best=fan_contact(p[j],other,forward,p[6],p[0])
+            for i in 0..2u64 {
+                let q=fan_contact(p[j],other,forward,p[i],p[i+1])
+                if q.radius>0.0 && q.radius<best.radius {best=q}
+            }
+            ribs.push(best)
+        }
+    }
+    if left.radius>=right.radius || right.radius>=ribs[0].radius {return []}
+    for i in 1..ribs.len() {
+        let j=i
+        while j>0 && ribs[j].radius>ribs[j-1].radius {
+            let prev=ribs[j-1]
+            ribs[j-1]=ribs[j]
+            ribs[j]=prev
+            j-=1
+        }
+    }
+    for rib in ribs {
+        if rib.radius<=0.0 {return []}
+        for i in 0..p.len() {
+            if segment_distance_sq(rib.center,p[i],p[(i+1)%p.len()])<(rib.radius-2.0)*(rib.radius-2.0) {return []}
+        }
+    }
+    move ribs
+}
+
+fn cap_paths(p:Vec<XY>,ribs:Vec<FanRib>,pitch:f64,minimum:f64) -> Vec<Vec<BeadPoint>> {
+    if p.len()!=7 || ribs.len()!=7 || pitch<=0.0 {return []}
+    // Locate the junction on the extended roof and the bevel branch.
+    let count=0u64
+    let branch=0u64
+    for i in 0..ribs.len() {
+        if ribs[i].bevel {branch=i}
+        if ribs[i].roof {count=i}
+    }
+    if count==0 || branch<=count {return []}
+    let chain=Vec.new<FanRib>()
+    for i in 0..ribs.len() {if i!=branch {chain.push(ribs[i])}}
+    let (sine,cosine)=std.f64.sin_cos(std.f64.PI/36.0)
+    for i in 1..chain.len() {
+        let d=dist(chain[i-1].center,chain[i].center)
+        if d<1.0 || chain[i-1].radius-chain[i].radius<d*sine {return []}
+    }
+    // No near-parallel branch. Propagate the peak spacing to each rib.
+    let peak=chain[0].radius
+    let pairs=(peak/pitch).floor().to_u64()
+    let extra=peak-pairs.to_f64()*pitch
+    let odd=extra>=minimum*0.5 && extra<minimum
+    if extra>=minimum {pairs+=1}
+    if pairs<3 || pairs>6 {return []}
+    let outward=odd || peak>=pairs.to_f64()*pitch
+    let paths=Vec.new<Vec<BeadPoint>>()
+    for idx in 0..pairs {
+        let level=if outward {pairs-1-idx} else {idx}
+        let width=if level+1==pairs && !odd {peak-level.to_f64()*pitch} else {pitch}
+        let shift=level.to_f64()*pitch+(pitch*0.5).floor()
+        if level>0 {shift+=((width+pitch)*0.5).floor()-pitch}
+        let base=fan_node(chain[0],shift,width)
+        let path:Vec<BeadPoint>=[bead_tip(base,p[5])]
+        let n=0u64
+        while n<chain.len() && chain[n].radius>=shift {
+            path.push(bead_tip(fan_node(chain[n],shift,width),chain[n].left))
+            n+=1
+        }
+        if n==0 {return []}
+        let last=fan_node(chain[n-1],shift,width)
+        if n==chain.len() {path.push(bead_tip(last,p[2]))}
+        else {path.push(BeadPoint{at:bead_joint(last.center,chain[n].center,last.radius,chain[n].radius,shift),width})}
+        for step in 0..n {
+            let k=n-step-1
+            let q=fan_node(chain[k],shift,width)
+            if k==count {
+                path.push(bead_tip(q,bead_project(p[1],p[2],q.center)))
+                let side=fan_node(ribs[branch],shift,width)
+                if side.radius>=shift {
+                    path.push(bead_tip(side,bead_project(p[1],p[2],side.center)))
+                    path.push(bead_tip(side,p[1]))
+                    path.push(bead_tip(side,bead_project(p[0],p[1],side.center)))
+                    path.push(bead_tip(side,p[0]))
+                    path.push(bead_tip(side,XY{x:p[0].x,y:side.center.y}))
+                } else {
+                    path.push(BeadPoint{at:bead_joint(q.center,side.center,q.radius,side.radius,shift),width})
+                }
+                path.push(bead_tip(q,XY{x:p[0].x,y:q.center.y}))
+            } else {path.push(bead_tip(q,chain[k].right))}
+        }
+        path.push(bead_tip(base,p[6]))
+        // ExtrusionLine simplifies an open chain before the start
+        // rotates toward the origin. Preserve the first junction on
+        // the right wall, opposite the widest point of the flank.
+        let chain_start=path.len()-2
+        let anchored=Vec.with_capacity<BeadPoint>(path.len())
+        for k in 0..path.len() {anchored.push(path[(k+chain_start)%path.len()])}
+        paths.push(bead_reduce(anchored))
+    }
+    move paths
+}

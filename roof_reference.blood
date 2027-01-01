@@ -1,0 +1,123 @@
+namespace engineering_slicer
+
+// Read the same physical release height from two X1C programs. A Studio
+// support plane number can differ from its corresponding model layer.
+fn replay_tips(src:[u8],z_um:i64) -> Layer needs {std.sys.Stdio} fails {std.Malformed} {
+    let trace=WallTrace{}
+    let pos=0u64
+    let p=XY{x:0.0,y:0.0}
+    let z=0i64
+    let support=false
+    let active=false
+    let relative=false
+    let absolute=true
+    let have_x=false
+    let have_y=false
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let stop=if end>pos && src[end-1]==13 {end-1} else {end}
+        let row=src[pos..stop]
+        pos=end+1
+        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {break}
+        if row.len()>=3 && (row.len()==3 || row[3]==32) {
+            if std.bytes.eq(row[..3],"M83") {relative=true}
+            if std.bytes.eq(row[..3],"M82") {relative=false}
+            if std.bytes.eq(row[..3],"G90") {absolute=true}
+            if std.bytes.eq(row[..3],"G91") {absolute=false}
+        }
+        if std.bytes.eq(row,"; CHANGE_LAYER") {active=true;support=false}
+        if !active {continue}
+        if !absolute || !relative {reject("Roof replay requires X1C absolute XYZ and relative E throughout the layer program.")?}
+        if row.len()>=3 && std.bytes.eq(row[..3],"G92") {reject("Coordinate resets in the layer program are unsupported.")?}
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            let role=row[11..]
+            support=std.bytes.eq(role,"Support") || std.bytes.eq(role,"support") ||
+                std.bytes.eq(role,"Support interface") || std.bytes.eq(role,"Support transition")
+        }
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_z {z=micron(w.z.to_f64())}
+        let q=p
+        if w.has_x {q.x=w.x.to_f64()}
+        if w.has_y {q.y=w.y.to_f64()+2.0}
+        if z==z_um && support && w.e>0.0 && (w.has_x || w.has_y) {
+            if !have_x || !have_y || row[1]==48 || (row[1]!=49 && w.i==0.0 && w.j==0.0) {
+                reject("Unpositioned or unsupported extrusion on the reference support plane.")?
+            }
+            trace_mark(mut trace,p,q,row[1],w)
+        }
+        if w.has_x {have_x=true}
+        if w.has_y {have_y=true}
+        p=q
+    }
+    let result=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+    for e in trace.marks {result.lines.push(Stroke{a:e.a,b:e.b,kind:.Support})}
+    move result
+}
+
+
+@derive(std.Json)
+struct RoofSource {
+    gcode_sha256:str, support_z_mm:f64, wall:TraceScore, roof:RoofCoverage
+    clearance:TipGap=TipGap{}, raised_samples:u64
+    note:str="Aligned single-part coverage only. Verify pose, scale and settings. Use requirements for the merged pins. This does not test byte parity."
+}
+
+fn raise_roof(mut pins:Vec<RoofPin>,ref:RoofPin) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let index=roof_index(pins,ref.layer)
+    if index==pins.len() {
+        let new_pin=ref.clone()
+        new_pin.bands=""
+        for _ in 0..ref.bands.len() {new_pin.bands.push("0")}
+        pins.push(move new_pin)
+    }
+    if pins[index].rotation!=ref.rotation || pins[index].target_sha256!=ref.target_sha256 || pins[index].bands.len()!=ref.bands.len() {
+        reject("Existing pin does not match the reference target. Check part and pose.")?
+    }
+    let merged=std.bytes.Bytes.new()
+    let raised=0u64
+    for j in 0..ref.bands.len() {
+        let old=pins[index].bands.byte(j)
+        let band=ref.bands.byte(j)
+        if band>old {raised+=1}
+        merged.push_byte(if band>old {band} else {old})
+    }
+    pins[index].bands=merged.to_str() ?? ""
+    if !roof_pins_valid(pins) {reject("Merged roof constraints exceed the pin limits.")?}
+    raised
+}
+
+// Import into an in-memory copy of the job. Never replace an existing
+// minimum with a weaker class and never write or execute source motion.
+fn roof_reference(mut d:Desk,path:str,layer:u64) -> RoofSource needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    if layer<3 {reject("Choose --roof-layer when supplying a roofs reference.")?}
+    let plan=d.plan.clone()
+    let stack=sections_for(d.board,d.job,mut plan)?
+    let n=plan.parts[0].layers
+    if layer>n {reject("Requested roof is above the part.")?}
+    let sections=stack[0].view_of()[..n]
+    let i=layer-3
+    let check=clearance(sections,d.job,plan.step,i+1)
+    let unused=FoldField{top:[],stop:[]}
+    let targets=fold_scan(check.need,mut unused,false)
+    let j=roof_index(d.job.roof_pins,layer)
+    let angle=if j<d.job.roof_pins.len() {d.job.roof_pins[j].rotation} else {0u64}
+    if angle!=0 {targets=source_roof(sections,d.job,plan.step,d.job.roof_pins[j])}
+    if targets.is_empty() {reject("No sampled target on the requested layer.")?}
+    let files=programs(path)?
+    if files.names.len()!=1 {reject("Choose one reference plate for roofs.")?}
+    let .Some(bytes)=files.data.get_view(files.names[0]) else {fail std.Malformed{at:0}}
+    let z=(i+1).to_i64()*200
+    let plane=replay_tips(bytes.view_of(),z)?
+    if plane.lines.is_empty() {reject("No support extrusion at the specified release height.")?}
+    let wall=score_trace(bytes.view_of(),stack[0],n,XY{x:0.0,y:0.0})
+    if wall.off_grid>0 || wall.missing_layers>0 || wall.length_mm<=0.0 || wall.within_010_mm<0.95*wall.length_mm {
+        reject("Reference alignment check failed. Use the same single part, pose and 0.20 mm grid.")?
+    }
+    let reach=SupportReach{}
+    measure_mapped_roof(mut reach,targets,plane,i,[],true,angle)
+    if reach.far_mm2>=reach.requested_mm2 {reject("No reference support within four line widths of the target.")?}
+    let raised=raise_roof(mut d.job.roof_pins,reach.roofs[0].pin)?
+    RoofSource{gcode_sha256:hex_digest(std.crypto.sha256(bytes.view_of())),support_z_mm:z.to_f64()*0.001,
+        wall:move wall,clearance:tip_gap(tab_marks(plane,true),sections,i),roof:reach.roofs[0].clone(),raised_samples:raised}
+}

@@ -1,0 +1,208 @@
+namespace engineering_slicer
+
+// Static surface proximity in the two meshes' original coordinate frame.
+// The tree prunes pairs beyond 1 mm. No placement, snapping or inferred fit.
+@derive(Copy)
+struct JointBox { lo:V,hi:V }
+@derive(Copy)
+struct JointNode { box:JointBox,start:u64,stop:u64,left:u64=0,right:u64=0 }
+@derive(Copy)
+struct JointHit {
+    squared:f64=1.000000001, pierce:bool=false
+    a:V=V{x:0.0,y:0.0,z:0.0},b:V=V{x:0.0,y:0.0,z:0.0}
+}
+@derive(std.Json)
+struct JointReport {
+    first:str,second:str,first_faces:u64,second_faces:u64
+    distance_mm:f64= -1.0, point_a:Vec<V> = [],point_b:Vec<V> = []
+    within_1mm:u64=0,within_02mm:u64=0,contact_faces:u64=0,crossing_faces:u64=0
+    probe_available:bool=false,probed_vertices:u64=0,inside_vertices:u64=0,sampled_depth_mm:f64=0.0,deepest:Vec<V> = []
+    note:str="Shared STL frame in mm. Counts are first-mesh faces. -1 means farther than 1 mm. Contact uses 1 micron. Crossings require a segment through a triangle interior. Depth samples first-part vertices on contact faces inside the second part, only with paired target edges. No full containment, hinge motion, print tolerance or fit guarantee."
+}
+
+fn joint_union(a:JointBox,b:JointBox) -> JointBox {
+    JointBox{lo:V{x:a.lo.x.min(b.lo.x),y:a.lo.y.min(b.lo.y),z:a.lo.z.min(b.lo.z)},
+        hi:V{x:a.hi.x.max(b.hi.x),y:a.hi.y.max(b.hi.y),z:a.hi.z.max(b.hi.z)}}
+}
+fn joint_box(t:Tri) -> JointBox {
+    JointBox{lo:V{x:t.a.x.min(t.b.x).min(t.c.x),y:t.a.y.min(t.b.y).min(t.c.y),z:t.a.z.min(t.b.z).min(t.c.z)},
+        hi:V{x:t.a.x.max(t.b.x).max(t.c.x),y:t.a.y.max(t.b.y).max(t.c.y),z:t.a.z.max(t.b.z).max(t.c.z)}}
+}
+fn box_distance_sq(a:JointBox,b:JointBox) -> f64 {
+    let x=(a.lo.x-b.hi.x).max(b.lo.x-a.hi.x).max(0.0)
+    let y=(a.lo.y-b.hi.y).max(b.lo.y-a.hi.y).max(0.0)
+    let z=(a.lo.z-b.hi.z).max(b.lo.z-a.hi.z).max(0.0)
+    x*x+y*y+z*z
+}
+fn joint_tree(mut nodes:Vec<JointNode>,mut ids:Vec<u64>,boxes:Vec<JointBox>,start:u64,stop:u64,depth:u64) -> u64 {
+    let bound=boxes[ids[start]]
+    for i in start+1..stop {bound=joint_union(bound,boxes[ids[i]])}
+    let index=nodes.len()
+    nodes.push(JointNode{box:bound,start,stop})
+    if stop-start<=8 || depth>=36 {return index}
+    let span=sub(bound.hi,bound.lo)
+    let x=span.x>=span.y && span.x>=span.z
+    let y= !x && span.y>=span.z
+    let mid=start
+    for i in start..stop {
+        let b=boxes[ids[i]]
+        let before=if x {b.lo.x+b.hi.x<bound.lo.x+bound.hi.x}
+            else if y {b.lo.y+b.hi.y<bound.lo.y+bound.hi.y}
+            else {b.lo.z+b.hi.z<bound.lo.z+bound.hi.z}
+        if before {
+            let saved=ids[mid]
+            ids[mid]=ids[i]
+            ids[i]=saved
+            mid+=1
+        }
+    }
+    if mid==start || mid==stop {mid=(start+stop)/2}
+    let left=joint_tree(mut nodes,mut ids,boxes,start,mid,depth+1)
+    let right=joint_tree(mut nodes,mut ids,boxes,mid,stop,depth+1)
+    nodes[index].left=left
+    nodes[index].right=right
+    index
+}
+
+fn joint_dot(u:V,v:V) -> f64 {u.x*v.x+u.y*v.y+u.z*v.z}
+fn joint_step(p:V,u:V,t:f64) -> V {V{x:p.x+u.x*t,y:p.y+u.y*t,z:p.z+u.z*t}}
+fn joint_take(mut hit:JointHit,a:V,b:V,swap:bool) {
+    let delta=sub(a,b)
+    let d=joint_dot(delta,delta)
+    if d<hit.squared {
+        hit.squared=d
+        hit.a=if swap {b} else {a}
+        hit.b=if swap {a} else {b}
+    }
+}
+
+// Edge-to-edge minimum. Endpoints and any interior stationary point
+// cover the parallel, clamped and skew cases without dividing by zero.
+fn joint_edges(mut hit:JointHit,p:V,q:V,r:V,s:V) {
+    let u=sub(q,p)
+    let v=sub(s,r)
+    let w=sub(p,r)
+    let a=joint_dot(u,u)
+    let b=joint_dot(u,v)
+    let c=joint_dot(v,v)
+    let d=joint_dot(u,w)
+    let e=joint_dot(v,w)
+    if a==0.0 || c==0.0 {return}
+    let det=a*c-b*b
+    let t=if det>0.0 {((b*e-c*d)/det).clamp(0.0,1.0)} else {0.0f64}
+    let h=(b*t+e)/c
+    if h<0.0 {t=(-d/a).clamp(0.0,1.0)}
+    if h>1.0 {t=((b-d)/a).clamp(0.0,1.0)}
+    joint_take(mut hit,joint_step(p,u,t),joint_step(r,v,h.clamp(0.0,1.0)),false)
+}
+
+fn joint_inside(t:Tri,n:V,p:V,eps:f64) -> bool {
+    joint_dot(n,cross(sub(t.b,t.a),sub(p,t.a)))>=eps &&
+    joint_dot(n,cross(sub(t.c,t.b),sub(p,t.b)))>=eps &&
+    joint_dot(n,cross(sub(t.a,t.c),sub(p,t.c)))>=eps
+}
+
+fn joint_plane(mut hit:JointHit,edge:Tri,t:Tri,swap:bool) {
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    let norm=joint_dot(n,n)
+    if norm==0.0 {return}
+    let v=[edge.a,edge.b,edge.c]
+    for i in 0..3u64 {
+        let p=v[i]
+        let q=v[(i+1)%3]
+        let a=joint_dot(n,sub(p,t.a))
+        let b=joint_dot(n,sub(q,t.a))
+        if a*a<=norm*hit.squared {
+            let projected=joint_step(p,n,-a/norm)
+            if joint_inside(t,n,projected,0.0) {joint_take(mut hit,p,projected,swap)}
+        }
+        if a*b<0.0 {
+            let k=a/(a-b)
+            let touch=joint_step(p,sub(q,p),k)
+            if joint_inside(t,n,touch,0.0) {
+                joint_take(mut hit,touch,touch,swap)
+                if k>1e-9 && k<1.0-1e-9 && joint_inside(t,n,touch,norm*1e-9) {hit.pierce=true;return}
+            }
+        }
+    }
+}
+
+fn joint_triangles(mut hit:JointHit,a:Tri,b:Tri) {
+    joint_plane(mut hit,a,b,false)
+    if hit.pierce {return}
+    joint_plane(mut hit,b,a,true)
+    if hit.squared==0.0 {return}
+    let x=[a.a,a.b,a.c]
+    let y=[b.a,b.b,b.c]
+    for i in 0..3u64 {
+        for j in 0..3u64 {joint_edges(mut hit,x[i],x[(i+1)%3],y[j],y[(j+1)%3])}
+    }
+}
+
+fn joint_face(m:Mesh,i:u64) -> Tri {
+    if i<m.faces.len() {m.faces[i]} else {m.fine[i-m.faces.len()]}
+}
+
+fn joint_distance(a:Mesh,b:Mesh,first:str,second:str) -> JointReport {
+    let report=JointReport{first:first.clone(),second:second.clone(),first_faces:a.faces.len()+a.fine.len(),second_faces:b.faces.len()+b.fine.len()}
+    let boxes=Vec.with_capacity<JointBox>(report.second_faces)
+    let ids=Vec.with_capacity<u64>(report.second_faces)
+    let nodes=Vec.new<JointNode>()
+    for i in 0..report.second_faces {boxes.push(joint_box(joint_face(b,i)));ids.push(i)}
+    let root=joint_tree(mut nodes,mut ids,boxes,0,report.second_faces,0)
+    let tested=Set.new<Key>()
+    report.probe_available=paired_source(b)
+    let stack=Vec.with_capacity<u64>(40)
+    let best=JointHit{}
+    for i in 0..report.first_faces {
+        let tri=joint_face(a,i)
+        let bound=joint_box(tri)
+        let hit=JointHit{}
+        stack.clear()
+        stack.push(root)
+        while !stack.is_empty() && !hit.pierce {
+            let node=nodes[stack[stack.len()-1]]
+            stack.truncate(stack.len()-1)
+            if box_distance_sq(bound,node.box)>hit.squared {continue}
+            if node.left!=0 {stack.push(node.left);stack.push(node.right);continue}
+            for k in node.start..node.stop {
+                if box_distance_sq(bound,boxes[ids[k]])<=hit.squared {
+                    joint_triangles(mut hit,tri,joint_face(b,ids[k]))
+                    if hit.pierce {break}
+                }
+            }
+        }
+        if hit.squared<best.squared {best=hit}
+        if hit.squared<=1.0 {report.within_1mm+=1}
+        if hit.squared<=0.04 {report.within_02mm+=1}
+        if hit.squared<=1e-6 {
+            report.contact_faces+=1
+            if report.probe_available {
+                for p in [tri.a,tri.b,tri.c] {
+                    if tested.insert(source_key(p)) {joint_probe(mut report,p,b,nodes,ids,mut stack)}
+                }
+            }
+        }
+        if hit.pierce {report.crossing_faces+=1}
+    }
+    if best.squared<=1.0 {
+        report.distance_mm=best.squared.sqrt()
+        report.point_a.push(best.a)
+        report.point_b.push(best.b)
+    }
+    move report
+}
+
+fn joint(o:Options,root:str) -> JointReport needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    for key in o.data.keys_view() {if key!="model" && key!="add" {reject("Joint uses two STL files in their original frame.")?}}
+    let paths=std.json.decode<Vec<str>>(opt(o,"add","[]"))?
+    if paths.len()!=1 {reject("Use joint PART.stl --add MATE.stl")?}
+    let first=scoped(root,opt(o,"model",""))?
+    let second=scoped(root,paths[0])?
+    for path in [first.clone(),second.clone()] {
+        if !(path.ends_with(".stl") || path.ends_with(".STL")) {reject("Joint requires two STL meshes")?}
+    }
+    let a=load_model(first)?
+    let b=load_model(second)?
+    joint_distance(a,b,leaf_name(first),leaf_name(second))
+}

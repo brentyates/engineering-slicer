@@ -1,0 +1,145 @@
+namespace engineering_slicer
+
+// A strip that widens from two pairs of beads to three. The medial
+// axis changes its opposing edge from the vertical side to the roof
+// between the two reflex vertices. Each end terminates at a corner.
+@derive(Copy)
+struct FanRib { center:XY,left:XY,right:XY,radius:f64,roof:bool=false,bevel:bool=false }
+
+fn bead_minimum(pitch:f64,h:f64) -> f64 {
+    (34000.0*pitch/(pitch+h*100000.0*(1.0-std.f64.PI*0.25))).floor()
+}
+
+fn fan_contact(point:XY,other:XY,forward:bool,a:XY,b:XY) -> FanRib {
+    let edge=if forward {normal(point,other)} else {normal(other,point)}
+    let u=normal(a,b)
+    let d=1.0-u.x*edge.x-u.y*edge.y
+    if d<=0.000001 {return FanRib{center:point,left:point,right:point,radius:0.0}}
+    let r=((a.x-point.x)*u.x+(a.y-point.y)*u.y)/d
+    let q=XY{x:(point.x-r*edge.x).round(),y:(point.y-r*edge.y).round()}
+    let foot=bead_project(a,b,q)
+    // makeRib overwrites the radius in Voronoi cell order. A
+    // segment starting at this point in the X sweep follows its
+    // point cell. Truncating the projected foot can change the norm.
+    let last=if a.x.min(b.x)>point.x {foot} else if other.x>point.x {
+        bead_project(point,other,q)
+    } else {point}
+    let radius=dist(q,last).floor()
+    FanRib{center:q,left:point,right:foot,radius}
+}
+
+fn fan_node(rib:FanRib,shift:f64,width:f64) -> BeadNode {
+    BeadNode{center:rib.center,contact:rib.left,radius:rib.radius,shift,width}
+}
+
+fn fan_ribs(p:Vec<XY>) -> Vec<FanRib> {
+    if p.len()!=6 || p[0].x!=p[5].x || p[0].y<=p[5].y {return []}
+    for i in 1..5u64 {
+        if p[i].x>=p[0].x || p[i].y>=p[i-1].y {return []}
+    }
+    if p[5].y>=p[4].y {return []}
+    let top=p[0]
+    let roof=p[1]
+    let lo=p[4]
+    let hi=p[5]
+    let .Some(bottom)=gap_center(p[3],lo,hi,top) else {return []}
+    let base=bottom.point
+    let u=normal(p[2],p[3])
+    let v=normal(top,roof)
+    if v.y<=0.0 || u.x>=0.0 {return []}
+    let slope=(1.0-v.x)/v.y
+    let denom=1.0-u.x-u.y*slope
+    if denom<=0.0 {return []}
+    let radius=((p[2].x-top.x)*u.x+(p[2].y-top.y)*u.y)/denom
+    let q=XY{x:top.x-radius.round(),y:(top.y-radius*slope).round()}
+    let ribs:Vec<FanRib>=[
+       FanRib{center:base,radius:top.x-base.x,left:bead_project(p[3],lo,base),right:XY{x:top.x,y:base.y}},
+       fan_contact(p[3],lo,true,hi,top),
+       fan_contact(p[3],p[2],false,hi,top),
+       FanRib{center:q,radius:top.x-q.x,left:bead_project(p[2],p[3],q),right:top},
+       fan_contact(p[2],p[3],true,top,roof),
+       fan_contact(p[2],roof,false,top,roof)
+    ]
+    for i in 1..ribs.len() {
+        if ribs[i].radius<=0.0 || ribs[i].radius>=ribs[i-1].radius {return []}
+    }
+    for rib in ribs {
+        for i in 0..p.len() {
+            if segment_distance_sq(rib.center,p[i],p[(i+1)%p.len()])<(rib.radius-2.0)*(rib.radius-2.0) {return []}
+        }
+    }
+    move ribs
+}
+
+fn fan_paths(p:Vec<XY>,ribs:Vec<FanRib>,pitch:f64,minimum:f64) -> Vec<Vec<BeadPoint>> {
+    if p.len()!=6 || ribs.len()!=6 || pitch<=0.0 {return []}
+    // DistributedBeadingStrategy splits the inner line when both
+    // halves can meet the nozzle-dependent minimum bead width.
+    let peak=ribs[0].radius
+    if peak<2.0*pitch+minimum || peak>=3.0*pitch+0.5*minimum {return []}
+    if ribs[3].radius<pitch+minimum || ribs[2].radius>=2.0*pitch+minimum {return []}
+    let center=ribs[3].radius>=2.0*pitch+0.5*minimum
+    if ribs[4].radius>=pitch+((ribs[3].radius-pitch)*0.5).floor() || ribs[5].radius<=pitch*0.5 {return []}
+    let (sine,cosine)=std.f64.sin_cos(std.f64.PI/36.0)
+    for i in 1..4u64 {
+        let shallow=ribs[i-1].radius-ribs[i].radius<dist(ribs[i-1].center,ribs[i].center).floor()*sine
+        if shallow!=(i==3) {return []}
+    }
+    // For this straight chain of seam starts the shortest links
+    // determine which end remains first in chain_points.
+    let outward=peak>=3.0*pitch
+    let result=Vec.new<Vec<BeadPoint>>()
+    for i_loop in 0..3u64 {
+        let level=if outward {2-i_loop} else {i_loop}
+        let nodes=Vec.new<BeadNode>()
+        let width=if level==2 {ribs[0].radius-2.0*pitch} else {pitch}
+        let shift=(pitch*0.5).floor()
+        if level>0 {shift+=pitch}
+        // DistributedBeadingStrategy accumulates integer half sums.
+        if level==2 {shift+=((pitch+width)*0.5).floor()}
+        let f=(dist(ribs[1].center,ribs[2].center).floor()/40000.0).min(1.0).to_f32().to_f64()
+        let other=(1.0-f).to_f32()
+        for i in 0..ribs.len() {
+            let rib=ribs[i]
+            if !center && level==1 && i>0 && i<=3 {
+                width=(if i==1 {ribs[2].radius} else {rib.radius})-pitch
+                shift=pitch+(width*0.5).floor()
+            }
+            let node=fan_node(rib,shift,width)
+            if i==1 && level<2 {
+                // Interpolation uses a double and a float even when
+                // the widths coincide. Preserve the final truncation.
+                node.width=(pitch*f+(other*width.to_f32()).to_f64()).floor()
+                node.shift=(nodes[0].shift*f+(other*shift.to_f32()).to_f64()).floor()
+            }
+            nodes.push(node)
+        }
+        let path:Vec<BeadPoint>=[bead_tip(nodes[0],p[4])]
+        let count=0u64
+        while count<ribs.len() && ribs[count].radius>nodes[count].shift {
+            path.push(bead_tip(nodes[count],ribs[count].left))
+            count+=1
+        }
+        if count==0 {return []}
+        let last=nodes[count-1]
+        if count==nodes.len() {path.push(bead_tip(last,p[1]))}
+        else {
+            let low=ribs[count]
+            let at=bead_joint(last.center,low.center,last.radius,low.radius,last.shift)
+            path.push(BeadPoint{at,width:last.width})
+        }
+        for k in 0..count {
+            let i=count-1-k
+            if i==3 {
+                path.push(bead_tip(nodes[i],bead_project(p[0],p[1],ribs[i].center)))
+            }
+            path.push(bead_tip(nodes[i],ribs[i].right))
+            if i==3 {
+                path.push(bead_tip(nodes[i],XY{x:p[0].x,y:ribs[i].center.y}))
+            }
+        }
+        path.push(bead_tip(nodes[0],p[5]))
+        result.push(bead_reduce(path))
+    }
+    move result
+}

@@ -1,0 +1,109 @@
+namespace engineering_slicer
+
+// Compare the support classification at every fixed overhang request.
+// Credits elsewhere must never cancel a local loss.
+@derive(std.Json)
+struct SupportLoss {
+    near_mm2:f64=0.0, new_far_mm2:f64=0.0, points:u64=0
+    first_layer:u64=0, first_x_mm:f64=0.0, first_y_mm:f64=0.0
+}
+@derive(std.Json)
+struct PinTrial {
+    status:str="slice_refused", extra_mm:f64=0.0, weakest:str="", minimum_mm:f64=0.0
+    clearance:ClearanceCheck=ClearanceCheck{}, loss:SupportLoss=SupportLoss{}
+    seconds:f64=0.0, grams:f64=0.0, near_mm2:f64=0.0, far_mm2:f64=0.0
+    support_mm3:f64=0.0, program_sha256:str=""
+}
+@derive(std.Json)
+struct PinTuneReport {
+    min_margin_um:u64=0, target_met:bool=false
+    status:str="", opening:str="", label:str="", layers:u64=0, edge_mm:f64=0.030, max_loss_mm2:f64=0.0
+    refine:bool=true, probes:Vec<PinProbe>=[], refined_row:u64=0
+    rows:Vec<PinTrial>=[], selected:u64=0, verified:bool=false, saved:bool=false, project_sha256:str=""
+    note:str="One limiting through pin. Trials change only extra support space. Optional probes screen coverage between 10 µm steps. Only fully sliced rows compete. A zero refined_row means no additional slice. Margins are radial after the requested gap with widened beads. Loss counts points leaving the 0.42 mm band, summed across layers. No new point beyond 1.68 mm is allowed. Simulated fit only."
+}
+struct PinTune {report:PinTuneReport=PinTuneReport{},project:Vec<u8>=[]}
+
+fn measure_pin_loss(mut loss:SupportLoss,old:RoofPin,new:RoofPin,strips:Vec<RoofStrip>) -> bool {
+    if old.layer!=new.layer || old.rotation!=0 || new.rotation!=0 || old.target_sha256!=new.target_sha256 ||
+        old.bands.len()!=new.bands.len() || old.bands.is_empty() || new.target_sha256!=roof_signature(new.layer,strips) {return false}
+    let i=0u64
+    for strip in strips {
+        let n=roof_count(strip)
+        if i+n>old.bands.len() || !(strip.right>strip.left) {return false}
+        let step=(strip.right-strip.left)/n.to_f64()
+        for k in 0..n {
+            let a=old.bands.byte(i)
+            let b=new.bands.byte(i)
+            if a<48 || a>50 || b<48 || b>50 {return false}
+            if b<a {
+                if loss.points==0 {
+                    loss.first_layer=old.layer
+                    loss.first_x_mm=strip.left+(k.to_f64()+0.5)*step
+                    loss.first_y_mm=strip.row.to_f64()*0.25+0.125-2.0
+                }
+                loss.points+=1
+                if a==50 {loss.near_mm2+=step*0.25}
+                if b==48 {loss.new_far_mm2+=step*0.25}
+            }
+            i+=1
+        }
+    }
+    i==old.bands.len()
+}
+
+fn compare_pin_reach(mut loss:SupportLoss,old:SupportReach,new:SupportReach,targets:Vec<Vec<RoofStrip>>) -> bool {
+    if !old.checked || !new.checked || old.samples!=new.samples || old.layers!=new.layers ||
+        new.empty_layers>old.empty_layers || old.roofs.len()!=old.layers || new.roofs.len()!=new.layers ||
+        (old.requested_mm2-new.requested_mm2).abs()>1e-8 {return false}
+    let last=2u64
+    for i in 0..old.roofs.len() {
+        let layer=old.roofs[i].pin.layer
+        if layer<=last || layer-3>=targets.len() {return false}
+        last=layer
+        if !measure_pin_loss(mut loss,old.roofs[i].pin,new.roofs[i].pin,targets[layer-3]) {return false}
+    }
+    true
+}
+
+// Stable ordering is inherited from the measured axes. The user may
+// declare their pin requests in any order.
+fn weakest_route(c:ClearanceCheck) -> u64 {
+    let k=0u64
+    for i in 0..c.routes.len() {if c.routes[i].wider.margin_mm<c.routes[k].wider.margin_mm {k=i}}
+    k
+}
+fn pin_tune_target(c:ClearanceCheck) -> str {
+    if !c.checked || c.routes.is_empty() || c.nominal_conflicts!=0 {return "invalid_baseline"}
+    let k=weakest_route(c)
+    let pin=c.routes[k]
+    for i in 0..c.routes.len() {
+        if i!=k && c.routes[i].wider.margin_mm==pin.wider.margin_mm {return "tied_minimum"}
+    }
+    if pin.entry!="through" {return "partial_entry"}
+    if pin.wider.model_margin_mm<=pin.wider.removable_margin_mm {return "model_limited"}
+    if pin.wider.removable_role!="support" {return "other_material"}
+    if pin.support_extra_mm>=0.20 {return "at_limit"}
+    ""
+}
+
+fn pin_trial_status(base:PinTrial,row:PinTrial,budget:f64) -> str {
+    if !row.clearance.checked || row.clearance.nominal_conflicts!=0 || row.clearance.wider_conflicts!=0 {return "clearance_conflict"}
+    if base.clearance.routes.len()!=row.clearance.routes.len() {return "different_pins"}
+    for i in 0..base.clearance.routes.len() {
+        let a=base.clearance.routes[i]
+        let b=row.clearance.routes[i]
+        if a.opening!=b.opening || a.pin_mm!=b.pin_mm || a.radial_mm!=b.radial_mm || a.entry!=b.entry || a.depth_mm!=b.depth_mm {return "different_pins"}
+        if a.nominal.margin_mm>b.nominal.margin_mm || a.wider.margin_mm>b.wider.margin_mm {return "pin_regression"}
+    }
+    if row.loss.new_far_mm2>0.0 {return "new_uncovered_area"}
+    if row.loss.near_mm2>budget+1e-9 {return "coverage_budget"}
+    if row.minimum_mm<=base.minimum_mm {return "no_gain"}
+    "eligible"
+}
+fn better_pin_trial(a:PinTrial,b:PinTrial) -> bool {
+    if a.status!="eligible" {return false}
+    if a.minimum_mm!=b.minimum_mm {return a.minimum_mm>b.minimum_mm}
+    if a.loss.near_mm2!=b.loss.near_mm2 {return a.loss.near_mm2<b.loss.near_mm2}
+    a.extra_mm<b.extra_mm
+}

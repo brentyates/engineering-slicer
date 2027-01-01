@@ -1,0 +1,153 @@
+namespace engineering_slicer
+
+// Bed coordinates, including the nominal half-width of deposited lines.
+// The four quadrant extrema can fall between the endpoints of a G2/G3.
+@derive(Copy,std.Json)
+struct TowerBox {
+    xmin:f64=1e9, ymin:f64=1e9, xmax:f64= -1e9, ymax:f64= -1e9
+}
+
+@derive(std.Json)
+struct TowerAudit {
+    checked:bool=false, refined_bounds:bool=false, footprint:TowerBox=TowerBox{}
+    deposits:u64=0, arcs:u64=0, dry_moves:u64=0, retract_moves:u64=0
+    slot1_mm:f64=0.0, slot2_mm:f64=0.0
+    reference_layers:u64=0, equal_layers:u64=0, first_difference:u64=0
+}
+
+fn tower_include(mut box:TowerBox,p:XY,r:f64) {
+    box.xmin=box.xmin.min(p.x-r)
+    box.xmax=box.xmax.max(p.x+r)
+    box.ymin=box.ymin.min(p.y-r)
+    box.ymax=box.ymax.max(p.y+r)
+}
+
+fn tower_extent(mut box:TowerBox,a:XY,b:XY,offset:XY,clockwise:bool,pad:f64) {
+    tower_include(mut box,a,pad)
+    tower_include(mut box,b,pad)
+    if offset.x==0.0 && offset.y==0.0 {return}
+    let c=XY{x:a.x+offset.x,y:a.y+offset.y}
+    let sweep=directed_sweep(a,b,offset,clockwise).abs()
+    let r=dist(c,a).max(dist(c,b))
+    for p in [XY{x:c.x-r,y:c.y},XY{x:c.x+r,y:c.y},XY{x:c.x,y:c.y-r},XY{x:c.x,y:c.y+r}] {
+        if directed_sweep(a,p,offset,clockwise).abs()<=sweep+1e-9 {tower_include(mut box,p,pad)}
+    }
+}
+
+fn tower_inside(box:TowerBox) -> bool {
+    box.xmin>=4.0 && box.xmax<=250.0 && box.ymin>=22.0 && box.ymax<=249.0 &&
+    box.xmin<box.xmax && box.ymin<box.ymax && (box.xmin>=18.0 || box.ymin>=28.0)
+}
+
+fn tower_estimate(job:Job,t:PrimeTower) -> TowerBox {
+    let gap=t.rib*0.5+job.palette.tower.brim+t.line
+    TowerBox{xmin:t.origin.x-gap,ymin:t.origin.y-gap,xmax:t.origin.x+t.width+gap,ymax:t.origin.y+t.depth+gap}
+}
+
+// Reconstruct the path from geometry, without reading the writer's
+// formatted strings. At most a single shell or wipe block is held.
+@derive(Copy)
+struct TowerStep {
+    a:XY,b:XY,offset:XY=XY{x:0.0,y:0.0}, clockwise:bool=false
+    filament:f64=0.0,feed:u64=0, stationary:bool=false
+}
+
+fn tower_bed(t:PrimeTower,v:XY) -> XY {
+    XY{x:arc_component(tower_coordinate(v.x,t.origin.x,t.width)),
+       y:arc_component(tower_coordinate(v.y,t.origin.y,t.depth)-2.0)+2.0}
+}
+
+fn expect_retraction(mut steps:Vec<TowerStep>,t:PrimeTower,p:XY,m:TowerMotion,sign:f64) {
+    if m.retract==0.0 {return}
+    let a=tower_bed(t,p)
+    steps.push(TowerStep{a,b:a,stationary:true,filament:sign*m.retract,feed:m.retract_feed})
+}
+
+fn expect_shell(mut steps:Vec<TowerStep>,t:PrimeTower,wall:TowerWall,start:XY,flow:f64,feed:u64,m:TowerMotion) -> XY {
+    let pos=start
+    let first=tower_closest(wall,start)
+    for i in 0..wall.lines.len() {
+        let s=wall.lines[(first+i)%wall.lines.len()]
+        if i==0 || dist(pos,s.a)>0.0001 {
+            let entry=tower_float_point(s.a)
+            if i>0 {expect_retraction(mut steps,t,pos,m,-1.0)}
+            steps.push(TowerStep{a:tower_bed(t,pos),b:tower_bed(t,entry),feed:if i>0 {600u64} else {0u64}})
+            pos=entry
+            if i>0 {expect_retraction(mut steps,t,pos,m,1.0)}
+        }
+        let end=if s.arc==0 {tower_float_point(s.b)} else {s.b}
+        let step=TowerStep{a:tower_bed(t,pos),b:tower_bed(t,end),feed}
+        let length=rib_distance(pos,end)
+        if s.arc>0 {
+            let bend=wall.arcs[s.arc.to_u64()-1]
+            step.offset=XY{x:arc_component(tower_delta(pos.x,bend.offset.x+(s.a.x-pos.x),t.width)),
+                           y:arc_component(tower_delta(pos.y,bend.offset.y+(s.a.y-pos.y),t.depth))}
+            step.clockwise=bend.sweep<0.0
+            length=(bend.radius*bend.sweep.abs()).to_f32()
+        }
+        step.filament=(length*flow.to_f32()).to_f64()
+        steps.push(step)
+        pos=end
+    }
+    pos
+}
+
+fn tower_steps(job:Job,t:PrimeTower,course:TowerCourse,i:u64,wipe:bool) -> Vec<TowerStep> {
+    let steps=Vec.new<TowerStep>()
+    let flow=tower_flow(t,job)
+    let m=tower_motion_at(job,i)
+    if wipe {
+        for k in 0..course.fill.len() {
+            let s=course.fill[k]
+            if t.iron_start && (k==1 || k==3) {
+                expect_retraction(mut steps,t,s.a,m,if k==1 {-1.0f64} else {1.0})
+            }
+            let e=if s.dry {0.0f64} else {(rib_distance(s.a,s.b)*flow.to_f32()).to_f64()}
+            steps.push(TowerStep{a:tower_bed(t,s.a),b:tower_bed(t,s.b),filament:e,feed:(s.speed*60.0).round().to_u64()})
+        }
+    } else {
+        let feed=(course.speed*60.0).round().to_u64()
+        let at=expect_shell(mut steps,t,course.shell,tower_start(t,i),flow,feed,m)
+        for brim in course.brims {at=expect_shell(mut steps,t,brim,at,flow,feed,m)}
+    }
+    move steps
+}
+
+fn planned_tower_box(job:Job,t:PrimeTower,changes:Vec<Swap>) -> TowerBox {
+    let box=TowerBox{}
+    let patterns=tower_patterns(job,t,changes)
+    for i in 0..patterns.courses.len() {
+        let course=patterns.courses[i]
+        for wipe in [false,true] {
+            let steps=tower_steps(job,t,course,i,wipe)
+            for s in steps {
+                tower_extent(mut box,s.a,s.b,s.offset,s.clockwise,if s.filament>0.0 && !s.stationary {t.line*0.5} else {0.0f64})
+            }
+        }
+    }
+    box
+}
+
+fn tower_matches(s:TowerStep,words:MotionWords,row:str,from:XY,to:XY,feed:f64) -> bool {
+    if words.malformed || words.extra || words.has_p || words.has_z || (s.feed==0 && words.has_f) || (s.feed>0 && feed!=s.feed.to_f64()) {return false}
+    if (from.x-s.a.x).abs()>0.00004 || (from.y+2.0-s.a.y).abs()>0.00004 ||
+       (to.x-s.b.x).abs()>0.00004 || (to.y+2.0-s.b.y).abs()>0.00004 {return false}
+    if s.stationary && (words.has_x || words.has_y) {return false}
+    let arc=s.offset.x!=0.0 || s.offset.y!=0.0
+    if arc!=words.has_i || arc!=words.has_j || (s.filament!=0.0)!=words.has_e {return false}
+    if arc {
+        if !row.starts_with(if s.clockwise {"G2 "} else {"G3 "}) ||
+           (words.i.to_f64()-s.offset.x).abs()>0.00004 || (words.j.to_f64()-s.offset.y).abs()>0.00004 {return false}
+    } else if row!="G1" && !row.starts_with("G1 ") {return false}
+    (words.e.to_f64()-(s.filament*10000.0).round()/10000.0).abs()<0.000001
+}
+
+fn record_tower_step(mut r:TowerAudit,step:TowerStep,w:MotionWords,slot:u64,t:PrimeTower) {
+    if step.stationary {r.retract_moves+=1;return}
+    if w.has_e {
+        r.deposits+=1
+        if w.has_i {r.arcs+=1}
+        if slot==1 {r.slot1_mm+=w.e.to_f64()} else {r.slot2_mm+=w.e.to_f64()}
+    } else {r.dry_moves+=1}
+    tower_extent(mut r.footprint,step.a,step.b,step.offset,step.clockwise,if w.has_e {t.line*0.5} else {0.0f64})
+}

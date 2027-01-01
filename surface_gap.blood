@@ -1,0 +1,377 @@
+namespace engineering_slicer
+
+// Rectangle-local coordinates in 10 nm units. X runs across the short
+// dimension, Y into the surface from the end of the monotonic scan.
+@derive(Copy)
+struct CapFrame { corner:XY, sx:f64, sy:f64, swap:bool, span:f64 }
+
+fn cap_local(f:CapFrame,p:XY,origin:XY) -> XY {
+    let x = (((p.x-origin.x)*100000.0).round()-f.corner.x)*f.sx
+    let y = (((p.y-origin.y)*100000.0).round()-f.corner.y)*f.sy
+    if f.swap { XY{x:y,y:x} } else { XY{x,y} }
+}
+
+fn cap_model(f:CapFrame,p:XY) -> XY {
+    let x = if f.swap { p.y } else { p.x }
+    let y = if f.swap { p.x } else { p.y }
+    XY{x:f.corner.x+f.sx*x,y:f.corner.y+f.sy*y}
+}
+
+// The bisector of the top edge and a projecting vertex is parabolic.
+// Studio uses the chord between the tangencies with its two 45° sides.
+// An adjacent edge with a 45° angle survives only below min_width.
+fn cap_branch(distance:f64,depth:f64,q:XY) -> f64 {
+    let r = (distance+depth)/(2.0+2.0f64.sqrt())
+    if distance-q.x<=r { return 0.0 }
+    dist(XY{x:distance-r,y:r},q)
+}
+
+fn cap_fold(at:XY,edge:XY,adjacent:XY,width:f64) -> bool {
+    dist(at,edge)<3.0*width && (edge.x-at.x)*(adjacent.x-edge.x)+(edge.y-at.y)*(adjacent.y-edge.y)<0.0
+}
+
+struct SurfaceGap { path:Vec<XY>,width:f32,widths:Vec<f32> = [] }
+
+fn cap_widths(spans:Vec<GapSpan>,h:f64) -> Option<SurfaceGap> {
+    let path = Vec.new<XY>()
+    let widths = Vec.new<f32>()
+    let start = 0u64
+    let length = 0.0f64
+    let thick = 0.0f64
+    while start<spans.len() {
+        let (stop,total,sum) = gap_group(spans,start)
+        if total<=10.0 { return .None }
+        let width = (sum/total).to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+        for i in start..stop {
+            let s = spans[i]
+            path.push(s.a)
+            widths.push(width)
+            thick=thick.max(s.from).max(s.to)
+        }
+        length+=total
+        start=stop
+    }
+    if length<2.0*thick || widths.len()==0 { return .None }
+    path.push(spans[spans.len()-1].b)
+    .Some(SurfaceGap{path:move path,width:widths[0],widths:move widths})
+}
+
+fn cap_gap(box:InfillBox,origin:XY,inset:f64,pitch:f64,h:f64,outer:Stroke,link:Stroke,inner:Stroke,first:bool,side:bool) -> Option<SurfaceGap> {
+    if outer.dry || !link.dry || inner.dry { return .None }
+    let l = ((box.x-origin.x)*100000.0).round()+inset
+    let r = ((box.x+box.w-origin.x)*100000.0).round()-inset
+    let b = ((box.y-origin.y)*100000.0).round()+inset
+    let t = ((box.y+box.h-origin.y)*100000.0).round()-inset
+    let right = outer.a.x+outer.b.x>2.0*box.x+box.w
+    let upper = outer.a.y+outer.b.y>2.0*box.y+box.h
+    let swap = (box.w>box.h)!=side
+    if side {
+        let end = if first { outer.a } else { outer.b }
+        right = end.x>box.x+box.w*0.5
+        upper = end.y>box.y+box.h*0.5
+    } else if swap {
+        let end = if (outer.a.x>outer.b.x)==right { outer.a } else { outer.b }
+        upper = end.y>box.y+box.h*0.5
+    } else {
+        let end = if (outer.a.y>outer.b.y)==upper { outer.a } else { outer.b }
+        right = end.x>box.x+box.w*0.5
+    }
+    let f = CapFrame { corner:XY{x:if right {r} else {l},y:if upper {t} else {b}},
+        sx:if right {-1.0} else {1.0},sy:if upper {-1.0} else {1.0},swap,span:if swap {t-b} else {r-l} }
+    let a = cap_local(f,outer.a,origin)
+    let z = cap_local(f,outer.b,origin)
+    let c = cap_local(f,inner.a,origin)
+    let d = cap_local(f,inner.b,origin)
+    let end = if a.y<z.y { a } else { z }
+    let next = if c.y<d.y { c } else { d }
+    let reach = pitch*0.5+10.0
+    let minimum = 0.12*pitch
+    let shrink = (pitch*0.05).floor()
+    let corner = (end.y-shrink).abs()<=3.0
+    if side && !corner { return .None }
+    // At a turn on the end face a dry connector also counts as
+    // coverage. Only a free terminal on that face can leave a bent gap.
+    if corner && dist(if first { a } else { z },end)>1.0 { return .None }
+    let p = if corner { next } else { end }
+    let q = if corner { if c.y<d.y { d } else { c } } else { if a.y<z.y { z } else { a } }
+    if (p.x-shrink).abs().min((f.span-shrink-p.x).abs())>3.0 || p.x==q.x { return .None }
+    let sign = if p.x<q.x { 1.0f64 } else { -1.0f64 }
+    let u = normal(p,q)
+    let tip = XY{x:(p.x+sign*u.x*reach).round(),y:(p.y+sign*u.y*reach).round()}
+    if tip.y<=minimum || tip.y>pitch || tip.x<=0.0 || tip.x>=f.span { return .None }
+    let y = (tip.y*(2.0-2.0f64.sqrt())).round()
+    let delta = XY{x:tip.y-y,y}
+    let near = if sign>0.0 { tip.x } else { f.span-tip.x }
+    let short = cap_branch(near,tip.y,delta)<minimum
+    if short && (corner || sign<0.0) { return .None }
+    // The rounded offset component can differ by one lattice unit on
+    // either axis. Use the actual butt angle for the endpoint distance.
+    let dx = (p.x-tip.x).abs()
+    let dy = (p.y-tip.y).abs()
+    if dx==0.0 { return .None }
+    let shift = (tip.y*dy/(dist(p,tip)+dx)).round()
+    let radius = dist(tip,XY{x:tip.x+shift,y})
+    let spacing = radius+y
+    let path = Vec.new<XY>()
+    let base = XY{x:if sign>0.0 {0.0} else {f.span},y}
+    if !corner {
+        let clipped = cap_branch(f.span-near,tip.y,delta)<minimum
+        if clipped && (sign<0.0 || !short) { return .None }
+        let far = cap_model(f,XY{x:f.span-base.x,y})
+        // Measure each half-edge after clipping it to the rectangle.
+        // Their independently rounded slopes can differ by one unit.
+        let rise = (near*dy/dx).round()
+        let edge_len = (near*near+rise*rise).sqrt()
+        let ex = f.span-near
+        let ey = (ex*(q.y-p.y)/(q.x-p.x)).abs().round()
+        let diagonal = (ex*ex+ey*ey).sqrt()
+        let top_contact = XY{x:tip.x+sign*(tip.y*ey/(diagonal+ex)).round(),y:(tip.y*diagonal/(diagonal+ex)).round()}
+        shift=(tip.y*rise/(edge_len+near)).round()
+        let near_contact = XY{x:tip.x-sign*shift,y:(tip.y*edge_len/(edge_len+near)).round()}
+        radius=dist(tip,near_contact)
+        spacing=radius+top_contact.y
+        if near-shift<=(near+tip.y)/(2.0+2.0f64.sqrt()) {
+            // When the side cuts through the parabolic span, two point
+            // bisectors meet on the angle bisector of the rectangle.
+            let center = (tip.x+tip.y-(2.0*tip.x*tip.y).sqrt()).round()
+            let focus = XY{x:center,y:center}
+            let n = dist(p,tip)
+            let side_contact = XY{x:(tip.x*n/(n+dy)).round(),y:(tip.y-tip.x*dx/(n+dy)).round()}
+            if center<=side_contact.x || side_contact.y<=center || center>=top_contact.x { return .None }
+            let join = cap_model(f,focus)
+            let .Some(tail) = gap_extend(cap_model(f,side_contact),join,cap_model(f,XY{x:0.0,y:0.0}),cap_model(f,XY{x:0.0,y:2.0*pitch}),pitch*2.0,false) else { return .None }
+            // Both ends of the point-edge parabola may fall beyond
+            // the walls. Its two corner bisectors then join directly.
+            if clipped {
+                let rc = (ex+tip.y-(2.0*ex*tip.y).sqrt()).round()
+                let other = XY{x:f.span-rc,y:rc}
+                let contact = XY{x:f.span-(ex*diagonal/(diagonal+ey)).round(),y:(tip.y-ex*ex/(diagonal+ey)).round()}
+                let hinge = cap_model(f,other)
+                let first_radius = f.span-contact.x
+                let second_radius = dist(tip,other)
+                let third_radius = rc
+                if other.x>top_contact.x {
+                    // The far wall meets the two-edge bisector before
+                    // it reaches the parabolic part of the skeleton.
+                    let r = (ex*(ey+tip.y)/(diagonal+ex+ey)).round()
+                    contact=XY{x:f.span-r,y:r}
+                    hinge=cap_model(f,top_contact)
+                    if contact.x<=top_contact.x || contact.y<=top_contact.y { return .None }
+                    first_radius=r
+                    second_radius=dist(tip,top_contact)
+                    third_radius=top_contact.y
+                } else if other.x<=center || contact.y<=rc || contact.x<=other.x { return .None }
+                let .Some(head) = gap_extend(cap_model(f,contact),hinge,cap_model(f,XY{x:f.span,y:0.0}),cap_model(f,XY{x:f.span,y:2.0*pitch}),pitch*2.0,false) else { return .None }
+                let spans = Vec.new<GapSpan>()
+                foot_split(mut spans,head,hinge,2.0*first_radius,2.0*second_radius)
+                foot_split(mut spans,hinge,join,2.0*third_radius,2.0*dist(tip,focus))
+                foot_split(mut spans,join,tail,2.0*center,2.0*dist(tip,side_contact))
+                return cap_widths(spans,h)
+            }
+            let .Some(head) = gap_extend(cap_model(f,top_contact),join,cap_model(f,XY{x:f.span,y:0.0}),cap_model(f,XY{x:f.span,y:2.0*pitch}),pitch*2.0,false) else { return .None }
+            let left = dist(tail,join)
+            let right_len = dist(join,head)
+            if left+right_len<4.0*center || (center-side_contact.x).abs()>2500.0 { return .None }
+            spacing = ((center+dist(side_contact,tip))*left+(dist(focus,tip)+top_contact.y)*right_len)/(left+right_len)
+            path.push(tail)
+            path.push(join)
+            path.push(head)
+        } else if short {
+            // The side wall can meet the two-edge bisector before the
+            // angle filter takes effect. Extend that branch to the wall.
+            let at = near*(rise+tip.y)/(near+rise+edge_len)
+            let side_radius = at.round()
+            if near-shift<=side_radius || at*4.0>f.span { return .None }
+            let turn = cap_model(f,XY{x:side_radius,y:side_radius})
+            let join = cap_model(f,near_contact)
+            let .Some(head) = gap_extend(cap_model(f,top_contact),join,cap_model(f,XY{x:f.span,y:0.0}),cap_model(f,XY{x:f.span,y:2.0*pitch}),pitch*2.0,false) else { return .None }
+            far=head
+            let .Some(tail) = gap_extend(turn,join,cap_model(f,XY{x:0.0,y:near+tip.y}),cap_model(f,XY{x:0.0,y:0.0}),pitch*2.0,false) else { return .None }
+            let small = dist(tail,join)
+            let long = dist(join,far)
+            let edge = ((near-side_radius)*rise+(tip.y-side_radius)*near)/edge_len
+            spacing = ((edge+near_contact.y)*small+spacing*long)/(small+long)
+            path.push(tail)
+            path.push(join)
+        } else { path.push(cap_model(f,base)) }
+        if path.len()<3 {
+            if f.span<4.0*radius { return .None }
+            path.push(far)
+        }
+    } else {
+        if sign<0.0 { return .None }
+        // Intersect the butt cap of the terminal line with the raised
+        // edge of its neighbour. The three-edge tangent anchors the turn.
+        let cross = end.x+end.y
+        let slope = (q.y-p.y)/(q.x-p.x)
+        let opposite = if a.y<z.y { z } else { a }
+        if opposite.x==end.x { return .None }
+        let lean = (opposite.y-end.y)/(opposite.x-end.x)
+        if 1.0+lean*slope<=0.0 { return .None }
+        let x = (end.x+lean*(end.y-tip.y+tip.x*slope))/(1.0+lean*slope)
+        let apex = XY{x:x.round(),y:(tip.y+slope*(x-tip.x)).round()}
+        let mid = XY{x:tip.x+delta.x,y}
+        let turn = XY{x:apex.x,y:(apex.y/(1.0+2.0f64.sqrt())).round()}
+        if turn.x<=mid.x || turn.y<=y || apex.x>=f.span { return .None }
+        if dist(turn,mid)>=minimum {
+            if cross-y<4.0*radius { return .None }
+            let ex = apex.x-tip.x
+            let ey = apex.y-tip.y
+            let n = dist(tip,apex)
+            let right_y = (tip.y*n/(n+ex)).round()
+            let right_x = tip.x+(tip.y*ey/(n+ex)).round()
+            let left_y = (tip.y*dist(p,tip)/(dist(p,tip)+dx)).round()
+            let left_point = cap_model(f,XY{x:tip.x-shift,y:left_y})
+            let right_point = cap_model(f,XY{x:right_x,y:right_y})
+            let .Some(start) = gap_extend(left_point,right_point,cap_model(f,XY{x:0.0,y:0.0}),cap_model(f,XY{x:0.0,y:pitch}),pitch*2.0,true) else { return .None }
+            let .Some(stop) = gap_extend(right_point,left_point,cap_model(f,apex),cap_model(f,XY{x:cross,y:0.0}),pitch*2.0,true) else { return .None }
+            spacing = radius+right_y
+            path.push(start)
+            path.push(stop)
+        } else {
+            let tangent = cap_model(f,turn)
+            let join = cap_model(f,mid)
+            let end_far = cap_model(f,XY{x:cross,y:0.0})
+            let .Some(tail) = gap_extend(tangent,join,cap_model(f,apex),end_far,pitch*2.0,false) else { return .None }
+            let r0 = (apex.y-turn.y)/2.0f64.sqrt()
+            let outer_len = dist(tail,join)
+            if outer_len+mid.x<4.0*r0 || (r0-y).abs()>2500.0 { return .None }
+            // The two half-edges measure opposite sites. Rounding the
+            // vertices first makes the segment and point radii distinct.
+            let bend_spacing = if (f.sx==f.sy)!=f.swap { r0+y } else { turn.y+radius }
+            spacing = (bend_spacing*outer_len+spacing*mid.x)/(outer_len+mid.x)
+            path.push(cap_model(f,base))
+            path.push(join)
+            path.push(tail)
+        }
+    }
+    let width = spacing.to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+    .Some(SurfaceGap{path:move path,width})
+}
+
+// Compare both orientations using Studio's fold count, then travel distance.
+// A gap in the middle of the scan replaces its dry link.
+fn surface_score(lines:Vec<Stroke>,index:u64,first:bool,path:Vec<XY>,width:f64,reverse:bool) -> (u64,f64) {
+    let folds = 0u64
+    let travel = 0.0f64
+    let last = path.len()-1
+    let a = if reverse { last } else { 0u64 }
+    let b = last-a
+    if !first {
+        let at = lines[index-1].b
+        if cap_fold(at,path[a],path[if reverse {last-1} else {1u64}],width) { folds+=1 }
+        travel+=dist(at,path[a])
+    }
+    if index<lines.len() {
+        let at = lines[if first {index} else {index+1}].a
+        if cap_fold(at,path[b],path[if reverse {1u64} else {last-1}],width) { folds+=1 }
+        travel+=dist(at,path[b])
+    }
+    (folds,travel)
+}
+
+fn splice_surface(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,index:u64,first:bool,gap:SurfaceGap,origin:XY,width:f64,job:Job) {
+    let path = Vec.new<XY>()
+    for p in gap.path { path.push(brim_point(origin,p)) }
+    let flip=reverse_surface(lines,index,first,path,width)
+    insert_surface(mut lines,mut arcs,mut wipes,index,first,gap,mut path,flip,job)
+}
+
+fn reverse_surface(lines:Vec<Stroke>,index:u64,first:bool,path:Vec<XY>,width:f64) -> bool {
+    let (forward,cost)=surface_score(lines,index,first,path,width,false)
+    let (reverse,other)=surface_score(lines,index,first,path,width,true)
+    reverse<forward || (reverse==forward && other<cost)
+}
+
+fn insert_surface(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,index:u64,first:bool,gap:SurfaceGap,mut path:Vec<XY>,flip:bool,job:Job) {
+    let last=path.len()-1
+    if flip {
+        for i in 0..path.len()/2 {
+            let tmp=path[i]
+            path[i]=path[last-i]
+            path[last-i]=tmp
+        }
+    }
+    if gap.widths.len()>0 {
+        for i in 0..last {
+            let width = gap.widths[if flip { last-i-1 } else { i }]
+            let line = Stroke{a:path[i],b:path[i+1],kind:.Gap,width}
+            if index+i==lines.len() && i+1==last && i>0 {
+                let prev = if flip {last-i} else {i-1}
+                if gap.widths[prev]==width {
+                    // A reversal can place the two-edge group last.
+                    wipes.push(WallWipe{end:path[last],points:[path[i],path[i-1]]})
+                    line.wipe=wipes.len().to_u32()
+                }
+            }
+            if index+i==lines.len() { lines.push(line) }
+            else if i==0 && !first { lines[index]=line }
+            else { lines.insert(index+i,line) ?? { return } }
+        }
+        return
+    }
+    let a = path[0]
+    let b = path[last]
+    let width = gap.width
+    let gap_line = Stroke{ a,b,kind:.Gap,width }
+    let split = false
+    let m = path[1]
+    if path.len()==3 {
+        let length = dist(a,m)+dist(m,b)
+        let arc:Option<Bend> = if job.arc_fitting { sample_bend(path.view_of(),length,job.arc_tolerance) } else { .None }
+        if arc is .Some(bend) {
+            arcs.push(bend)
+            gap_line.arc=arcs.len().to_u32()
+        } else if segment_distance_sq(m,a,b)>job.arc_tolerance*job.arc_tolerance {
+            gap_line.a=m
+            split=true
+        }
+        if index==lines.len() && (split || gap_line.arc>0) {
+            wipes.push(WallWipe{end:b,points:[m,a]})
+            gap_line.wipe=wipes.len().to_u32()
+        }
+    }
+    if index==lines.len() {
+        if split { lines.push(Stroke{a,b:m,kind:.Gap,width}) }
+        lines.push(gap_line)
+    } else {
+        if first { lines.insert(index,gap_line) ?? { return } }
+        else { lines[index]=gap_line }
+        if split { lines.insert(index,Stroke{a,b:m,kind:.Gap,width}) ?? { return } }
+    }
+}
+
+// Studio 02.09.02.65 passes filter_out_gap_fill to Classic perimeters.
+// The separate monotonic planner uses the zero default in FillParams.
+fn finish_surface(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,start:u64,box:InfillBox,origin:XY,inset:f64,spacing:f64,h:f64,job:Job) {
+    let end = lines.len()
+    if end<start+5 { return }
+    let pitch = (spacing*100000.0).floor()
+    let width = (spacing+h*(1.0-std.f64.PI*0.25)).to_f32().to_f64()
+    // Visit attachment points backwards so earlier indices stay valid.
+    let leading = cap_gap(box,origin,inset,pitch,h,lines[start],lines[start+1],lines[start+2],true,false)
+    if cap_gap(box,origin,inset,pitch,h,lines[end-1],lines[end-2],lines[end-3],false,false) is .Some(gap) {
+        splice_surface(mut lines,mut arcs,mut wipes,end,false,gap,origin,width,job)
+    }
+    // Two consecutive chords at a corner can end on perpendicular edges.
+    // Only test the free cap when both outer links run along those edges.
+    let i = end-3
+    while i>=start+4 {
+        let prev = lines[i-3]
+        let next = lines[i+1]
+        let vertical = (prev.a.x-prev.b.x).abs()<0.00003
+        let horizontal = (next.a.y-next.b.y).abs()<0.00003
+        if prev.dry && next.dry && vertical==horizontal &&
+           (vertical || ((prev.a.y-prev.b.y).abs()<0.00003 && (next.a.x-next.b.x).abs()<0.00003)) {
+            let before = vertical==(box.h>box.w)
+            let outer = if before { i-2 } else { i }
+            let inner = if before { i } else { i-2 }
+            let index = if before { i-3 } else { i+1 }
+            if cap_gap(box,origin,inset,pitch,h,lines[outer],lines[i-1],lines[inner],before,true) is .Some(gap) {
+                splice_surface(mut lines,mut arcs,mut wipes,index,false,gap,origin,width,job)
+            }
+        }
+        i-=2
+    }
+    if leading is .Some(gap) { splice_surface(mut lines,mut arcs,mut wipes,start,true,gap,origin,width,job) }
+}

@@ -1,0 +1,75 @@
+namespace engineering_slicer
+
+fn detail_desk(o:Options,root:str,scan:bool) -> Desk needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,std.sys.Env} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let settings=Options{data:Map.new<str,str>()}
+    for key in o.data.keys_view() {
+        if !scan && among(["output","layer_choice","pitch_mm","pins","bridge_fit","full_part","opening","purpose","pin_mm","radial_mm","through_mm","max_extra_layers","max_grams","max_minutes"],key) {continue}
+        if !among(["model","experimental","plate","orientation","layer","support","support_base","support_route","brim_type","finish_speed"],key) {
+            reject("Unknown test-detail option $key. Save other settings in the full project.")?
+        }
+        settings.data.insert(key.clone(),opt(o,key,""))
+    }
+    if !flag(o,"experimental",false)? || opt(o,"plate","")!="supertack" {
+        reject("Confirm --experimental --plate supertack")?
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    if !path.ends_with(".3mf") && !path.ends_with(".3MF") && !settings.data.contains("orientation") {
+        settings.data.insert("orientation","z")
+    }
+    scoped_desk(path,settings,root)?
+}
+
+fn side_command(o:Options,root:str) -> SideCatalog needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,std.sys.Env} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let d=detail_desk(o,root,true)?
+    side_catalog(d)?
+}
+
+fn detail_goal(o:Options,catalog:SideCatalog) -> DetailGoal needs {std.sys.Stdio} fails {std.Malformed} {
+    let goal=DetailGoal{layer_choice:opt(o,"layer_choice","current"),bridge_fit:flag(o,"bridge_fit",false)?,full_part:flag(o,"full_part",false)?,max_extra_layers:integer(o,"max_extra_layers",6,0,12)?,
+        max_grams:real(o,"max_grams",0.0,0.01,50000.0)?,max_minutes:real(o,"max_minutes",0.0,0.01,50000.0)?}
+    if o.data.contains("pins") {
+        for key in ["opening","purpose","pin_mm","radial_mm","through_mm"] {
+            if o.data.contains(key) {reject("Use pins alone without individual opening or height fields")?}
+        }
+        let specs=parse_pin_specs(opt(o,"pins","")) ?? []
+        choose_pins(mut goal,catalog,specs)?
+    } else if o.data.contains("opening") {
+        let purpose=opt(o,"purpose","")
+        if o.data.contains("through_mm") || (purpose=="visual" && (o.data.contains("pin_mm") || o.data.contains("radial_mm"))) {
+            reject("Choose a height, a visual opening or a pin with clearance")?
+        }
+        let pin=real(o,"pin_mm",0.0,0.001,245.0)?
+        let radial=real(o,"radial_mm",if purpose=="pin" {-1.0} else {0.0},0.0,10.0)?
+        goal.target=select_side(catalog,opt(o,"opening",""),purpose,pin,radial)?
+        goal.through_mm=goal.target.opening.through_mm
+    } else {
+        if !o.data.contains("through_mm") || o.data.contains("purpose") || o.data.contains("pin_mm") || o.data.contains("radial_mm") {
+            reject("Specify --through-mm or --opening ID with --purpose visual or pin")?
+        }
+        goal.through_mm=real(o,"through_mm",0.0,0.001,245.0)?
+    }
+    if o.data.contains("pitch_mm") {
+        let pitch=real(o,"pitch_mm",0.0,0.001,400.0)?
+        goal.row=fit_row(goal.pins,pitch)?
+    }
+    if !among(["current","fine","clearance","time"],goal.layer_choice) ||
+       (goal.layer_choice!="current" && request_pins(goal).is_empty()) {reject("Choose fine, clearance or time for pin tests only")?}
+    move goal
+}
+
+fn detail_command(o:Options,root:str) -> DetailReport needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,std.sys.Env} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let output=opt(o,"output","")
+    if o.data.contains("output") {
+        output=scoped(root,output)?
+        if !output.ends_with(".gcode.3mf") || std.sys.Fs.exists(output)? {reject("Choose a new .gcode.3mf file for the test")?}
+    }
+    let d=detail_desk(o,root,false)?
+    let catalog=if o.data.contains("opening") || o.data.contains("pins") {side_catalog(d)?} else {SideCatalog{}}
+    let goal=detail_goal(o,catalog)?
+    let result=detail_search(d.board,d.job,x1c_scripts()?,goal)?
+    if result.report.passed && !output.is_empty() {
+        if result.archive.is_empty() || std.sys.Fs.exists(output)? {reject("Choose a new output path")?}
+        std.sys.Fs.write_atomic(output,result.archive)?
+    }
+    move result.report
+}

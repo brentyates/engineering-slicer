@@ -1,0 +1,342 @@
+namespace engineering_slicer
+
+// Fit in model coordinates before sorting extrusion entities. A reversed
+// arc retains its center and changes its start point and signed sweep.
+fn bead_fit(mut result:TowerWall,points:Vec<XY>,width:f32,bridge:bool,reverse:bool,job:Job) -> bool {
+    fit_bead_path(mut result,points,width,bridge,reverse,job.arc_fitting,job.arc_tolerance)
+}
+
+fn fit_bead_path(mut result:TowerWall,points:Vec<XY>,width:f32,bridge:bool,reverse:bool,arcs:bool,tolerance:f64) -> bool {
+    let fit=TowerWall{}
+    fit_sampled_wall(mut fit,points,arcs,tolerance)
+    if fit.lines.is_empty() { return false }
+    for j in 0..fit.lines.len() {
+        let s=fit.lines[if reverse {fit.lines.len()-1-j} else {j}]
+        if s.arc>0 {
+            let arc=fit.arcs[s.arc.to_u64()-1]
+            if reverse {
+                arc.offset.x+=s.a.x-s.b.x
+                arc.offset.y+=s.a.y-s.b.y
+                arc.sweep= -arc.sweep
+            }
+            result.arcs.push(arc)
+            s.arc=result.arcs.len().to_u32()
+        }
+        if reverse { let tmp=s.a;s.a=s.b;s.b=tmp }
+        s.kind=if bridge {.Bridge} else {.Skin}
+        s.fixed_speed=bridge
+        s.width=width
+        result.lines.push(s)
+    }
+    true
+}
+
+fn bead_fit_loop(mut result:TowerWall,path:Vec<BeadPoint>,h:f64,job:Job) -> bool {
+    bead_fit_spans(mut result,bead_segments(path),h,job,false)
+}
+
+fn bead_fit_spans(mut result:TowerWall,spans:Vec<GapSpan>,h:f64,job:Job,grouped:bool) -> bool {
+    if spans.is_empty() { return false }
+    let i=0u64
+    while i<spans.len() {
+        let stop=i
+        let total=0.0
+        let sum=0.0
+        if grouped {
+            while stop<spans.len() && (stop==i || !spans[stop].split) {
+                let seg=spans[stop]
+                let length=dist(seg.a,seg.b)
+                total+=length
+                sum+=length*0.5*(seg.from+seg.to)
+                stop+=1
+            }
+        } else {
+            let (end,length,weighted)=gap_group(spans,i)
+            stop=end
+            total=length
+            sum=weighted
+        }
+        if total<10.0 {return false}
+        let points=Vec.new<XY>()
+        for k in i..stop {
+            points.push(XY{x:spans[k].a.x*0.00001,y:spans[k].a.y*0.00001})
+        }
+        let last=spans[stop-1].b
+        points.push(XY{x:last.x*0.00001,y:last.y*0.00001})
+        let width=(sum/total).to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+        if !bead_fit(mut result,points,width,false,false,job) {return false}
+        i=stop
+    }
+    true
+}
+
+// Fill.cpp subtracts earlier bridges with a safety offset. The intersection
+// with the non-overlap region offsets the remaining solid separately.
+fn narrow_outline(shell:Vec<XY>,zone:Vec<XY>,no_overlap:Vec<XY>) -> Vec<XY> {
+    let expanded=shell_offset(zone,-10.0)
+    if expanded.is_empty() {return []}
+    let residual=single_ring(combine_grid(integer_ring(shell),integer_ring(expanded),.Difference,true))
+    solid_outline(residual,no_overlap)
+}
+
+fn solid_outline(residual:Vec<XY>,no_overlap:Vec<XY>) -> Vec<XY> {
+    let grown=shell_offset(residual,-10.0)
+    let rem=single_ring(combine_grid(integer_ring(no_overlap),integer_ring(grown),.Intersection,true))
+    let epsilon=1249.0
+    let clean=shell_offset(shell_offset(shell_offset(rem,epsilon),-2.0*epsilon),epsilon)
+    bead_outline(clean)
+}
+
+fn bead_center(mut result:TowerWall,mut trace:Vec<XY>,center:XY,w:f64,origin:XY,h:f64,job:Job) -> bool {
+    let points=bead_chords(center,w)
+    if points.len()<2 { return false }
+    for i in 1..points.len() { trace.push(foot_world(origin,points[points.len()-1-i])) }
+    let width=w.to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+    let curve:Option<Bend>=if job.arc_fitting && points.len()>3 {bead_arc(points,job.arc_tolerance)} else {.None}
+    if curve is .Some(bend) {
+        result.arcs.push(bend)
+        result.lines.push(Stroke{a:points[0],b:points[points.len()-1],kind:.Skin,width,arc:result.arcs.len().to_u32()})
+    } else {
+        let start=result.lines.len()
+        for i in 1..points.len() {
+            result.lines.push(Stroke{a:points[i-1],b:points[i],kind:.Skin,width})
+        }
+        simplify_trail(mut result.lines,start,job.arc_tolerance)
+        for i in start..result.lines.len() {
+            result.lines[i].kind=.Skin
+            result.lines[i].width=width
+        }
+    }
+    true
+}
+
+fn adaptive_pocket(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,wall:Vec<XY>,sections:Vec<Section>,index:u64,job:Job,origin:XY,step:f64,h:f64) -> bool {
+    if !job.roof_shell || job.density==0.0 || lines.is_empty() || !brim_convex(wall) { return false }
+    let prev=sections[index-1].slope.view_of()
+    let lower=sections[index-1].slope.clone()
+    if !brim_convex(lower) {
+        if !slope_convex(lower) { return false }
+        lower=Vec.new<XY>()
+        for j in 1..prev.len() { lower.push(prev[j]) }
+    }
+    let (unused,pitch)=wall_pitches(job.solid_line_width,job.solid_line_width,h)
+    let overlap=(((step*0.5).floor()+(pitch*0.5).floor())*0.15).floor()
+    let half=(0.6*pitch).floor()*0.5
+    if half<=overlap {return false}
+    let trimmed=brim_inset(wall,(step*0.5).floor()-overlap+half)
+    if !brim_convex(trimmed) {return false}
+    let area=brim_miter(trimmed,half)
+    let no_overlap=brim_miter(trimmed,half-overlap)
+    let (unused_outer,outer_pitch)=wall_pitches(job.outer_width,job.outer_width,h)
+    let thickness=(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5+outer_pitch+(job.walls-1).to_f64()*step
+    let zone=expanded_bridge(area,lower,pitch,thickness,.Connected)
+    if zone.is_empty() {
+        let clean=simplify_ring_from(wall,job.arc_tolerance*100000.0,0)
+        let inner=brim_inset(clean,(step*0.5).floor()-overlap+half)
+        let fill=brim_miter(inner,half)
+        if !diff(integer_ring(fill),integer_ring(lower)).is_empty() {return false}
+        return internal_pocket(mut lines,mut arcs,mut wipes,wall,fill,brim_miter(inner,half-overlap),sections,index,job,origin,pitch,h)
+    }
+    let inside=single_ring(combine_grid(integer_ring(area),integer_ring(brim_miter(lower,10.0)),.Intersection,true))
+    let result=TowerWall{}
+    let trace=Vec.new<XY>()
+    let grid=Vec.new<XY>()
+    if index>=job.bottom+job.top {
+        let band=shell_band(inside,sections,index,job,pitch,h)
+        if band.sparse.is_empty() || band.solid.is_empty() {return false}
+        let previous=foot_wall(band.solid,-10.0)
+        if previous.is_empty() {return false}
+        let rest=single_ring(combine_grid(integer_ring(band.sparse),integer_ring(previous),.Difference,true))
+        let spacing=(job.sparse_width.to_f32()-h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()).to_f64()*100000.0
+        grid=band_grid(foot_wall(rest,(spacing*0.5).floor()),spacing,job.density,index%2==1)
+        if grid.is_empty() {return false}
+        let contour=narrow_outline(band.solid,zone,no_overlap)
+        let paths=band_paths(contour,pitch,h)
+        if paths.len()==2 {
+            for path in paths {
+                if !bead_fit_spans(mut result,path,h,job,true) {return false}
+                let last=result.lines.len()-1
+                let end=foot_world(origin,result.lines[last].b)
+                let points=band_wipe(path,origin,job.arc_tolerance)
+                if !points.is_empty() {
+                    wipes.push(WallWipe{end,points:move points})
+                    result.lines[last].wipe=wipes.len().to_u32()
+                }
+            }
+        } else {
+            let upper=upper_bridge(sections,index,job,h,pitch,area,band.sparse,grid)
+            let supported=false
+            if !upper.is_empty() {
+                let reinforced=reinforce_band(area,band,upper,pitch)
+                let revised=reinforced_grid(reinforced,spacing,job.density,index%2==1)
+                if !revised.is_empty() {
+                    let beneath=earlier_interior(sections[index-1].slope,job,pitch,h)
+                    let contact=shell_clip(beneath,brim_miter(sections[index-2].slope,10.0),.Intersection)
+                    let support=shell_band(contact,sections,index-1,job,pitch,h)
+                    if !support.sparse.is_empty() {
+                        supported=taper_band(mut result,mut trace,origin,reinforced.solid,zone,no_overlap,pitch,h,job,support.sparse)
+                        if supported {grid=move revised}
+                    }
+                }
+            }
+            if !supported {
+                result=TowerWall{}
+                trace.clear()
+                if !taper_band(mut result,mut trace,origin,band.solid,zone,no_overlap,pitch,h,job,[]) {return false}
+            }
+        }
+    } else if !solid_pocket_paths(mut result,mut trace,narrow_outline(solid_shell(inside,pitch),zone,no_overlap),pitch,h,origin,job) {return false}
+    let scans=bridge_trail(area,lower,zone,XY{x:0.0,y:0.0},pitch,h,false)
+    if scans.is_empty() {return false}
+    let first=scans[0].a
+    let last=scans[scans.len()-1].b
+    let at=lines[lines.len()-1].b
+    at.x-=origin.x
+    at.y-=origin.y
+    if dist(at,result.lines[0].a)>dist(at,first).min(dist(at,last)) { return false }
+    let end=result.lines[result.lines.len()-1].b
+    let wipe_at=result.lines.len()-1
+    if !trace.is_empty() && result.lines[0].kind==.Floating {
+        wipe_at=0
+        while wipe_at+1<result.lines.len() && dist(result.lines[wipe_at].b,result.lines[wipe_at+1].a)<1e-6 {wipe_at+=1}
+    }
+    let points:Vec<XY>=[first]
+    for s in scans { points.push(s.b) }
+    if !bead_fit(mut result,points,scans[0].width,true,dist(end,last)<dist(end,first),job) { return false }
+    if !grid.is_empty() {
+        let grid_first=dist(at,grid[0])<dist(at,result.lines[0].a)
+        let fill=TowerWall{}
+        let tolerance=if job.arc_fitting {0.04f64} else {job.arc_tolerance}
+        fit_sampled_wall(mut fill,grid,job.arc_fitting,tolerance)
+        if fill.lines.is_empty() {return false}
+        let offset=result.arcs.len().to_u32()
+        for arc in fill.arcs {result.arcs.push(arc)}
+        for s in mut fill.lines {
+            if s.arc>0 {s.arc+=offset}
+            s.kind=.Core
+            s.width=job.sparse_width.to_f32()
+        }
+        if grid_first {
+            wipe_at+=fill.lines.len()
+            for s in result.lines {fill.lines.push(s)}
+            result.lines=move fill.lines
+        } else {
+            for s in fill.lines {result.lines.push(s)}
+        }
+    }
+    if !trace.is_empty() {
+        wipes.push(WallWipe{end:foot_world(origin,result.lines[wipe_at].b),points:move trace})
+        result.lines[wipe_at].wipe=wipes.len().to_u32()
+    }
+    append_pocket(mut lines,mut arcs,result,wall,origin,job)
+}
+
+fn append_pocket(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,result:TowerWall,wall:Vec<XY>,origin:XY,job:Job) -> bool {
+    if result.lines.is_empty() {return false}
+    let base=arcs.len().to_u32()
+    for arc in result.arcs { arcs.push(arc) }
+    let last=result.lines[0].a
+    for s in result.lines {
+        let line=s
+        if dist(s.a,last)>=1.0 && job.reduce_infill_retraction {
+            line.internal_travel=pocket_travel(last,s.a,wall,job.inner_width,job.retraction_minimum_travel)
+        }
+        last=s.b
+        line.a=foot_world(origin,s.a)
+        line.b=foot_world(origin,s.b)
+        if line.arc>0 {
+            line.arc+=base
+            // GCode::point_to_gcode translates both scaled points before
+            // subtraction. At half-micron ties a local I or J can round
+            // the other way after the object is placed on the plate.
+            let arc=arcs[line.arc.to_u64()-1]
+            let center=foot_world(origin,XY{x:s.a.x+arc.offset.x,y:s.a.y+arc.offset.y})
+            if line.kind==.Skin || line.kind==.Floating {arcs[line.arc.to_u64()-1].offset=XY{x:center.x-line.a.x,y:(center.y-2.0)-(line.a.y-2.0)}}
+        }
+        lines.push(line)
+    }
+    true
+}
+
+
+fn solid_pocket_paths(mut result:TowerWall,mut trace:Vec<XY>,contour:Vec<XY>,pitch:f64,h:f64,origin:XY,job:Job) -> bool {
+    let nodes=bead_spine(contour,pitch,h)
+    let paths=bead_paths(contour,nodes)
+    if nodes.is_empty() {
+        let minimum=bead_minimum(pitch,h)
+        if contour.len()==7 {
+            let ribs=capped_ribs(contour)
+            paths=cap_paths(contour,ribs,pitch,minimum)
+            if paths.is_empty() {return false}
+            let w=2.0*(ribs[0].radius-pitch*paths.len().to_f64())
+            if w>=minimum {
+                if !bead_center(mut result,mut trace,ribs[0].center,w,origin,h,job) {return false}
+                trace.clear()
+            }
+        } else {
+            let ribs=fan_ribs(contour)
+            paths=fan_paths(contour,ribs,pitch,minimum)
+            if paths.is_empty() {return false}
+            if ribs[3].radius>=2.0*pitch+0.5*minimum {
+                // The odd central bead follows the shallow medial edge.
+                // Clip the end while retaining both original widths.
+                let a=ribs[3].center
+                let b=ribs[2].center
+                let length=dist(a,b)
+                if length<=6010.0 {return false}
+                let end=clip_bead(b,a,6000.0/length)
+                let w=ribs[3].radius+ribs[2].radius-4.0*pitch
+                let width=w.to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+                result.lines.push(Stroke{a:XY{x:a.x*0.00001,y:a.y*0.00001},b:XY{x:end.x*0.00001,y:end.y*0.00001},kind:.Skin,width})
+            }
+        }
+    }
+    if paths.is_empty() {return false}
+    for path in paths {
+        if !bead_fit_loop(mut result,path,h,job) { return false }
+    }
+    if !nodes.is_empty() && !nodes[nodes.len()-1].paired {
+        let peak=nodes[nodes.len()-1]
+        if !bead_center(mut result,mut trace,peak.center,2.0*(peak.radius-peak.width),origin,h,job) {return false}
+    }
+    true
+}
+
+// In a recess the segment may leave the polygon between two inside
+// endpoints. Reject it before testing the clearance along the move.
+// Sample proximity as in RetractWhenCrossingPerimeters.cpp.
+fn pocket_travel(a:XY,b:XY,wall:Vec<XY>,width:f64,threshold:f64) -> bool {
+    if threshold<0.001 { return false }
+    let start=XY{x:(a.x*100000.0).round(),y:(a.y*100000.0).round()}
+    let stop=XY{x:(b.x*100000.0).round(),y:(b.y*100000.0).round()}
+    if brim_convex(wall) {
+        let interval=inside_interval(start,stop,wall)
+        if interval.lo>0.0 || interval.hi<1.0 {return false}
+    } else {
+        let boundary=edges(integer_ring(wall))
+        if winding(boundary,start.x,start.y)==0 || winding(boundary,stop.x,stop.y)==0 {return false}
+        for j in 0..wall.len() {
+            if tower_crossing(start,stop,wall[j],wall[(j+1)%wall.len()]).is_some() {return false}
+        }
+    }
+    let length=dist(start,stop)
+    let step=threshold*50000.0
+    if length<step*2.0 { return true }
+    let t=0.0f64
+    let near= -1.0f64
+    while t<=length {
+        let p=XY{x:(start.x+(stop.x-start.x)*t/length).to_i64().to_f64(),
+                 y:(start.y+(stop.y-start.y)*t/length).to_i64().to_f64()}
+        let best:f64=1e30
+        for i in 0..wall.len() {
+            best=best.min(segment_distance_sq(p,wall[i],wall[(i+1)%wall.len()]))
+        }
+        let clearance=best.sqrt()-width*100000.0
+        if clearance<=0.0 {
+            if near<0.0 { near=t }
+            if t-near>=2.0*step { return false }
+        } else { near= -1.0 }
+        t+=clearance.max(step)
+    }
+    true
+}

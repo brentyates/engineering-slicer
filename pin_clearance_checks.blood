@@ -1,0 +1,143 @@
+namespace engineering_slicer
+
+test "pin path checks the whole segment including skew axes and endpoints" {
+    let stroke=PinStroke{a:XY{x:1.0,y:0.0},b:XY{x:1.0,y:2.0},radius:0.2,bottom:0.8,top:1.0}
+    let a=V{x:0.0,y:1.0,z:0.9}
+    let b=V{x:4.0,y:1.0,z:0.9}
+    assert pin_gap(a,b,stroke)==0.0
+    assert pin_gap(b,a,stroke)==0.0
+    assert (pin_gap(V{x:0.0,y:1.0,z:1.5},V{x:2.0,y:1.0,z:1.5},stroke)-0.5).abs()<1e-6
+    assert (pin_gap(V{x:0.0,y:1.0,z:0.9},V{x:0.5,y:1.0,z:0.9},stroke)-0.3).abs()<1e-6
+    assert (pin_gap(V{x:0.0,y:1.0,z:1.0},V{x:2.0,y:1.0,z:3.0},stroke)-0.8/2.0f64.sqrt()).abs()<1e-6
+}
+
+test "pin path separates model walls and removable material with modal width" {
+    provide {std.sys.Host} {
+        let a=V{x:10.0,y:10.0,z:0.1}
+        let b=V{x:12.0,y:10.0,z:0.1}
+        let target=SideTarget{purpose:"pin",opening:SideRun{gauge_mm:2.0},pin_mm:1.4,radial_mm:0.1}
+        let base="; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.4\nG1 Z0.2\nG1 X11 Y11.1\nG1 X12 Y11.1 E0.1\n"
+        let ok=pin_body(base,layer_spans(base),0.20,target,a,b)?
+        assert ok.checked && ok.fits && ok.deposits==1 && (ok.available_mm-1.8).abs()<0.002
+        for role in ["support","Brim","Skirt"] {
+            let code="$base; FEATURE: $role\nG1 X11 Y8\nG1 X11 Y12 E0.2\n"
+            let bad=pin_body(code,layer_spans(code),0.20,target,a,b)?
+            assert !bad.fits && bad.available_mm==0.0 && bad.removable.layer==1 && bad.removable.role==role
+            assert bad.model.diameter_mm==ok.model.diameter_mm && bad.removable.width_mm==0.4
+        }
+        let wider=base.replace("0.4","0.7")
+        let restricted=pin_body(wider,layer_spans(wider),0.20,target,a,b)?
+        assert !restricted.fits && restricted.model.layer==1 && restricted.model.role=="Outer wall"
+    }
+}
+
+test "pin path checks circular sweeps and bridge depth and rejects malformed dimensions" {
+    provide {std.sys.Host} {
+        let a=V{x:9.9,y:11.0,z:0.1}
+        let b=V{x:10.1,y:11.0,z:0.1}
+        let target=SideTarget{purpose:"pin",opening:SideRun{gauge_mm:2.0},pin_mm:0.8,radial_mm:0.05}
+        let arc="; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.4\nG1 Z0.2\nG1 X9 Y10\nG2 X11 Y10 I1 J0 E0.2\n"
+        let roof=pin_body(arc,layer_spans(arc),0.20,target,a,b)?
+        assert roof.arcs==1 && !roof.fits && roof.available_mm==0.0
+        let other=arc.replace("G2","G3")
+        assert pin_body(other,layer_spans(other),0.20,target,a,b)?.fits
+        let bridge="$other; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Bridge\nG1 Z0.4\nG1 X9 Y11\nG1 X11 Y11 E0.1\n"
+        let hit=pin_body(bridge,layer_spans(bridge),0.20,target,a,b)?
+        assert hit.model.layer==2 && hit.model.height_mm==0.4 && hit.available_mm==0.0
+        for bad in [arc.replace("LINE_WIDTH","UNKNOWN"),arc.replace("0.4","0.0"),arc.replace("Outer wall","unknown"),arc.replace("I1","I2"),arc.replace("Z0.2","Z0.25")] {
+            let invalid:Option<PinAudit>=try pin_body(bad,layer_spans(bad),0.20,target,a,b)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "pin path transforms a centered run to X1C machine coordinates" {
+    provide {std.sys.Host} {
+        let file="examples/coupon.stl"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack","--orientation","z"])?)?
+        let p=d.plan.parts[0].clone()
+        p.item.turns=1
+        p.center_x=111.0
+        p.center_y=135.0
+        let q=pin_machine_point(p,V{x:3.0,y:4.0,z:1.75})
+        assert q.x==107.0 && q.y==136.0 && q.z==1.75
+    }
+}
+
+test "pin path excludes end walls beyond the sampled depth and clips partial overlaps" {
+    let a=V{x:129.595438,y:169.567,z:1.968768}
+    let b=V{x:132.235438,y:169.567,z:1.968768}
+    let end=PinStroke{a:XY{x:132.508,y:170.719},b:XY{x:132.692,y:168.414},radius:0.21,bottom:2.0,top:2.12}
+    assert pin_clip(a,b,end).is_none() && pin_clip(b,a,end).is_none()
+    end.a.x=132.41
+    let .Some(part)=pin_clip(a,b,end) else {assert false;return}
+    assert part.b.x<132.446 && part.b.x>132.445
+    let high=V{x:132.235438,y:169.567,z:2.12}
+    let tilted=pin_clip(a,high,end)
+    assert tilted.is_some()
+    end.a.x=129.0
+    end.b.x=129.38
+    assert pin_clip(a,b,end).is_none()
+}
+
+test "pin layer filter excludes a tilted approach passing overhead but retains nearby walls" {
+    let a=V{x:163.0,y:122.754,z:528.0}
+    let b=V{x:213.0,y:122.754,z: -497.0}
+    let far=PinStroke{a:XY{x:165.0,y:122.0},b:XY{x:167.0,y:123.0},radius:0.21,bottom:14.2,top:14.4}
+    // This XY block lies inside the footprint of the full extension.
+    assert pin_near(a,b,far,1.0)
+    assert pin_outside_layer(a,b,far,1.0) && pin_outside_layer(b,a,far,1.0)
+    let near=far
+    near.a.x=188.0
+    near.b.x=188.0
+    assert !pin_outside_layer(a,b,near,1.0) && !pin_outside_layer(b,a,near,1.0)
+    assert pin_gap(a,b,near)==0.0
+    // The middle of a sloped path is far away but one end touches.
+    let c=V{x:188.0,y:122.754,z:14.4}
+    let d=V{x:200.0,y:130.0,z:14.4}
+    assert !pin_outside_layer(c,d,near,0.01)
+    assert !pin_outside_layer(d,c,near,0.01)
+    // A sub-micron difference can still lower the cap after round-down.
+    let offset=1.2104*2.0f64.sqrt()
+    let line=PinStroke{a:XY{x:offset,y:0.0},b:XY{x:0.0,y:offset},radius:0.21,bottom:0.0,top:0.2}
+    let p=V{x:0.0,y:0.0,z: -1.0}
+    let q=V{x:0.0,y:0.0,z:1.0}
+    let pin=PinAudit{start:p,end:q,model:PinLimit{diameter_mm:2.0005}}
+    assert pin_gap(p,q,line)>1.00025
+    pin_measure(mut pin,line,1,"Outer wall",false,0.42,0.0)
+    assert pin.model.diameter_mm==2.0 && pin.model.layer==1
+}
+
+test "pin layer filter preserves every potentially limiting clipped stroke" {
+    // Compare against the old 50-step distance bound, including a radius
+    // exactly at that value. Exercise different widths, bridge depths,
+    // nearly horizontal axes and both directions of steep insertions.
+    let dropped=0u64
+    let kept=0u64
+    for dz in [0.0f64,0.00000000001,0.1,3.0,16.0,1025.0] {
+        for i in 0..256u64 {
+            let x=(i%17).to_f64()-8.0
+            let y=((i*13)%23).to_f64()*0.25-2.75
+            let z=((i*31)%29).to_f64()*0.125-1.75
+            let a=V{x: -3.0,y: -1.0,z: -dz*0.5}
+            let b=V{x:3.0,y:1.0,z:dz*0.5}
+            let line=PinStroke{a:XY{x,y},b:XY{x:x+(i%5).to_f64(),y:y-(i%3).to_f64()},
+                radius:0.21+(i%4).to_f64()*0.05,bottom:z-0.2-(i%2).to_f64()*0.25,top:z}
+            for reverse in [true,false] {
+                let p=if reverse {b} else {a}
+                let q=if reverse {a} else {b}
+                let .Some(clipped)=pin_clip(p,q,line) else {continue}
+                let gap=pin_gap(p,q,clipped)
+                assert !pin_outside_layer(p,q,clipped,gap)
+                for limit in [0.85f64,1.0,2.5] {
+                    if !pin_near(p,q,line,limit) {continue}
+                    if pin_outside_layer(p,q,clipped,limit) {
+                        assert (gap*2000.0).floor()*0.001>=limit*2.0
+                        dropped+=1
+                    } else {kept+=1}
+                }
+            }
+        }
+    }
+    assert dropped>100 && kept>100
+}

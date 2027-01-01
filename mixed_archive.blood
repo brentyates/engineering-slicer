@@ -1,0 +1,69 @@
+namespace engineering_slicer
+
+// Keep layer_height as the nominal profile. A mixed plate additionally
+// carries every deposited top in microns, independent of decimal formatting.
+fn band_entry() -> str {"Metadata/engineering-slicer-band.json"}
+
+@derive(std.Json)
+struct SavedBand {grid:MixedGrid,tops_um:Vec<i64>}
+
+fn save_band(p:Plan) -> str {
+    let tops=Vec.new<i64>()
+    for i in 0..p.layers {tops.push(micron(layer_z(p,i)))}
+    std.json.encode(SavedBand{grid:p.band,tops_um:move tops})
+}
+
+fn check_band(g:MixedGrid,n:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if g.after<1 || g.after>1225 || (g.after-1)%3!=0 || g.blocks<1 || g.blocks>5 ||
+       n>1225+2*g.blocks || g.after+5*g.blocks>=n {
+        reject("Invalid mixed schedule or missing standard return layer")?
+    }
+}
+
+fn read_band(archive:zip.Archive,n:u64) -> MixedGrid needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    if !archive.find(band_entry()).is_some() {return MixedGrid{}}
+    let raw=std.text.from_utf8(archive.bytes(band_entry(),zip.Options.default())?)?
+    if raw.len()>12000 {reject("Oversized mixed schedule")?}
+    let saved=std.json.decode<SavedBand>(raw)?
+    let g=saved.grid
+    check_band(g,n)?
+    if saved.tops_um.len()!=n || raw!=std.json.encode(saved) {reject("Inconsistent mixed schedule")?}
+    for i in 0..n {
+        if saved.tops_um[i]!=micron(replay_z(g,i+1,0.20)) {reject("Wrong mixed layer height")?}
+    }
+    g
+}
+
+fn band_tag(g:MixedGrid,code:[u8]) -> str {
+    "; engineering_slicer_band = ${g.after} ${g.blocks} ${hex_digest(std.crypto.sha256(code))}"
+}
+
+@derive(std.Json)
+struct MixedPackage {
+    output:str,archive_sha256:str,trial:MixedCase,replay:FinalAudit
+    note:str="Offline experimental archive only. Do not print. Review support gaps, bridge spans, adhesion and hardware separately. The replay layer_mm is nominal."
+}
+
+fn mixed_package(o:Options,root:str) -> MixedPackage needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let path=opt(o,"output","")
+    let output=scoped(root,path)?
+    if !path.ends_with(".gcode.3mf") || std.sys.Fs.exists(output)? {reject("Choose a new .gcode.3mf output")?}
+    let expected=digest_option(opt(o,"expect_sha256",""))?
+    let opts=o.clone()
+    let _=opts.data.remove("output")
+    let _=opts.data.remove("expect_sha256")
+    let (desk,g,center,radius)=mixed_input(opts,root)?
+    let scripts=x1c_scripts()?
+    let bytes=Vec.new<u8>()
+    let trial=mixed_case(desk,scripts,g,center,radius,true,true,wall_target(opts)?,mut bytes)?
+    if expected!=trial.band.source_sha256 {reject("Program changed. Review mixed-band trial.band.source_sha256 before saving")?}
+    let report=read_x1c(bytes.clone(),scripts,false,"")?
+    let replay=move report.x1c_audit
+    if !replay.checked || replay.band.after!=g.after || replay.band.blocks!=g.blocks ||
+       replay.layer_changes!=trial.layers || replay.motion.deposited_moves!=trial.motion.deposited_moves ||
+       replay.source_sha256!=expected {reject("Mixed plate replay disagrees with reviewed trial")?}
+    let hash=hex_digest(std.crypto.sha256(bytes.view_of()))
+    if std.sys.Fs.exists(output)? {reject("Choose a new output path")?}
+    std.sys.Fs.write_atomic(output,bytes)?
+    MixedPackage{output:path.clone(),archive_sha256:hash,trial:move trial,replay:move replay}
+}

@@ -1,0 +1,83 @@
+namespace mac_review
+
+// Alternate the first binary in each pair. Timing is the slicer's own
+// six-pose wall review, excluding CLI process startup and JSON transport.
+@derive(std.Json)
+struct Series {
+    samples_ms:Vec<f64>=[], median_ms:f64=0.0, min_ms:f64=0.0, max_ms:f64=0.0
+}
+@derive(std.Json)
+struct Study {
+    model:str, recommended_up:str="", baseline:Series=Series{}, candidate:Series=Series{}
+    program_sha256:Vec<str>=[], passed:bool=false
+}
+
+fn finish(mut s:Series) {
+    let values=s.samples_ms.clone()
+    values.sort()
+    let n=values.len()
+    s.min_ms=values[0]
+    s.max_ms=values[n-1]
+    s.median_ms=(values[(n-1)/2]+values[n/2])*0.5
+}
+
+fn field(v:std.json.Value,key:str) -> std.json.Value {v.get(key) ?? .Null}
+fn text(v:std.json.Value,key:str) -> str {field(v,key).as_str() ?? ""}
+
+fn study(base:str,candidate:str,rail:bool) -> Study needs {std.sys.Process} fails {std.sys.IoError} {
+    let model=if rail {"examples/bolt-rail.obj"} else {"examples/coupon.stl"}
+    let r=Study{model:model.clone()}
+    let reference=""
+    for pair in 0..11u64 {
+        for step in 0..2u64 {
+            let first=(pair+step)%2==0
+            let cmd=std.sys.command(if first {base.clone()} else {candidate.clone()})
+            cmd.args=["orient",model.clone(),"--plate","supertack","--limit-flow","true","--limit-wipes","true","--wall-contact","true"]
+            if rail {cmd.args.push("--support")}
+            cmd.timeout_ns=300000000000
+            cmd.stdout=.Capture
+            let out=std.sys.Process.run_status(cmd)?
+            if out.timed_out || out.status!=(std.sys.Exit.Code{code:0}) {return move r}
+            let value=std.json.Value.parse(out.stdout) ?? .Null
+            let elapsed=field(value,"elapsed_ms").as_f64() ?? 0.0
+            let poses=field(value,"poses")
+            let winner=text(value,"recommended_up")
+            if elapsed<=0.0 || poses.len()!=6 || winner!=(if rail {"-z"} else {"z"}) ||
+               field(value,"wall_contact").as_bool()!=.Some(true) || field(value,"support").as_bool()!=.Some(rail) ||
+               field(value,"experimental").as_bool()!=.Some(false) || text(value,"plate")!="supertack" {return move r}
+            if reference.is_empty() {
+                reference=poses.encode()
+                r.recommended_up=winner.clone()
+                let axes=["z","-z","x","-x","y","-y"]
+                for i in 0..6u64 {
+                    let pose=poses.at(i) ?? .Null
+                    let hash=text(pose,"program_sha256")
+                    if hash.len()!=64 || text(pose,"status")!="estimated" || text(pose,"orientation")!=axes[i] {return move r}
+                    r.program_sha256.push(move hash)
+                }
+            } else if reference!=poses.encode() {return move r}
+            if pair==0 {continue}
+            if first {r.baseline.samples_ms.push(elapsed)} else {r.candidate.samples_ms.push(elapsed)}
+        }
+    }
+    finish(mut r.baseline)
+    finish(mut r.candidate)
+    r.passed=true
+    move r
+}
+
+pub fn main() -> u8 fails {std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()!=2 || std.sys.Env.var("BLOOD_THREADS")!=.Some("4") {return 2}
+        let results:Vec<Study>=[study(args[0],args[1],false)?,study(args[0],args[1],true)?]
+        std.sys.Stdio.write_out("${std.json.encode(results)}\n")?
+        if results[0].passed && results[1].passed {0} else {1}
+    }
+}
+
+test "timing summary preserves order of paired observations" {
+    let s=Series{samples_ms:[8.0,2.0,5.0,1.0]}
+    finish(mut s)
+    assert s.samples_ms[0]==8.0 && s.median_ms==3.5 && s.min_ms==1.0 && s.max_ms==8.0
+}

@@ -1,0 +1,130 @@
+namespace engineering_slicer
+
+// The capsule around a single supporting line is convex. Verifying both
+// ends of a straight run certifies its full length, including the corners.
+fn split_backed(stem:WallMark,m:WallMark) -> bool {
+    segment_distance_sq(m.a,stem.a,stem.b)<=0.34*0.34 &&
+    segment_distance_sq(m.b,stem.a,stem.b)<=0.34*0.34
+}
+
+// A perpendicular end face shares its outermost point with the side.
+// Allow that one point when it is also the nearest point on the end.
+// A closer approach to the interior of the end face remains forbidden.
+fn split_corner(p:Point,m:WallMark,boundary:Vec<Edge>,gap:f64) -> bool {
+    let q=XY{x:p.x.to_f64()*0.001,y:p.y.to_f64()*0.001}
+    if segment_distance_sq(q,m.a,m.b)>gap*gap+1e-12 {return false}
+    for e in boundary {
+        if (e.a.x!=p.x || e.a.y!=p.y) && (e.b.x!=p.x || e.b.y!=p.y) {continue}
+        let x=(e.b.x-e.a.x).to_f64()
+        let y=(e.b.y-e.a.y).to_f64()
+        let cross=(m.b.x-m.a.x)*y-(m.b.y-m.a.y)*x
+        let len=(x*x+y*y).sqrt()
+        if len>=800.0 && cross.abs()<=0.011*dist(m.a,m.b)*len {return true}
+    }
+    false
+}
+
+fn split_clear(m:WallMark,sections:[Section],top:u64) -> bool {
+    if dist(m.a,m.b)<0.8 || !fold_clear(m.a.x,m.a.y) || !fold_clear(m.b.x,m.b.y) ||
+       (m.a.x.min(m.b.x)<18.5 && m.a.y.min(m.b.y)<30.5) {return false}
+    for z in top..=top+1 {
+        let boundary=edges(sections[z].paths)
+        if winding(boundary,m.a.x*1000.0,m.a.y*1000.0)!=0 {return false}
+        let pad=if z==top {0.54} else {0.212}
+        for e in boundary {
+            let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+            let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+            let gap=gap_between(m.a,m.b,a,b)
+            if gap<pad {return false}
+            // Do not approach end walls or transverse features more
+            // closely under a concealed channel declaration.
+            if z==top && gap<0.632 {
+                let cross=(m.b.x-m.a.x)*(b.y-a.y)-(m.b.y-m.a.y)*(b.x-a.x)
+                if dist(a,b)<0.8 || cross.abs()>0.011*dist(a,b)*dist(m.a,m.b) {
+                    if !split_corner(e.a,m,boundary,gap) && !split_corner(e.b,m,boundary,gap) {return false}
+                }
+            }
+        }
+    }
+    true
+}
+
+// Clip each arm against its neighbours. Leave a rounding margin on
+// both the bearing and the lateral spacing, then check the actual line.
+fn split_arm(stem:WallMark,other:Vec<WallMark>,d:f64) -> Option<WallMark> {
+    let len=dist(stem.a,stem.b)
+    let u=XY{x:(stem.b.x-stem.a.x)/len,y:(stem.b.y-stem.a.y)/len}
+    let o=XY{x:stem.a.x-d*u.y,y:stem.a.y+d*u.x}
+    let extra=micron((0.338*0.338-d*d).sqrt())
+    let cuts=Vec.new<StrandSpan>()
+    for m in other {slot_cut(mut cuts,o,u,m,423)}
+    strand_sort(mut cuts)
+    let open=lane_grow([StrandSpan{lo: -extra,hi:micron(len)+extra}],cuts,-extra,0)
+    if open.len()!=1 {return .None}
+    let a=open[0].lo.to_f64()*0.001
+    let b=open[0].hi.to_f64()*0.001
+    let m=WallMark{a:reach_point(XY{x:o.x+a*u.x,y:o.y+a*u.y}),b:reach_point(XY{x:o.x+b*u.x,y:o.y+b*u.y})}
+    if !split_backed(stem,m) {return .None}
+    for r in other {if gap_between(m.a,m.b,r.a,r.b)<0.42 {return .None}}
+    .Some(m)
+}
+
+// Try the smallest offset first. Never give up a protected sample or
+// displace the column below. Failed proposals have no side effects.
+fn split_tip(mut s:Supports,mut report:ObliqueReport,sections:[Section],pts:Vec<TipTarget>,top:u64) {
+    let stem=report.strokes[0]
+    let index=s.folds[top].len()-1
+    let other=Vec.new<WallMark>()
+    for i in 0..index {other.push(s.folds[top][i])}
+    let needed=Vec.new<TipTarget>()
+    let missing=0u64
+    for t in pts {
+        if slot_covered(other,t) {continue}
+        needed.push(t)
+        if !slot_serves(stem,t) {missing+=1}
+    }
+    if missing==0 {return}
+    for k in 212i64..=300i64 {
+        let d=k.to_f64()*0.001
+        let .Some(a)=split_arm(stem,other,d) else {continue}
+        let .Some(b)=split_arm(stem,other,-d) else {continue}
+        if gap_between(a.a,a.b,b.a,b.b)<0.42 {continue}
+        let ok=true
+        for t in needed {if !slot_serves(a,t) && !slot_serves(b,t) {ok=false;break}}
+        if !ok || !split_clear(a,sections,top) || !split_clear(b,sections,top) {continue}
+        s.folds[top][index]=a
+        s.folds[top].push(b)
+        report.split=[a,b]
+        report.offset_um=k
+        report.recovered+=missing
+        report.clearance_conflicts=[]
+        report.limits=[]
+        return
+    }
+}
+
+// Where the protected roof accounts for every support request, grid
+// lines at the channel mouths can obstruct the fan. Try a separate
+// full-length column. Commit it only after the ordinary whole-job checks.
+fn isolated_channel(mut best:Supports,mut report:CanopyReport,sections:[Section],job:Job,pin:RoofPin,winner:CanopyChoice) -> bool {
+    if pin.bands.len()>512 || pin.bands.contains("0") {return false}
+    let top=pin.layer-3
+    for i in 0..best.targets.len() {
+        if i!=top && !best.targets[i].is_empty() {return false}
+    }
+    let empty=Supports{targets:best.targets.clone(),masks:[],overhangs:[]}
+    for _ in 0..best.folds.len() {empty.folds.push([])}
+    let slots=fit_oblique(mut empty,sections,job,pin,false)
+    if slots.split.is_empty() {return false}
+    let g=canopy_grid(winner.cross,winner.phase_um,winner.pitch_um/2)
+    empty.canopy.oblique=slots.clone()
+    let trial=canopy_score(empty,g,winner.phase_um,job)
+    if !canopy_pass(trial) {return false}
+    slots.isolated=true
+    slots.clearance=tip_gap(empty.folds[top],sections,top)
+    report.oblique=move slots
+    best.folds=move empty.folds
+    report.selected=report.trials.len()
+    report.trials.push(trial)
+    true
+}

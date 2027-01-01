@@ -1,0 +1,123 @@
+namespace offline_check
+
+test "kit checks require the release program, current wall review, platform and all motion checks" {
+    let c=kit_case("kit_light")
+    let r=KitRow{method:"cli",model:c.model.clone()}
+    let src=r#"{"version":"0.127.0","macos":false,"plate":"supertack","passed":true,"stage":"complete","layers":2,"moves":61,"arcs":9,"program_sha256":"ID","reopened_sha256":"ID","expect_sha256":"ID","exact":true,"replay_checked":true,"passages_match":true,"checked_export_available":true,"cycle_checked":true,"retractions_checked":true,"saved":false,"flow_excess":0,"wipe_excess":0,"walls":{"attention":false,"checked":true,"planes":1,"layer":0,"isolated_mm":0.0,"longest_mm":0.0}}"#.replace("ID",c.digest)
+    assert verify_kit_row(mut r,c,std.json.Value.parse(src)?,false)==""
+    assert verify_kit_row(mut r,c,std.json.Value.parse(src)?,true)=="platform"
+    for bad in [src.replace("cycle_checked","missing"),src.replace("wipe_excess","missing"),src.replace("flow_excess","missing"),
+        src.replace("walls","missing"),src.replace("longest_mm","missing"),src.replace("isolated_mm","missing"),
+        src.replace("reopened_sha256","missing"),src.replace(c.digest,kit_case("kit_coupon").digest)] {
+        assert !verify_kit_row(mut r,c,std.json.Value.parse(bad)?,false).is_empty()
+    }
+}
+
+test "kit benchmarks check every repeated archive and the historical digest" {
+    let c=kit_case("kit_coupon_bench")
+    let r=KitRow{method:"benchmark",model:c.model.clone()}
+    let src=r#"{"version":"0.127.0","plate":"supertack","experimental":true,"layers":40,"strokes":5315,"gcode_sha256":"ID","archive_sha256":"ZIP","median_ms":151,"runs":3,"matched":3,"archive_matches":3,"repeatable":true}"#.replace("ID",c.digest).replace("ZIP",c.archive)
+    assert verify_kit_row(mut r,c,std.json.Value.parse(src)?,false)==""
+    assert verify_kit_row(mut r,c,std.json.Value.parse(src.replace(c.archive,c.digest))?,false)=="archive"
+    let ordinary=kit_case("kit_starter_bench")
+    assert !ordinary.experimental && ordinary.model==kit_case("kit_starter").model
+    let starter=src.replace(c.digest,ordinary.digest).replace(c.archive,ordinary.archive).replace("5315","7096")
+    assert verify_kit_row(mut r,ordinary,std.json.Value.parse(starter)?,false)=="repeatability"
+    assert verify_kit_row(mut r,ordinary,std.json.Value.parse(starter.replace("experimental","missing"))?,false)=="repeatability"
+    let normal=starter.replace(r#""experimental":true"#,r#""experimental":false"#)
+    assert verify_kit_row(mut r,ordinary,std.json.Value.parse(normal)?,false)==""
+    assert verify_kit_row(mut r,c,std.json.Value.parse(src.replace("archive_matches","missing"))?,false)=="repeatability"
+}
+
+test "kit wall orientation requires every checked axis and an explicit recommendation outcome" {
+    for name in ["kit_starter_axis","kit_roof_axis"] {
+        let c=kit_case(name)
+        let roof=name=="kit_roof_axis"
+        let rec=if roof {""} else {"z"}
+        let raw="{\"wall_contact\":true,\"plate\":\"supertack\",\"experimental\":$roof,\"estimated\":6,\"recommended_up\":\"$rec\",\"poses\":["
+        for label in ["z","-z","x","-x","y","-y"] {
+            let warn=roof || (label!="z" && label!="-z")
+            let length=if label=="z" {c.isolated} else if warn {10.0} else {0.0}
+            let planes=c.layers-1
+            let frontier= !warn
+            let partial=roof && (label=="y" || label=="-y")
+            let reason=if partial {"incomplete round opening scan"} else if warn {"isolated wall paths"} else {""}
+            if label!="z" {raw.push(",")}
+            raw.push("{\"orientation\":\"$label\",\"status\":\"estimated\",\"program_sha256\":\"${c.digest}\",\"layers\":${c.layers},\"frontier\":$frontier,\"flow_excess\":0,\"wipe_excess\":0,\"exclusion\":\"$reason\",\"bores\":{\"partial\":$partial,\"attention\":$partial},\"walls\":{\"layer\":2,\"planes\":$planes,\"checked\":true,\"attention\":$warn,\"isolated_mm\":$length}}")
+        }
+        raw.push("]}")
+        let row=KitRow{method:"orient-cli",model:c.model.clone()}
+        assert verify_axes(mut row,c,std.json.Value.parse(raw)?)==""
+        assert row.poses==6 && row.wall_warnings==(if roof {6u64} else {4u64})
+        for bad in ["wall_contact","flow_excess","recommended_up","partial","isolated_mm","checked","frontier","attention","layers","estimated","orientation"] {
+            let broken=raw.replace(bad,"missing")
+            let failed=KitRow{method:"orient-mcp",model:c.model.clone()}
+            assert !verify_axes(mut failed,c,std.json.Value.parse(broken)?).is_empty()
+        }
+    }
+}
+
+test "preparation budget must refuse with all six pose reasons and no saved bytes" {
+    let row=KitRow{method:"budget-mcp",model:"coupon.stl"}
+    let poses=""
+    for up in ["z","-z","x","-x","y","-y"] {
+        if !poses.is_empty() {poses.push(",")}
+        let reason=if up=="z" || up=="-z" {"outside budget"} else {"isolated wall paths"}
+        poses.push("{\"up\":\"$up\",\"status\":\"estimated\",\"walls_checked\":true,\"reason\":\"$reason\"}")
+    }
+    let src=r#"{"plate":"supertack","saved":false,"support":false,"passed":false,"stage":"orientation","selected_up":"","predicted_sha256":"","project_sha256":"","check":{"passed":false},"poses":[POSES]}"#.replace("POSES",poses)
+    assert verify_preparation(mut row,std.json.Value.parse(src)?,false)==""
+    assert row.poses==6 && row.wall_warnings==4
+    for bad in [src.replace("saved","absent"),src.replace("outside budget",""),src.replace("selected_up","other"),src.replace("project_sha256","missing")] {
+        assert !verify_preparation(mut row,std.json.Value.parse(bad)?,false).is_empty()
+    }
+}
+
+test "kit outline check distinguishes a missing edge from an isolated path and rejects absent measurements" {
+    let src=r#"{"up":"z","status":"estimated","reason":"model edge out of reach","walls_checked":true,"isolated_mm":0.0,"outline":{"checked":true,"attention":true,"missing_planes":4,"folded_walls":0,"unmeasured":0,"layer":5,"part":1,"side":"+X","limit_mm":0.4,"short_mm":7.096}}"#
+    assert verify_lip_edge(std.json.Value.parse(src)?,"z",4,5,7.096)
+    for bad in [src.replace("7.096","0.12"),src.replace("missing_planes","other"),src.replace("isolated_mm","other"),
+        src.replace("unmeasured","other"),src.replace("attention","other"),src.replace("+X","+Y"),src.replace("folded_walls","other")] {
+        assert !verify_lip_edge(std.json.Value.parse(bad)?,"z",4,5,7.096)
+    }
+}
+
+test "kit file verification distinguishes the archive from its program and requires an explicit refusal" {
+    let rail=kit_case("kit_rail")
+    let src=r#"{"stage":"download","passed":false,"checked_export_available":false,"saved":false,"exact":true,"replay_checked":true,"macos":false,"program_sha256":"ID","reopened_sha256":"ID","outline":{"checked":true,"attention":false,"part_layers":40},"download":{"attempted":true,"matched":true,"program_sha256":"ID","archive_sha256":"ZIP"}}"#.replace("ID",rail.digest).replace("ZIP",rail.archive)
+    let row=DiskStep{via:"MCP",action:"wrong archive",file_sha256:rail.archive.clone()}
+    assert disk_verdict(mut row,std.json.Value.parse(src)?,false)==""
+    for bad in [src.replace("download","unknown"),src.replace("checked_export_available","other"),src.replace("attempted","other"),
+        src.replace("program_sha256","other"),src.replace("matched","other"),src.replace("passed","other"),src.replace(rail.archive,rail.digest)] {
+        assert !disk_verdict(mut row,std.json.Value.parse(bad)?,false).is_empty()
+    }
+    row.action="truncated"
+    assert !disk_verdict(mut row,std.json.Value.parse(src)?,false).is_empty()
+    let truncated=src.replace("\"matched\":true,\"program_sha256\":\"${rail.digest}\"","\"matched\":false,\"program_sha256\":\"\"").replace(rail.archive,"")
+    assert disk_verdict(mut row,std.json.Value.parse(truncated)?,false)==""
+}
+
+test "kit disk checks calculate a digest independently of the app report" {
+    assert checksum([])=="E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+}
+
+test "kit round openings require each measured axis and its limiting layer" {
+    let a=r#"{"part":1,"axis":1,"first":1,"last":40,"wall_layers":40,"measured":true,"attention":false,"tight_layer":12,"role":"Outer wall","section_mm":9.986,"opening_mm":9.974}"#
+    let b=a.replace("axis\":1","axis\":2")
+    let src="{\"checked\":true,\"partial\":false,\"attention\":false,\"zones\":[$a,$b]}"
+    assert kit_bores(std.json.Value.parse(src)?,false)
+    assert !kit_bores(std.json.Value.parse(src)?,true)
+    for bad in [src.replace(b,a),src.replace("9.974","9.986"),src.replace("12","13"),
+                src.replace("partial","other"),src.replace("wall_layers","other"),src.replace("measured","other")] {
+        assert !kit_bores(std.json.Value.parse(bad)?,false)
+    }
+}
+
+test "kit supported rail keeps the model diameter separate from support" {
+    let src=r#"{"axis":1,"first":1,"last":20,"wall_layers":20,"section_mm":8.388,"opening_mm":4.397,"model_opening_mm":8.388,"measured":true,"attention":true,"role":"support","tight_layer":1,"model_layer":2,"model_role":"Outer wall"}"#
+    assert obstructed_seat(std.json.Value.parse(src)?,0)
+    assert !obstructed_seat(std.json.Value.parse(src)?,1)
+    for bad in [src.replace("model_opening_mm","missing"),src.replace("4.397","8.388"),src.replace("support","Inner wall"),src.replace("Outer wall","support")] {
+        assert !obstructed_seat(std.json.Value.parse(bad)?,0)
+    }
+}

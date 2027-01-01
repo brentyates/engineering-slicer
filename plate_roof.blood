@@ -1,0 +1,72 @@
+namespace engineering_slicer
+
+// Only a constant section may carry a full extra roof shell. The same axes
+// must account for all holes even when the mesh shifts a polygon's first
+// vertex between layers. Reject changes to the rectangular perimeter too.
+fn straight_roof(sections:Vec<Section>,i:u64,raw:InfillBox) -> bool {
+    if i==0 || i+1>=sections.len() {return false}
+    for k in i-1..sections.len() {
+        let .Some(box)=plate_box(sections[k].paths,sections[i].bores) else {return false}
+        if box.x!=raw.x || box.y!=raw.y || box.w!=raw.w || box.h!=raw.h {return false}
+    }
+    true
+}
+
+// Trace the midpoint of the annular strip, with its own seam and wipe.
+// Preserve the original facets for the wipe before fitting extrusion arcs.
+fn floating_bore(mut runs:Vec<Stroke>,mut arcs:Vec<Bend>,mut traces:Vec<WallWipe>,base:u64,field:Vec<XY>,origin:XY,width:f32,gap:f64,tol:f64) -> bool {
+    let n=field.len()
+    if n<12 || n>128 {return false}
+    let tip=0u64
+    for k in 1..n {if field[k].x>field[tip].x {tip=k}}
+    let ring=Vec.with_capacity<Stroke>(n)
+    for k in 0..n {
+        let a=brim_point(origin,field[(tip+n-k)%n])
+        let b=brim_point(origin,field[(tip+n-k-1)%n])
+        if dist(a,b)<0.001 {return false}
+        ring.push(Stroke{a,b,kind:.Floating,width,fixed_speed:true})
+    }
+    let end=clip_wall(mut ring,0,n,gap,.Some(origin))
+    if end<10 || (dist(ring[0].a,ring[end-1].b)-gap).abs()>0.002 {return false}
+    let trace=wipe_points(ring.view_of()[0..end],origin)
+    if trace.is_empty() {return false}
+    let count=compact_ring(mut ring,mut arcs,0,end,0,tol)
+    traces.push(WallWipe{end:ring[count-1].b,points:move trace})
+    // Floating paths store the wipe on the final extrusion, including arcs.
+    ring[count-1].wipe=(base+traces.len()).to_u32()
+    for k in 0..count {runs.push(ring[k])}
+    true
+}
+
+fn perforated_roof(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,sections:Vec<Section>,i:u64,plan:Plan,part:u64,job:Job,pitch:f64,correction:f64,tol:f64) -> f64 {
+    if !job.roof_shell || !job.single_top || i<=job.bottom || job.top==0 ||
+       i+job.top+1!=sections.len() || job.density>=1.0 || (layer_h(plan,i)-0.2).abs()>=1e-6 {return 0.0}
+    let bores=sections[i].bores.view_of()
+    let .Some(raw)=plate_box(sections[i].paths,sections[i].bores) else {return 0.0}
+    if !straight_roof(sections,i,raw) {return 0.0}
+    let (box,origin)=placed_fill(raw,plan,part)
+    let outside=solid_inset(job.outer_width,job.inner_width,pitch,correction,2,0.0,true)
+    let inside_edge=solid_inset(job.outer_width,job.inner_width,pitch,correction,2,0.0,false)+(pitch*100000.0).floor()+10.0
+    let sparse=job.sparse_width-correction
+    let inset=inside_edge+(sparse*50000.0).floor()
+    let mid=outside+((inside_edge-outside)*0.5).floor()
+    let gap=job.seam_gap*0.004
+    let rim=Vec.new<Stroke>()
+    let width=floating_ring(mut rim,box,outside,inside_edge,gap,origin,job.roof_path=="cooled")
+    if width==0.0 {return 0.0}
+    let spacing=sparse*100000.0
+    let fields=plate_fields(box,origin,sections[i].bores,inset,job.outer_width,spacing)
+    let shells=plate_fields(box,origin,sections[i].bores,mid,job.outer_width,spacing)
+    if fields.is_empty() || shells.len()!=fields.len() {return 0.0}
+    let bends=Vec.new<Bend>()
+    let runs=plate_trails(mut bends,fields,origin,spacing,job.density,i%2==1,tol)
+    if runs.is_empty() {return 0.0}
+    let traces=Vec.new<WallWipe>()
+    let bead=(0.4*0.85+correction).to_f32()
+    for k in 0..bores.len() {
+        if !floating_bore(mut runs,mut bends,mut traces,wipes.len(),shells[k+1],origin,bead,gap,tol) {return 0.0}
+    }
+    if !commit_plate(mut lines,mut arcs,runs,bends,rim,box,sections[i].bores,inset,sparse) {return 0.0}
+    for w in traces {wipes.push(w.clone())}
+    width
+}

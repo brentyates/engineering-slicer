@@ -1,0 +1,147 @@
+namespace engineering_slicer
+
+struct Assignment { unsupported:bool=false, name:str = "", slot:u64 = 1 }
+
+// Match Studio's model configuration to root build objects. The ids in
+// the component files name volumes and need not match the root ids.
+fn object_slots(archive:zip.Archive) -> Map<str,Assignment> needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let index=StudioIndex{}
+    let slots=studio_assignments(archive,mut index,false)?
+    if index.plates>1 {reject("Choose one Studio item with studio-parts or Load model.")?}
+    move slots
+}
+
+fn studio_assignments(archive:zip.Archive,mut index:StudioIndex,choose:bool) -> Map<str,Assignment> needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let path = "Metadata/model_settings.config"
+    let slots = Map.new<str,Assignment>()
+    if archive.find(path).is_none() { return move slots }
+    let scan = xml.Scanner.with_options(xml.Options { max_buffer_bytes: 8000000 })
+    scan.try_push(archive.bytes(path,zip.Options.default())?) catch { _ => { fail std.Malformed { at:0 } } }
+    scan.finish()
+    let item = Assignment {}
+    let key = ""
+    let part = false
+    let assigned = false
+    let plate=false
+    let member=false
+    let id=0u64
+    let number=0u64
+    let next=StudioMember{}
+    let seen=Map.new<str,bool>()
+    loop {
+        let step = scan.next() ?? xml.Step.NeedMore
+        if step is .Eof { break }
+        let .Token(t) = step else { reject("Invalid Studio model configuration")?; break }
+        let buf = scan.buffer()
+        if t.kind==.EndTag {
+            if choose && t.named(buf,"model_instance") {
+                let ref="${next.object_id}/${next.instance_id}"
+                if !member || next.object_id==0 || next.instance_id==std.u64.MAX || seen.contains(ref) || index.items.len()>=1024 {
+                    reject("Invalid or ambiguous Studio plate membership")?
+                }
+                seen.insert(ref,true)
+                member=false
+                number+=1
+                next.item=number
+                index.items.push(move next)
+                next=StudioMember{}
+            }
+            if choose && t.named(buf,"plate") {
+                if !plate || member || id==0 {reject("Invalid Studio plate")?}
+                plate=false
+            }
+            if t.named(buf,"part") { part=false }
+            if t.named(buf,"object") {
+                if slots.contains(key) { reject("Duplicate 3MF object configuration")? }
+                slots.insert(key.clone(),item.clone())
+                key = ""
+            }
+            continue
+        }
+        if t.kind!=.StartTag && t.kind!=.EmptyTag { continue }
+        if t.named(buf,"plate") {
+            if choose && (plate || t.kind==.EmptyTag) {reject("Invalid Studio plate")?}
+            index.plates+=1
+            plate=true
+            id=0
+            number=0
+        }
+        if choose && t.named(buf,"model_instance") {
+            if !plate || member || id==0 || t.kind==.EmptyTag {reject("Expected a numbered Studio plate")?}
+            member=true
+            next.source_plate=id
+        }
+        if choose && plate && t.named(buf,"metadata") {
+            let field=attr(t,buf,"key")
+            let n=std.num.parse_u64(attr(t,buf,"value")) ?? std.u64.MAX
+            if field=="plater_id" {
+                if id!=0 || n==0 || n>1024 || seen.contains("plate$n") {reject("Invalid Studio plate number")?}
+                id=n
+                seen.insert("plate$n",true)
+            }
+            if member && field=="object_id" {
+                if next.object_id!=0 || n==0 || n==std.u64.MAX {reject("Invalid Studio object id")?}
+                next.object_id=n
+            }
+            if member && field=="instance_id" {
+                if next.instance_id!=std.u64.MAX || n>=100000 {reject("Invalid Studio instance id")?}
+                next.instance_id=n
+            }
+        }
+        if t.named(buf,"object") {
+            key = "3D/3dmodel.model#${attr(t,buf,"id")}"
+            item = Assignment {}
+        }
+        if key.is_empty() { continue }
+        if t.named(buf,"part") {
+            part = t.kind==.StartTag
+            let kind=attr(t,buf,"subtype")
+            if !kind.is_empty() && kind!="normal_part" { item.unsupported=true }
+        }
+        if t.named(buf,"metadata") {
+            let field = attr(t,buf,"key")
+            let v = attr(t,buf,"value")
+            if field=="name" && !part { item.name = v.clone() }
+            if field=="extruder" {
+                let id = std.num.parse_u64(v) ?? 999
+                if part && id!=0 && id!=item.slot {
+                    if !choose {reject("Multi-material volumes in one object are unsupported")?}
+                    item.unsupported=true
+                }
+                if !part && id!=0 { item.slot=id }
+                if id>1 { assigned=true }
+            }
+        }
+    }
+    if choose {
+        if member || plate {reject("Incomplete Studio plate")?}
+        for row in mut index.items {
+            let .Some(info)=slots.get_view("3D/3dmodel.model#${row.object_id}") else {reject("Unknown Studio object")?;break}
+            row.name=info.name.clone()
+            row.source_slot=info.slot
+            row.unsupported_assignment=info.unsupported || info.slot>16
+        }
+    } else if !assigned { return Map.new<str,Assignment>() }
+    move slots
+}
+
+fn assigned_board(archive:zip.Archive,slots:Map<str,Assignment>) -> Board needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let model = assembly_from(archive)?
+    if model.build.is_empty() || model.build.len()>64 { reject("Expected 1 to 64 printable instances")? }
+    let board = Board {assets:[],items:[]}
+    let count = 0u64
+    let triangles = 0u64
+    let stack = Vec.new<Vec<f64>>()
+    for node in model.build {
+        let .Some(item) = slots.get_view(node.key) else { reject("Missing Studio object assignment")?; break }
+        let buf = header()
+        flatten(model,node,mut stack,mut buf,mut count)?
+        let mesh = finish_mesh(mut buf)?
+        triangles += mesh.faces.len()
+        if triangles>4000000 || mesh.lo.z.abs()>0.001 { reject("Expected objects on the bed within the triangle limit")? }
+        let name = if item.name.is_empty() { node.key.clone() } else { item.name.clone() }
+        board.items.push(Piece {source:board.assets.len(),name:move name,filament:item.slot,keep_center:true})
+        board.assets.push(move mesh)
+    }
+    move board
+}

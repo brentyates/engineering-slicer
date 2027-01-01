@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+test "base detail admits thin rectangular strips in both directions" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--base-detail","retain"])?,"plan","balanced")?
+        for wide in [false,true] {
+            let w=if wide {2000i64} else {1263i64}
+            let h=if wide {1263i64} else {2000i64}
+            let ring:Vec<i64>=[4,0,0,w,0,w,h,0,h]
+            let patch=retain_channel(ring,job)
+            assert patch.walls==1 && patch.gap.len()==1 && !compensation_fits(ring,job)
+            let s=patch.gap[0]
+            assert s.kind==.Gap && (s.width.to_f64()-0.34888).abs()<0.00001
+            assert (dist(s.a,s.b)-1.04294).abs()<0.00002 && (s.a.y==s.b.y)==wide
+        }
+    }
+}
+
+test "base detail refines corners only when both grids agree" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--base-detail","retain"])?,"plan","balanced")?
+        let sec=Section{paths:[4,0,0,2000,0,2000,1263,0,1263],valid:true,index:0}
+        let zero=XY{x:0.0,y:0.0}
+        let fine:Vec<XY>=[zero,XY{x:200002.0,y:0.0},XY{x:200002.0,y:126307.0},XY{x:0.0,y:126307.0}]
+        retain_precise(mut sec,fine,XY{x:0.01,y:0.0},job)
+        assert !sec.retained_base && sec.gap.is_empty() && sec.contact_wall.is_empty()
+        retain_precise(mut sec,fine,zero,job)
+        assert sec.retained_base && sec.gap.len()==1 && sec.contact_wall.len()==4
+        let line=sec.gap[0]
+        assert (dist(line.a,line.b)-1.043).abs()<0.0001 && line.width>0.3489f32 && line.width<0.3491f32
+    }
+}
+
+test "base detail preserves large, perforated, skewed and filtered bases" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--base-detail","retain"])?,"plan","balanced")?
+        assert retain_channel([4,0,0,22000,0,22000,1400,0,1400],job).walls==0
+        assert retain_channel([4,0,0,2000,0,2010,1263,0,1263],job).walls==0
+        assert retain_channel([4,0,0,2000,0,2000,1100,0,1100],job).walls==0
+        let ring:Vec<i64>=[4,0,0,2000,0,2000,1263,0,1263]
+        job.filter_out_gap_fill=1.5
+        assert retain_channel(ring,job).walls==0
+        job.filter_out_gap_fill=0.0
+        for q in chamber_box(500,500,200,200) {ring.push(q)}
+        assert retain_channel(ring,job).walls==0
+    }
+}
+
+test "base detail opt in persists through Prepare and project settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        assert d.job.base_detail=="standard"
+        command(mut d,"up37")?
+        assert d.job.base_detail=="retain" && d.job.experimental
+        let o=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        assert to_job(o,"plan","balanced")?.base_detail=="retain" && tools_list().contains("base_detail")
+        command(mut d,"part-undo")?
+        assert d.job.base_detail=="standard" && !d.job.experimental
+        let refused:Option<Desk>=try workspace_for(p,arguments(["studio",p.clone(),"--base-detail","retain"])?)
+        assert refused.is_none()
+        let disabled:Option<Desk>=try workspace_for(p,arguments(["studio",p.clone(),"--experimental","--base-detail","retain","--gap-speed","0"])?)
+        assert disabled.is_none()
+    }
+}
+
+test "base detail inspection separates auxiliary filament and model center fill" {
+    provide {std.sys.Host} {
+        let src="M83\n; CHANGE_LAYER\n; FEATURE: Brim\nG1 X1 Y1 E1\n; FEATURE: Support interface\nG1 X2 Y1 E2\n; FEATURE: support\nG1 X3 Y1 E.5\n; FEATURE: Outer wall\nG1 X4 Y1 E.12\nG1 E.8\n; FEATURE: Gap infill\nG1 X5 Y1 E.05\nG1 X6 Y1 E-.3\n; FEATURE: Custom\nG1 X7 Y1 E.03\n; CHANGE_LAYER\n; FEATURE: Outer wall\nG1 X8 Y1 E4\n"
+        let b=inspect_program(src,0.0,false)?.first_layer
+        assert b.brim_moves==1 && b.brim_e_mm==1.0 && b.support_moves==2 && b.support_e_mm==2.5
+        assert b.model_moves==2 && (b.model_e_mm-0.17).abs()<1e-8 && b.gap_moves==1 && b.gap_e_mm==0.05
+        assert b.wall_e_mm==0.12 && b.other_e_mm==0.03
+    }
+}
+
+test "base detail comparison detects a second change above the first" {
+    provide {std.sys.Host} {
+        let h="; Engineering Slicer test experimental X1C export. Hardware untested.\nM83 ; use relative distances for extrusion\n"
+        let start="; CHANGE_LAYER\nG1 Z.2\n; FEATURE: Outer wall\nG1 X11 Y12\nG1 X14 Y12 E.14\n"
+        let second="; CHANGE_LAYER\nG1 Z.4\n; FEATURE: Inner wall\nG1 X16 Y12\nG1 X18 Y12 E.12\n; MACHINE_END_GCODE_START\n"
+        let a="$h$start$second"
+        let b=a.replace("E.14","E.15")
+        let first=compare_deposits(a,b)?
+        assert !first.same_deposits && first.same_above_first && first.last_model_difference==1
+        let both=compare_deposits(a,b.replace("E.12","E.1"))?
+        assert !both.same_above_first && both.first_model_difference==1 && both.last_model_difference==2
+    }
+}
+
+test "base detail SVG isolates layer one and honors preview protection" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("contact-map")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        let src="M83\nG90\n; CHANGE_LAYER\nG1 X12 Y12\n; FEATURE: Support\nG1 X13 Y12 E.1\nG1 E.8\n; FEATURE: Gap infill\nG2 X15 Y12 I1 J0 E.3\nG1 X12 Y15 E-.2\n; CHANGE_LAYER\n; FEATURE: Brim\nG1 X19 Y19 E.12\n"
+        std.sys.Fs.write_atomic(std.path.join(root,"a.gcode"),src)?
+        let opts=arguments(["inspect","a.gcode","--preview","a.svg"])?
+        let data=inspect_plate(opts,root)?
+        let svg=std.sys.Fs.read_text(std.path.join(root,"a.svg"))?
+        assert svg.contains("2 deposited moves") && svg.contains("#bb97ff") && svg.contains("#f790b9") && !svg.contains("#71cde1")
+        assert data.first_layer.support_moves==1 && data.first_layer.gap_moves==1
+        opts.data.insert("force","true")
+        let denied:Option<Evidence>=try inspect_plate(opts,root)
+        assert denied.is_none()
+        let bad:Option<str>=try base_map(src.replace("G90","G91"))
+        assert bad.is_none()
+    }
+}

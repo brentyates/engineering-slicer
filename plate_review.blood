@@ -1,0 +1,82 @@
+namespace engineering_slicer
+
+// A small, path-free summary of the same wall contact test as inspect.
+// Store no rendered geometry in the shared CLI/MCP report.
+@derive(std.Json)
+struct PlateWalls {
+    checked:bool=false,planes:u64=0,isolated_mm:f64=0.0,longest_mm:f64=0.0
+    layer:u64=0,z_mm:f64=0.0,role:str="",attention:bool=false
+    note:str="Wall contact was not evaluated."
+}
+
+fn summarize_walls(a:WallAudit) -> PlateWalls {
+    if !a.checked || !a.contact_checked {return PlateWalls{}}
+    let p=a.worst_isolated
+    let w=PlateWalls{checked:true,planes:a.planes,isolated_mm:a.contact_totals.isolated_mm,
+        longest_mm:p.longest.length_mm,role:p.role.clone(),layer:p.layer,z_mm:p.z_mm}
+    if a.planes==0 {
+        w.note="No non-bed wall planes to compare."
+    } else if w.isolated_mm>0.0 {
+        w.attention=true
+        w.note="Inspect the isolated wall paths. The contact estimate cannot predict sag or adhesion."
+    } else {
+        w.note="No isolated wall span detected. Actual contact and finish are unverified."
+    }
+    move w
+}
+
+fn current_wall_map(d:Desk) -> bool {
+    let r=d.project_check
+    d.preview && r.exact && r.replay_checked && r.walls.checked && r.walls.attention &&
+        r.walls.layer>0 && r.walls.layer<=d.layers.len() && !d.wall_svg.is_empty() &&
+        r.program_sha256.len()==64 && r.program_sha256==r.reopened_sha256
+}
+
+fn view_wall_layer(mut d:Desk) {
+    if !current_wall_map(d) {return}
+    d.current=d.project_check.walls.layer-1
+    d.camera=Camera{}
+    d.shading="type"
+    d.status="Layer ${d.current+1} · ${d.project_check.walls.role} · Longest isolated span ${mm3dp(d.project_check.walls.longest_mm)} mm."
+}
+
+// Match only the program. An archive can differ in project metadata.
+@derive(std.Json)
+struct FileMatch {
+    attempted:bool=false,matched:bool=false,program_sha256:str="",archive_sha256:str=""
+    message:str=""
+}
+
+fn compare_download(r:ProjectCheck,move bytes:Vec<u8>,scripts:MachineScripts) -> FileMatch needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    if !r.passed || !r.checked_export_available || r.program_sha256.len()!=64 || r.program_sha256!=r.reopened_sha256 {
+        reject_input("Check the current project first.")?
+    }
+    let archive=hex_digest(std.crypto.sha256(bytes))
+    let e=read_x1c(move bytes,scripts,false,"")?
+    let a=e.x1c_audit
+    let v=FileMatch{attempted:true,archive_sha256:move archive,program_sha256:a.program_sha256.clone()}
+    if a.program_sha256!=r.program_sha256 {
+        v.message="Different program. Check the file and project before continuing."
+    } else if !reviewed_evidence(e,r,r.program_sha256) {
+        v.message="The file failed the reviewed machine checks."
+    } else {
+        v.matched=true
+        v.message="Saved G-code matches this review. Cycle, retractions and motion limits verified offline."
+    }
+    move v
+}
+
+fn match_uploaded(mut d:Desk,digest:str,move file:Upload) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    let r=d.project_check
+    let result=FileMatch{attempted:true,message:"Review expired. Check the current plate again."}
+    if d.preview && r.checked_export_available && digest==r.program_sha256 {
+        let attempt:Option<FileMatch>=try {
+            compare_download(r,move file.bytes,x1c_scripts()?)?
+        }
+        result=attempt ?? FileMatch{attempted:true,message:"Cannot verify this file. Choose the downloaded sliced X1C 3MF and check the installed templates."}
+    }
+    d.status=result.message.clone()
+    d.project_check.viewer_saved=false
+    d.project_check.viewer_sha256=""
+    d.project_check.download=move result
+}

@@ -1,0 +1,141 @@
+namespace engineering_slicer
+
+// Right-handed change of basis. Degrees run from the first named
+// original axis toward the second. C and S snap at cardinal positions.
+@derive(Copy,std.Json)
+struct TiltFrame {x:V,y:V,up:V}
+
+fn tilt_frame(plane:str,degrees:u64) -> TiltFrame {
+    tilt_basis(plane,degrees*100)
+}
+
+fn tilt_basis(plane:str,hundredths:u64) -> TiltFrame {
+    let (s,c)=std.f64.sin_cos((hundredths.to_f64()/100.0)*std.f64.PI/180.0)
+    if hundredths%18000==0 {s=0.0}
+    if hundredths%18000==9000 {c=0.0}
+    if plane=="xy" {
+        return TiltFrame{x:V{x:0.0,y:0.0,z:-1.0},y:V{x:-s,y:c,z:0.0},up:V{x:c,y:s,z:0.0}}
+    }
+    if plane=="zy" {
+        return TiltFrame{x:V{x:1.0,y:0.0,z:0.0},y:V{x:0.0,y:c,z:-s},up:V{x:0.0,y:s,z:c}}
+    }
+    TiltFrame{x:V{x:c,y:0.0,z:-s},y:V{x:0.0,y:1.0,z:0.0},up:V{x:s,y:0.0,z:c}}
+}
+
+fn tilt_dot(a:V,b:V) -> f64 {a.x*b.x+a.y*b.y+a.z*b.z}
+
+fn tilt_point(f:TiltFrame,p:V) -> V {
+    V{x:tilt_dot(p,f.x),y:tilt_dot(p,f.y),z:tilt_dot(p,f.up)}
+}
+
+fn tilt_lo(a:V,b:V) -> V {V{x:a.x.min(b.x),y:a.y.min(b.y),z:a.z.min(b.z)}}
+fn tilt_hi(a:V,b:V) -> V {V{x:a.x.max(b.x),y:a.y.max(b.y),z:a.z.max(b.z)}}
+
+// Fraction of a projected triangle strictly below a horizontal cut.
+// When two vertices coincide in height the unused branch would divide
+// by zero. Flat caps on the plane are assigned to the upper half.
+fn tilt_fraction(a:f64,b:f64,c:f64,h:f64) -> f64 {
+    let lo=a.min(b).min(c)
+    let hi=a.max(b).max(c)
+    if h<=lo {return 0.0}
+    if h>=hi {return 1.0}
+    let mid=a.min(b).max(a.max(b).min(c))
+    if h<mid {return (h-lo)/(mid-lo)*((h-lo)/(hi-lo))}
+    1.0-(hi-h)/(hi-mid)*((hi-h)/(hi-lo))
+}
+
+@derive(Copy,std.Json)
+struct TiltPose {
+    plane_id:u64,degrees:f64,tip_depth_mm:f64=0.0,frame:TiltFrame,origin:V,size:V
+    fits:bool=false,eligible:bool=false
+    low_steep_mm2:f64=0.0,base_mm2:f64=0.0,steep_mm2:f64=0.0,protected_mm2:f64=0.0
+    load_z_fraction:f64=0.0
+}
+
+@derive(std.Json)
+struct TiltConfig {
+    layer:f64=0.20,plane:str="all",step:u64=5,angle:f64= -1.0,window_deg:f64=0.0,min_tip_mm:f64=0.0
+    max_low:f64=1e9,threshold:f64=30.0,min_base:f64=5.0,max_height:f64=250.0,margin:f64=7.0
+    load:V=V{x:0.0,y:0.0,z:0.0},max_z:f64=1.0
+    protect:V=V{x:0.0,y:0.0,z:0.0},max_protected:f64=1000000000.0
+}
+
+@derive(Copy)
+struct TiltFace {tri:Tri,area:V,limit:f64,sensitive:bool}
+
+struct TiltSource {points:Vec<V> = [],faces:Vec<TiltFace> = [],volume:f64=0.0}
+
+fn tilt_source(mesh:Mesh,cfg:TiltConfig) -> TiltSource {
+    let src=TiltSource{}
+    let ids=Set.with_capacity<Key>(mesh.faces.len()/2+8)
+    let (_,limit)=std.f64.sin_cos(cfg.threshold*std.f64.PI/180.0)
+    for n in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=if n<mesh.faces.len() {mesh.faces[n]} else {mesh.fine[n-mesh.faces.len()]}
+        for p in [t.a,t.b,t.c] {
+            if ids.insert(source_key(p)) {src.points.push(p)}
+        }
+        let normal=cross(sub(t.b,t.a),sub(t.c,t.a))
+        let mag=length(normal)
+        src.faces.push(TiltFace{tri:t,area:normal,limit:limit*mag,sensitive:tilt_dot(normal,cfg.protect)>0.7071067811865475*mag})
+        src.volume+=facet_volume(t)
+    }
+    move src
+}
+
+fn tilt_measure(src:TiltSource,cfg:TiltConfig,plane:str,degrees:u64) -> TiltPose {
+    tilt_at(src,cfg,plane,degrees*100)
+}
+
+fn tilt_at(src:TiltSource,cfg:TiltConfig,plane:str,hundredths:u64) -> TiltPose {
+    let degrees=hundredths.to_f64()/100.0
+    let f=tilt_basis(plane,hundredths)
+    let lo=tilt_point(f,src.points[0])
+    let hi=lo
+    for p in src.points {
+        let q=tilt_point(f,p)
+        lo=tilt_lo(lo,q)
+        hi=tilt_hi(hi,q)
+    }
+    let size=sub(hi,lo)
+    let origin=V{x:(hi.x+lo.x)*0.5,y:(hi.y+lo.y)*0.5,z:lo.z}
+    let r=TiltPose{plane_id:if plane=="zx" {0u64} else if plane=="zy" {1u64} else {2u64},degrees,frame:f,origin,size}
+    // Fixed 0.20 mm first layer. The slicer samples
+    // at the center of the final layer on the rounded height grid.
+    let extra=((size.z-0.20)/cfg.layer).round()
+    let last=if extra<1.0 {0.10f64} else {0.20+(extra-0.5)*cfg.layer}
+    r.tip_depth_mm=(size.z-last).max(0.0)
+    let x=(256.0-size.x)*0.5-cfg.margin
+    let y=(256.0-size.y)*0.5-cfg.margin
+    r.fits=x>=0.0 && y>=2.0 && (x>=18.0 || y>=28.0) && size.z>=0.2 && size.z<=250.0
+    r.load_z_fraction=tilt_dot(f.up,cfg.load).abs().min(1.0)
+    let cut=lo.z+0.10
+    for face in src.faces {
+        let down= -tilt_dot(f.up,face.area)
+        if down==0.0 {continue}
+        let t=face.tri
+        let a=tilt_dot(t.a,f.up)
+        let b=tilt_dot(t.b,f.up)
+        let c=tilt_dot(t.c,f.up)
+        // Signed projected area of the lower boundary, including holes.
+        if a.min(b.min(c))<cut {
+            r.base_mm2+=0.5*down*tilt_fraction(a,b,c,cut)
+        }
+        if down>face.limit {
+            // Downward faces appearing after the base sample through
+            // the center of model layer 3. Use the full signed projection
+            // of each steep underside, even when faces overlap in XY.
+            let high=lo.z+0.20+1.5*cfg.layer
+            if a.min(b.min(c))<high && a.max(b.max(c))>=cut {
+                r.low_steep_mm2+=0.5*down*(tilt_fraction(a,b,c,high)-tilt_fraction(a,b,c,cut)).max(0.0)
+            }
+            let above=1.0-tilt_fraction(a,b,c,lo.z+0.20)
+            let area=0.5*down*above
+            r.steep_mm2+=area
+            if face.sensitive {r.protected_mm2+=area}
+        }
+    }
+    r.base_mm2=r.base_mm2.max(0.0)
+    r.eligible=r.fits && r.low_steep_mm2<=cfg.max_low && r.tip_depth_mm>=cfg.min_tip_mm && size.z<=cfg.max_height && r.base_mm2>=cfg.min_base && r.base_mm2>0.0 &&
+        r.load_z_fraction<=cfg.max_z && r.protected_mm2<=cfg.max_protected
+    r
+}

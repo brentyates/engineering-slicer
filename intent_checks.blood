@@ -1,0 +1,152 @@
+namespace engineering_slicer
+
+test "grid crossings agree at half units and large products in both directions" {
+    let a=Edge{a:Point{x:114560,y:128783},b:Point{x:114644,y:128855}}
+    let b=Edge{a:Point{x:115225,y:128828},b:Point{x:111594,y:128828}}
+    for first in [a,Edge{a:a.b,b:a.a}] {
+        for second in [b,Edge{a:b.b,b:b.a}] {
+            let cuts=Vec.new<GridCut>()
+            cut_parameters(first,[second],mut cuts)
+            cut_parameters(second,[first],mut cuts)
+            assert cuts.len()==2 && cuts[0].point==cuts[1].point
+            assert cuts[0].point==Point{x:114613,y:128828}
+        }
+    }
+    for scale in [1u64,100000000000000u64] {
+        let den=1000*scale
+        let n=500*scale
+        for delta in [1i64,13i64,25000001i64] {
+            let target=delta/2+1
+            assert crossing_axis(0,delta,n,den)==target
+            assert crossing_axis(delta,-delta,n,den)==target
+            assert crossing_axis(0,-delta,n,den)== -target
+            assert crossing_axis(-delta,delta,n,den)== -target
+            let below=if delta>den.to_i64() {delta/2-delta/den.to_i64()} else {delta/2}
+            assert crossing_axis(0,delta,n-1,den)==below
+        }
+    }
+}
+
+test "a steep ledge gets a printable continuous footprint with a release gap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let job=to_job(arguments(["estimate","step.stl","--support"])?,"estimate","balanced")?
+        let slices=Vec.new<Section>()
+        for i in 0..8u64 {
+            let end=4000+800*i.to_i64()
+            slices.push(Section{index:i,valid:true,paths:[4,0,0,end,0,end,6000,0,6000]})
+        }
+        let supports=pillars(slices.view_of(),job,0.2)
+        assert supports.masks[7].is_empty() && supports.masks[6].is_empty()
+        for i in 0..6u64 {
+            let mask=supports.masks[i]
+            assert !offset(mask,-0.25).is_empty()
+            assert inside(mask,offset(slices[i].paths,job.width-0.001)).is_empty()
+            if i>0 {assert diff(mask,supports.masks[i-1]).is_empty()}
+        }
+        job.support=false
+        let off=pillars(slices.view_of(),job,0.2)
+        for m in off.masks {assert m.is_empty()}
+    }
+}
+
+test "intent keeps cosmetic and external wall counts unchanged on every coupon layer" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        command(mut d,"purpose-scan")?
+        assert d.catalog.features.len()==2 && !d.job.experimental
+        assert d.catalog.features[0].x== -20.0 && d.catalog.features[1].x==20.0
+        assert d.catalog.features[0].diameter==10.0
+        command(mut d,"purpose-bolt0")?
+        command(mut d,"purpose-cosmetic1")?
+        for _ in 0..4u64 {command(mut d,"purpose-larger0")?}
+        assert d.job.intent.features[0].drill_mm==11.0 && d.job.experimental
+        assert d.job.walls==2 && d.job.intent.features[1].role=="cosmetic"
+        command(mut d,"slice")?
+        assert d.stats.effects.len()==2 && d.stats.effects[0].extra_loops==161 && d.stats.effects[1].extra_loops==0
+        for i in 0..d.layers.len() {
+            let left=0u64
+            let right=0u64
+            let outside=0u64
+            for road in d.layers[i].objects[0].lines {
+                if !road.seam {continue}
+                let radius=dist(road.a,XY{x:108.0,y:128.0})
+                if radius<9.0 {
+                    assert radius>5.15
+                    left+=1
+                } else if dist(road.a,XY{x:148.0,y:128.0})<9.0 {right+=1}
+                else {outside+=1}
+            }
+            let standard=if i==39 {1u64} else {2u64}
+            assert left==6 && right==standard && outside==standard
+        }
+        let saved=project_info(zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?)?
+        assert saved.settings.intent.features[0].drill_mm==11.0
+        command(mut d,"prepare")?
+        command(mut d,"purpose-bolt1")?
+        command(mut d,"purpose-link")?
+        command(mut d,"slice")?
+        assert d.stats.effects[2].length_mm>0.0 && d.stats.effects[2].layers==32
+        command(mut d,"prepare")?
+        command(mut d,"part-undo")?
+        assert d.job.intent.paths.is_empty()
+    }
+}
+
+test "intent follows XY turns, rejects mismatched bores, invalid links and absent opt-in" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let opts=arguments(["studio",p.clone(),"--recipe","examples/mount.json"])?
+        let blocked:Option<Desk>=try workspace_for(p,opts)
+        assert blocked.is_none()
+        opts.data.insert("experimental","true")
+        opts.data.insert("edits",r#"[{"part":1,"rotate":90,"scale":1,"x":2,"y":3}]"#)
+        let d=workspace_for(p,opts)?
+        let report=find_features(d.board,d.job,d.plan)?
+        assert report.intent.features[0].x== -20.0 && report.intent.features[0].y==0.0
+        slice_plate(mut d)?
+        assert d.stats.effects[0].extra_loops==161
+        for line in d.layers[9].objects[0].lines {
+            if line.intent_id==1 {assert dist(line.a,XY{x:130.0,y:111.0})<8.0}
+        }
+        d.job.intent.features[0].x+=1.0
+        let bad:Option<Vec<Vec<Section>>>=try sections_for(d.board,d.job,mut d.plan)
+        assert bad.is_none()
+        d.job.intent.features[0].x-=1.0
+        d.job.intent.paths.push(LoadPath{from:"H1",to:"H2"})
+        let invalid:Option<Plan>=try arrange(d.board.assets,d.board.items,d.job)
+        assert invalid.is_none()
+    }
+}
+
+test "intent can direct infill between solid anchors without holes and stays with its model" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--experimental","--recipe","examples/mount.json"])?)?
+        let form=""
+        form.push("v 0 0 0\nv 20 0 0\nv 20 20 0\nv 0 20 0\nv 0 0 20\nv 20 0 20\nv 20 20 20\nv 0 20 20\n")
+        form.push("f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n")
+        load_document(mut d,fixture_file("solid.obj",form),false,false,false)?
+        assert d.job.intent.features.is_empty()
+        command(mut d,"purpose-scan")?
+        assert d.catalog.features.is_empty()
+        let opts=arguments(["studio",p.clone(),"--experimental","--recipe","examples/load-path.json"])?
+        d.job=to_job(opts,"slice","balanced")?
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        command(mut d,"slice")?
+        assert d.stats.effects[2].layers==92 && d.stats.wall_seams==199
+        let count=0u64
+        for layer in d.layers {
+            for line in layer.objects[0].lines {
+                if line.intent_id==33 {
+                    let dx=line.a.x-line.b.x
+                    let dy=line.a.y-line.b.y
+                    assert (dx*5.0-dy*7.0).abs()<0.025
+                    assert ((line.a.x-128.0)*5.0-(line.a.y-128.0)*7.0).abs()<13.0
+                    count+=1
+                }
+            }
+        }
+        assert count>500
+    }
+}

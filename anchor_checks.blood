@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+test "anchor annulus keeps exterior and central support in either direction" {
+    let hull:Vec<XY>=[XY{x:4.0,y:4.0},XY{x:6.0,y:4.0},XY{x:6.0,y:6.0},XY{x:4.0,y:6.0}]
+    let ring=anchor_ring(anchor_rays(hull,2.0),2.0)
+    for x in [0.0f64,10.0] {
+        let pieces=Vec.new<Stroke>()
+        let s=Stroke{a:XY{x,y:5.0},b:XY{x:10.0-x,y:5.0},kind:.Support}
+        assert (trim_anchor(mut pieces,s,hull,ring)-4.0).abs()<1e-8
+        assert pieces.len()==3 && pieces[0].a.x==x && pieces[2].b.x==10.0-x
+        for p in pieces { assert (dist(p.a,p.b)-2.0).abs()<1e-8 }
+    }
+    let out=Vec.new<Stroke>()
+    for y in [1.0f64,3.0,5.0] {
+        let s=Stroke{a:XY{x:4.5,y},b:XY{x:5.5,y},kind:.Support}
+        let removed=trim_anchor(mut out,s,hull,ring)
+        assert removed==(if y==3.0 {1.0f64} else {0.0f64})
+    }
+    assert out.len()==2 && out[0].a.y==1.0 && out[1].a.y==5.0
+}
+
+test "anchor follows a fitted full circle and keeps radial clearance" {
+    let a=XY{x:11.0,y:10.0}
+    let arc=Bend{offset:XY{x: -1.0,y:0.0},radius:1.0,sweep: -2.0*std.f64.PI,error_mm:0.0,segments:48}
+    let layer=Layer{part:0,lines:[Stroke{a,b:a,arc:1,kind:.Wall}],arcs:[arc],angle:0.0,lost:false}
+    let hull=anchor_outline(layer)
+    assert hull.len()>40
+    let ring=anchor_ring(anchor_rays(hull,6.0),5.0)
+    let c=XY{x:10.0,y:10.0}
+    for i in 0..ring.len() {
+        assert dist(c,ring[i])<6.005
+        assert segment_distance_sq(c,ring[i],ring[(i+1)%ring.len()])>5.997*5.997
+    }
+}
+
+test "anchor requires opt-in and restores via project settings and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let opts=arguments(["studio",path.clone(),"--brim-type","anchor"])?
+        let blocked:Option<Desk>=try workspace_for(path,opts)
+        assert blocked.is_none()
+        let d=workspace_for(path,arguments(["studio",path.clone()])?)?
+        assert !d.job.experimental
+        let pattern=d.job.pattern.clone()
+        command(mut d,"up33")?
+        assert d.job.experimental && d.job.pattern==pattern && !d.job.strength
+        assert d.job.brim_type=="anchor" && d.job.brim_object_gap==0.0 && tools_list().contains("anchor")
+        let bad:Option<()>=try command(mut d,"up10")
+        assert bad.is_none() && d.job.skirts==0
+        let o=arguments(["plan",path.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        let job=to_job(o,"plan","balanced")?
+        assert job.brim_type=="anchor" && job.brim_object_gap==0.0
+        command(mut d,"part-undo")?
+        assert !d.job.experimental && d.job.brim_type=="auto_brim"
+    }
+}
+
+fn anchor_side(s:Stroke,p:XY) -> f64 {
+    (s.b.x-s.a.x)*(p.y-s.a.y)-(s.b.y-s.a.y)*(p.x-s.a.x)
+}
+
+// Measure serialized XY segments, independently of the construction hull.
+fn check_anchor_clearance(body:[u8]) -> f64 {
+    let brim=Vec.new<Stroke>()
+    let others=Vec.new<Stroke>()
+    let kind=Kind.Wall
+    let last=XY{x:0.0,y:0.0}
+    let at=0u64
+    while at<body.len() {
+        let end=std.num.min(body.len(),std.bytes.find(body,at,body.len(),"\n"))
+        let row=body[at..end]
+        at=end+1
+        if std.bytes.eq(row,"; CHANGE_LAYER") && !brim.is_empty() {break}
+        if std.bytes.eq(row,"; FEATURE: Brim") {kind=.Brim}
+        if std.bytes.eq(row,"; FEATURE: support") {kind=.Support}
+        if std.bytes.eq(row,"; FEATURE: Outer wall") {kind=.Wall}
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if !w.has_x || !w.has_y {continue}
+        let next=XY{x:w.x.to_f64(),y:w.y.to_f64()}
+        if w.e>0.0 {
+            assert row[1]==49 && dist(last,next)>0.0
+            let s=Stroke{a:last,b:next,kind}
+            if kind==.Brim {brim.push(s)} else {others.push(s)}
+        }
+        last=next
+    }
+    assert brim.len()>500 && others.len()>100
+    let minimum=100.0f64
+    let model=100.0f64
+    for b in brim {
+        for s in others {
+            if s.a.x.min(s.b.x)>b.a.x.max(b.b.x)+0.6 || s.a.x.max(s.b.x)<b.a.x.min(b.b.x)-0.6 ||
+               s.a.y.min(s.b.y)>b.a.y.max(b.b.y)+0.6 || s.a.y.max(s.b.y)<b.a.y.min(b.b.y)-0.6 {continue}
+            assert anchor_side(b,s.a)*anchor_side(b,s.b)>=0.0 || anchor_side(s,b.a)*anchor_side(s,b.b)>=0.0
+            let d=segment_distance_sq(s.a,b.a,b.b).min(segment_distance_sq(s.b,b.a,b.b))
+                .min(segment_distance_sq(b.a,s.a,s.b)).min(segment_distance_sq(b.b,s.a,s.b)).sqrt()
+            if s.kind==.Support {minimum=minimum.min(d)} else {model=model.min(d)}
+        }
+    }
+    assert model>=0.455 && model<0.459
+    minimum
+}
+
+test "anchor on the supported idler keeps the model and upper layers intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+            let d=workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack","--orientation","x","--support","--experimental"])?)?
+            command(mut d,"slice")?
+            let old=d.spool.to_str()?
+            let base=d.stats.base_model_mm3
+            assert d.plan.parts[0].brim_skipped && d.stats.brim_loops==0
+            command(mut d,"up33")?
+            command(mut d,"slice")?
+            let a=d.stats.anchor_brim
+            assert a.loops==10 && d.stats.brim_loops==10 && d.current==0
+            assert a.trimmed_support_mm>40.0 && a.trimmed_support_mm<41.0
+            assert a.nominal_area_mm2>76.0 && a.nominal_area_mm2<77.0
+            assert a.layer2_overlap_mm2>1.5 && a.layer2_overlap_mm2<2.6
+            assert d.stats.base_model_mm3==base && d.layers.len()==162
+            assert old.split("; FEATURE: Outer wall")[1]==d.spool.to_str()?.split("; FEATURE: Outer wall")[1]
+            let before=old.split("; CHANGE_LAYER")
+            let after=d.spool.to_str()?.split("; CHANGE_LAYER")
+            assert before.len()==163 && before.len()==after.len()
+            for i in 2..before.len() {assert before[i]==after[i]}
+            let min_gap=check_anchor_clearance(d.spool)
+            std.sys.Stdio.eprintln("Serialized support to anchor centerline minimum ${min_gap} mm")
+            assert min_gap>=0.457 && min_gap<0.47
+        }
+    }
+}

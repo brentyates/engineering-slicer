@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+test "geometry guard checks every support endpoint, mask and roof strip" {
+    let line=WallMark{a:XY{x:50.0,y:42.0},b:XY{x:50.0,y:43.0}}
+    let first=Supports{masks:[[],[]],overhangs:[1],folds:[[line],[]],
+        targets:[[RoofStrip{row:170,left:49.6,right:50.4}],[]]}
+    let other=first.clone()
+    assert same_pin_geometry(first,other)
+    other.folds[0][0].b.y+=0.0001
+    assert !same_pin_geometry(first,other)
+    other=first.clone()
+    other.targets[0][0].row+=1
+    assert !same_pin_geometry(first,other)
+    other=first.clone()
+    other.masks[1].push(2)
+    assert !same_pin_geometry(first,other)
+    other=first.clone()
+    other.overhangs=[]
+    assert !same_pin_geometry(first,other)
+    other=first.clone()
+    other.targets[1].push(RoofStrip{row:130,left:5.0,right:5.3})
+    assert !same_pin_geometry(first,other)
+    other=first.clone()
+    other.folds.truncate(1)
+    assert !same_pin_geometry(first,other)
+}
+
+test "strand grid matches fresh routed supports on the bore including tab barriers" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/bore-x.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--experimental","--orientation","z","--support","--limit-wipes","true"])?)?
+        d.sides=side_catalog(d)?
+        let id=d.sides.openings[1].id.clone()
+        assert gauge_request(mut d,"group=pins&d-$id=6&g-$id=0.1&entry-$id=through&depth-$id=&extra-$id=0.03&reserve=true")?
+        command(mut d,"pose-2")?
+        let job=d.job.clone()
+        job.brim_type="tabs"
+        job.fixed_tabs=false
+        job.brim_width=4.0
+        job.brim_object_gap=0.0
+        job.skirts=0
+        let plan=arrange(d.board.assets,d.board.items,job)?
+        let stack=sections_for(d.board,job,mut plan)?
+        let sections=stack[0].view_of()[..plan.parts[0].layers]
+        let grid=pin_grid(sections,job,plan.step)
+        for n in [30u64,31u64,200u64,0u64,30u64] {
+            job.pin_routes[0].support_extra_mm=n.to_f64()/1000.0
+            let trial=pin_grid_mask(grid,sections,job,plan.pin_axes)
+            let original=routed_pillars(sections,job,plan.step,plan.pin_axes)
+            assert same_pin_geometry(trial,original)
+        }
+    }
+}
+
+test "every step on both full doors agrees with freshly built support geometry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_GRID_KIT") else {return}
+        let log="side,extra_um,prepare_ns,reuse_ns,fresh_ns,segments,roof_layers,margin_mm\n"
+        for side in ["Left","Right"] {
+            let path=std.path.join(dir,"Flow/$side-flow.3mf")
+            let raw=std.sys.Fs.read(path)?
+            let job=saved_job(raw,true)?
+            let board=checked_board("plate.3mf",raw,false)?
+            let plan=arrange(board.assets,board.items,job)?
+            let stack=sections_for(board,job,mut plan)?
+            let sections=stack[0].view_of()[..plan.parts[0].layers]
+            let start=std.time.Timer.start()
+            let grid=pin_grid(sections,job,plan.step)
+            let prepare=start.elapsed_ns()
+            assert job.pin_routes.len()==9 && plan.pin_axes[1].opening==job.pin_routes[1].opening
+            let values=target_steps(0.03,true)
+            values.push(30)
+            for n in values {
+                job.pin_routes[1].support_extra_mm=n.to_f64()/1000.0
+                let timer=std.time.Timer.start()
+                let trial=pin_grid_mask(grid,sections,job,plan.pin_axes)
+                let a=timer.elapsed_ns()
+                let original=routed_pillars(sections,job,plan.step,plan.pin_axes)
+                let b=timer.elapsed_ns()
+                assert same_pin_geometry(trial,original)
+                let reach=probe_roofs(trial)?
+                let margin=projected_support_margin(trial,plan.pin_axes[1],job,0.030)
+                let count=0u64
+                for layer in trial.folds {count+=layer.len()}
+                assert count>0 && reach.layers==79 && margin>=0.019
+                if n==30 {assert margin==0.019}
+                log.push("$side,$n,$prepare,$a,${b-a},$count,${reach.layers},$margin\n")
+            }
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_GRID_LOG") is .Some(out) {std.sys.Fs.write_atomic(out,log)?}
+    }
+}

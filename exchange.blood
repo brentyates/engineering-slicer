@@ -1,0 +1,340 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct Project { cleanup:Vec<CleanupHistory> = [], version: u64, items: Vec<Piece>, settings: Job }
+
+fn matrix(p: Placement) -> str {
+    let axes = [V { x:1.0,y:0.0,z:0.0 },V { x:0.0,y:1.0,z:0.0 },V { x:0.0,y:0.0,z:1.0 }]
+    let out = ""
+    for axis in axes {
+        let v = linear_part(axis,p.item,p.axis)
+        out.push("${v.x} ${v.y} ${v.z} ")
+    }
+    let t = p.translation
+    out.push("${t.x} ${t.y} ${t.z}")
+    move out
+}
+
+fn model_archive(board: Board, plan: Plan, job: Job) -> Vec<u8> fails { zip.Error } {
+    project_zip(board,plan,job,false)?.to_bytes()
+}
+
+fn project_zip(board: Board, plan: Plan, job: Job, sliced_plate: bool) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("[Content_Types].xml",r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="json" ContentType="application/json"/>
+<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+<Default Extension="png" ContentType="image/png"/>
+<Default Extension="gcode" ContentType="text/x.gcode"/>
+<Default Extension="config" ContentType="application/xml"/>
+<Default Extension="md5" ContentType="text/plain"/>
+</Types>"#,.Deflated)?
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+"#
+    if sliced_plate {
+        rels.push(r#"<Relationship Target="/Metadata/plate_1.png" Id="rel1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/>
+<Relationship Target="/Metadata/plate_1.png" Id="rel2" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-middle"/>
+<Relationship Target="/Metadata/plate_1_small.png" Id="rel3" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-small"/>
+"#)
+    }
+    rels.push("</Relationships>")
+    archive.put("_rels/.rels",rels,.Deflated)?
+    let xml_text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<metadata name="Application">Engineering Slicer</metadata>
+<resources>"#
+    let mapping = Map.new<u64,u64>()
+    let history=Vec.new<CleanupHistory>()
+    let shell_counts=Vec.new<u64>()
+    let separated=false
+    let instances = Map.new<u64,u64>()
+    let objects = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n"
+    let plate = "  <plate>\n"
+    plate.push(metadata("plater_id","1"))
+    plate.push(metadata("plater_name","Engineering Slicer"))
+    let items = Vec.new<Piece>()
+    let build = ""
+    for p in plan.parts {
+        let item = p.item.clone()
+        let src = item.source
+        let key = src*2+item.filament-1
+        if !mapping.contains(key) {
+            let id = mapping.len()
+            mapping.insert(key,id)
+            if plan.tools.preview_only {
+                objects.push("  <object id=\"${id+1}\">\n")
+                objects.push(metadata("name",item.name))
+                objects.push(metadata("extruder","${item.filament}"))
+                objects.push("    <part id=\"${id+1}\" subtype=\"normal_part\">\n")
+                objects.push(metadata("name",item.name))
+                objects.push("    </part>\n  </object>\n")
+            }
+            for r in board.assets[src].cleanup {history.push(CleanupHistory{resource:id+1,report:r.clone()})}
+            let count=board.assets[src].shell_ends.len()
+            shell_counts.push(count)
+            if count>0 {separated=true}
+            write_object(mut xml_text,board.assets[src],id+1,item.name)
+        }
+        item.source = mapping.get(key) ?? 0
+        if plan.tools.preview_only {
+            let n = instances.get(key) ?? 0
+            instances.insert(key,n+1)
+            plate.push("    <model_instance>\n")
+            plate.push(metadata("object_id","${item.source+1}"))
+            plate.push(metadata("instance_id","$n"))
+            plate.push(metadata("identify_id","${p.label_id}"))
+            plate.push("    </model_instance>\n")
+        }
+        build.push("<item objectid=\"${item.source+1}\" transform=\"${matrix(p)}\"/>\n")
+        items.push(move item)
+    }
+    xml_text.push("</resources><build>$build</build></model>")
+    archive.put("3D/3dmodel.model",xml_text,.Deflated)?
+    if !sliced_plate && plan.tools.preview_only {
+        objects.push("$plate  </plate>\n</config>\n")
+        archive.put("Metadata/model_settings.config",objects,.Deflated)?
+        let external=job.clone()
+        external.palette.tower.x+=plan.tools.tower.shift_mm.x
+        external.palette.tower.y+=plan.tools.tower.shift_mm.y
+        archive.put("Metadata/project_settings.config",colour_settings(external),.Deflated)?
+    }
+    let settings = job.clone()
+    settings.mesh = ""
+    settings.output = ""
+    settings.mode = "slice"
+    let project = Project { cleanup:move history,version: 1, items: move items, settings: move settings }
+    // Preserve the existing project bytes for jobs with the new option off.
+    // Keep existing 0.4 mm project bytes stable. Wide studies cannot be exported.
+    let data=std.json.encode(project).replace("\"nozzle_mm\":0.4,","")
+    if job.support_cap==0 {data=data.replace(r#","support_cap":0,"#,",")}
+    if job.slot_gap_mm==0.0 {data=data.replace(r#""slot_gap_mm":0.0,"#,"")}
+    if !job.fit_root_tabs {data=data.replace(r#","fit_root_tabs":false,"#,",")}
+    if job.root_target_mm==0 {data=data.replace(r#","root_target_mm":0,"#,",")}
+    if job.finish_opening.is_empty() {data=data.replace(r#","finish_opening":"","#,",")}
+    if !job.finish.crossings {data=data.replace(r#","crossings":false}"#,"}")}
+    if job.finish.radius_mm==0 {data=data.replace(r#","x_mm":0,"y_mm":0,"radius_mm":0}"#,"}")}
+    if separated {archive.put("Metadata/positive-shells.json",std.json.encode(shell_counts),.Deflated)?}
+    archive.put(project_metadata(),if job.limit_flow {move data} else {data.replace(",\"limit_flow\":false,",",")},.Deflated)?
+    move archive
+}
+
+// Input positions in Engineering Slicer's mesh are binary32 values, even for OBJ.
+// The sub-micron corners of a thin face may have the same slicing key.
+fn source_coord(x:f64) -> i64 {
+    if x==0.0 {0} else {std.f32.to_bits(x.to_f32()).to_i64()}
+}
+
+fn source_key(v:V) -> Key {
+    Key{x:source_coord(v.x),y:source_coord(v.y),z:source_coord(v.z)}
+}
+
+// Only restore faces when the original directed edges pair exactly.
+// This includes vertices used exclusively by submicron facets. Broken meshes
+// requiring a grid weld retain the established welded export.
+fn closed_source(mesh:Mesh) -> bool {
+    !mesh.fine.is_empty() && paired_source(mesh)
+}
+
+fn paired_source(mesh:Mesh) -> bool {
+    let ids=Map.with_capacity<Key,u64>(mesh.faces.len()/2+8)
+    let edges=Set.with_capacity<u64>(mesh.faces.len()*3)
+    for n in 0..mesh.faces.len()+mesh.fine.len() {
+        let fine=n>=mesh.faces.len()
+        let face=if fine {mesh.fine[n-mesh.faces.len()]} else {mesh.faces[n]}
+        let vs=[0u64,0u64,0u64]
+        let j=0u64
+        for v in [face.a,face.b,face.c] {
+            let key=source_key(v)
+            if ids.lookup(key) is .Some(id) {vs[j]=id}
+            else {
+                vs[j]=ids.len()
+                ids.insert(key,vs[j])
+            }
+            j+=1
+        }
+        for k in 0..3u64 {
+            if !edges.insert(vs[k]*4294967296+vs[(k+1)%3]) {return false}
+        }
+    }
+    for edge in edges.items_view() {
+        if !edges.contains((edge%4294967296)*4294967296+edge/4294967296) {return false}
+    }
+    true
+}
+
+fn write_object(mut xml_text: str, mesh: Mesh,id: u64,name: str) {
+    xml_text.push("<object id=\"$id\" type=\"model\" name=\"${safe(name)}\"><mesh><vertices>")
+    let ids = Map.with_capacity<Key,u64>(mesh.faces.len()/2+8)
+    let triangles = std.bytes.Bytes.new()
+    let next=0u64
+    let shell=0u64
+    let precise= !mesh.shell_ends.is_empty() || !mesh.cleanup.is_empty() || closed_source(mesh)
+    let count=mesh.faces.len()+(if precise {mesh.fine.len()} else {0u64})
+    for n in 0..count {
+        if shell<mesh.shell_ends.len() && mesh.shell_ends[shell]==n {
+            ids=Map.new<Key,u64>()
+            shell+=1
+        }
+        let face=if n<mesh.faces.len() {mesh.faces[n]} else {mesh.fine[n-mesh.faces.len()]}
+        let indices = [0u64,0u64,0u64]
+        let k = 0u64
+        for v in [face.a,face.b,face.c] {
+            let key = if precise {source_key(v)} else {section_key(v)}
+            if ids.lookup(key) is .Some(id) { indices[k] = id }
+            else {
+                let p = v
+                indices[k] = next
+                next+=1
+                ids.insert(key,indices[k])
+                xml_text.push("<vertex x=\"${p.x}\" y=\"${p.y}\" z=\"${p.z}\"/>\n")
+            }
+            k += 1
+        }
+        triangles.push_str("<triangle v1=\"${indices[0]}\" v2=\"${indices[1]}\" v3=\"${indices[2]}\"/>\n")
+    }
+    xml_text.push("</vertices><triangles>")
+    xml_text.push(triangles.to_str() ?? "")
+    xml_text.push("</triangles></mesh></object>")
+}
+
+fn project_metadata() -> str { "Metadata/engineering-slicer.json" }
+
+fn project_info(archive: zip.Archive) -> Project needs { std.sys.Stdio } fails { std.Malformed, zip.Error, std.json.Bad } {
+    if archive.find(branch_entry()).is_some() {reject("Inspect automatic branch plates offline. Reslice from the source STL")?}
+    if archive.find(band_entry()).is_some() {reject("Use inspect --x1c-audit true for mixed plates. Reslice from the original STL")?}
+    let raw = archive.bytes(project_metadata(),zip.Options.default())?
+    if raw.len() > 1048576 { reject("Oversized project settings")? }
+    let project = std.json.decode<Project>(std.text.from_utf8(raw)?)?
+    if project.version != 1 || project.items.is_empty() || project.items.len() > 64 { reject("Unsupported project version or object count")? }
+    move project
+}
+
+fn decode_board(path: str,bytes: Vec<u8>) -> Board needs { std.sys.Stdio } fails { std.Malformed, std.json.Bad, zip.Error } {
+    if path.ends_with(".3mf") || path.ends_with(".3MF") {
+        let archive = zip.Archive.from_bytes(bytes)?
+        if archive.find(project_metadata()).is_some() {
+            let project = project_info(archive)?
+            let marker="Metadata/positive-shells.json"
+            let indexed=archive.find(marker).is_some()
+            let model = Assembly { indexed, parts: Map.new<str,Part>(), build: [], scale: 0.0 }
+            let file = "3D/3dmodel.model"
+            read_object_file(archive.bytes(file,zip.Options.default())?,file,mut model)?
+            if model.scale != 1.0 || model.parts.len() > project.items.len() || model.build.len() != project.items.len() {
+                reject("3MF build does not match project metadata")?
+            }
+            let counts=Vec.new<u64>()
+            if indexed {
+                counts=std.json.decode<Vec<u64>>(std.text.from_utf8(archive.bytes(marker,zip.Options.default())?)?)?
+                if counts.len()!=model.parts.len() {reject("Invalid Studio solid counts")?}
+            }
+            let assets = Vec.new<Mesh>()
+            for i in 0..model.parts.len() {
+                let .Some(obj) = model.parts.get_view("$file#${i+1}") else { reject("Missing model resource")?; break }
+                let buf = header()
+                for tri in obj.faces { write_face(mut buf,tri) }
+                let mesh=finish_mesh(mut buf)?
+                if indexed && counts[i]>0 {
+                    if !obj.children.is_empty() {reject("Expected a flattened shell resource")?}
+                    split_member(mut mesh,model,Instance{key:"$file#${i+1}",matrix:[]})?
+                    if mesh.shell_ends.len()!=counts[i] {reject("Studio solid count changed on import")?}
+                }
+                assets.push(move mesh)
+            }
+            for entry in project.cleanup {
+                if entry.resource==0 || entry.resource>assets.len() {reject("Cleanup history has no matching model resource.")?}
+                restore_cleanup(mut assets[entry.resource-1],entry.report)?
+            }
+            return Board { assets: move assets, items: move project.items }
+        }
+        let slots = object_slots(archive)?
+        if !slots.is_empty() { return assigned_board(archive,slots)? }
+    }
+    single_board(path,decode_model(path,bytes)?)
+}
+
+// Project metadata is process data only. Never accept file paths, extra
+// inputs, write permissions or commands from an archive.
+fn project_settings(mut opts: Options, saved: Job) needs { std.sys.Stdio } fails { std.Malformed, std.json.Bad } {
+    if saved.orientation < -1 || saved.orientation > 5 || saved.load.len() != 3 { reject("Bad project orientation")? }
+    let axes = ["auto","z","-z","x","-x","y","-y"]
+    let values = Options { data: Map.new<str,str>() }
+    merge_json(mut values,std.json.encode(saved))?
+    if saved.ams_profile==dual_preset() {opts.ams_profile=dual_preset()}
+    for k in ["slot_gap_mm","fit_root_tabs","root_target_mm","tab_margin_mm","fixed_tabs","edge_allowance_mm","tapered_edges","roundness_holes","preserve_support","auto_backing","bridge_backing","limit_wipes","limit_flow","support_cap","build_plate","stock_pla","palette","counterbore_hole_bridging","ams_order","ams_fit_tower","machine","bed","height","layer","width","walls","top","bottom","density","angles","zones","collar","ties",
+        "cooling_seconds","minimum_speed","foot_compensation","seam_position","seam_gap","arc_fitting","arc_tolerance","support","support_route","speed","flow","sparse_width","solid_speed","top_speed","first_fill_speed","fixed_layers","classic_walls","print_in_clockwise","single_top","project_top","roof_shell","roof_path","vertical_shell_speed",
+        "bridge_speed","pattern","direction","initial_height","first_width","outer_width","inner_width","outer_speed",
+        "inner_speed","initial_speed","flow_ratio","skirts","skirt_distance","brim_type","brim_width","support_base","base_detail","tab_overlap_mm2","brim_object_gap","support_speed","gap_speed","travel_short_distance_acceleration","retraction_minimum_travel","monotonic_line","filter_out_gap_fill",
+        "velocity_factor","overhang_cooling","detect_overhang_wall","enable_overhang_speed","smooth_speed_discontinuity_area","overhang_1_4_speed","overhang_2_4_speed","overhang_3_4_speed","overhang_4_4_speed","overhang_totally_speed","smooth_coefficient"] {
+        opts.data.insert(k.clone(),opt(values,k,""))
+    }
+    if !saved.finish_opening.is_empty() {
+        require_finish_route(saved)?
+        opts.data.insert("finish_opening",saved.finish_opening.clone())
+        opts.data.insert("finish_radius",std.json.encode(saved.finish.radius_mm))
+    } else if saved.finish.radius_mm!=0 || saved.finish.x_mm!=0 || saved.finish.y_mm!=0 {
+        opts.data.insert("finish_x",std.json.encode(saved.finish.x_mm))
+        opts.data.insert("finish_y",std.json.encode(saved.finish.y_mm))
+        opts.data.insert("finish_radius",std.json.encode(saved.finish.radius_mm))
+    }
+    if saved.finish.crossings {opts.data.insert("finish_crossings","true")}
+    if saved.finish.speed>0 {
+        opts.data.insert("finish_speed",std.json.encode(saved.finish.speed))
+        opts.data.insert("finish_start",std.json.encode(saved.finish.start))
+        opts.data.insert("finish_end",std.json.encode(saved.finish.end))
+    }
+    if !saved.pin_routes.is_empty() {opts.data.insert("pin_routes",std.json.encode(saved.pin_routes))}
+    if !saved.roof_pins.is_empty() {opts.data.insert("roof_pins",std.json.encode(saved.roof_pins))}
+    if saved.min_near_mm2>=0.0 {opts.data.insert("min_near_mm2",std.json.encode(saved.min_near_mm2))}
+    if saved.reach_limit_mm2>=0.0 {opts.data.insert("reach_limit_mm2",std.json.encode(saved.reach_limit_mm2))}
+    if saved.intent.review.required || !saved.intent.features.is_empty() || !saved.intent.paths.is_empty() {
+        opts.data.insert("intent",std.json.encode(saved.intent))
+    }
+    if saved.solid_line_width>0.0 { opts.data.insert("solid_line_width",std.json.encode(saved.solid_line_width)) }
+    opts.data.insert("temperature",std.json.encode(saved.nozzle_temp))
+    opts.data.insert("orientation",axes[(saved.orientation+1).to_u64()].clone())
+    opts.data.insert("wall_order",if saved.inner_first { "inner wall/outer wall" } else { "outer wall/inner wall" })
+    opts.data.insert("preset",if saved.strength { "strength" } else { "balanced" })
+    if saved.load[0] != 0.0 || saved.load[1] != 0.0 || saved.load[2] != 0.0 {
+        opts.data.insert("load",std.json.encode(saved.load))
+    }
+}
+
+fn restore_process(mut opts: Options, archive: zip.Archive) -> bool needs { std.sys.Stdio } fails { std.Malformed, std.json.Bad, zip.Error } {
+    if archive.find(project_metadata()).is_some() {
+        let project = project_info(archive)?
+        project_settings(mut opts,project.settings)?
+        return true
+    }
+    false
+}
+
+fn colour_settings(job:Job) -> str {
+    let config = r#"{"filament_settings_id":["Generic PLA","Generic PLA"],"filament_type":["PLA","PLA"],"filament_diameter":["1.75","1.75"],"printer_settings_id":"Bambu Lab X1 Carbon 0.4 nozzle","filament_colour":"#
+    let colours:Vec<str> = [filament_colour(job,1),filament_colour(job,2)]
+    config.push(std.json.encode(colours))
+    let t = job.palette.tower
+    let enabled = if t.enabled { "1" } else { "0" }
+    config.push(",\"enable_prime_tower\":\"$enabled\",\"wipe_tower_x\":[\"${t.x}\"],\"wipe_tower_y\":[\"${t.y}\"]")
+    config.push(",\"prime_tower_width\":\"${t.width}\",\"prime_tower_brim_width\":\"${t.brim}\",\"prime_tower_rib_width\":\"${t.rib}\"")
+    config.push(",\"prime_tower_max_speed\":\"${t.speed}\",\"prime_tower_infill_gap\":\"${t.gap*100.0}%\"")
+    let ribbed=if t.ribbed { "1" } else { "0" }
+    let fillet=if t.fillet { "1" } else { "0" }
+    let openings=if t.openings { "1" } else { "0" }
+    let ironing=if t.line_ironing { "1" } else { "0" }
+    let arcs=if job.arc_fitting { "1" } else { "0" }
+    config.push(",\"prime_tower_rib_wall\":\"$ribbed\",\"prime_tower_fillet_wall\":\"$fillet\",\"prime_tower_skip_points\":\"$openings\"")
+    config.push(",\"prime_tower_line_ironing\":\"$ironing\",\"enable_arc_fitting\":\"$arcs\"")
+    if t.supported { config.push(",\"filament_prime_volume\":[\"${t.volume}\",\"${t.volume}\"]") }
+    if !job.palette.matrix.is_empty() {
+        let n = job.palette.colours.len()
+        let values = Vec.new<str>()
+        for i in [0u64,1u64,n,n+1] { values.push(std.json.encode(job.palette.matrix[i])) }
+        config.push(",\"flush_volumes_matrix\":${std.json.encode(values)},\"flush_multiplier\":[\"${job.palette.multiplier}\"]")
+    }
+    config.push("}")
+    move config
+}

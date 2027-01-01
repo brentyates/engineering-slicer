@@ -1,0 +1,164 @@
+namespace engineering_slicer
+
+fn trial_tab_layer() -> Layer {
+    let a=XY{x:10.0,y:10.0}
+    let b=XY{x:11.5,y:10.0}
+    let c=XY{x:11.5,y:10.5}
+    let d=XY{x:10.0,y:10.5}
+    let s=Stroke{a:XY{x:12.6,y:5.0},b:XY{x:12.6,y:15.0},kind:.Support}
+    Layer{part:0,angle:0.0,arcs:[],lost:false,lines:[s,Stroke{a,b,kind:.Wall},Stroke{a:b,b:c,kind:.Wall},
+        Stroke{a:c,b:d,kind:.Wall},Stroke{a:d,b:a,kind:.Wall}]}
+}
+
+test "bed tabs reject a flare by default, bound one connection and keep all support" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--brim-type","tabs","--brim-object-gap","0"])?,"plan","balanced")?
+        let roof=Section{paths:[4,9600,9200,11900,9200,11900,11300,9600,11300],valid:true,index:1}
+        let sections:Vec<Section>=[roof.clone(),roof]
+        let layer=trial_tab_layer()
+        for budget in [0.0f64,0.1,0.3] {
+            job.tab_overlap_mm2=budget
+            let fail_case:Option<TabReport>=try add_tabs(mut layer,job,sections)
+            assert fail_case.is_none() && layer.lines.len()==5
+        }
+        job.tab_overlap_mm2=0.5
+        let result=add_tabs(mut layer,job,sections)?
+        assert !result.under_flare && result.bands>=2 && result.support_checked && result.support_center_gap_mm>=0.519
+        assert result.neck_bound_mm2>0.0 && result.neck_bound_mm2<=0.5 && result.outer_gap_mm>=0.269
+        assert result.nominal_area_mm2>5.0 && layer.lines.len()==result.strokes+5
+        let original=trial_tab_layer()
+        for i in 0..5u64 {
+            let s=layer.lines[result.strokes+i]
+            assert s.kind==original.lines[i].kind && dist(s.a,original.lines[i].a)==0.0 && dist(s.b,original.lines[i].b)==0.0
+        }
+        for k in 0..result.strokes {
+            let s=layer.lines[k]
+            assert s.kind==.Brim && s.a.x<12.09 && s.b.x<12.09
+        }
+    }
+}
+
+test "bed tabs keep clear sectors without consuming a neck allowance" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--brim-type","tabs","--brim-object-gap","0"])?,"plan","balanced")?
+        let roof=Section{paths:[4,10000,10000,11500,10000,11500,10500,10000,10500],valid:true,index:1}
+        let sections:Vec<Section>=[roof.clone(),roof]
+        let layer=trial_tab_layer()
+        let result=add_tabs(mut layer,job,sections)?
+        assert result.bands==10 && result.neck_bound_mm2==0.0 && result.next_section_gap_mm>0.269
+        assert result.inner_length_mm>1.0 && result.support_center_gap_mm>0.519
+        let second=trial_tab_layer()
+        job.tab_overlap_mm2=0.5
+        let again=add_tabs(mut second,job,sections)?
+        assert std.json.encode(result)==std.json.encode(again)
+    }
+}
+
+test "bed tabs UI and project preserve the explicit allowance with undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        command(mut d,"up35")?
+        assert d.job.experimental && d.job.brim_type=="tabs" && d.job.tab_overlap_mm2==0.0
+        assert d.job.brim_object_gap==0.0 && tools_list().contains("tab_overlap_mm2")
+        for _ in 0..6 {command(mut d,"up36")?}
+        assert d.job.tab_overlap_mm2==0.5
+        let opts=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut opts,d.job)?
+        let saved=to_job(opts,"plan","balanced")?
+        assert saved.tab_overlap_mm2==0.5 && saved.brim_type=="tabs"
+        command(mut d,"up17")?
+        assert d.job.tab_overlap_mm2==0.0
+        command(mut d,"part-undo")?
+        assert d.job.tab_overlap_mm2==0.5
+        for option in ["0.51","-0.01"] {
+            let invalid:Option<Desk>=try workspace_for(p,arguments(["studio",p.clone(),"--experimental","--brim-type","tabs","--brim-object-gap","0","--tab-overlap-mm2",option.clone()])?)
+            assert invalid.is_none()
+        }
+        let blocked:Option<Desk>=try workspace_for(p,arguments(["studio",p.clone(),"--brim-type","tabs","--brim-object-gap","0"])?)
+        assert blocked.is_none()
+    }
+}
+
+test "bed tabs deposition report isolates the brim without accepting other changes" {
+    provide {std.sys.Host} {
+        let header="; Engineering Slicer test experimental X1C export. Hardware untested.\nM83 ; use relative distances for extrusion\n; CHANGE_LAYER\nG1 Z.2\n"
+        let brim="; FEATURE: Brim\nG1 X11 Y12\nG1 X15 Y12 E.14\n"
+        let support="; FEATURE: support\nG1 X21 Y22\nG1 X24 Y22 E.1\n"
+        let wall="; FEATURE: Outer wall\nG1 X12 Y14\nG1 X16 Y14 E.16\n; MACHINE_END_GCODE_START\n"
+        let a="$header$support$wall"
+        let b="$header$brim$support$wall"
+        let check=compare_deposits(a,b)?
+        assert check.same_model_and_support && !check.same_deposits && check.first_brim_difference==1 && check.candidate_brim==1
+        assert !compare_deposits(a,b.replace("X24","X25"))?.same_model_and_support
+        assert !compare_deposits(a,b.replace("X16","X17"))?.same_model_and_support
+    }
+}
+
+test "bed tabs segment clearance and fine inset reject holes or narrow regions" {
+    let a=XY{x:0.0,y:0.0}
+    let b=XY{x:2.0,y:2.0}
+    assert gap_between(a,b,XY{x:0.0,y:2.0},XY{x:2.0,y:0.0})==0.0
+    assert gap_between(a,b,XY{x:2.0,y:3.0},XY{x:2.0,y:7.0})==1.0
+    let base:Vec<i64>=[4,1000,1000,21000,1000,21000,11000,1000,11000]
+    let wall=fine_wall(base,0.21)
+    assert wall.len()==9 && (contact_shape(wall).area-19.58*9.58).abs()<1e-6
+    assert fine_wall([4,1000,1000,21000,1000,21000,1200,1000,1200],0.21).is_empty()
+    for p in chamber_box(3000,3000,6000,6000) {base.push(p)}
+    assert fine_wall(base,0.21).is_empty()
+}
+
+test "bed tabs permit a covered centerline only within one full capsule allowance" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--brim-type","tabs","--brim-object-gap","0"])?,"plan","balanced")?
+        let roof=Section{paths:[4,9400,9400,12100,9400,12100,11100,9400,11100],valid:true,index:1}
+        let sections:Vec<Section>=[roof.clone(),roof]
+        let layer=trial_tab_layer()
+        for budget in [0.0f64,0.4] {
+            job.tab_overlap_mm2=budget
+            let denied:Option<TabReport>=try add_tabs(mut layer,job,sections)
+            assert denied.is_none() && layer.lines.len()==5
+        }
+        job.tab_overlap_mm2=0.5
+        let report=add_tabs(mut layer,job,sections)?
+        assert report.under_flare && report.next_section_gap_mm==0.0
+        assert report.bands>=2 && report.support_center_gap_mm>=0.519 && report.outer_gap_mm>=0.269
+        let required=std.f64.PI*0.252*0.252+0.504*report.inner_length_mm
+        assert (report.neck_bound_mm2-required).abs()<1e-9 && required<=0.5
+        assert report.inner_length_mm>=0.4
+        assert layer.lines.len()==report.strokes+5
+    }
+}
+
+test "bed tabs reject a covered outer band even at maximum connector allowance" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["plan","examples/coupon.stl","--experimental","--brim-type","tabs","--brim-object-gap","0","--tab-overlap-mm2","0.5"])?,"plan","balanced")?
+        let roof=Section{paths:[4,9000,9000,12500,9000,12500,11500,9000,11500],valid:true,index:1}
+        let layer=trial_tab_layer()
+        let denied:Option<TabReport>=try add_tabs(mut layer,job,[roof.clone(),roof])
+        assert denied.is_none() && layer.lines.len()==5
+    }
+}
+
+test "bed tabs optional Cab pair grow through ten bands without losing roof reach" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_TAB_CAB") is .Some(root) {
+            for side in ["Left","Right"] {
+                let path=std.path.join(root,"$side.stl")
+                let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z",
+                    "--experimental","--plate","supertack","--support","--support-route","short",
+                    "--support-base","canopy","--brim-type","tabs","--brim-width","5",
+                    "--brim-object-gap","0","--tab-overlap-mm2","0.5"])?)?
+                d.job.mode="measure"
+                let timer=Timing{}
+                let stats=sliced(d.board,d.job,mut d.plan,mut timer)?
+                let tab=stats.tabs
+                assert tab.under_flare && tab.connector_trials>1 && tab.bands==10
+                assert tab.nominal_area_mm2>30.0 && tab.neck_bound_mm2<=0.5
+                assert tab.outer_gap_mm>0.30 && tab.support_center_gap_mm>0.53
+                assert stats.support_reach.checked && stats.support_reach.empty_layers==0
+                assert stats.support_reach.far_mm2<45.0
+            }
+        }
+    }
+}

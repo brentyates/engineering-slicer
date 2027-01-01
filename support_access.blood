@@ -1,0 +1,229 @@
+namespace engineering_slicer
+
+// Air connectivity of the printed slice stack after lifting the part
+// off the plate. Zero is outside. Each inner ring bounds one air cell,
+// minus any material islands immediately inside it.
+struct AirCell {
+    id:u64, area:f64, paths:Vec<i64>, box:AirBox
+}
+@derive(Copy)
+struct AirBox { left:i64, right:i64, front:i64, back:i64 }
+struct AirLevel { envelope:Vec<i64> = [], cells:Vec<AirCell> = [] }
+struct AirMap {
+    checked:bool=false, unresolved:bool=false
+    runs:Vec<AirRun> = []
+    levels:Vec<AirLevel> = [], sealed_cavities:u64=0
+}
+
+@derive(std.Json)
+struct SupportAccess {
+    checked:bool=false, unresolved:bool=false, sealed_cavities:u64=0
+    indirect_moves:u64=0, indirect_mm:f64=0.0, indirect_mm3:f64=0.0
+    first_indirect_layer:u64=0, last_indirect_layer:u64=0, indirect_layers:u64=0
+    direct_moves:u64=0, direct_mm3:f64=0.0
+    enclosed_moves:u64=0, enclosed_mm:f64=0.0, enclosed_mm3:f64=0.0
+    first_layer:u64=0, last_layer:u64=0, affected_layers:u64=0
+    first_x_mm:f64=0.0, first_y_mm:f64=0.0
+}
+
+fn air_bounds(paths:Vec<i64>) -> AirBox {
+    let b=AirBox{left:paths[1],right:paths[1],front:paths[2],back:paths[2]}
+    for i in 0..paths[0].to_u64() {
+        b.left=std.num.min(b.left,paths[i*2+1])
+        b.right=std.num.max(b.right,paths[i*2+1])
+        b.front=std.num.min(b.front,paths[i*2+2])
+        b.back=std.num.max(b.back,paths[i*2+2])
+    }
+    b
+}
+
+fn air_contains(cell:AirCell,x:f64,y:f64) -> bool {
+    let b=cell.box
+    if x<=b.left.to_f64() || x>=b.right.to_f64() || y<=b.front.to_f64() || y>=b.back.to_f64() {return false}
+    let turns=0i64
+    let at=0u64
+    while at<cell.paths.len() {
+        let end=at+1+2*cell.paths[at].to_u64()
+        let a=grid(cell.paths,end-2)
+        at+=1
+        while at<end {
+            let c=grid(cell.paths,at)
+            if (a.y.to_f64()>y)!=(c.y.to_f64()>y) {
+                let hit=a.x.to_f64()+(c.x-a.x).to_f64()*(y-a.y.to_f64())/(c.y-a.y).to_f64()
+                if hit>x {turns+=if c.y>a.y {1} else {-1}}
+            }
+            a=c
+            at+=2
+        }
+    }
+    turns!=0
+}
+
+fn air_level(paths:Vec<i64>,mut roots:Vec<u64>) -> AirLevel {
+    let level=AirLevel{}
+    let solids=Vec.new<u64>()
+    let at=0u64
+    while at<paths.len() {
+        let end=at+1+2*paths[at].to_u64()
+        let area=0i64
+        let a=grid(paths,end-2)
+        for i in 0..paths[at].to_u64() {
+            let b=grid(paths,at+1+i*2)
+            area+=a.x*b.y-b.x*a.y
+            a=b
+        }
+        if area<0 {
+            let ring=reverse_ring(paths,at)
+            let id=roots.len()
+            roots.push(id)
+            level.cells.push(AirCell{id,area: -area.to_f64(),box:air_bounds(ring),paths:move ring})
+        } else {solids.push(at)}
+        at=end
+    }
+    // Find the innermost containing void before removing any islands.
+    // A nested bore in an island has its own cell, never its parent's.
+    let owners=Vec.new<u64>()
+    for index in solids {
+        let x=paths[index+1].to_f64()
+        let y=paths[index+2].to_f64()
+        let owner=level.cells.len()
+        let area=1e30
+        for i in 0..level.cells.len() {
+            if level.cells[i].area<area && air_contains(level.cells[i],x,y) {
+                owner=i
+                area=level.cells[i].area
+            }
+        }
+        owners.push(owner)
+    }
+    for k in 0..solids.len() {
+        let start=solids[k]
+        if owners[k]==level.cells.len() {
+            for i in start..start+1+2*paths[start].to_u64() {level.envelope.push(paths[i])}
+        } else {
+            for v in reverse_ring(paths,start) {level.cells[owners[k]].paths.push(v)}
+        }
+    }
+    move level
+}
+
+fn air_root(mut roots:Vec<u64>,id:u64) -> u64 {
+    let k=id
+    while k!=roots[k] {
+        let parent=roots[k]
+        roots[k]=roots[parent]
+        k=roots[k]
+    }
+    k
+}
+
+fn join_air(mut roots:Vec<u64>,a:u64,b:u64) {
+    let x=air_root(mut roots,a)
+    let y=air_root(mut roots,b)
+    roots[std.num.max(x,y)]=std.num.min(x,y)
+}
+
+// Empty space on either side of an interface must share positive area.
+// A vertex or common edge alone cannot open a passage.
+fn air_area(poly:Vec<i64>) -> bool {
+    !poly.is_empty() && contact_shape(poly).area>0.000001
+}
+
+fn air_openings(a:AirLevel,b:AirLevel,mut roots:Vec<u64>) {
+    if a.envelope==b.envelope {return}
+    for cell in a.cells {
+        if air_root(mut roots,cell.id)==0 {continue}
+        if air_area(diff(cell.paths,b.envelope)) {join_air(mut roots,cell.id,0)}
+    }
+}
+
+fn air_interface(a:AirLevel,b:AirLevel,same:bool,mut roots:Vec<u64>) {
+    if same {
+        for i in 0..a.cells.len() {join_air(mut roots,a.cells[i].id,b.cells[i].id)}
+        return
+    }
+    if a.cells.is_empty() && b.cells.is_empty() {return}
+    air_openings(a,b,mut roots)
+    air_openings(b,a,mut roots)
+    for u in a.cells {
+        for v in b.cells {
+            if u.box.right<=v.box.left || u.box.left>=v.box.right ||
+                u.box.front>=v.box.back || u.box.back<=v.box.front {continue}
+            let first=air_root(mut roots,u.id)
+            let second=air_root(mut roots,v.id)
+            if first==second {continue}
+            if u.paths==v.paths || air_area(inside(u.paths,v.paths)) {join_air(mut roots,first,second)}
+        }
+    }
+}
+
+fn air_map(sections:Vec<Section>,count:u64) -> AirMap {
+    if count==0 || count>sections.len() {return AirMap{unresolved:true}}
+    let roots:Vec<u64>=[0]
+    let levels=Vec.new<AirLevel>()
+    let words=0u64
+    for i in 0..count {
+        let paths=sections[i].paths
+        words+=paths.len()
+        if words>8000000 {return AirMap{unresolved:true}}
+        let at=0u64
+        let contours=0u64
+        while at<paths.len() {
+            at+=1+2*paths[at].to_u64()
+            contours+=1
+        }
+        if contours>512 || roots.len()>200000 {return AirMap{unresolved:true}}
+        let level=air_level(paths,mut roots)
+        if i==0 || i+1==count {
+            for cell in level.cells {join_air(mut roots,cell.id,0)}
+        }
+        if i>0 {air_interface(levels[i-1],level,sections[i-1].paths==paths,mut roots)}
+        levels.push(move level)
+    }
+    let sealed=0u64
+    for k in 1..roots.len() {
+        if air_root(mut roots,k)==k {sealed+=1}
+    }
+    let runs=access_runs(sections,count)
+    if sealed==0 {return AirMap{checked:true,runs:move runs}}
+    // Store only the cells needed to label actual extrusions.
+    let result=AirMap{checked:true,sealed_cavities:sealed,runs:move runs}
+    for level in move levels {
+        let closed=AirLevel{}
+        for cell in move level.cells {
+            if air_root(mut roots,cell.id)!=0 {closed.cells.push(move cell)}
+        }
+        result.levels.push(move closed)
+    }
+    move result
+}
+
+fn mark_enclosed(mut layer:Layer,level:AirLevel) {
+    if level.cells.is_empty() {return}
+    for line in mut layer.lines {
+        if line.kind!=.Support || line.dry {continue}
+        let p=if line.arc==0 {tower_between(line.a,line.b,0.5)} else {arc_point(line.a,layer.arcs[line.arc.to_u64()-1],0.5)}
+        for c in level.cells {
+            if air_contains(c,p.x*1000.0,p.y*1000.0) {line.enclosed=true;break}
+        }
+    }
+}
+
+fn record_enclosed(mut report:SupportAccess,line:Stroke,layer:u64,len:f64,volume:f64) {
+    if report.first_layer==0 {
+        report.first_layer=layer
+        report.first_x_mm=line.a.x
+        report.first_y_mm=line.a.y
+    }
+    if report.last_layer!=layer {report.affected_layers+=1;report.last_layer=layer}
+    report.enclosed_moves+=1
+    report.enclosed_mm+=len
+    report.enclosed_mm3+=volume
+}
+
+fn access_conflict(report:SupportAccess,straight:bool) -> str {
+    if report.unresolved {return "Support access check exceeded geometry limits."}
+    if report.enclosed_moves>0 {return "Enclosed support on layer ${report.first_layer}. Inspect the cavity and consider changing the design."}
+    if straight && report.indirect_moves>0 {return "No direct axial approach to support on layer ${report.first_indirect_layer}. Inspect the opening."}
+    ""
+}

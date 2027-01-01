@@ -1,0 +1,260 @@
+namespace engineering_slicer
+
+// Clearance to commanded beads in a replayed native, single-tool X1C body.
+// A bead is bounded by a swept XY disk extruded down from the commanded Z.
+// Only the sampled run is tested. Clip against its flat end planes
+// before bounding the radial distance to the remaining material.
+@derive(std.Json)
+struct PinLimit {
+    diameter_mm:f64=0.0, layer:u64=0, role:str="", z_mm:f64=0.0, width_mm:f64=0.0, height_mm:f64=0.0
+    from_xy:XY=XY{x:0.0,y:0.0}, to_xy:XY=XY{x:0.0,y:0.0}
+}
+@derive(std.Json)
+struct PinAudit {
+    opening:str="", label:str=""
+    checked:bool=false, fits:bool=false, required_mm:f64=0.0, available_mm:f64=0.0, margin_mm:f64=0.0
+    start:V=origin3(), end:V=origin3(), deposits:u64=0, arcs:u64=0
+    model:PinLimit=PinLimit{}, removable:PinLimit=PinLimit{}
+    note:str=""
+}
+
+@derive(Copy)
+struct PinStroke { a:XY, b:XY, radius:f64, bottom:f64, top:f64 }
+
+fn pin_machine_point(p:Placement,v:V) -> V {
+    let rotated=linear_part(v,p.item,p.axis)
+    V{x:p.center_x+rotated.x,y:p.center_y+rotated.y-2.0,z:v.z}
+}
+
+fn pin_distance(a:V,v:V,t:f64,b:PinStroke) -> f64 {
+    let c=XY{x:a.x+v.x*t,y:a.y+v.y*t}
+    let z=a.z+v.z*t
+    let xy=(segment_distance_sq(c,b.a,b.b).sqrt()-b.radius).max(0.0)
+    let dz=(b.bottom-z).max(z-b.top).max(0.0)
+    (xy*xy+dz*dz).sqrt()
+}
+
+// Distance to a convex solid is convex along a line. Shrink the interval
+// containing the minimum, then subtract its half-length in millimeters
+// (point-to-solid distance is 1-Lipschitz) to get a conservative result.
+fn pin_gap(a:V,b:V,line:PinStroke) -> f64 {
+    let v=sub(b,a)
+    let lo=0.0f64
+    let hi=1.0f64
+    for _ in 0..50u64 {
+        let d=(hi-lo)/3.0
+        let left=pin_distance(a,v,lo+d,line)
+        let right=pin_distance(a,v,hi-d,line)
+        if left<right {hi-=d} else {lo+=d}
+    }
+    (pin_distance(a,v,(lo+hi)*0.5,line)-length(v)*(hi-lo)*0.5).max(0.0)
+}
+
+fn pin_near(a:V,b:V,line:PinStroke,r:f64) -> bool {
+    let pad=r+line.radius
+    a.x.min(b.x)-pad<=line.a.x.max(line.b.x) && a.x.max(b.x)+pad>=line.a.x.min(line.b.x) &&
+    a.y.min(b.y)-pad<=line.a.y.max(line.b.y) && a.y.max(b.y)+pad>=line.a.y.min(line.b.y) &&
+    a.z.min(b.z)-r<=line.top && a.z.max(b.z)+r>=line.bottom
+}
+
+// Project the bead onto the pin axis without normalizing it. Infinite
+// end walls outside the sampled interval must not shrink the gauge.
+// Keep only the part of the centerline whose swept disk and height
+// can overlap that interval. The retained end disks still bound their
+// partial intersections conservatively.
+fn pin_clip(a:V,b:V,stroke:PinStroke) -> Option<PinStroke> {
+    let u=sub(b,a)
+    let length2=u.x*u.x+u.y*u.y+u.z*u.z
+    let half=stroke.radius*(u.x*u.x+u.y*u.y).sqrt()+1e-9
+    let z0=(stroke.bottom-a.z)*u.z
+    let z1=(stroke.top-a.z)*u.z
+    let low= -half-z0.max(z1)
+    let high=length2+half-z0.min(z1)
+    let s=(stroke.a.x-a.x)*u.x+(stroke.a.y-a.y)*u.y
+    let t=(stroke.b.x-a.x)*u.x+(stroke.b.y-a.y)*u.y
+    if s.min(t)>high || s.max(t)<low {return .None}
+    if s==t {return .Some(stroke)}
+    let clipped=stroke
+    let start=((low-s)/(t-s)).clamp(0.0,1.0)
+    let stop=((high-s)/(t-s)).clamp(0.0,1.0)
+    clipped.a=tower_between(stroke.a,stroke.b,start.min(stop))
+    clipped.b=tower_between(stroke.a,stroke.b,start.max(stop))
+    .Some(clipped)
+}
+
+// A long, tilted insertion axis can cross the footprint of a bead hundreds
+// of mm above it. Only the part within r of the bead's Z interval matters.
+// Over that part, XY distance to the clipped segment can decrease from
+// the midpoint by at most half of the projected axis length. This test
+// only discards distant strokes. Keep the original axis for pin_gap so
+// that convergence, round-down and equal-distance tie handling stay fixed.
+fn pin_outside_layer(a:V,b:V,stroke:PinStroke,r:f64) -> bool {
+    let v=sub(b,a)
+    // pin_gap subtracts half the final interval, L*(2/3)^50/2.
+    // Keep an additional half micron of radius because pin_measure
+    // floors the diameter to whole microns before comparing it to the
+    // current mesh cap. Include a small allowance for roundoff.
+    let reach=r+0.000501+length(v)*1e-8
+    let w=RouteWindow{}
+    if !route_window(mut w,a.z,v.z,stroke.bottom-reach,stroke.top+reach) {return true}
+    let t=(w.lo+w.hi)*0.5
+    let p=XY{x:a.x+v.x*t,y:a.y+v.y*t}
+    let drift=(v.x*v.x+v.y*v.y).sqrt()*(w.hi-w.lo).max(0.0)*0.5
+    let pad=reach+stroke.radius+drift
+    segment_distance_sq(p,stroke.a,stroke.b)>pad*pad
+}
+
+fn pin_measure(mut result:PinAudit,source:PinStroke,layer:u64,role:str,removable:bool,width:f64,edge:f64) {
+    // Expand before broad-phase rejection and finite-axis clipping. Bridge
+    // depth belongs to the original command and stays fixed in this trial.
+    let line=source
+    line.radius+=edge
+    let limit=if removable {result.removable.diameter_mm} else {result.model.diameter_mm}
+    if !pin_near(result.start,result.end,line,limit*0.5) {return}
+    let .Some(clipped)=pin_clip(result.start,result.end,line) else {return}
+    if pin_outside_layer(result.start,result.end,clipped,limit*0.5) {return}
+    let diameter=(pin_gap(result.start,result.end,clipped)*2000.0).floor()*0.001
+    if diameter>=limit {return}
+    let hit=PinLimit{diameter_mm:diameter,layer,role:role.clone(),z_mm:line.top,width_mm:width+2.0*edge,height_mm:line.top-line.bottom,
+        from_xy:line.a,to_xy:line.b}
+    if removable {result.removable=move hit} else {result.model=move hit}
+}
+
+// Classify the move and tessellate its arc once for every active axis.
+fn pin_deposit(mut pins:Vec<PinAudit>,mut seen:Vec<bool>,active:Vec<u64>,a:XY,b:XY,layer:u64,z:f64,h:f64,width:f64,role:str,op:u8,w:MotionWords,widen_from:u64,edge:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let kind=BaseExtrusion{}
+    base_amount(mut kind,role,1.0)
+    if kind.other_e_mm>0.0 || !(width>0.0 && width<=5.0 && h>0.0 && h<=0.40) {reject("Unknown bead dimensions or role in opening audit")?}
+    let removable=kind.model_moves==0
+    let depth=if role=="Bridge" {width.max(h)} else {h}
+    let bead=PinStroke{a,b,radius:width*0.5,bottom:z-depth,top:z}
+    for i in active {
+        pins[i].deposits+=1
+        if !removable {seen[i]=true}
+        if op==49 {pin_measure(mut pins[i],bead,layer,role,removable,width,if i>=widen_from {edge} else {0.0})}
+        else {pins[i].arcs+=1}
+    }
+    if op==49 {return}
+    let c=XY{x:a.x+w.i.to_f64(),y:a.y+w.j.to_f64()}
+    let mismatch=(dist(c,a)-dist(c,b)).abs()
+    if (op!=50 && op!=51) || w.has_p || dist(c,a)<=0.0 || dist(c,a)>10000.0 || mismatch>0.025 {
+        reject("Opening audit needs an explicit planar I/J arc")?
+    }
+    // trace_mark limits the chord sagitta to 2 microns. Also allow for
+    // the rounded endpoint being slightly off the commanded circle.
+    let trace=WallTrace{}
+    trace_mark(mut trace,a,b,op,w)
+    bead.radius+=0.002+mismatch
+    for i in active {
+        for segment in trace.marks {
+            bead.a=segment.a
+            bead.b=segment.b
+            pin_measure(mut pins[i],bead,layer,role,removable,width,if i>=widen_from {edge} else {0.0})
+        }
+    }
+}
+
+fn start_pin(target:SideTarget,a:V,b:V) -> PinAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let cap=target.opening.gauge_mm
+    if !(cap>0.0 && cap<=256.0 && length(sub(b,a))>0.0) {reject("Invalid sampled opening")?}
+    PinAudit{opening:target.opening.id.clone(),label:target.opening.label.clone(),start:a,end:b,required_mm:target.pin_mm+2.0*target.radial_mm,
+        model:PinLimit{diameter_mm:cap},removable:PinLimit{diameter_mm:cap},
+        note:"Nominal deposited envelopes over the sampled axis only, capped at the mesh gauge. Partial beads at the ends are conservative. Layer zero means no tighter limit found. Removable includes support, skirt and brim. Does not check access, sag, shrinkage or actual fit."}
+}
+
+// Decode modal state once for every selected axis. Keep the original
+// per-axis Z window, including independent model-presence witnesses.
+fn audit_pin_group(code:[u8],index:Vec<LayerSpan>,step:f64,mut pins:Vec<PinAudit>) needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=pins.len()
+    audit_pin_cases(code,index,step,mut pins,n,0.0)?
+}
+
+// Pair nominal and wider cases in one pass. Neither the original planner
+// reservations nor the printer instructions are modified by the replay.
+fn audit_pin_cases(code:[u8],index:Vec<LayerSpan>,step:f64,mut pins:Vec<PinAudit>,widen_from:u64,edge:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if widen_from>pins.len() || !(edge>=0.0 && edge<=0.5) {reject("Invalid pin width trial")?}
+    let lows=Vec.new<f64>()
+    let highs=Vec.new<f64>()
+    let seen=Vec.new<bool>()
+    let last=0.0f64
+    for pin in pins {
+        let radius=pin.model.diameter_mm*0.5
+        lows.push(pin.start.z.min(pin.end.z)-radius)
+        let stop=pin.start.z.max(pin.end.z)+radius+5.0
+        highs.push(stop)
+        last=last.max(stop)
+        seen.push(false)
+    }
+    let active=Vec.new<u64>()
+    let p=XY{x:0.0,y:0.0}
+    let positioned=false
+    let width=0.0f64
+    let role=""
+    let z=0.0f64
+    for k in 0..index.len() {
+        let plane=detail_z(k+1,step)
+        // Emitted widths are bounded to 5 mm below. No later bead can
+        // approach the run within its sampled radius on the fixed grid.
+        if plane>last {break}
+        active.clear()
+        for i in 0..pins.len() {
+            if plane>=lows[i] && plane<=highs[i] {active.push(i)}
+        }
+        let h=0.0f64
+        let pos=index[k].begin
+        let stop=index[k].end
+        while pos<stop {
+            let end=std.num.min(stop,std.bytes.find(code,pos,stop,"\n"))
+            let row=code[pos..end]
+            pos=end+1
+            if row.len()<3 {continue}
+            if row[0]==59 {
+                if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {role=std.text.from_utf8_slice(row[11..])?}
+                if row.len()>=14 && std.bytes.eq(row[..14],"; LINE_WIDTH: ") {width=std.num.parse_f64(std.text.from_utf8_slice(row[14..])?.trim())?}
+                if row.len()>=16 && std.bytes.eq(row[..16],"; LAYER_HEIGHT: ") {h=std.num.parse_f64(std.text.from_utf8_slice(row[16..])?.trim())?}
+                continue
+            }
+            if row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+            if row[1]<48 || row[1]>51 || row[2]!=32 {reject("Unexpected motion in opening audit")?}
+            let w=motion_words(row[3..])
+            if w.malformed || w.extra {reject("Invalid motion in opening audit")?}
+            if w.has_z {z=micron(w.z.to_f64()).to_f64()*0.001}
+            if !w.has_x && !w.has_y {
+                if row[1]>=50 && w.e>0.0 {reject("Missing arc endpoint in opening audit")?}
+                continue
+            }
+            let q=p
+            if w.has_x {q.x=micron(w.x.to_f64()).to_f64()*0.001}
+            if w.has_y {q.y=micron(w.y.to_f64()).to_f64()*0.001}
+            if w.e>0.0 && !active.is_empty() {
+                if !positioned || !w.has_x || !w.has_y || w.has_z || (z-plane).abs()>0.0001 || row[1]==48 {
+                    reject("Unpositioned or nonplanar deposit in opening audit")?
+                }
+                pin_deposit(mut pins,mut seen,active,p,q,k+1,z,h,width,role,row[1],w,widen_from,edge)?
+            }
+            if w.has_x && w.has_y {positioned=true}
+            p=q
+        }
+    }
+    for i in 0..pins.len() {
+        if !seen[i] {reject("Missing model deposits in opening audit")?}
+        let available=pins[i].model.diameter_mm.min(pins[i].removable.diameter_mm)
+        pins[i].available_mm=available
+        pins[i].margin_mm=(available-pins[i].required_mm)*0.5
+        pins[i].fits=pins[i].margin_mm>= -1e-9
+        pins[i].checked=true
+    }
+}
+
+fn pin_body(code:[u8],index:Vec<LayerSpan>,step:f64,target:SideTarget,a:V,b:V) -> PinAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let pins=Vec.new<PinAudit>()
+    pins.push(start_pin(target,a,b)?)
+    audit_pin_group(code,index,step,mut pins)?
+    pins[0].clone()
+}
+
+fn pin_program(code:[u8],index:Vec<LayerSpan>,plan:Plan,target:SideTarget) -> PinAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    if target.purpose!="pin" {return PinAudit{}}
+    let p=plan.parts[0]
+    pin_body(code,index,plan.step,target,pin_machine_point(p,target.opening.start),pin_machine_point(p,target.opening.end))?
+}

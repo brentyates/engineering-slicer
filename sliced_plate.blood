@@ -1,0 +1,266 @@
+namespace engineering_slicer
+
+fn thumbnail(board: Board,plan: Plan,job: Job,size: i64) -> Vec<u8> {
+    let c = new_canvas(size,size)
+    let cam = projection(Camera {},job,plan,false)
+    let r = size.to_f64()/1200.0
+    cam.scale *= r
+    cam.cx = size.to_f64()*0.5+(cam.cx-720.0)*r
+    cam.cy = size.to_f64()*0.5+(cam.cy-540.0)*r
+    for p in plan.parts { view_model(mut c,board.assets[p.item.source],p,cam,true,.None) }
+    canvas_png(move c)
+}
+
+fn metadata(key: str,value: str) -> str { "    <metadata key=\"$key\" value=\"${safe(value)}\"/>\n" }
+
+fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],bed:str) fails { zip.Error } {
+    let prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n"
+    let objects = prefix.clone()
+    let plate = std.text.join(["  <plate>\n",metadata("plater_id","1"),metadata("plater_name","Engineering Slicer"),metadata("locked","false")],"")
+    plate.push(std.text.join([metadata("filament_maps","1"),metadata("gcode_file","Metadata/plate_1.gcode"),metadata("thumbnail_file","Metadata/plate_1.png")],""))
+    let info = std.text.join([prefix,"  <header>\n    <header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/>\n    <header_item key=\"X-BBL-Client-Version\" value=\"00.05.00.00\"/>\n  </header>\n  <plate>\n"],"")
+    let support = if stats.support_mm>0.0 { "true" } else { "false" }
+    info.push(std.text.join([metadata("index","1"),metadata("extruder_type","0"),metadata("nozzle_volume_type","0"),metadata("printer_model_id","BL-P001")],""))
+    info.push(std.text.join([metadata("nozzle_diameters","0.4"),metadata("timelapse_type","0"),metadata("prediction","${stats.estimated_total_seconds.round().to_u64()}")],""))
+    info.push(std.text.join([metadata("weight",fixed2(stats.estimated_grams_pla)),metadata("outside","false"),metadata("label_object_enabled","false"),metadata("support_used",support),metadata("filament_maps","1")],""))
+    let mapping = Map.new<u64,u64>()
+    let instances = Map.new<u64,u64>()
+    let boxes = Vec.new<str>()
+    for i in 0..plan.parts.len() {
+        let p = plan.parts[i]
+        let src = p.item.source
+        if !mapping.contains(src) {
+            let next = mapping.len()+1
+            mapping.insert(src,next)
+            objects.push(std.text.join(["  <object id=\"$next\">\n",metadata("name",p.item.name),metadata("extruder","1"),"  </object>\n"],""))
+        }
+        let obj = mapping.get(src) ?? 0
+        let n = instances.get(src) ?? 0
+        instances.insert(src,n+1)
+        let id = p.label_id
+        plate.push(std.text.join(["    <model_instance>\n",metadata("object_id","$obj"),metadata("instance_id","$n"),metadata("identify_id","$id"),"    </model_instance>\n"],""))
+        info.push("    <object identify_id=\"$id\" name=\"${safe(p.item.name)}\" skipped=\"false\"/>\n")
+        let bounds: Vec<f64> = [p.center_x-p.size.x/2.0,p.center_y-p.size.y/2.0,p.center_x+p.size.x/2.0,p.center_y+p.size.y/2.0]
+        boxes.push("{\"bbox\":${std.json.encode(bounds)},\"id\":$id,\"layer_height\":${mm3dp(plan.step)},\"name\":${std.json.encode(p.item.name)}}")
+    }
+    objects.push(std.text.join([plate,"  </plate>\n  <assemble/>\n</config>"],""))
+    info.push("    <filament id=\"1\" tray_info_idx=\"GFL99\" type=\"PLA\" color=\"#00AE42\" used_m=\"${mm3dp(stats.estimated_filament_mm/1000.0)}\" used_g=\"${fixed2(stats.estimated_grams_pla)}\" group_id=\"0\" nozzle_diameter=\"0.40\" volume_type=\"Standard\" used_for_object=\"true\" used_for_support=\"$support\" directly_used=\"true\"/>\n")
+    info.push("    <nozzle id=\"0\" extruder_id=\"1\" nozzle_diameter=\"0.4\" volume_type=\"Standard\"/>\n    <layer_filament_lists><layer_filament_list filament_list=\"0\" layer_ranges=\"0 ${plan.layers-1}\"/></layer_filament_lists>\n  </plate>\n</config>")
+    archive.put("Metadata/model_settings.config",objects,.Deflated)?
+    archive.put("Metadata/slice_info.config",info,.Deflated)?
+    archive.put("Metadata/_rels/model_settings.config.rels",r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Target="/Metadata/plate_1.gcode" Id="rel-1" Type="http://schemas.bambulab.com/package/2021/gcode"/>
+</Relationships>"#,.Deflated)?
+    archive.put("Metadata/filament_sequence.json",r#"{"plate_1":{"nozzle_sequence":[0],"optimal_assignment":[0],"sequence":[1]}}"#,.Deflated)?
+    let bounds: Vec<f64> = [box[0],box[1],box[0]+box[2],box[1]+box[3]]
+    let json = "{\"bbox_all\":${std.json.encode(bounds)},\"bbox_objects\":[${std.text.join(boxes,",")}],"
+    json.push(r##""bed_type":"textured_plate","filament_colors":["#00AE42"],"filament_ids":[0],"first_extruder":0,"is_seq_print":false,"nozzle_diameter":0.4,"version":2}"##)
+    if bed=="supertack" {json=json.replace("textured_plate","supertack_plate")}
+    archive.put("Metadata/plate_1.json",json,.Deflated)?
+}
+
+fn machine_program(box:[f64],z:f64,bed:str,scripts:MachineScripts,body:std.bytes.Bytes,stats:Stats) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.Malformed } {
+    machine_for_slot(box,z,bed,scripts,body,stats,1,"")?
+}
+
+fn machine_for_slot(box:[f64],z:f64,bed:str,scripts:MachineScripts,body:std.bytes.Bytes,stats:Stats,slot:u64,initial_objects:str) -> std.bytes.Bytes needs {std.sys.Stdio} fails {std.Malformed} {
+    if stats.strokes==0 || stats.max_flow>12.00001 { reject("Invalid motion for X1C")? }
+    let file = std.bytes.Bytes.with_capacity(body.len()+24000)
+    file.push_str(r#"M201 X20000 Y20000 Z500 E5000
+M203 X500 Y500 Z20 E30
+M204 P20000 R5000 T20000
+M205 X9.00 Y9.00 Z3.00 E2.50
+M106 S0
+M106 P2 S0
+; FEATURE: Custom
+"#)
+    let start=plate_text(scripts.start,box,z,bed)?
+    if slot==2 {start=start.replace("M620 S0A","M620 S1A").replace("M621 S0A","M621 S1A").replace("\n    T0\n","\n    T1\n")}
+    file.push_str(start)
+    file.push_str("; MACHINE_START_GCODE_END\n${initial_objects}; filament start gcode\n")
+    if plate_heat(bed)>45 { file.push_str("M106 P3 S150\n") }
+    file.push_str("\n\n;VT${slot-1} H-1\nG90\nG21\nM83 ; use relative distances for extrusion\nM981 S1 P20000 ;open spaghetti detector\n")
+    let begin=file.len()
+    file.push_bytes(body)
+    let stop=file.len()
+    file.push_str("M106 S0\nM106 P2 S0\nM981 S0 P20000 ; close spaghetti detector\n; FEATURE: Custom\n; MACHINE_END_GCODE_START\n; filament end gcode \n\n")
+    file.push_str(plate_text(scripts.end,box,z,bed)?)
+    let _cycle=audit_cycle(file.view_of()[..begin],file.view_of()[stop..],box,bed,slot,z)?
+    move file
+}
+
+// Retain the exact audited program behind a budget estimate until the
+// winning candidate is known. No second pass through the path generator.
+struct PricedProgram {
+    bytes:std.bytes.Bytes, schedule:Schedule = Schedule{}, leveling:Vec<f64>=[]
+}
+
+fn price_program(plan:Plan,job:Job,scripts:MachineScripts,body:std.bytes.Bytes,mut stats:Stats) -> PricedProgram needs { std.sys.Stdio } fails { std.Malformed } {
+    let box = x1c_bounds(plan,job)?
+    if plan.finish_axis.active!= !job.finish_opening.is_empty() {reject("Pin finish could not be resolved on this plate.")?}
+    let footprint=FirstFootprint{}
+    stats.x1c_motion=replay_finish_grid(body,plan.layers,scheduled_layers(plan),stats.strokes,scripts,job.finish,job.layer,plan.finish_axis,mut footprint)?
+    if job.experimental {cover_experimental(mut box,footprint)?}
+    check_footprint(mut footprint,planned_leveling(box)?)?
+    verify_support_feed(job.support_cap,stats.support_deposits,stats.x1c_motion.support_feed)?
+    if job.limit_flow {require_limited_flow(stats.x1c_motion.flow)?}
+    check_wipe_limit(job.limit_wipes,stats.x1c_motion.wipes)?
+    check_finish_moves(job.finish,stats.x1c_motion.walls,stats.finish_moves)?
+    let program = machine_program(box,layer_z(plan,plan.layers-1),job.build_plate,scripts,body,stats)?
+    let schedule=predict_x1c(program)
+    PricedProgram {bytes:move program,schedule:move schedule,leveling:move box}
+}
+
+fn estimate_program(plan:Plan,job:Job,scripts:MachineScripts,body:std.bytes.Bytes,mut stats:Stats) -> Schedule needs { std.sys.Stdio } fails { std.Malformed } {
+    let priced=price_program(plan,job,scripts,body,mut stats)?
+    verify_routes(plan,job,priced.bytes.view_of())?
+    move priced.schedule
+}
+
+fn plate_archive(board: Board,plan: Plan,job: Job,scripts: MachineScripts,body: std.bytes.Bytes,mut stats: Stats,config:str) -> Vec<u8> needs { std.sys.Stdio,std.tasks.Tasks } fails { std.Malformed,zip.Error } {
+    let priced=price_program(plan,job,scripts,body,mut stats)?
+    apply_prediction(mut stats,priced.schedule)
+    priced_archive(board,plan,job,priced.bytes,priced.schedule,stats,config,priced.leveling)?
+}
+
+fn priced_archive(board:Board,plan:Plan,job:Job,program:std.bytes.Bytes,schedule:Schedule,stats:Stats,config:str,box:[f64]) -> Vec<u8> needs { std.sys.Stdio,std.tasks.Tasks } fails { std.Malformed,zip.Error } {
+    let parallel=false
+    build_archive(board,plan,job,program,schedule,stats,config,box,false,mut parallel)?
+}
+
+// Keep small exports inline. A clipped sample must verify its pin routes
+// against the original plan before substituting the cropped geometry.
+fn build_archive(board:Board,plan:Plan,job:Job,program:std.bytes.Bytes,schedule:Schedule,stats:Stats,config:str,box:[f64],serial:bool,mut parallel:bool) -> Vec<u8> needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,zip.Error} {
+    // Reuse the exact area which generated G29, including support roots.
+    if box.len()!=4 {reject("No leveling area in the priced X1C program")?}
+    let file=priced_gcode(plan,job,program,schedule,stats,config)?
+    let compatible = studio_motion(job) && !config.is_empty()
+    parallel= !serial && job.sample_layers==0 && file.len()>=262144 && std.tasks.Tasks.width()>1
+    if parallel {return parallel_archive(board,plan,job,stats,box,file,compatible)?}
+    verify_routes(plan,job,file.view_of())?
+    if job.sample_layers>0 {
+        let view=plan.clone()
+        let clipped=bottom_geometry(board,mut view,job.bed)?
+        let stored=job.clone()
+        stored.sample_layers=0
+        stored.sample_support="local"
+        return wrap_archive(clipped,view,stored,stats,box,file,compatible)?
+    }
+    wrap_archive(board,plan,job,stats,box,file,compatible)?
+}
+
+fn archive_base(board:Board,plan:Plan,job:Job,stats:Stats,box:[f64],compatible:bool) -> zip.Archive fails {zip.Error} {
+    let archive = project_zip(board,plan,job,true)?
+    plate_metadata(mut archive,plan,stats,box,job.build_plate)?
+    if plan.band.blocks>0 {archive.put(band_entry(),save_band(plan),.Deflated)?}
+    if !studio_motion(job) || job.build_plate=="supertack" {
+        // Existing reviewed archive hashes include this sidecar. Inspect
+        // computes support feeds again from the program for every version.
+        let audit=std.json.encode(stats.x1c_motion)
+        if job.support_cap==0 {
+            let feeds=std.json.encode(stats.x1c_motion.support_feed)
+            audit=audit.replace("\"support_feed\":$feeds,","")
+        }
+        archive.put("Metadata/engineering-slicer-motion.json",audit,.Deflated)?
+    }
+    if compatible {
+        archive.put("Metadata/engineering-slicer-generator.txt","Generated by Engineering Slicer 0.127.0 using the BambuStudio 02.09.02.65 compatibility format. Offline validation only. Do not print.\n",.Deflated)?
+    }
+    move archive
+}
+
+fn wrap_archive(board:Board,plan:Plan,job:Job,stats:Stats,box:[f64],file:std.bytes.Bytes,compatible:bool) -> Vec<u8> fails {zip.Error} {
+    let archive=archive_base(board,plan,job,stats,box,compatible)?
+    archive.put("Metadata/plate_1.gcode.md5",hex_digest(std.crypto.md5(file)),.Deflated)?
+    archive.put("Metadata/plate_1.gcode",file,.Deflated)?
+    archive.put("Metadata/plate_1.png",thumbnail(board,plan,job,512),.Stored)?
+    archive.put("Metadata/plate_1_small.png",thumbnail(board,plan,job,128),.Stored)?
+    archive.to_bytes()
+}
+
+fn program_entries(file:[u8]) -> Vec<zip.Entry> fails {zip.Error} {
+    let archive=zip.Archive.new()
+    archive.put("Metadata/plate_1.gcode",file,.Deflated)?
+    zip.Archive.into_entries(move archive)
+}
+
+struct PlateImages {digest:str,large:Vec<u8>,small:Vec<u8>}
+
+fn plate_images(board:Board,plan:Plan,job:Job,file:[u8]) -> PlateImages {
+    PlateImages{digest:hex_digest(std.crypto.md5(file)),large:thumbnail(board,plan,job,512),small:thumbnail(board,plan,job,128)}
+}
+
+// Workers share read-only inputs, never the mutable ZIP or its scratch.
+// Only after every check and compression succeeds may the caller publish
+// the payload. Append the already compressed entry in the serial order.
+fn parallel_archive(board:Board,plan:Plan,job:Job,stats:Stats,box:[f64],file:std.bytes.Bytes,compatible:bool) -> Vec<u8> needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,zip.Error} {
+    let (entries,archive,images,_)=all {
+        program_entries(file.view_of())?,
+        archive_base(board,plan,job,stats,box,compatible)?,
+        plate_images(board,plan,job,file.view_of()),
+        verify_routes(plan,job,file.view_of())?
+    }
+    archive.put("Metadata/plate_1.gcode.md5",images.digest,.Deflated)?
+    for entry in move entries {archive.put_entry(move entry)?}
+    archive.put("Metadata/plate_1.png",images.large,.Stored)?
+    archive.put("Metadata/plate_1_small.png",images.small,.Stored)?
+    archive.to_bytes()
+}
+
+// Shared final serialization for package exports and offline pose witnesses.
+fn priced_gcode(plan:Plan,job:Job,program:std.bytes.Bytes,schedule:Schedule,stats:Stats,config:str) -> std.bytes.Bytes needs {std.sys.Stdio} fails {std.Malformed} {
+    // Studio 02.09.02.65 writes mm³ under the historical cm³ label.
+    let model = duration_text(schedule.total-stats.estimated_prepare_seconds)
+    let total = duration_text(schedule.total)
+    let file = std.bytes.Bytes.with_capacity(program.len()+config.len()+4000)
+    let compatible = studio_motion(job) && !config.is_empty()
+    let generator = if compatible { "BambuStudio 02.09.02.65" } else { "Engineering Slicer 0.127.0 experimental X1C export. Hardware untested." }
+    file.push_str("; HEADER_BLOCK_START\n; $generator\n; model printing time: $model; total estimated time: $total\n; total layer number: ${plan.layers}\n; total filament length [mm] : ${fixed2(stats.estimated_filament_mm)}\n; total filament volume [cm^3] : ${fixed2(schedule.volume_mm3)}\n; total filament weight [g] : ${fixed2(stats.estimated_grams_pla)}\n; filament_density: 1.24\n; filament_diameter: 1.75\n; max_z_height: ${fixed2(layer_z(plan,scheduled_layers(plan)-1))}\n; filament: 1\n; support_material_on_wipe_tower: 0\n")
+    if plan.band.blocks>0 {
+        file.push_str(band_tag(plan.band,program.view_of()))
+        file.push_str("\n; Offline mixed-height experiment. Do not print.\n")
+    }
+    if job.sample_layers>0 {file.push_str("; Bottom test only - ${plan.layers} of ${plan.source_layers} layers\n")}
+    if job.sample_support=="full" && rib_base(job.support_base) {file.push_str("; Includes full-height rib projection through the test cut\n")}
+    else if job.sample_support=="full" {file.push_str("; Includes full-height Strand roots through the test cut\n")}
+    if compatible {
+        file.push_str(studio_notice())
+        file.push_str("; HEADER_BLOCK_END\n\n; CONFIG_BLOCK_START\n")
+        file.push_str(config)
+        file.push_str("; CONFIG_BLOCK_END\n\n; EXECUTABLE_BLOCK_START\n")
+    } else {
+        file.push_str("; HEADER_BLOCK_END\n")
+        file.push_str(r#"; CONFIG_BLOCK_START
+; printer_model = Bambu Lab X1 Carbon
+; printer_settings_id = Bambu Lab X1 Carbon 0.4 nozzle
+; print_settings_id = Engineering Slicer "#)
+        file.push_str(fixed2(job.layer))
+        file.push_str(r#" mm
+; filament_settings_id = "Generic PLA"
+; curr_bed_type = "#)
+        file.push_str(plate_label(job.build_plate))
+        file.push_str(r#"
+; layer_height = "#)
+        file.push_str(mm3dp(job.layer))
+        file.push_str(r#"
+; initial_layer_print_height = 0.2
+; filament_type = PLA
+; filament_diameter = 1.75
+; filament_density = 1.24
+; nozzle_diameter = 0.4
+; nozzle_temperature = 220
+; textured_plate_temp = 55
+; supertack_plate_temp = 45
+; use_relative_e_distances = 1
+; CONFIG_BLOCK_END
+
+; EXECUTABLE_BLOCK_START
+"#)
+    }
+    insert_progress(mut file,program,schedule)
+    file.push_str("; EXECUTABLE_BLOCK_END\n\n")
+    let unused=std.bytes.Bytes.new()
+    let _updates=unwrap_schedule(file,program,mut unused,job.build_plate,plan.layers,scheduled_layers(plan),job.layer,plan.band)?
+    move file
+}

@@ -1,0 +1,162 @@
+namespace engineering_slicer
+
+// A straight pull (dx, dy, -1) preserves (x+dx*z, y+dy*z). In that
+// frame each entire loop, including its bead and height, fits inside
+// one disc. Test it against everything at or below its initial top.
+// Clearance is a lower bound in horizontal mm, capped at 2 mm.
+@derive(Copy,std.Json)
+struct PullRoute {
+    dx_per_mm:f64=0.0, dy_per_mm:f64=0.0, angle_deg:f64=0.0
+    mesh_margin_mm:f64=2.0, layer_margin_mm:f64=2.0, margin_mm:f64=2.0
+    limiting_ring_layer:u64=0, limiting_model_layer:u64=0
+}
+@derive(Copy,std.Json)
+struct RingPull {
+    checked:bool=false, required_mm:f64= -1.0, clear:bool=false
+    use_axis:bool=false, vertical:PullRoute=PullRoute{}, axis:PullRoute=PullRoute{}
+}
+@derive(Copy)
+struct PullDisc { c:XY, radius:f64, layer:u64 }
+
+fn pull_project(a:V,d:XY) -> XY { XY{x:a.x+d.x*a.z,y:a.y+d.y*a.z} }
+
+fn pull_side(p:XY,a:XY,b:XY) -> f64 {
+    (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)
+}
+
+fn pull_triangle(p:XY,a:XY,b:XY,c:XY) -> f64 {
+    let x=pull_side(p,a,b)
+    let y=pull_side(p,b,c)
+    let z=pull_side(p,c,a)
+    if (x.min(y).min(z)>0.0 || x.max(y).max(z)<0.0) {return 0.0}
+    segment_distance_sq(p,a,b).min(segment_distance_sq(p,b,c)).min(segment_distance_sq(p,c,a)).sqrt()
+}
+
+// Rotate indices to put the singleton vertex first, clip the triangle
+// to the half space, then measure the filled triangle or quadrilateral.
+fn pull_cut(p:XY,a:XY,b:XY,c:XY,az:f64,bz:f64,cz:f64,top:f64) -> f64 {
+    let ab=tower_between(a,b,(top-az)/(bz-az))
+    let ac=tower_between(a,c,(top-az)/(cz-az))
+    if az<=top {pull_triangle(p,a,ab,ac)}
+    else {pull_triangle(p,b,c,ac).min(pull_triangle(p,b,ac,ab))}
+}
+
+fn pull_face(p:XY,a:XY,b:XY,c:XY,az:f64,bz:f64,cz:f64,top:f64) -> f64 {
+    if az.min(bz).min(cz)>top {return 1e9}
+    if az.max(bz).max(cz)<=top {return pull_triangle(p,a,b,c)}
+    if (bz<=top)==(cz<=top) {return pull_cut(p,a,b,c,az,bz,cz,top)}
+    if (az<=top)==(cz<=top) {return pull_cut(p,b,c,a,bz,cz,az,top)}
+    pull_cut(p,c,a,b,cz,az,bz,top)
+}
+
+fn pull_loop(lines:Vec<WallMark>,layer:u64) -> PullDisc {
+    let k=lines.len()-32
+    let c=tower_between(lines[k].a,lines[k+16].a,0.5)
+    let r=0.0f64
+    for i in k..lines.len() { r=r.max(dist(lines[i].a,c)).max(dist(lines[i].b,c)) }
+    PullDisc{c,layer,radius:r+0.210}
+}
+
+fn pull_route(mesh:Mesh,pose:Placement,sections:[Section],rings:Vec<PullDisc>,d:XY) -> PullRoute {
+    let slope=(d.x*d.x+d.y*d.y).sqrt()
+    let route=PullRoute{dx_per_mm:d.x,dy_per_mm:d.y,angle_deg:std.f64.atan2(slope,1.0)*180.0/std.f64.PI}
+    let discs=Vec.new<PullDisc>()
+    let low=XY{x:1e9,y:1e9}
+    let high=XY{x: -1e9,y: -1e9}
+    for ring in rings {
+        let z=ring.layer.to_f64()*0.2-0.1
+        let p=XY{x:ring.c.x+d.x*z,y:ring.c.y+d.y*z}
+        let r=ring.radius+0.1*slope
+        discs.push(PullDisc{c:p,radius:r,layer:ring.layer})
+        low.x=low.x.min(p.x-r-2.0)
+        low.y=low.y.min(p.y-r-2.0)
+        high.x=high.x.max(p.x+r+2.0)
+        high.y=high.y.max(p.y+r+2.0)
+    }
+    let last=rings[rings.len()-1].layer
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=joint_face(mesh,i)
+        let u=locate(t.a,pose)
+        let v=locate(t.b,pose)
+        let w=locate(t.c,pose)
+        if u.z.min(v.z).min(w.z)>last.to_f64()*0.2+1e-8 {continue}
+        let a=pull_project(u,d)
+        let b=pull_project(v,d)
+        let c=pull_project(w,d)
+        if a.x.min(b.x).min(c.x)>high.x || a.y.min(b.y).min(c.y)>high.y ||
+           a.x.max(b.x).max(c.x)<low.x || a.y.max(b.y).max(c.y)<low.y {continue}
+        for disc in discs {
+            let gap=pull_face(disc.c,a,b,c,u.z,v.z,w.z,disc.layer.to_f64()*0.2+1e-8)-disc.radius
+            route.mesh_margin_mm=route.mesh_margin_mm.min(gap)
+            if gap<route.margin_mm {
+                route.margin_mm=gap
+                route.limiting_ring_layer=disc.layer
+                route.limiting_model_layer=0
+            }
+        }
+    }
+    // Stair steps may project farther than the mesh. Also check the
+    // interiors of the section polygons, even on fully closed layers.
+    for j in 0..std.num.min(last+1,sections.len()) {
+        let z=j.to_f64()*0.2+0.1
+        let lines=edges(sections[j].paths)
+        for disc in discs {
+            if j>disc.layer {continue}
+            let p=XY{x:disc.c.x-d.x*z,y:disc.c.y-d.y*z}
+            let r=disc.radius+0.1*slope
+            let best=2.0+r
+            if winding(lines,p.x*1000.0,p.y*1000.0)!=0 {best=0.0}
+            else {
+                for e in lines {
+                    let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+                    let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+                    if a.x.min(b.x)>p.x+best || a.x.max(b.x)<p.x-best ||
+                       a.y.min(b.y)>p.y+best || a.y.max(b.y)<p.y-best {continue}
+                    best=best.min(segment_distance_sq(p,a,b).sqrt())
+                }
+            }
+            let gap=best-r
+            route.layer_margin_mm=route.layer_margin_mm.min(gap)
+            if gap<route.margin_mm {
+                route.margin_mm=gap
+                route.limiting_ring_layer=disc.layer
+                route.limiting_model_layer=j+1
+            }
+        }
+    }
+    route
+}
+
+fn assess_pull(mesh:Mesh,pose:Placement,sections:[Section],s:Supports,job:Job) -> RingPull {
+    let result=RingPull{}
+    if !ring_requested(job) {return result}
+    result.required_mm=job.roof_pins[0].pull_mm
+    let tip=s.canopy.ring
+    if tip.first_layer==0 || mesh.faces.is_empty() || !ring_clear_on_export(s,sections,job) {return result}
+    let rings=Vec.new<PullDisc>()
+    for i in tip.first_layer..=tip.last_layer {rings.push(pull_loop(s.folds[i-1],i))}
+    let bottom=rings[0].c
+    let top=rings[rings.len()-1].c
+    let height=(tip.last_layer-tip.first_layer).to_f64().max(1.0)*0.2
+    let axis=XY{x:(bottom.x-top.x)/height,y:(bottom.y-top.y)/height}
+    result.vertical=pull_route(mesh,pose,sections,rings,XY{x:0.0,y:0.0})
+    result.axis=pull_route(mesh,pose,sections,rings,axis)
+    result.use_axis=result.axis.margin_mm>result.vertical.margin_mm
+    result.checked=true
+    result.clear=result.axis.margin_mm.max(result.vertical.margin_mm)>result.required_mm.max(0.0)+1e-8
+    result
+}
+
+fn pull_blocked(job:Job,r:RingPull) -> bool {
+    ring_requested(job) && job.roof_pins[0].pull_mm>=0.0 &&
+        (!r.checked || !r.clear || r.required_mm!=job.roof_pins[0].pull_mm)
+}
+
+fn mesh_support(board:Board,job:Job,plan:Plan,sections:Vec<Vec<Section>>) -> SupportPlan needs {std.tasks.Tasks} {
+    let local=support_plan(job,plan,sections)
+    if ring_requested(job) && plan.parts.len()==1 && plan.step==0.2 && plan.first==0.2 {
+        let p=plan.parts[0]
+        local.pull=assess_pull(board.assets[p.item.source],p,sections[0].view_of()[..p.layers],local.masks[0],job)
+    }
+    move local
+}

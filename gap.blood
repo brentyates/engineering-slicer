@@ -1,0 +1,292 @@
+namespace engineering_slicer
+
+// For a narrow convex channel with two opposing sides and two caps,
+// the segment Voronoi diagram has a single usable branch. Solve for
+// its two three-edge tangencies, then extend to the caps as in
+// ExPolygon::medial_axis before subdividing by extrusion width.
+@derive(Copy)
+struct Tangency { point:XY,width:f64 }
+
+fn gap_center(a:XY,b:XY,c:XY,d:XY) -> Option<Tangency> {
+    let u = normal(a,b)
+    let v = normal(b,c)
+    let w = normal(c,d)
+    let x = u.x-v.x
+    let y = u.y-v.y
+    let s = w.x-v.x
+    let t = w.y-v.y
+    let det = x*t-y*s
+    if det.abs()<1e-8 { return .None }
+    let h = (c.x-b.x)*w.x+(c.y-b.y)*w.y
+    let point = XY { x:(b.x-y*h/det).round(),y:(b.y+x*h/det).round() }
+    let width = 2.0*segment_distance_sq(point,c,d).sqrt()
+    .Some(Tangency {point,width})
+}
+
+fn gap_extend(p:XY,q:XY,a:XY,b:XY,reach:f64,short:bool) -> Option<XY> {
+    let length = dist(p,q)
+    if length==0.0 { return .None }
+    let f = reach/length
+    let x = (p.x+(p.x-q.x)*f).to_i64().to_f64()
+    let y = (p.y+(p.y-q.y)*f).to_i64().to_f64()
+    let dx = (if short { ((p.x+q.x)*0.5).to_i64().to_f64() } else { q.x })-x
+    let dy = (if short { ((p.y+q.y)*0.5).to_i64().to_f64() } else { q.y })-y
+    let det = dx*(b.y-a.y)-dy*(b.x-a.x)
+    if det.abs()<1e-8 { return .None }
+    let t = ((a.x-x)*(b.y-a.y)-(a.y-y)*(b.x-a.x))/det
+    let u = ((a.x-x)*dy-(a.y-y)*dx)/det
+    if t<0.0 || t>1.0 || u<0.0 || u>1.0 { return .None }
+    // MultiPoint::intersection passes the contour as the first line.
+    // Evaluate there so an axis-aligned wall keeps its exact coordinate.
+    .Some(XY { x:(a.x+u*(b.x-a.x)).to_i64().to_f64(),y:(a.y+u*(b.y-a.y)).to_i64().to_f64() })
+}
+
+fn wall_pitches(outer:f64,inner:f64,height:f64) -> (f64,f64) {
+    let correction = height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+    let w = outer.to_f32()-correction
+    let v = inner.to_f32()-correction
+    ((((w+v)*0.5f32).to_f64()/0.00001).floor(),(v.to_f64()/0.00001).floor())
+}
+
+fn channel_gap(wall:Vec<XY>,job:Job,origin:XY,outer:f64,inner:f64,height:f64) -> Vec<Stroke> {
+    let (pitch,step) = wall_pitches(outer,inner,height)
+    let reach = 2.0*step
+    if job.walls<2 || job.gap_speed==0.0 || !brim_inset(wall,pitch+(0.6*step).floor()*0.5-1.0).is_empty() { return [] }
+    let gap = brim_inset(wall,pitch*0.5)
+    solve_channel(gap,origin,inner,height,reach,job.filter_out_gap_fill)
+}
+
+fn solve_channel(gap:Vec<XY>,origin:XY,inner:f64,height:f64,reach:f64,filter:f64) -> Vec<Stroke> {
+    let radius = 0.06*(inner.to_f32().to_f64()/0.00001).floor()
+    let poly = brim_miter(brim_inset(gap,radius),radius)
+    finish_channel(poly,origin,height,reach,filter,radius)
+}
+
+fn finish_channel(poly:Vec<XY>,origin:XY,height:f64,reach:f64,filter:f64,radius:f64) -> Vec<Stroke> {
+    if poly.len()!=4 || !brim_convex(poly) { return [] }
+    for i in 0..2u64 {
+        let a = poly[i]
+        let b = poly[(i+1)%4]
+        let c = poly[(i+2)%4]
+        let d = poly[(i+3)%4]
+        let left = normal(a,b)
+        let right = normal(c,d)
+        if left.x*right.x+left.y*right.y > -std.f64.cos(std.f64.PI/8.0) { continue }
+        let .Some(p) = gap_center(a,b,c,d) else { continue }
+        let .Some(q) = gap_center(c,d,a,b) else { continue }
+        let maximum = p.width.max(q.width)
+        if maximum>reach || maximum<2.0*radius || dist(p.point,q.point)<1.0 { continue }
+        let .Some(start) = gap_extend(p.point,q.point,b,c,reach,true) else { continue }
+        let .Some(end) = gap_extend(q.point,p.point,d,a,reach,true) else { continue }
+        if dist(start,end)<(2.0*maximum).max(filter*100000.0) { continue }
+        let segments = ((p.width-q.width).abs()/5000.0).ceil().max(1.0).to_u64()
+        let lines = Vec.new<Stroke>()
+        let prev = brim_point(origin,start)
+        for j in 1..=segments {
+            let t = j.to_f64()/segments.to_f64()
+            let next = brim_point(origin,XY {
+                x:(start.x+(end.x-start.x)*t).to_i64().to_f64(),
+                y:(start.y+(end.y-start.y)*t).to_i64().to_f64() })
+            let w = p.width+(q.width-p.width)*(j.to_f64()-0.5)/segments.to_f64()
+            let width = w.to_f32()*0.00001f32+height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+            lines.push(Stroke {a:prev,b:next,kind:.Gap,width})
+            prev=next
+        }
+        return move lines
+    }
+    []
+}
+
+struct Channel { walls:u64 = 0,gap:Vec<Stroke> = [] }
+
+// The opening used by process_classic can erase the next loop before
+// a simple polygon inset would collapse. For parallel sides its width
+// test and the single medial-axis branch have a closed form.
+fn straight_channel(box:InfillBox,job:Job,outer:f64,inner:f64,height:f64,foot:f64,top:bool) -> Channel {
+    let (first,step) = wall_pitches(outer,inner,height)
+    let span = (box.w.min(box.h)*100000.0).round()
+    let length = (box.w.max(box.h)*100000.0).round()
+    let inset = (outer.to_f32().to_f64()/0.00001*0.5).floor()+(foot*100000.0).round()
+    for depth in 1..=job.walls {
+        let pitch = if depth==1 { first } else { step }
+        let remaining = span-2.0*inset
+        if remaining<=2.0*(pitch+(0.6*step).floor()*0.5-1.0) {
+            if top && (depth>1 || job.gap_speed==0.0) { return Channel {} }
+            let margin = inset+(0.5*pitch).floor()
+            let clear = span-2.0*margin
+            if job.gap_speed==0.0 || clear<0.12*(inner.to_f32().to_f64()/0.00001).floor() || length-2.0*margin<(2.0*clear).max(job.filter_out_gap_fill*100000.0) {
+                return Channel { walls:depth }
+            }
+            let width = clear.to_f32()*0.00001f32+height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+            let edge = margin*0.00001
+            let x = box.x+0.5*box.w
+            let y = box.y+0.5*box.h
+            let a = if box.h>box.w { XY { x,y:box.y+box.h-edge } } else { XY { x:box.x+box.w-edge,y } }
+            let b = if box.h>box.w { XY { x,y:box.y+edge } } else { XY { x:box.x+edge,y } }
+            return Channel { walls:depth,gap:[Stroke { a,b,kind:.Gap,width }] }
+        }
+        inset+=pitch
+    }
+    Channel {}
+}
+
+fn foot_eligible(paths:Vec<i64>,job:Job) -> bool {
+    if job.machine!="x1c" || job.experimental || paths.is_empty() || paths.len()!=1+2*paths[0].to_u64() { return true }
+    compensation_fits(paths,job)
+}
+
+fn compensation_fits(paths:Vec<i64>,job:Job) -> bool {
+    let shape = contact_shape(paths)
+    let minimum = job.first_width+brim_pitch(job)*0.00001+2.0*job.foot_compensation
+    shape.w.min(shape.h)>=minimum+0.0001 && shape.area>=5.0*minimum*minimum
+}
+
+// Only omit the first inset correction when a single wall and one
+// printable center bead can replace it. Never reduce a multi-wall base.
+fn retain_channel(paths:Vec<i64>,job:Job) -> Channel {
+    if paths.len()!=9 || job.gap_speed<=0.0 || job.walls<2 || !job.classic_walls ||
+       job.first_width!=0.5 || job.initial_height!=0.2 || compensation_fits(paths,job) {return Channel{}}
+    let .Some(box)=fill_box(paths,0.0) else {return Channel{}}
+    let c=straight_channel(box,job,job.first_width,job.first_width,job.initial_height,0.0,false)
+    if c.walls!=1 || c.gap.len()!=1 || c.gap[0].width<0.25f32 || c.gap[0].width>0.50f32 {return Channel{}}
+    move c
+}
+
+// Re-evaluate just the admitted rectangle before the micron grid rounding.
+// Each refined corner must agree with the coarse section within one micron.
+// Install the wall and the fill together or keep the original process.
+fn retain_precise(mut first:Section,contour:Vec<XY>,origin:XY,job:Job) {
+    if contour.len()!=4 || !brim_convex(contour) || !first.gap.is_empty() || !first.contact_wall.is_empty() {return}
+    let .Some(box)=fill_box(first.paths,0.0) else {return}
+    for k in 0..4u64 {
+        let a=contour[k]
+        let b=contour[(k+1)%4]
+        if a.x!=b.x && a.y!=b.y {return}
+        let v=brim_point(origin,a)
+        if (v.x-box.x).abs().min((v.x-box.x-box.w).abs())>0.001 ||
+           (v.y-box.y).abs().min((v.y-box.y-box.h).abs())>0.001 {return}
+    }
+    let wall=brim_inset(contour,(job.first_width.to_f32().to_f64()/0.00001*0.5).floor())
+    if wall.len()!=4 || !brim_convex(wall) {return}
+    let gap=channel_gap(wall,job,origin,job.first_width,job.first_width,job.initial_height)
+    if gap.len()!=1 || gap[0].width<0.25f32 || gap[0].width>0.50f32 {return}
+    first.gap=move gap
+    for v in wall {first.contact_wall.push(brim_point(origin,v))}
+    first.retained_base=true
+}
+
+fn prepare_channels(mut sections:Vec<Section>,idx:Index,job:Job,p:Placement,single:bool,height:f64) {
+    if job.machine!="x1c" || job.experimental || !job.classic_walls || job.walls<2 || job.gap_speed==0.0 { return }
+    let origin = motion_origin(p,single)
+    origin.x+=p.arrange_shift.x
+    origin.y+=p.arrange_shift.y
+    for i in 1..sections.len() {
+        if i!=p.repaired_bottom && (sections[i].paths.len()!=9 || fill_box(sections[i].paths,0.0).is_some()) { continue }
+        let contour = if sections[i].slope.is_empty() { closed_contour(idx,i,p) } else { sections[i].slope.clone() }
+        if !brim_convex(contour) { continue }
+        let wall = brim_inset(contour,(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5)
+        if !brim_convex(wall) { continue }
+        let gap = channel_gap(wall,job,origin,job.outer_width,job.inner_width,height)
+        if gap.is_empty() { continue }
+        sections[i].gap=move gap
+        for v in wall { sections[i].contact_wall.push(brim_point(origin,v)) }
+    }
+}
+
+// Continue a repaired contact seam onto the next printable section.
+// For a freestanding convex taper prefer the sharpest external corner.
+fn channel_seam(sections:Vec<Section>,i:u64,repair:u64) -> Option<u64> {
+    let ring = sections[i].contact_wall.view_of()
+    if i==0 || ring.len()<3 { return .None }
+    let chosen = 0u64
+    let best = 1e30
+    let previous = sections[0].contact_wall.view_of()
+    if i==repair && !previous.is_empty() {
+        let edges = Vec.new<Stroke>()
+        for k in 0..previous.len() { edges.push(Stroke { a:previous[k],b:previous[(k+1)%previous.len()],kind:.Wall }) }
+        let from = previous[seam_index(edges.view_of(),"aligned",previous[0],0,0,0)]
+        for k in 0..ring.len() {
+            let d = dist(ring[k],from)
+            if d<best { chosen=k;best=d }
+        }
+    } else if sections[i-1].paths!=sections[i].paths {
+        return .None
+    } else {
+        for k in 0..ring.len() {
+            let u = normal(ring[(k+ring.len()-1)%ring.len()],ring[k])
+            let v = normal(ring[k],ring[(k+1)%ring.len()])
+            let cosine = u.x*v.x+u.y*v.y
+            if cosine<best { chosen=k;best=cosine }
+        }
+    }
+    .Some(chosen)
+}
+
+// On a sloping rectangle the two sides can lie on the same side of
+// model zero. Round both half-pitch offsets in the original frame.
+// Losing a single 10 nm unit here changes gap flow and the next wipe.
+fn shifted_channel(mut channel:Channel,ring:Vec<XY>,job:Job,outer:f64,inner:f64,height:f64,foot:f64) {
+    if channel.walls!=1 || channel.gap.len()!=1 || ring.len()!=4 { return }
+    let (pitch,step)=wall_pitches(outer,inner,height)
+    let distance=(outer.to_f32().to_f64()/0.00001).floor()*0.5+(foot*100000.0).round()
+    let wall=brim_inset(ring,distance)
+    let gap=brim_inset(wall,pitch*0.5)
+    if gap.len()!=4 { return }
+    let w=(gap[0].x-gap[2].x).abs()
+    let h=(gap[0].y-gap[2].y).abs()
+    if w.min(h)>step*2.0 { return }
+    channel.gap[0].width=w.min(h).to_f32()*0.00001f32+height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+}
+
+fn integer_ring(ring:Vec<XY>) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    if ring.len()<3 { return [] }
+    out.push(ring.len().to_i64())
+    for p in ring { out.push(p.x.to_i64());out.push(p.y.to_i64()) }
+    move out
+}
+
+fn single_ring(paths:Vec<i64>) -> Vec<XY> {
+    if paths.is_empty() || paths.len()!=1+2*paths[0].to_u64() { return [] }
+    let ring=Vec.new<XY>()
+    for i in 0..paths[0].to_u64() {
+        ring.push(XY {x:paths[1+2*i].to_f64(),y:paths[2+2*i].to_f64()})
+    }
+    move ring
+}
+
+// PerimeterGenerator subtracts the covered gap before opening the fill.
+// For a single straight channel spanning the narrow end, intersect the
+// shifted wall edges with the expanded butt. Round both miter endpoints
+// before finding the intersection, just as for a complete hole offset.
+fn trim_pocket(wall:Vec<XY>,end:XY,prev:XY,radius:f64,shrink:f64) -> Vec<XY> {
+    let n=normal(prev,end)
+    let x=(n.x*radius).round()
+    let y=(n.y*radius).round()
+    let cap=brim_miter([XY{x:end.x+x,y:end.y+y},XY{x:end.x-x,y:end.y-y},
+                        XY{x:prev.x-x,y:prev.y-y},XY{x:prev.x+x,y:prev.y+y}],shrink)
+    if cap.len()!=4 { return [] }
+    let p=cap[0]
+    let dx=cap[1].y-p.y
+    let dy=p.x-cap[1].x
+    let inset=brim_inset(wall,shrink)
+    if inset.len()<3 { return [] }
+    let out=Vec.new<XY>()
+    for i in 0..inset.len() {
+        let j=(i+1)%inset.len()
+        let a=inset[i]
+        let b=inset[j]
+        let u=(a.x-p.x)*dx+(a.y-p.y)*dy
+        let v=(b.x-p.x)*dx+(b.y-p.y)*dy
+        if u>=0.0 { out.push(a) }
+        if (u<0.0 && v>0.0) || (u>0.0 && v<0.0) {
+            // The outer contour has already been offset and rounded
+            // before Clipper subtracts the independently expanded hole.
+            let q=span_point(a,b,u/(u-v))
+            let along=(q.y-p.y)*dx-(q.x-p.x)*dy
+            if along<0.0 || along>dx*dx+dy*dy { return [] }
+            out.push(q)
+        }
+    }
+    move out
+}

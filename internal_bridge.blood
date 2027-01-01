@@ -1,0 +1,231 @@
+namespace engineering_slicer
+
+// PrintObject::bridge_over_infill. Sample the candidate every 2 mm,
+// voting for the normal of the nearest available sparse segment.
+// Short anchor bends may contribute directions outside the grid axes.
+fn anchor_heading(p:Vec<XY>,lines:Vec<XY>) -> f64 {
+    if p.len()<3 || lines.len()<2 {return 0.0}
+    let acc=0.0f64
+    let votes=Vec.new<f64>()
+    for i in 1..p.len() {
+        let a=p[i-1]
+        let b=p[i]
+        let length=dist(a,b)
+        acc+=length
+        if acc<=200000.0 {continue}
+        acc=0.0
+        let count=(length/200000.0).ceil()
+        let step=(length/count).to_f32()
+        for j in 0..count.to_u64() {
+            let t=(j.to_f32()*step).to_f64()/length
+            votes.push(anchor_vote(lines,clip_crossing(a,b,t)))
+        }
+    }
+    votes.sort()
+    let most=0u64
+    let heading=0.0f64
+    for angle in votes {
+        let count=0u64
+        let total=0.0f64
+        for other in votes {
+            let d=(angle-other).abs()
+            if d<=std.f64.PI*0.1 || d>=std.f64.PI*0.9 {
+                total+=other
+                count+=1
+            }
+        }
+        if count>most {most=count;heading=total/count.to_f64()}
+    }
+    heading
+}
+
+fn anchor_frame(p:Vec<XY>,angle:f64) -> Vec<XY> {
+    let (s,c)=std.f64.sin_cos(angle)
+    let out=Vec.with_capacity<XY>(p.len())
+    for q in p {out.push(XY{x:(q.x*c-q.y*s).round(),y:(q.x*s+q.y*c).round()})}
+    move out
+}
+
+// line_alg::intersection casts computed coordinates back to integers.
+// Rings include the closing edge. Clipped grid anchors are disjoint pairs.
+fn anchor_hits(p:Vec<XY>,x:f64,pairs:bool) -> Vec<f64> {
+    let hits=Vec.new<f64>()
+    for i in 0..p.len() {
+        if pairs && i%2==1 {continue}
+        let a=p[i]
+        let b=p[(i+1)%p.len()]
+        if a.x==b.x || x<a.x.min(b.x) || x>a.x.max(b.x) {continue}
+        hits.push((a.y+(x-a.x)*(b.y-a.y)/(b.x-a.x)).to_i64().to_f64())
+    }
+    hits.sort()
+    move hits
+}
+
+// Reconstruct a single connected bridge from overlapping scan intervals.
+// Reject disjoint columns and large endpoint jumps requiring split traces.
+fn anchored_strip(bridge:Vec<XY>,edge:Vec<XY>,roof:Vec<XY>,lines:Vec<XY>,step:f64,width:f64) -> Vec<XY> {
+    if bridge.len()<3 || edge.len()<3 || roof.len()<3 || step<1.0 {return []}
+    let low=Vec.new<XY>()
+    let high=Vec.new<XY>()
+    let x=bridge[0].x
+    let limit=x
+    let half=(step*0.5).floor()
+    for p in bridge {x=x.min(p.x);limit=limit.max(p.x)}
+    while x<limit {
+        let rows=anchor_hits(bridge,x,false)
+        if rows.len()!=2 || rows[0]>=rows[1] {
+            if rows.len()>2 || !low.is_empty() {return []}
+            x+=step
+            continue
+        }
+        let bottom= -1e12f64
+        let top=1e12f64
+        for group in [anchor_hits(edge,x,false),anchor_hits(roof,x,false),anchor_hits(lines,x,true)] {
+            for y in group {
+                if y<rows[0] {bottom=bottom.max(y)}
+                if y>rows[1] {top=top.min(y)}
+            }
+        }
+        if top==1e12 {top=rows[1]} else {top+=width}
+        if bottom== -1e12 {bottom=rows[0]} else {bottom-=width}
+        if low.is_empty() {
+            low.push(XY{x:x-half,y:bottom})
+            high.push(XY{x:x-half,y:top})
+        } else {
+            let a=low[low.len()-1]
+            let b=high[high.len()-1]
+            if top<a.y || bottom>b.y || (a.y-bottom)*(a.y-bottom)>=35.0*step*step ||
+               (b.y-top)*(b.y-top)>=35.0*step*step {return []}
+        }
+        low.push(XY{x,y:bottom})
+        high.push(XY{x,y:top})
+        x+=step
+    }
+    high.reverse()
+    for q in high {low.push(q)}
+    move low
+}
+
+fn bridge_open_close(p:Vec<XY>,step:f64) -> Vec<XY> {
+    let open=shell_offset(shell_offset(p,step),-step)
+    shell_close(open,step)
+}
+
+struct GridBridge {
+    zone:Vec<XY>=[], bands:Vec<Vec<XY>>=[], heading:f64=0.0
+}
+
+// A fixed 0.4 mm X1C bridge at 100% flow extends into the sparse
+// space on the immediately preceding 0.2 mm layer. Handle one region,
+// one candidate, no competing bridges, and a grid with two chords.
+fn bridge_over_grid(area:Vec<XY>,lower:Vec<XY>,bands:Vec<Vec<XY>>,field:Vec<XY>,grid:Vec<XY>,pitch:f64) -> GridBridge {
+    if field.is_empty() || grid.is_empty() || bands.is_empty() {return GridBridge{}}
+    let solid=shell_clip(lower,field,.Difference)
+    if solid.is_empty() {return GridBridge{}}
+    let supports=shell_offset(shell_offset(solid,pitch),-4.0*pitch)
+    let unsup=shell_clip(shell_offset(shell_close(lower,10.0),3.0*pitch),supports,.Difference)
+    if unsup.is_empty() {return GridBridge{}}
+    let step=((0.4f32+0.05f32).to_f64()*100000.0).floor()
+    // gather_areas_w_depth closes both sets independently. Even an
+    // initially common edge can move by a lattice unit on one side.
+    let support=shell_close(solid,10.0)
+    let sparse=shell_close(field,10.0)
+    if support.is_empty() || sparse.is_empty() {return GridBridge{}}
+    let available=shell_clip(sparse,support,.Difference)
+    let deep=shell_offset(available,-1.5*step)
+    let interior=shell_offset(deep,4.5*step)
+    if interior.is_empty() {return GridBridge{}}
+    let bridge=Vec.new<XY>()
+    for band in bands {
+        let open=shell_clip(band,unsup,.Intersection)
+        if shell_area(open)<=9.0*pitch*pitch {continue}
+        let worth=shell_clip(band,shell_offset(open,-4.0*pitch),.Intersection)
+        let candidate=shell_clip(shell_close(worth,10.0),band,.Intersection)
+        let patch=shell_clip(shell_offset(candidate,-step),deep,.Intersection)
+        if shell_clip(patch,interior,.Intersection).is_empty() {continue}
+        if !bridge.is_empty() {return GridBridge{}}
+        bridge=move patch
+    }
+    if bridge.is_empty() {return GridBridge{}}
+    let total=shell_close(area,10.0)
+    let limit=shell_clip(total,deep,.Intersection)
+    let bounds=shell_offset(limit,step)
+    if !brim_convex(bounds) {return GridBridge{}}
+    let lines=Vec.new<XY>()
+    for j in 1..grid.len() {
+        let a=XY{x:(grid[j-1].x*100000.0).round(),y:(grid[j-1].y*100000.0).round()}
+        let b=XY{x:(grid[j].x*100000.0).round(),y:(grid[j].y*100000.0).round()}
+        let t=inside_interval(a,b,bounds)
+        if t.hi<=t.lo {continue}
+        lines.push(span_point(a,b,t.lo))
+        lines.push(span_point(a,b,t.hi))
+    }
+    let heading=anchor_heading(bridge,lines)
+    if heading==0.0 {return GridBridge{}}
+    let angle=std.f64.PI*0.5-heading
+    let edge=shell_clip(bridge,limit,.Union)
+    let roof=shell_offset(total,-1.3*step)
+    let path=anchored_strip(anchor_frame(bridge,angle),anchor_frame(edge,angle),
+                            anchor_frame(roof,angle),anchor_frame(lines,angle),step,40000.0)
+    if path.is_empty() {return GridBridge{}}
+    let grown=anchor_frame(shell_offset(path,-10.0),-angle)
+    let clipped=shell_clip(bridge_open_close(grown,step),edge,.Intersection)
+    let zone=bridge_open_close(shell_clip(clipped,total,.Intersection),step)
+    GridBridge{zone:move zone,bands:bands.clone(),heading}
+}
+
+fn upper_bridge(sections:Vec<Section>,i:u64,job:Job,h:f64,pitch:f64,lower:Vec<XY>,field:Vec<XY>,grid:Vec<XY>) -> Vec<XY> {
+    grid_projection(sections,i,job,h,pitch,lower,field,grid).zone
+}
+
+fn grid_projection(sections:Vec<Section>,i:u64,job:Job,h:f64,pitch:f64,lower:Vec<XY>,field:Vec<XY>,grid:Vec<XY>) -> GridBridge {
+    if !job.project_top || !job.single_top || job.walls!=2 || job.top<2 || job.bottom<2 ||
+       (h-0.2).abs()>1e-6 || i+1<job.bottom || i+job.top+1>=sections.len() {return GridBridge{}}
+    let area=projected_interior(sections[i+1].slope,[],job,pitch,h)
+    let bands=regular_shelves(sections,i,job,h,pitch,lower,area)
+    bridge_over_grid(area,lower,bands,field,grid,pitch)
+}
+
+fn regular_shelves(sections:Vec<Section>,i:u64,job:Job,h:f64,pitch:f64,lower:Vec<XY>,area:Vec<XY>) -> Vec<Vec<XY>> {
+    if !job.project_top || !job.single_top || job.walls!=2 || job.top<2 || job.bottom<2 ||
+       (h-0.2).abs()>1e-6 || i+1<job.bottom || i+job.top+1>=sections.len() {return []}
+    let high=i+job.top
+    let start=i+2-job.bottom
+    if sections[high].projection.is_empty() || sections[high+1].projection.is_empty() {return []}
+    let top=projected_sections(sections[high].projection,sections[high+1].projection,job,pitch,h)
+    if area.len()<3 || top.is_empty() {return []}
+    // Discover vertical shells intersects holes from the closest layer
+    // outward, first towards the top, then back towards the bottom.
+    let cavity=integer_ring(area)
+    for j in i+2..high {
+        let section=sections[j]
+        if !section.slope.is_empty() {
+            cavity=combine_grid(cavity,integer_ring(projected_interior(section.slope,[],job,pitch,h)),.Intersection,true)
+        } else if !section.projection.is_empty() && !sections[j+1].projection.is_empty() {
+            let cavities=projected_sections(section.projection,sections[j+1].projection,job,pitch,h)
+            cavity=combine_grid(cavity,cavities,.Intersection,true)
+        } else {return []}
+    }
+    let holes=combine_grid(cavity,top,.Intersection,true)
+    holes=combine_grid(holes,integer_ring(lower),.Intersection,true)
+    for j in start..i {
+        let prior=earlier_interior(sections[i-1-(j-start)].slope,job,pitch,h)
+        holes=combine_grid(holes,integer_ring(prior),.Intersection,true)
+    }
+    let extent=projected_extent(area,sections,start,i+1,high,job.outer_width,pitch)
+    let interior=fill_islands(holes)
+    // Keep split cavities through all intersections. Only support
+    // one substantial component after the minimum-width opening.
+    let main=interior.len()
+    for j in 0..interior.len() {
+        if interior.len()>1 && shell_offset(interior[j],pitch*0.3).is_empty() {continue}
+        if main!=interior.len() {return []}
+        main=j
+    }
+    if main==interior.len() {return []}
+    let next=sections[i+2]
+    let above=if next.slope.is_empty() {next.projection.clone()} else {next.slope.clone()}
+    let prior=sections[i]
+    let previous=if prior.slope.is_empty() {prior.projection.clone()} else {prior.slope.clone()}
+    projected_bands(area,extent,interior[main],sections[start-1].slope,previous,above,pitch)
+}

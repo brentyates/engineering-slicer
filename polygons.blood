@@ -1,0 +1,440 @@
+namespace engineering_slicer
+
+// Rings are encoded as [count,x,y,...] in integer micrometres. All directed
+// boundaries keep printable material on the left, including around cavities.
+@derive(Copy, Eq, Hash)
+struct Edge { a: Point, b: Point }
+
+fn grid(p: Vec<i64>, k: u64) -> Point { Point { x: p[k], y: p[k+1] } }
+
+fn redundant(a: Point, b: Point, c: Point) -> bool {
+    let det = (b.x-a.x)*(c.y-a.y)-(c.x-a.x)*(b.y-a.y)
+    let dx = c.x-a.x
+    let dy = c.y-a.y
+    det.abs() <= 1000000 && det*det <= dx*dx+dy*dy && (b.x-a.x)*(c.x-b.x)+(b.y-a.y)*(c.y-b.y) >= 0
+}
+
+fn append_ring(mut result: Vec<i64>, ring: Vec<Point>) {
+    if ring.len() < 3 { return }
+    // Remove one vertex at a time. Simultaneous simplification can drop
+    // both ends of a micron-long edge at a corner, cutting off an entire face.
+    let clean = Vec.with_capacity<Point>(ring.len())
+    for p in ring {
+        if !clean.is_empty() && p == clean[clean.len()-1] { continue }
+        while clean.len() >= 2 && redundant(clean[clean.len()-2],clean[clean.len()-1],p) {
+            clean.truncate(clean.len()-1)
+        }
+        clean.push(p)
+    }
+    let first = 0u64
+    while clean.len() >= first+3 {
+        let n = clean.len()
+        if clean[n-1] == clean[first] || redundant(clean[n-2],clean[n-1],clean[first]) { clean.truncate(n-1) }
+        else if redundant(clean[n-1],clean[first],clean[first+1]) { first += 1 }
+        else { break }
+    }
+    let start = result.len()
+    result.push(0)
+    for k in first..clean.len() {
+        result.push(clean[k].x)
+        result.push(clean[k].y)
+    }
+    let count = (result.len()-start-1)/2
+    if count < 3 { result.truncate(start) }
+    else { result[start] = count.to_i64() }
+}
+
+fn edges(p: Vec<i64>) -> Vec<Edge> {
+    let out = Vec.with_capacity<Edge>(p.len()/2)
+    let i = 0u64
+    while i < p.len() {
+        let end = i+1+p[i].to_u64()*2
+        let a = grid(p,end-2)
+        i += 1
+        while i < end {
+            let b = grid(p,i)
+            if a != b { out.push(Edge { a, b }) }
+            a = b
+            i += 2
+        }
+    }
+    move out
+}
+
+fn winding(all_edges: Vec<Edge>, x: f64, y: f64) -> i64 {
+    let winding = 0i64
+    for e in all_edges {
+        let ay = e.a.y.to_f64()
+        let by = e.b.y.to_f64()
+        if (ay > y) == (by > y) { continue }
+        let hit = e.a.x.to_f64()+(e.b.x-e.a.x).to_f64()*(y-ay)/(by-ay)
+        if hit > x { winding += if by > ay { 1 } else { -1 } }
+    }
+    winding
+}
+
+fn normalize(p: Vec<i64>) -> Vec<i64> { normalize_section(p,false) }
+
+fn normalize_section(p:Vec<i64>,precise:bool) -> Vec<i64> {
+    let es = edges(p)
+    let out = Vec.new<i64>()
+    let i = 0u64
+    while i < p.len() {
+        let n = p[i].to_u64()
+        let a = grid(p,i+1)
+        let b = grid(p,i+3)
+        let dx = (b.x-a.x).to_f64()
+        let dy = (b.y-a.y).to_f64()
+        let eps = 0.1/(dx*dx+dy*dy).sqrt()
+        let x = (b.x+a.x).to_f64()*0.5-dy*eps
+        let y = (b.y+a.y).to_f64()*0.5+dx*eps
+        let forward = winding(es,x,y)%2 != 0
+        let r = Vec.with_capacity<Point>(n)
+        for j in 0..n {
+            let k = if forward { j } else { n-1-j }
+            r.push(grid(p,i+1+2*k))
+        }
+        if precise {
+            out.push(n.to_i64())
+            for a in r { out.push(a.x);out.push(a.y) }
+        } else { append_ring(mut out,r) }
+        i += n*2+1
+    }
+    move out
+}
+
+@derive(Copy, Eq)
+enum Boolean { Union, Intersection, Difference, Positive }
+
+// Horizontal slabs accelerate both ray casting and edge intersections.
+// A long edge lives in every slab it touches. At pathological occupancy we
+// fall back to the original list, bounding memory even for tall combs.
+struct Slabs {
+    tiles:TiledEdges=TiledEdges{}
+    all: Vec<Edge>, rows: Vec<Vec<Edge>>, lo: i64, step: i64
+}
+
+fn row_id(index: Slabs, y: i64) -> u64 {
+    std.num.min(index.rows.len()-1, std.num.max(0i64,y-index.lo).to_u64()/index.step.to_u64())
+}
+
+fn index_edges(move es: Vec<Edge>) -> Slabs {
+    let extent=0i64
+    let low = 10000000i64
+    let high = -10000000i64
+    for e in es {
+        extent+=(e.b.y-e.a.y).abs()
+        low = std.num.min(low,std.num.min(e.a.y,e.b.y))
+        high = std.num.max(high,std.num.max(e.a.y,e.b.y))
+    }
+    let count = std.num.min(256u64,es.len()/4)
+    // A row reference costs at most two endpoints plus edge height
+    // divided by slab height. Widen slabs before indexing tall combs.
+    let step = (high-low)/std.num.max(1u64,count).to_i64()+1
+    if count>=8 {
+        step=std.num.max(step,extent/(4*es.len().to_i64())+1)
+        count=(1+(high-low)/step).to_u64()
+    }
+    let idx = Slabs { all: move es, rows: [], lo: low, step }
+    if count < 8 { return move idx }
+    for _ in 0..count { idx.rows.push([]) }
+    let cost = 0u64
+    for e in idx.all {
+        let start = row_id(idx,std.num.min(e.a.y,e.b.y))
+        let end = row_id(idx,std.num.max(e.a.y,e.b.y))
+        cost += end-start+1
+        if cost > idx.all.len()*6 { idx.rows.clear(); break }
+        for k in start..=end { idx.rows[k].push(e) }
+    }
+    move idx
+}
+
+fn ray(index: Slabs,x: f64,y: f64) -> i64 {
+    if index.tiles.cols!=0 {return tile_winding(index.tiles,x,y)}
+    if index.rows.is_empty() { return winding(index.all,x,y) }
+    winding(index.rows[row_id(index,y.floor().to_i64())],x,y)
+}
+
+fn material(a: Slabs, b: Slabs, op: Boolean, x: f64, y: f64) -> bool {
+    let wa = ray(a,x,y)
+    match op {
+        .Positive => wa > 0,
+        .Union => wa != 0 || ray(b,x,y) != 0,
+        .Difference => wa != 0 && ray(b,x,y) == 0,
+        .Intersection => wa != 0 && ray(b,x,y) != 0
+    }
+}
+
+// A parameter is for sorting and probing only. Use the exact rational
+// crossing for the vertex so either incident edge, in either direction,
+// produces the same integer coordinates. Half-grid ties go away from zero.
+@derive(Copy)
+struct GridCut { t:f64, point:Point }
+
+// Compute (span*n)/d and its remainder. Hulls on the fine Studio grid
+// can exceed a 64-bit intermediate. In that case double the quotient
+// and remainder a bit at a time. Both n and the remainder are below
+// the positive signed determinant, so each separate sum fits in u64.
+fn span_ratio(span:u64,n:u64,d:u64) -> (u64,u64) {
+    if span==0 || n==0 {return (0,0)}
+    if n<=std.u64.MAX/span {
+        let prod=span*n
+        return (prod/d,prod%d)
+    }
+    let q=0u64
+    let r=0u64
+    let bit=1u64
+    while bit<=span/2 {bit*=2}
+    while bit!=0 {
+        q*=2
+        r*=2
+        if r>=d {r-=d;q+=1}
+        if span&bit!=0 {
+            r+=n
+            if r>=d {r-=d;q+=1}
+        }
+        bit/=2
+    }
+    (q,r)
+}
+
+fn crossing_axis(at:i64,delta:i64,n:u64,d:u64) -> i64 {
+    if delta==0 {return at}
+    let (whole,rem)=span_ratio(delta.abs().to_u64(),n,d)
+    let sign=if delta<0 {-1i64} else {1i64}
+    let base=at+sign*whole.to_i64()
+    if rem>d-rem || (rem==d-rem && base*sign>=0) {base+sign} else {base}
+}
+
+fn cut_parameters(e: Edge, other: Vec<Edge>, mut cuts: Vec<GridCut>) {
+    let dx=e.b.x-e.a.x
+    let dy=e.b.y-e.a.y
+    for f in other {
+        if e.a.x < f.a.x && e.a.x < f.b.x && e.b.x < f.a.x && e.b.x < f.b.x { continue }
+        if e.a.x > f.a.x && e.a.x > f.b.x && e.b.x > f.a.x && e.b.x > f.b.x { continue }
+        if e.a.y < f.a.y && e.a.y < f.b.y && e.b.y < f.a.y && e.b.y < f.b.y { continue }
+        if e.a.y > f.a.y && e.a.y > f.b.y && e.b.y > f.a.y && e.b.y > f.b.y { continue }
+        let sx = f.b.x-f.a.x
+        let sy = f.b.y-f.a.y
+        let x = f.a.x-e.a.x
+        let y = f.a.y-e.a.y
+        let det = dx*sy-dy*sx
+        if det==0 {
+            if x*dy!=y*dx {continue}
+            let norm=dx*dx+dy*dy
+            for q in [f.a,f.b] {
+                let at=(q.x-e.a.x)*dx+(q.y-e.a.y)*dy
+                if at>0 && at<norm {cuts.push(GridCut{t:at.to_f64()/norm.to_f64(),point:q})}
+            }
+        } else {
+            let along=x*sy-y*sx
+            let other_at=x*dy-y*dx
+            if det<0 {det= -det;along= -along;other_at= -other_at}
+            if along<=0 || along>=det || other_at<0 || other_at>det {continue}
+            let n=along.to_u64()
+            let d=det.to_u64()
+            let p=if other_at==0 {f.a} else if other_at==det {f.b}
+                else {Point{x:crossing_axis(e.a.x,dx,n,d),y:crossing_axis(e.a.y,dy,n,d)}}
+            cuts.push(GridCut{t:along.to_f64()/det.to_f64(),point:p})
+        }
+    }
+}
+
+// Split at crossings, test both sides of each open span and keep boundary spans.
+fn spans(mut chosen: Set<Edge>, src: Slabs, other: Slabs, a: Slabs, b: Slabs, op: Boolean) {
+    let cuts = Vec.with_capacity<GridCut>(8)
+    for e in src.all {
+        cuts.clear()
+        cuts.push(GridCut{t:0.0,point:e.a})
+        if other.tiles.cols!=0 {tile_cuts(other.tiles,other.all,e,mut cuts)}
+        else if other.rows.is_empty() { cut_parameters(e,other.all,mut cuts) }
+        else {
+            let first = row_id(other,std.num.min(e.a.y,e.b.y))
+            let last = row_id(other,std.num.max(e.a.y,e.b.y))
+            if last-first > 6 { cut_parameters(e,other.all,mut cuts) }
+            else {
+                for k in first..=last { cut_parameters(e,other.rows[k],mut cuts) }
+            }
+        }
+        if cuts.len()>2 {cuts.sort_by { x,y => x.t.cmp(y.t) }}
+        cuts.push(GridCut{t:1.0,point:e.b})
+        let dx = (e.b.x-e.a.x).to_f64()
+        let dy = (e.b.y-e.a.y).to_f64()
+        let eps = 0.001/(dx*dx+dy*dy).sqrt()
+        for i in 1..cuts.len() {
+            let lo = cuts[i-1].t
+            let hi = cuts[i].t
+            if hi <= lo { continue }
+            let p = cuts[i-1].point
+            let q = cuts[i].point
+            if p == q { continue }
+            let x = e.a.x.to_f64()+dx*(lo+hi)*0.5
+            let y = e.a.y.to_f64()+dy*(lo+hi)*0.5
+            let left = material(a,b,op,x-dy*eps,y+dx*eps)
+            let right = material(a,b,op,x+dy*eps,y-dx*eps)
+            if left != right {
+                let boundary = if left { Edge { a: p,b: q } } else { Edge { a: q,b: p } }
+                let _ = chosen.insert(boundary)
+            }
+        }
+    }
+}
+
+fn stitch(chosen:Set<Edge>,precise:bool) -> Vec<i64> {
+    let open=false
+    stitch_checked(chosen,precise,mut open)
+}
+
+fn stitch_checked(chosen: Set<Edge>,precise:bool,mut open:bool) -> Vec<i64> {
+    // Most boundary vertices have one outgoing span. Allocate a stack
+    // only at a branch, preserving the previous last-in-first-out walk.
+    let next=Map.with_capacity<Point,Point>(chosen.len())
+    let branches=Map.new<Point,Vec<Point>>()
+    for e in chosen.items_view() {
+        if next.remove(e.a) is .Some(old) {
+            let links=branches.remove(e.a) ?? []
+            links.push(old)
+            branches.insert(e.a,move links)
+        }
+        next.insert(e.a,e.b)
+    }
+    let result=Vec.with_capacity<i64>(chosen.len()*2+1)
+    let ring=Vec.new<Point>()
+    while next.len()>0 {
+        ring.clear()
+        let start = next.keys_view()[0]
+        let p = start
+        loop {
+            let .Some(q)=next.remove(p) else {open=true;break}
+            ring.push(p)
+            if branches.len()>0 {
+                if branches.remove(p) is .Some(links) {
+                    next.insert(p,links.pop() ?? start)
+                    if !links.is_empty() {branches.insert(p,move links)}
+                }
+            }
+            if q == start {
+                if precise {
+                    if ring.len()>=3 {
+                        result.push(ring.len().to_i64())
+                        for a in ring { result.push(a.x);result.push(a.y) }
+                    }
+                } else { append_ring(mut result,ring) }
+                break
+            }
+            p = q
+        }
+    }
+    move result
+}
+
+fn combine(a: Vec<i64>, b: Vec<i64>, op: Boolean) -> Vec<i64> {
+    combine_grid(a,b,op,false)
+}
+
+fn combine_grid(a: Vec<i64>, b: Vec<i64>, op: Boolean,precise:bool) -> Vec<i64> {
+    let open=false
+    combine_checked(a,b,op,precise,mut open)
+}
+
+fn combine_checked(a:Vec<i64>,b:Vec<i64>,op:Boolean,precise:bool,mut open:bool) -> Vec<i64> {
+    let ea = closed_index(edges(a))
+    let eb = closed_index(edges(b))
+    let chosen = Set.with_capacity<Edge>(ea.all.len()+eb.all.len())
+    if op == .Positive {
+        spans(mut chosen,ea,ea,ea,eb,op)
+    } else {
+        spans(mut chosen,ea,eb,ea,eb,op)
+        spans(mut chosen,eb,ea,ea,eb,op)
+    }
+    stitch_checked(chosen,precise,mut open)
+}
+
+fn diff(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    if b.is_empty() || a.is_empty() { return a.clone() }
+    if a == b { return [] }
+    combine(a,b,.Difference)
+}
+fn inside(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    if a.is_empty() || b.is_empty() { return [] }
+    if a == b { return a.clone() }
+    combine(a,b,.Intersection)
+}
+fn union_of(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    combine(a,b,.Union)
+}
+
+fn normal(a: XY,b: XY) -> XY {
+    // Clipper GetUnitNormal multiplies by a reciprocal. Dividing each
+    // component instead can move a half-grid inset by one model unit.
+    let inverse = 1.0/dist(a,b).max(1e-12)
+    XY { x: (b.y-a.y)*inverse, y: (a.x-b.x)*inverse }
+}
+
+fn shifted(p: XY, n: XY, d: f64) -> Point {
+    Point { x: micron(p.x+n.x*d), y: micron(p.y+n.y*d) }
+}
+
+fn offset(a: Vec<i64>, d: f64) -> Vec<i64> {
+    combine(offset_boundary(a,d),[],.Positive)
+}
+
+fn offset_boundary(a:Vec<i64>,d:f64) -> Vec<i64> {
+    wall_boundary(a,d,false)
+}
+fn wall_boundary(a:Vec<i64>,d:f64,guard:bool) -> Vec<i64> {
+    let result = Vec.new<i64>()
+    let i = 0u64
+    while i < a.len() {
+        let n = a[i].to_u64()
+        let ring = Vec.new<Point>()
+        let lo = point(a,i+1)
+        let hi = lo
+        let area = 0.0
+        for k in 0..n {
+            let prev = point(a,i+1+((k+n-1)%n)*2)
+            let p = point(a,i+1+k*2)
+            let next = point(a,i+1+((k+1)%n)*2)
+            lo.x = lo.x.min(p.x)
+            lo.y = lo.y.min(p.y)
+            hi.x = hi.x.max(p.x)
+            hi.y = hi.y.max(p.y)
+            area += prev.x*p.y-p.x*prev.y
+            let u = normal(prev,p)
+            let v = normal(p,next)
+            let dot = u.x*v.x+u.y*v.y
+            // For inward offsets extend sharp reflex joins to a square.
+            // Convex joins wind back via p to cancel reversed short spans.
+            if guard && dot < -0.5 && u.x*v.y-u.y*v.x<=0.0 {
+                let half=((1.0+dot).max(0.0)*0.5).sqrt()
+                let t=((1.0-half)/(1.0+half)).sqrt()
+                ring.push(shifted(p,XY{x:u.x+t*u.y,y:u.y-t*u.x},d))
+                ring.push(shifted(p,XY{x:v.x-t*v.y,y:v.y+t*v.x},d))
+            } else if dot < -0.5 || (guard && u.x*v.y-u.y*v.x>0.001) {
+                ring.push(shifted(p,u,d))
+                if guard {ring.push(shifted(p,u,0.0))}
+                ring.push(shifted(p,v,d))
+            } else {
+                ring.push(shifted(p,XY { x: u.x+v.x, y: u.y+v.y },d/(1.0+dot)))
+            }
+        }
+        if area*d > 0.0 || (hi.x-lo.x).min(hi.y-lo.y) > 2.0*d.abs() {
+            append_ring(mut result,ring)
+        }
+        i += n*2+1
+    }
+    move result
+}
+
+test "boolean spans, holes and offsets" {
+    let box1: Vec<i64> = [4,0,0,10000,0,10000,10000,0,10000]
+    let box2: Vec<i64> = [4,2000,2000,8000,2000,8000,8000,2000,8000]
+    let cutout = diff(box1,box2)
+    assert bores(cutout).len() == 9
+    assert offset(cutout,-0.5).len() == 18
+    assert inside(box1,box2).len() == 9
+    assert diff(box1,box1).is_empty()
+    assert offset(box2,-4.0).is_empty()
+}

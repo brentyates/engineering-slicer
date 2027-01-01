@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "X1C duration uses both trapezoidal and triangular speed profiles" {
+    let b = SpeedBlock { slot:0,length:100.0,accel:100.0,cruise:20.0,safe:0.0,entry:0.0,junction:0.0,full:true,preparing:false }
+    assert (segment_seconds(b,0.0)-5.2).abs()<0.0001
+    b.length = 1.0
+    assert (segment_seconds(b,0.0)-0.2).abs()<0.0001
+    assert duration_text(1327.89)=="22m 7s"
+    assert duration_text(90061.0)=="1d 1h 1m 1s"
+    assert fixed2(0.049)=="0.05" && fixed2(2.0)=="2.00"
+}
+
+test "X1C deposition counts calibration and arcs and ignores prime, wipe, Z and retract" {
+    let t = predict_x1c("T0\nM82\nG1 E3 F600\nG1 X10 E4\nG92 E0\nG1 E-1\nG1 Z1 E0\nM83\n; WIPE_START\nG1 X20 E1\n; WIPE_END\n; FEATURE: Outer wall\nG2 X30 I5 E2\nG4 P500\nG1 X40 E1\nG1 X50\n")
+    let stats = Stats {}
+    apply_prediction(mut stats,t)
+    assert (stats.estimated_filament_mm-4.0).abs()<0.00001
+    assert t.prepare>29.0 && t.total>t.prepare.to_f64()+3.5
+    assert t.positions.len()==8
+}
+
+test "X1C planner retains lookahead across queue boundaries and preserves commands" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("G91\nG1 F600\n")
+    for _ in 0..800 { src.push_str("G1 X1\n") }
+    let t = predict_x1c(src)
+    assert t.elapsed.len()==802 && t.positions.len()==801
+    assert (t.total-80.0).abs()<0.01
+    let code = std.bytes.Bytes.new()
+    insert_progress(mut code,src,t)
+    let text = code.to_str() ?? ""
+    assert text.starts_with("M73 P0 R1\nG91\nG1 F600\n")
+    assert text.ends_with("G1 X1\nM73 P100 R0\n")
+    let moves = 0u64
+    for row in text.lines() { if row=="G1 X1" { moves += 1 } }
+    assert moves==800
+}
+
+// Isolate the timing pass with captured geometry. These tests do not
+// participate in verify, parity, slicing, or any application code path.
+test "frozen X1C motions reproduce displayed estimates and progress positions" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let checked = 0u64
+            for suite in ["pinned05","surfaces","brims"] {
+                let root = std.path.join(pack,suite)
+                let manifest = std.sys.Fs.read_text(std.path.join(root,"cases.json"))?
+                let cases = std.json.decode<Vec<Fixture>>(manifest)?
+                for f in cases {
+                    if f.filament_ids.len()!=1 { continue }
+                    let file = std.sys.Fs.read(frozen_path(root,f.reference)?)?
+                    let bytes = file.view_of()
+                    let start = std.bytes.find(bytes,0,bytes.len(),"M73 P0 ")
+                    assert start<bytes.len()
+                    let end = std.bytes.find(bytes,start,bytes.len(),"; EXECUTABLE_BLOCK_END")
+                    assert end<bytes.len()
+                    let src = std.bytes.Bytes.new()
+                    let pos = start
+                    while pos<end {
+                        let stop = std.bytes.find(bytes,pos,end,"\n")
+                        assert stop<end
+                        if stop-pos<5 || !std.bytes.eq(bytes[pos..pos+5],"M73 P") {
+                            src.push_bytes(bytes[pos..stop+1])
+                        }
+                        pos = stop+1
+                    }
+                    let t = predict_x1c(src)
+                    let stats = Stats {}
+                    apply_prediction(mut stats,t)
+                    let header = std.text.from_utf8_slice(bytes[..start])?
+                    let total = duration_text(t.total)
+                    let model = duration_text(t.total-t.prepare.to_f64())
+                    assert header.contains("; model printing time: $model; total estimated time: $total\n")
+                    assert header.contains("; total filament length [mm] : ${fixed2(stats.estimated_filament_mm)}\n")
+                    assert header.contains("; total filament volume [cm^3] : ${fixed2(t.volume_mm3)}\n")
+                    assert header.contains("; total filament weight [g] : ${fixed2(stats.estimated_grams_pla)}\n")
+                    let output = std.bytes.Bytes.new()
+                    insert_progress(mut output,src,t)
+                    assert std.bytes.eq(bytes[start..end],output)
+                    checked += 1
+                }
+            }
+            assert checked==11
+        }
+    }
+}
+
+test "estimate mode stays read-only and rejects incompatible plates" {
+    provide { std.sys.Host } {
+        for flag in ["output","reference","preview","force","plate"] {
+            let o = arguments(["estimate","examples/coupon.stl"])?
+            o.data.insert(flag.clone(),if flag=="plate" { "cool" } else { "true" })
+            let j:Option<Job> = try to_job(o,"estimate","balanced")
+            assert j.is_none()
+        }
+    }
+}

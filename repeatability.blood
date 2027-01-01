@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+// Compare captured runs with one fixed run. Neither the candidate slicer nor
+// a printer is involved. Exactness always comes from the full byte verifier.
+@derive(std.Json)
+struct LayerDelta {
+    path: str, reference_layers: u64 = 0, actual_layers: u64 = 0
+    changed_command_layers_excluding_m73: Vec<u64> = []
+    changed_xy_extrusion_layers: Vec<u64> = []
+    same_tool_sequence: bool = true
+}
+struct RunLayer { commands: str = "", deposition: str = "" }
+struct RunData { layers: Vec<RunLayer> = [], tools: str = "" }
+
+fn run_data(bytes: [u8]) -> RunData fails { std.Malformed } {
+    let out = RunData {}
+    let model = false
+    for raw in std.text.from_utf8_slice(bytes)?.lines() {
+        let line = raw.trim()
+        if line=="; CHANGE_LAYER" {
+            out.layers.push(RunLayer {})
+            model = true
+        }
+        if line=="; MACHINE_END_GCODE_START" { model = false }
+        if line.is_empty() || line.starts_with(";") { continue }
+        let code = if (try line.find(";")) is .Ok(p) { line[..p].trim() } else { line }
+        if code.starts_with("T") { out.tools.push(code); out.tools.push("\n") }
+        if !model || code=="M73" || code.starts_with("M73 ") { continue }
+        let k = out.layers.len()-1
+        out.layers[k].commands.push(code)
+        out.layers[k].commands.push("\n")
+        if (code.starts_with("G1 ") || code.starts_with("G2 ") || code.starts_with("G3 ")) &&
+           (code.contains(" X") || code.contains(" Y")) && code.contains(" E") && !code.contains(" E-") {
+            out.layers[k].deposition.push(code)
+            out.layers[k].deposition.push("\n")
+        }
+    }
+    move out
+}
+
+fn changed_layers(name: str,expected: [u8],actual: [u8]) -> LayerDelta fails { std.Malformed } {
+    let a = run_data(expected)?
+    let b = run_data(actual)?
+    let result = LayerDelta { path:name.clone(),reference_layers:a.layers.len(),actual_layers:b.layers.len(),same_tool_sequence:a.tools==b.tools }
+    for i in 0..std.num.max(a.layers.len(),b.layers.len()) {
+        let missing = i>=a.layers.len() || i>=b.layers.len()
+        if missing || a.layers[i].commands!=b.layers[i].commands { result.changed_command_layers_excluding_m73.push(i+1) }
+        if missing || a.layers[i].deposition!=b.layers[i].deposition { result.changed_xy_extrusion_layers.push(i+1) }
+    }
+    move result
+}
+
+@derive(std.Json)
+struct RunComparison { file: str, exact: bool, plates: Vec<PlateCheck>, diagnostics: Vec<LayerDelta> = [] }
+@derive(std.Json)
+struct Replication {
+    reference: str, settings_sha256: str, repeatable: bool = true, matched: u64 = 0, repeats: Vec<RunComparison> = []
+}
+
+fn run_settings(path: str) -> Vec<u8> needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.json.Bad } {
+    let bytes = std.sys.Fs.read(std.path.join(std.path.parent(path) ?? ".","settings.json"))?
+    let config = std.json.Value.parse(std.text.from_utf8_slice(bytes)?)?
+    if !config.is_object() { reject("Each capture needs an exported settings.json object")? }
+    move bytes
+}
+
+fn repeatability(o: Options,root: str) -> Replication needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.json.Bad,zip.Error } {
+    let reference = opt(o,"model","")
+    let path = std.path.resolve(scoped(root,reference)?)?
+    let settings = run_settings(path)?
+    let expected = programs(path)?
+    let names = std.json.decode<Vec<str>>(opt(o,"add","[]"))?
+    if names.is_empty() { reject("Provide at least two independent captures with --add")? }
+    let paths = Set.new<str>()
+    let _first = paths.insert(path.clone())
+    let result = Replication { reference:reference.clone(),settings_sha256:hex_digest(std.crypto.sha256(settings)) }
+    for name in names {
+        let other = std.path.resolve(scoped(root,name)?)?
+        if !paths.insert(other.clone()) { reject("Repeated capture path")? }
+        if !std.bytes.eq(settings,run_settings(other)?) { reject("Different resolved settings. Compare each profile separately.")? }
+        let candidate = programs(other)?
+        let check = verify_programs(expected,candidate)
+        let run = RunComparison { file:name.clone(),exact:check.exact,plates:move check.plates }
+        if run.exact { result.matched += 1 } else {
+            result.repeatable = false
+            for plate in run.plates {
+                if plate.exact { continue }
+                let .Some(a) = expected.data.get_view(plate.path) else { continue }
+                let .Some(b) = candidate.data.get_view(plate.path) else { continue }
+                run.diagnostics.push(changed_layers(plate.path,a.view_of(),b.view_of())?)
+            }
+        }
+        result.repeats.push(move run)
+    }
+    move result
+}
+
+test "progress, tool and path variations have distinct diagnostics but all fail exactness" {
+    let a = "T0\n; CHANGE_LAYER\nM73 P1\nG1 X1 E.2\n; CHANGE_LAYER\nG1 X3 E.4\n"
+    let b = a.replace("P1","P2")
+    let c = a.replace("X3","X4").replace("T0","T1")
+    assert !check_plate("plate",a,b).exact && !check_plate("plate",a,c).exact
+    let progress = changed_layers("plate",a,b)?
+    assert progress.changed_command_layers_excluding_m73.is_empty() && progress.same_tool_sequence
+    let motion = changed_layers("plate",a,c)?
+    assert motion.changed_xy_extrusion_layers==[2u64] && !motion.same_tool_sequence
+    let short = changed_layers("plate",a,"; CHANGE_LAYER\nG1 X1 E.2\n")?
+    assert short.changed_command_layers_excluding_m73==[2u64]
+}
+
+test "repeatability refuses settings drift and self comparison" {
+    provide { std.sys.Host } {
+        let left = std.r#test.TempDir.with_prefix("first")?
+        defer std.r#test.TempDir.close_quiet(move left)
+        let right = std.r#test.TempDir.with_prefix("second")?
+        defer std.r#test.TempDir.close_quiet(move right)
+        let a = std.path.join(left.path(),"plate_1.gcode")
+        let b = std.path.join(right.path(),"plate_1.gcode")
+        let cfg = std.path.join(right.path(),"settings.json")
+        std.sys.Fs.write_atomic(std.path.join(left.path(),"settings.json"),"{}")?
+        std.sys.Fs.write_atomic(cfg,"{}")?
+        std.sys.Fs.write_atomic(a,"G1 X0\n")?
+        std.sys.Fs.write_atomic(b,"G1 X0\n")?
+        let opts = arguments(["repeatability",a.clone(),"--add",b.clone()])?
+        assert repeatability(opts,"")?.repeatable
+        std.sys.Fs.write_atomic(b,"G1 X0\r\n")?
+        assert !repeatability(opts,"")?.repeatable
+        std.sys.Fs.write_atomic(cfg,r#"{"layer_height":"0.12"}"#)?
+        let drift: Option<Replication> = try repeatability(opts,"")
+        assert drift.is_none()
+        let same_path: Option<Replication> = try repeatability(arguments(["repeatability",a.clone(),"--add",a.clone()])?,"")
+        assert same_path.is_none()
+    }
+}

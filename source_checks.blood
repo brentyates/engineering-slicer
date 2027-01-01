@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+test "nearest support votes choose the two diagonal bridge directions" {
+    // The independent Studio slice-data dumps store bridge_angle in radians.
+    let widths = [16.0f64,20.0,24.0,30.0,18.0,32.0]
+    let heights = [16.0f64,20.0,24.0,30.0,25.0,25.0]
+    let angles = [2.356194490192345f64,2.356194557325824,3.9269909303321557,2.3561945851530055,3.92699117604358,3.9269907696833513]
+    let spacing = 0.45-0.2*(1.0-std.f64.PI/4.0)
+    for k in 0..widths.len() {
+        let w = widths[k]
+        let h = heights[k]
+        let box = InfillBox { x:128.0-w*0.5,y:128.0-h*0.5,w,h }
+        let origin = XY { x:local_origin(128.0,box.x),y:local_origin(128.0,box.y) }
+        let angle = grid_bridge(box,origin,spacing,0.15,74679.0)
+        let rotation = (std.f64.PI*0.5).to_f32()
+        assert angle+rotation==angles[k].to_f32()+rotation
+        assert grid_bridge(box,origin,spacing,0.0,74679.0)==0.0
+    }
+}
+
+test "sparse simplification preserves endpoints and does not merge adjacent trails" {
+    let a = XY {x:0.0,y:0.0}
+    let b = XY {x:2.0,y:2.0}
+    let c = XY {x:2.0,y:2.007}
+    let d = XY {x:7.0,y:0.0}
+    let trail:Vec<Stroke> = [Stroke {a,b,kind:.Wall},Stroke {a,b,kind:.Core},Stroke {a:b,b:c,kind:.Core},Stroke {a:c,b:d,kind:.Core}]
+    simplify_trail(mut trail,1,0.001)
+    assert trail.len()==4
+    simplify_trail(mut trail,1,0.04)
+    assert trail.len()==3 && trail[0].kind==.Wall && dist(trail[0].b,b)==0.0
+    assert dist(trail[1].a,a)==0.0 && dist(trail[1].b,trail[2].a)==0.0 && dist(trail[2].b,d)==0.0
+}
+
+test "small cube and wide block match complete frozen X1C files" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let suite = check_suite(std.path.join(pack,"surfaces"))?
+                let checked = 0u64
+                for item in suite.results {
+                    if item.name=="cube-16" || item.name=="block-32x25x8" {
+                        assert item.exact && item.plates.len()==1
+                        checked+=1
+                    }
+                }
+                assert checked==2 && suite.passed==2 && suite.covered==5 && !suite.exact
+                for item in suite.results {
+                    if !item.exact {
+                        assert !item.plates[0].exact && item.cooled_plates.len()==1 && item.cooled_plates[0].exact
+                    }
+                }
+                let brims = check_suite(std.path.join(pack,"brims"))?
+                assert brims.passed==1 && brims.covered==3 && !brims.exact
+            }
+        }
+    }
+}
+
+
+test "cooled shell follows the opposite winding with a clipped seam" {
+    let origin = XY { x:128.0,y:128.0 }
+    for w in [16.0f64,18.0,20.0,21.75,24.0,30.0,32.0] {
+        for h in [w,25.0f64] {
+            let box = InfillBox { x:128.0-w*0.5,y:128.0-h*0.5,w,h }
+            let lines = Vec.new<Stroke>()
+            let width = floating_ring(mut lines,box,80559.0,112396.0,0.06,origin,true)
+            assert lines.len()==12 && width>0.383 && width<0.384
+            assert lines[0].a.x>lines[0].b.x
+            assert (dist(lines[0].a,lines[11].b)-0.06).abs()<0.00002
+            for i in 1..lines.len() { assert dist(lines[i].a,lines[i-1].b)==0.0 }
+        }
+    }
+}
+
+test "pinning a roof treatment disables retry and a mismatched reference never writes output" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let tmp = std.r#test.TempDir.with_prefix("shell")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let root = tmp.path()
+                let dir = std.path.join(pack,"surfaces/cube-24")
+                for name in ["block.obj","settings.json","plate_1.gcode"] {
+                    std.sys.Fs.write_atomic(std.path.join(root,name),std.sys.Fs.read(std.path.join(dir,name))?)?
+                }
+                let dest = std.path.join(root,"plate.gcode.3mf")
+                let args = arguments(["package","block.obj","--plate","textured-pei","--orientation","z","--load-settings","settings.json","--reference","plate_1.gcode","-o","plate.gcode.3mf"])?
+                args.data.insert("roof_path","bridge")
+                let pinned = execute("package",args,root)?
+                assert pinned.parity=="mismatch" && pinned.other_roof_checks.is_empty() && !std.sys.Fs.exists(dest)?
+                let _ = args.data.remove("roof_path")
+                let good = rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"package","arguments":{"model":"block.obj","plate":"textured-pei","orientation":"z","load_settings":"settings.json","reference":"plate_1.gcode","output":"plate.gcode.3mf"}}}"#,root)
+                assert good.contains(r#""roof_path":"cooled""#) && good.contains(r#""isError":false"#)
+                let ref = std.path.join(root,"plate_1.gcode")
+                assert verify_paths(ref,dest)?.exact
+                let changed = std.sys.Fs.read_text(ref)?
+                changed.push("\n")
+                std.sys.Fs.write_atomic(ref,changed)?
+                args.data.insert("output","different.gcode.3mf")
+                let bad = execute("package",args,root)?
+                assert bad.parity=="mismatch" && !bad.checks[0].exact && !bad.other_roof_checks[0].exact
+                assert !std.sys.Fs.exists(std.path.join(root,"different.gcode.3mf"))?
+            }
+        }
+    }
+}
+
+test "Preview switches the floating shell on its layer while retaining the Studio header and undo" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let dir = std.path.join(pack,"surfaces/cube-24")
+                let model = std.path.join(dir,"block.obj")
+                let desk = workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",std.path.join(dir,"settings.json")])?)?
+                command(mut desk,"slice")?
+                desk.verification = "stale"
+                command(mut desk,"roof")?
+                assert desk.current==114 && desk.verification.is_empty()
+                let bytes = preview_archive(desk,x1c_scripts()?)?
+                let archive = zip.Archive.from_bytes(bytes)?
+                assert archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?==std.sys.Fs.read(std.path.join(dir,"plate_1.gcode"))?
+                history(mut desk,true)?
+                assert desk.job.roof_path=="bridge" && desk.layers.is_empty() && !desk.studio_config.is_empty()
+            }
+        }
+    }
+}

@@ -1,0 +1,171 @@
+namespace engineering_slicer
+
+// At a three-segment vertex each cell writes the radius. Match the
+// last cell in the left-to-right Voronoi sweep, including the integer
+// projection of the contact point in makeRib.
+fn taper_corner(p:Vec<XY>,i:u64,j:u64) -> FanRib {
+    let r=fork_corner(p,i,j,false)
+    let a=p[(i+p.len()-1)%p.len()]
+    let b=p[i]
+    let c=p[(i+1)%p.len()]
+    let x=p[j].x.min(p[(j+1)%p.len()].x)
+    if a.x.min(b.x)>x && a.x.min(b.x)>=b.x.min(c.x) {
+        r.radius=band_radius(r,a,b)
+    } else if b.x.min(c.x)>x {
+        r.radius=band_radius(r,b,c)
+    }
+    r
+}
+
+// Follow a single bead from the short vertical cap to the bevel where
+// the strip branches. A point cell on the concave side alternates with
+// a pair of segment cells on the convex side.
+fn taper_band(mut result:TowerWall,mut trace:Vec<XY>,origin:XY,shell:Vec<XY>,zone:Vec<XY>,no_overlap:Vec<XY>,pitch:f64,h:f64,job:Job,below:Vec<XY>) -> bool {
+    // Remove the bridge before growing the solid. Ignore clipping
+    // fragments below 0.001 mm², but reject a second island or a hole.
+    let solid=one_island(combine_grid(integer_ring(shell),integer_ring(zone),.Difference,true),20000000.0)
+    if solid.is_empty() {return false}
+    let p=narrow_outline(shell_offset(solid,-10.0),zone,no_overlap)
+    let n=p.len()
+    if n<9 {return false}
+    if !below.is_empty() {
+        let .Some(paths)=branch_paths(p,pitch,h) else {return false}
+        if !bead_fit_spans(mut result,paths.arm,h,job,true) {return false}
+        trace=arm_wipe(paths.arm,origin,job.arc_tolerance)
+        if !floating_return(mut result,paths.side,below,h) {return false}
+        if !bead_fit_spans(mut result,paths.outer,h,job,true) ||
+           !bead_fit_spans(mut result,paths.inner,h,job,true) {return false}
+        for s in mut result.lines {s.kind=.Floating}
+        return true
+    }
+    let cap=n
+    for i in 0..n {
+        let next=p[(i+1)%n]
+        if p[i].x==next.x && next.y>p[i].y && next.y-p[i].y<pitch {
+            if cap!=n {return false}
+            cap=i
+        }
+    }
+    if cap==n {return false}
+    let a=(cap+n-1)%n
+    let b=(cap+2)%n
+    let ribs:Vec<FanRib>=[fork_corner(p,(cap+1)%n,a,false)]
+    while true {
+        let left=(a+n-1)%n
+        let right=(b+1)%n
+        if left==right || a==right || left==b || p[a].x<=p[left].x || p[b].x<=p[right].x {return false}
+        ribs.push(taper_corner(p,b,a))
+        ribs.push(fan_contact(p[a],p[(a+1)%n],true,p[b],p[right]))
+        ribs.push(fan_contact(p[a],p[left],false,p[b],p[right]))
+        if dist(p[left],p[(left+n-1)%n])<pitch*0.5 {
+            ribs.push(fan_contact(p[left],p[a],true,p[b],p[right]))
+            a=left
+            break
+        }
+        a=left
+        b=right
+    }
+    let minimum=bead_minimum(pitch,h)
+    let path=Vec.new<BeadPoint>()
+    ribs.reverse()
+    for rib in ribs {
+        if rib.radius<0.45*minimum || rib.radius>=minimum {return false}
+        for k in 0..n {
+            if segment_distance_sq(rib.center,p[k],p[(k+1)%n])<(rib.radius-3.0)*(rib.radius-3.0) {return false}
+        }
+        path.push(BeadPoint{at:rib.center,width:(rib.radius*2.0).max(34000.0)})
+    }
+    let spans=band_spans(reduce_junctions(path,false))
+    if !bead_fit_spans(mut result,spans,h,job,true) {return false}
+    for s in mut result.lines {s.kind=.Floating}
+    trace=arm_wipe(spans,origin,job.arc_tolerance)
+
+    // Partition across the last contact and fill the wider branch
+    // concentrically. These constant-width passes approximate the
+    // two- and three-bead transitions of the full skeleton.
+    let foot=ribs[0].right
+    if segment_distance_sq(foot,p[b],p[(b+1)%n])>2.0 {return false}
+    let rest:Vec<XY>=[foot]
+    while b!=a {
+        b=(b+1)%n
+        rest.push(p[b])
+    }
+    if rest.len()<3 || !foot_wall(rest,2.5*pitch).is_empty() {return false}
+    let at=ribs[0].center
+    for j in 0..2u64 {
+        let ring=joined_wall(rest,((0.5+j.to_f64())*pitch).floor(),false,true)
+        if ring.len()<3 {return false}
+        let first=0u64
+        for k in 1..ring.len() {
+            if bead_dist2(ring[k],at)<bead_dist2(ring[first],at) {first=k}
+        }
+        let path=Vec.new<BeadPoint>()
+        for k in 0..ring.len() {path.push(BeadPoint{at:ring[(first+ring.len()-k)%ring.len()],width:pitch})}
+        path.push(path[0])
+        let spans=band_spans(path)
+        if !bead_fit_spans(mut result,spans,h,job,true) {return false}
+        at=spans[spans.len()-1].b
+    }
+    true
+}
+
+fn arm_wipe(spans:Vec<GapSpan>,origin:XY,tolerance:f64) -> Vec<XY> {
+    // The wipe follows the chords before the arc fit, in reverse.
+    let run=Vec.new<Stroke>()
+    let group=0u64
+    for span in spans {
+        if span.split {
+            simplify_trail(mut run,group,tolerance)
+            group=run.len()
+        }
+        run.push(Stroke{a:brim_point(origin,span.a),b:brim_point(origin,span.b),kind:.Floating})
+    }
+    simplify_trail(mut run,group,tolerance)
+    wipe_points(run.view_of(),origin)
+}
+
+// Split a vertical return where it crosses the lower sparse boundary.
+fn floating_return(mut result:TowerWall,side:Vec<BeadPoint>,below:Vec<XY>,h:f64) -> bool {
+    if side.len()!=4 {return false}
+    let start=side[0].at
+    let bend=side[1].at
+    let turn=side[2].at
+    let end=side[3].at
+    if start.y>=bend.y || bend.y>=turn.y || end.y<=turn.y || dist(end,turn)<=6010.0 {return false}
+    let finish=clip_bead(end,turn,6000.0/dist(end,turn))
+    let mask=shell_offset(below,10.0)
+    let mask_edges=edges(integer_ring(mask))
+    if winding(mask_edges,start.x,start.y)!=0 || winding(mask_edges,bend.x,bend.y)==0 ||
+       winding(mask_edges,turn.x,turn.y)==0 || winding(mask_edges,finish.x,finish.y)==0 {return false}
+    let cut:Option<XY> = .None
+    for j in 0..mask.len() {
+        let u=mask[j]
+        let v=mask[(j+1)%mask.len()]
+        if tower_crossing(bend,turn,u,v).is_some() || tower_crossing(turn,finish,u,v).is_some() {return false}
+        if tower_crossing(start,bend,u,v) is .Some(q) {
+            if cut.is_some() {return false}
+            cut=.Some(q)
+        }
+    }
+    let .Some(boundary)=cut else {return false}
+    // Interpolate the thickness at the clipping intersection before
+    // averaging the widths of the two paths separately.
+    let ratio=dist(start,boundary)/dist(start,bend)
+    let at=(1.0-ratio)*side[0].width+ratio*side[1].width
+    let first=0.5*(side[0].width+at)
+    let d0=dist(boundary,bend)
+    let d1=dist(bend,turn)
+    let d2=dist(turn,finish)
+    let second=0.5*((at+side[0].width)*d0+2.0*(side[1].width*d1+side[2].width*d2))/(d0+d1+d2)
+    let points:Vec<XY>=[start,boundary,turn,finish]
+    for j in 1..points.len() {
+        let p=points[j-1]
+        let q=points[j]
+        if dist(p,q)<10.0 {return false}
+        let spacing=if j==1 {first} else {second}
+        let width=spacing.to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+        result.lines.push(Stroke{a:XY{x:p.x*0.00001,y:p.y*0.00001},b:XY{x:q.x*0.00001,y:q.y*0.00001},
+            kind:.Floating,width,fixed_speed:j>1})
+    }
+    true
+}

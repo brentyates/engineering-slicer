@@ -1,0 +1,205 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct WallSample {
+    crossing:BoreCrossing=BoreCrossing{}
+    tip:SampleTip=SampleTip{}
+    grid:SampleGrid=SampleGrid{}
+    source_sha256:str="",mesh_sha256:str="",source:WallTarget=WallTarget{},target:WallTarget=WallTarget{}
+    radius_mm:f64=0.0,base_z_mm:f64=0.0,centered:bool=false
+    contact_mm2:f64=0.0,size:V=origin3(),triangles:u64=0
+    control:BranchSummary=BranchSummary{},trial:BranchSummary=BranchSummary{}
+    focus:WallContact=WallContact{},extension:WallAnchor=WallAnchor{}
+    improved:bool=false,status:str="No reachable extension"
+    control_sha256:str="",trial_sha256:str="",output:str=""
+    note:str="Offline experimental coupon. The square XY crop retains the original top and cuts a new flat base on the uniform 0.20 mm grid. Compare the actual local paths with the full print. Shorter supports, cooling, seam, access and bed contact may differ."
+}
+
+fn wall_sample_options(o:Options) -> WallSample needs {std.sys.Stdio} fails {std.Malformed} {
+    for key in o.data.keys_view() {
+        if !among(["model","experimental","x","y","z","base_z","radius","centered","trim_tip","crossing_speed","search_grid","output","expect_sha256"],key) {reject("Unexpected wall-sample option")?}
+    }
+    let t=WallTarget{x:real(o,"x",0.0,5.0,249.0)?,y:real(o,"y",0.0,5.0,248.0)?,z:real(o,"z",0.0,1.2,245.0)?}
+    let bottom=real(o,"base_z",-1.0,0.6,243.8)?
+    let path=opt(o,"model","")
+    if !flag(o,"experimental",false)? || !(path.ends_with(".stl") || path.ends_with(".STL")) ||
+        t.x==0.0 || t.y==0.0 || bottom<0.6 || t.z-bottom<1.199999 ||
+        (t.z*5.0-(t.z*5.0).round()).abs()>1e-6 || (bottom*5.0-(bottom*5.0).round()).abs()>1e-6 {
+        reject("Use one upright STL, --experimental, machine X Y Z and a base Z at least six 0.20 mm layers below the wall")?
+    }
+    let centered=flag(o,"centered",false)?
+    let enabled=flag(o,"search_grid",false)?
+    if enabled && centered {reject("Search starts at original XY. Omit centered or turn it off")?}
+    let speed=integer(o,"crossing_speed",0,10,60)?
+    if speed>0 && (enabled || centered) {reject("Test bore speed at original XY without a placement search")?}
+    WallSample{crossing:BoreCrossing{speed_mm_s:speed},tip:SampleTip{enabled:flag(o,"trim_tip",false)?},source:t,base_z_mm:bottom,radius_mm:real(o,"radius",24.0,8.0,40.0)?,centered,grid:SampleGrid{enabled}}
+}
+
+// Machine coordinates for a centered, upright 256 mm plate subtract
+// 2 mm in Y. Cut in the original source frame to avoid a second rounding.
+fn sample_crop(m:Mesh,mut r:WallSample) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    validate(m)?
+    r.source_sha256=mesh_digest(m)
+    let x=r.source.x-128.0+(m.lo.x+m.hi.x)*0.5
+    let y=r.source.y-126.0+(m.lo.y+m.hi.y)*0.5
+    let z=m.lo.z+r.base_z_mm
+    let d=r.radius_mm
+    if x<m.lo.x || x>m.hi.x || y<m.lo.y || y>m.hi.y || m.lo.z+r.source.z>m.hi.z+0.1 {
+        reject("Target outside source bounds")?
+    }
+    let a=coupon_edge(m,5,d-y)?
+    let b=coupon_edge(a,4,d+y)?
+    let c=coupon_edge(b,3,d-x)?
+    let e=coupon_edge(c,2,d+x)?
+    let g=coupon_edge(e,1,-z)?
+    if r.tip.enabled {
+        validate(g)?
+        g=cap_sample_tip(g,r.source.z-r.base_z_mm,mut r.tip)?
+        r.note="Offline experimental coupon with a new flat base and a trimmed top. See tip for lost height and volume. Compare wall paths, cooling, seam and support access with the full part."
+    }
+    validate(g)?
+    r.contact_mm2=coupon_contact(g)
+    if (g.lo.z-z).abs()>0.0005 || r.contact_mm2<40.0 || !paired_source(g) || g.skipped!=g.fine.len() || !coupon_connected(g) {
+        reject("Choose a different base or radius for a closed, connected sample with at least 40 mm² of bed contact")?
+    }
+    r.triangles=g.faces.len()+g.fine.len()
+    r.size=sub(g.hi,g.lo)
+    r.mesh_sha256=mesh_digest(g)
+    r.target=WallTarget{x:r.source.x,y:r.source.y,z:arc_component(r.source.z-r.base_z_mm)}
+    if r.centered {
+        r.target.x=x+128.0-(g.lo.x+g.hi.x)*0.5
+        r.target.y=y+126.0-(g.lo.y+g.hi.y)*0.5
+    }
+    move g
+}
+
+fn wall_sample(o:Options,root:str) -> WallSample needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let r=wall_sample_options(o)?
+    let write=o.data.contains("output")
+    if write!=o.data.contains("expect_sha256") {reject("Saving requires a new file and the reviewed control or trial digest")?}
+    let output=""
+    let expected=""
+    if write {
+        expected=digest_option(opt(o,"expect_sha256",""))?
+        output=scoped(root,opt(o,"output",""))?
+        if !output.ends_with(".gcode.3mf") || std.sys.Fs.exists(output)? {reject("Choose a new .gcode.3mf output")?}
+    }
+    let mesh=load_model(scoped(root,opt(o,"model",""))?)?
+    let result=review_sample(mesh,move r)?
+    let report=move result.report
+    if write {
+        if std.sys.Fs.exists(output)? {reject("Choose a new sample output")?}
+        if expected==report.control_sha256 {std.sys.Fs.write_atomic(output,result.control)?}
+        else if (report.improved || report.crossing.verified) && expected==report.trial_sha256 {std.sys.Fs.write_atomic(output,result.trial)?}
+        else if report.grid.enabled && expected==report.grid.archive_sha256 && !result.shift.is_empty() {std.sys.Fs.write_atomic(output,result.shift)?}
+        else {reject("Sample digest mismatch. Review the control and trial before saving")?}
+        report.output=opt(o,"output","")
+    }
+    move report
+}
+
+fn review_sample(mesh:Mesh,move r:WallSample) -> SampleReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let g=sample_crop(mesh,mut r)?
+    let offset=XY{x:0.5*(g.lo.x+g.hi.x-mesh.lo.x-mesh.hi.x),y:0.5*(g.lo.y+g.hi.y-mesh.lo.y-mesh.hi.y)}
+    let control=Vec.new<u8>()
+    let trial=Vec.new<u8>()
+    let shift=Vec.new<u8>()
+    if r.grid.enabled {
+        sample_trial(g.clone(),offset,mut r,mut control,mut trial,true)?
+        search_sample(g,offset,mut r,mut shift)?
+    } else {sample_trial(move g,offset,mut r,mut control,mut trial,true)?}
+    if !r.improved && !r.crossing.verified {trial.clear()}
+    SampleReview{report:move r,control:move control,trial:move trial,shift:move shift}
+}
+
+// Re-open the actual archive, bind it to its source program, and measure
+// the selected wall from the saved model motion rather than the STL.
+fn sample_plate(mut bytes:Vec<u8>,scripts:MachineScripts,result:MixedCase,anchor:WallAnchor,t:WallTarget,n:u64,mut trace:str,mut clean:std.bytes.Bytes) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let archive=zip.Archive.from_bytes_with(bytes,plate_zip_options())?
+    archive.put(branch_entry(),std.json.encode(anchor),.Deflated)?
+    bytes=archive.to_bytes()
+    let scene=SupportScene{}
+    let (proof,file)=read_x1c_program(bytes.clone(),scripts,false,"",mut scene)?
+    let _=unwrap_schedule(file,"",mut clean,"supertack",result.layers,result.layers,0.20,MixedGrid{})?
+    if !proof.x1c_audit.checked || proof.x1c_audit.motion.deposited_moves!=result.motion.deposited_moves ||
+       hex_digest(std.crypto.sha256(clean.view_of()))!=result.band.source_sha256 {reject("Sample replay mismatch")?}
+    let window=BandWindow{first:n,last:n,step:0.20}
+    let check=SupportScene{wall_audit:true,wall_contact:true,gap:0.2}
+    let _scan=scan_window(clean.view_of(),mut check,mut window)?
+    let walls=window.planes[0].walls
+    let p=XY{x:t.x,y:t.y}
+    let best=1e6f64
+    for i in 0..walls.roles.len() {
+        if walls.roles[i]!=1 {continue}
+        let m=walls.trace.marks[i]
+        best=best.min(segment_distance_sq(p,m.a,m.b))
+    }
+    if best>0.04 {reject("Choose a target within 0.20 mm of a deposited outer wall on the sample")?}
+    let digest=hex_digest(std.crypto.sha256(std.json.encode(walls.trace.marks)))
+    if !trace.is_empty() && trace!=digest {reject("Support trial changed the wall path")?}
+    trace=digest
+    hex_digest(std.crypto.sha256(bytes.view_of()))
+}
+
+fn sample_trial(move g:Mesh,offset:XY,mut r:WallSample,mut control:Vec<u8>,mut trial:Vec<u8>,extend:bool) needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let board=single_board("sample.stl",move g)
+    if !r.centered {board.items[0].dx=offset.x;board.items[0].dy=offset.y}
+    let options=arguments(["studio","sample.stl","--machine","x1c","--experimental","--plate","supertack","--bottom","5",
+        "--orientation","z","--support","--support-base","strand","--support-route","short"])?
+    let job=to_job(options,"slice",preset_for(options))?
+    job.mode="measure"
+    job.output=""
+    let plan=arrange(board.assets,board.items,job)?
+    let sections=sections_for(board,job,mut plan)?
+    let n=(r.target.z*5.0).round().to_u64()
+    if plan.layers<n || n<6 || plan.empty_top!=0 {reject("No full sample at that layer")?}
+    let scripts=x1c_scripts()?
+    let support=mixed_support(sections[0],plan,job)
+    let before=BranchScan{enabled:true,track:true}
+    let after=BranchScan{enabled:true,track:true}
+    let prior=Vec.new<Vec<WallMark>>()
+    let center=XY{x:r.target.x,y:r.target.y}
+    let a=mixed_program(board,job,plan,sections,support,scripts,MixedGrid{},center,5.0,true,1,WallAnchor{},prior,true,mut control,mut before)?
+    r.control=branch_summary(a,before)
+    if before.rows.len()<=n || before.rows[n].layer!=n {reject("Missing target layer on sample")?}
+    r.focus=before.rows[n].clone()
+    let trace=""
+    let baseline=std.bytes.Bytes.new()
+    let candidate=std.bytes.Bytes.new()
+    r.control_sha256=sample_plate(mut control,scripts,a,WallAnchor{},r.target,n,mut trace,mut baseline)?
+    if !extend {return}
+    if r.crossing.speed_mm_s>0 {
+        r.crossing.reason=plan_crossing(baseline.view_of(),sections[0],support,a.reach,mut r.crossing)?
+        if !r.crossing.reason.is_empty() {
+            r.status="Bore crossing held"
+            return
+        }
+        support.crossing=r.crossing.clone()
+        let slower=mixed_program(board,job,plan,sections,support,scripts,MixedGrid{},center,5.0,true,1,WallAnchor{},prior,true,mut trial,mut after)?
+        r.trial=branch_summary(slower,after)
+        let digest=sample_plate(mut trial,scripts,slower,WallAnchor{},r.target,n,mut trace,mut candidate)?
+        if !crossing_delta(baseline.view_of(),candidate.view_of(),r.crossing) || before.planes!=after.planes ||
+           r.control.isolated_mm!=r.trial.isolated_mm || r.control.support_lines!=r.trial.support_lines {
+            reject("Crossing comparison changed more than two local feeds")?
+        }
+        r.crossing.verified=true
+        r.status="Verified local feed changes"
+        r.trial_sha256=move digest
+        r.note.push(" Two temporary wall speed caps only. Projected overlap uses adjacent model bead widths less a 0.03 mm allowance. Sag, actual speed and fit are unverified.")
+        return
+    }
+    baseline.clear()
+    let site=BranchScan{sites:[BranchSite{layer:n,span:0.0,points:[r.target]}]}
+    let attempts=0u64
+    r.extension=follow_branch(site,0,sections[0].view_of(),mut support.masks[0],mut attempts)
+    if r.extension.layer==0 {return}
+    let b=mixed_program(board,job,plan,sections,support,scripts,MixedGrid{},center,5.0,true,1,WallAnchor{},prior,true,mut trial,mut after)?
+    r.trial=branch_summary(b,after)
+    if !pair_planes(before,after,mut r.extension) || !branch_global(r.control,r.trial,1) || before.planes!=after.planes {
+        r.status="Held by sample checks"
+        return
+    }
+    r.trial_sha256=sample_plate(mut trial,scripts,b,r.extension,r.target,n,mut trace,mut candidate)?
+    r.improved=true
+    r.status="Reduced sample isolation"
+}

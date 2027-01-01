@@ -1,0 +1,139 @@
+namespace engineering_slicer
+
+// Record uninterrupted wall paths separately from the model which will
+// carry the next plane. A return to the same XY after travel still breaks.
+struct WallPlane {
+    trace:WallTrace=WallTrace{},cuts:Vec<u64> = [],roles:Vec<u8> = []
+    widths:Vec<f64> = []
+    joined:bool=false,height:f64=0.0
+}
+
+@derive(std.Json)
+struct WallGap {
+    contact:WallContact=WallContact{}
+    model_only:Bearing=Bearing{},with_support:Bearing=Bearing{}
+    role:str="",open_role:str="",open_run:MissRun=MissRun{}
+}
+
+@derive(std.Json)
+struct WallAudit {
+    contact_checked:bool=false,contact_totals:ContactLengths=ContactLengths{},worst_isolated:WallContact=WallContact{}
+    checked:bool=false,open_map:bool=false,include_bed_brim:bool=false,max_gap_mm:f64=0.0,planes:u64=0
+    length_mm:f64=0.0,without_model_mm:f64=0.0,without_either_mm:f64=0.0
+    runs:RunCounts=RunCounts{}
+    worst:WallGap=WallGap{},worst_open:WallGap=WallGap{},focus:WallGap=WallGap{}
+    note:str=""
+}
+
+fn wall_motion(p:XY,q:XY,w:MotionWords,op:u8,h:f64,z:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if w.has_z || !(h>0.0 && h<=1.0 && h<=z+0.005) {reject("Wall audit requires planar deposits with a valid layer height")?}
+    if op==50 || op==51 {
+        let center=XY{x:p.x+w.i.to_f64(),y:p.y+w.j.to_f64()}
+        if w.has_p || w.extra || dist(center,p)<=0.0 || dist(center,p)>10000.0 ||
+           (dist(center,p)-dist(center,q)).abs()>0.025 {reject("Expected a valid I/J arc in the wall audit")?}
+    }
+}
+
+fn wall_add(mut plane:WallPlane,model:WallTrace,start:u64,height:f64,role:u8) needs {std.sys.Stdio} fails {std.Malformed} {
+    if plane.height>0.0 && (plane.height-height).abs()>0.001 {reject("Mixed wall heights on one plane")?}
+    plane.height=height
+    if !plane.joined {plane.cuts.push(plane.trace.marks.len())}
+    for i in start..model.marks.len() {
+        plane.trace.marks.push(model.marks[i])
+        plane.roles.push(role)
+    }
+    plane.joined=true
+}
+
+// Only model at the wall bottom can carry it directly. Keep a separate
+// score including nearby support across the specified release gap.
+fn wall_plane(mut audit:WallAudit,mut scene:SupportScene,history:Vec<BearingPlane>,plane:WallPlane,layer:u64,z:f64) {
+    let scan=BranchScan{}
+    wall_ranked(mut audit,mut scene,history,plane,layer,z,mut scan)
+}
+
+fn wall_ranked(mut audit:WallAudit,mut scene:SupportScene,history:Vec<BearingPlane>,plane:WallPlane,layer:u64,z:f64,mut search:BranchScan) {
+    let bottom=z-plane.height
+    if plane.trace.marks.is_empty() || bottom<=0.005 {return}
+    let base=WallTrace{}
+    let widths=Vec.new<f64>()
+    let ribs=WallTrace{}
+    let i=history.len()
+    while i>0 {
+        i-=1
+        let gap=bottom-history[i].top
+        if gap>scene.gap+0.005 {break}
+        if gap< -0.005 {continue}
+        if gap.abs()<=0.005 {
+            for e in history[i].model.marks {base.marks.push(e)}
+            if scene.wall_contact {for width in history[i].widths {widths.push(width)}}
+        }
+        for e in history[i].all.marks {ribs.marks.push(e)}
+    }
+    if scene.wall_brim && (bottom-0.20).abs()<=0.005 {
+        for e in scene.wall_foot.marks {ribs.marks.push(e)}
+    }
+    let row=WallGap{}
+    let gaps=Vec.new<MissRun>()
+    row.model_only=bearing_scan(base,plane.trace,plane.cuts.view_of(),layer,z,bottom,mut row.open_run,scene.wall_contact,mut gaps)
+    row.with_support=row.model_only
+    let count=base.marks.len()
+    if !ribs.marks.is_empty() && row.model_only.miss_mm>0.0 {
+        for e in ribs.marks {base.marks.push(e)}
+        gaps.clear()
+        row.with_support=bearing_scan(base,plane.trace,plane.cuts.view_of(),layer,z,bottom,mut row.open_run,scene.wall_contact,mut gaps)
+        base.marks.truncate(count)
+    }
+    let r=row.with_support
+    if scene.wall_contact {
+        row.contact=contact_plane(plane,base,widths,gaps,r)
+        if search.compare {
+            search.stations.push(wall_station(row,plane))
+            if search.capture_walls {
+                search.captured_marks+=plane.trace.marks.len()
+                if search.captured_marks>500000 {
+                    search.traces.clear()
+                    search.capture_walls=false
+                } else {search.traces.push(plane.trace.clone())}
+            }
+        }
+        if search.collect {collect_branch(mut search,row.contact,plane)}
+        if search.track {
+            while search.rows.len()<layer {search.rows.push(WallContact{})}
+            search.rows.push(row.contact.clone())
+        }
+        sum_contact(mut audit.contact_totals,row.contact.total)
+        if row.contact.longest.length_mm>audit.worst_isolated.longest.length_mm {audit.worst_isolated=row.contact.clone()}
+    }
+    if r.longest_mm>0.0 {
+        let tag=plane.roles[r.longest.first_mark]
+        row.role=if tag==1 {"Outer wall"} else if tag==2 {"Overhang wall"} else {"Inner wall"}
+    }
+    if r.open_mm>0.0 {
+        run_shape(mut row.open_run,plane.trace)
+        let tag=plane.roles[row.open_run.first_mark]
+        row.open_role=if tag==1 {"Outer wall"} else if tag==2 {"Overhang wall"} else {"Inner wall"}
+    }
+    audit.planes+=1
+    audit.length_mm+=r.length_mm
+    audit.without_model_mm+=row.model_only.miss_mm
+    audit.without_either_mm+=r.miss_mm
+    add_counts(mut audit.runs,r.runs)
+    if audit.planes==1 || r.longest_mm>audit.worst.with_support.longest_mm {audit.worst=row.clone()}
+    if r.open_mm>audit.worst_open.with_support.open_mm {audit.worst_open=row.clone()}
+    if scene.focus>0.0 && (scene.focus-z).abs()>0.005 {return}
+    let selected=if scene.wall_contact {row.contact.longest.length_mm} else if scene.wall_open {r.open_mm} else {r.longest_mm}
+    let prior=if scene.wall_contact {audit.focus.contact.longest.length_mm} else if scene.wall_open {audit.focus.with_support.open_mm} else {audit.focus.with_support.longest_mm}
+    if audit.focus.with_support.layer>0 && selected<=prior {return}
+    audit.focus=move row
+    if !scene.enabled {return}
+    scene.pair=r
+    if scene.wall_open {scene.pair.longest=audit.focus.open_run;scene.pair.longest_mm=r.open_mm}
+    if scene.wall_contact {
+        scene.pair.longest=audit.focus.contact.longest
+        scene.pair.longest_mm=scene.pair.longest.length_mm
+    }
+    scene.upper.marks=plane.trace.marks.clone()
+    scene.below=move ribs
+    scene.model=move base
+}

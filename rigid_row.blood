@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+// One centered row of parallel pins. Values are in model space. Slots
+// describe physical order, while the records retain the input token order.
+@derive(std.Json)
+struct RowPin {
+    opening:str="", label:str="", slot:u64=0
+    start:V=origin3(), end:V=origin3()
+    shift_mm:f64=0.0, gauge_mm:f64=0.0, margin_mm:f64=0.0
+}
+@derive(std.Json)
+struct RigidRow {
+    pitch_mm:f64=0.0, observed_pitch_mm:f64=0.0
+    axis:V=origin3(), direction:V=origin3(), center:V=origin3()
+    pins:Vec<RowPin> = []
+    note:str=""
+}
+@derive(Copy)
+struct RowSite {index:u64, p:V, along:f64=0.0}
+
+fn row_unit(v:V) -> V needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=length(v)
+    if !(n>1e-8) {reject("Choose separate openings in one row")?}
+    joint_step(origin3(),v,1.0/n)
+}
+
+fn row_component(v:V,x:bool) -> f64 {if x {v.x} else {v.y}}
+
+// Intersect the common axis with the original first and last scan planes.
+// The in-plane displacement is affine in depth, so its norm is bounded
+// by the worse endpoint. Undo the original ellipse factor, subtract the
+// displacement from the lower radius bound, then account for the new tilt.
+fn fit_row_pin(t:SideTarget,u:V,station:V,slot:u64,x:bool) -> RowPin needs {std.sys.Stdio} fails {std.Malformed} {
+    let run=t.opening
+    let v=row_unit(sub(run.end,run.start))?
+    let prev=row_component(v,x)
+    let next=row_component(u,x)
+    if !(prev>1e-8 && next>1e-8) {reject("Invalid scan direction for pin row")?}
+    let a=joint_step(station,u,row_component(sub(run.start,station),x)/next)
+    let b=joint_step(station,u,row_component(sub(run.end,station),x)/next)
+    let shift=length(sub(a,run.start)).max(length(sub(b,run.end)))
+    let clearance=((run.gauge_mm/prev-2.0*shift)*next).max(0.0).min(run.gauge_mm)
+    let gauge=(clearance*1000.0+1e-9).floor()/1000.0
+    RowPin{opening:run.id.clone(),label:run.label.clone(),slot,start:a,end:b,shift_mm:shift,
+        gauge_mm:gauge,margin_mm:(gauge-t.pin_mm)*0.5-t.radial_mm}
+}
+
+fn fit_row(targets:Vec<SideTarget>,pitch:f64) -> RigidRow needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=targets.len()
+    if n<2 || n>8 || !(pitch>=0.001 && pitch<=400.0) {reject("Specify a positive pitch for two to eight pins")?}
+    let x=targets[0].opening.label.starts_with("X")
+    let sum=origin3()
+    let center=origin3()
+    let sites=Vec.new<RowSite>()
+    for i in 0..n {
+        let r=targets[i].opening
+        if (x && !r.label.starts_with("X")) || (!x && !r.label.starts_with("Y")) {
+            reject("A rigid row needs openings on the same scan axis")?
+        }
+        let delta=sub(r.end,r.start)
+        sum=joint_step(sum,row_unit(delta)?,1.0)
+        let p=joint_step(r.start,delta,0.5)
+        center=joint_step(center,p,1.0/n.to_f64())
+        sites.push(RowSite{index:i,p})
+    }
+    // Project onto the plane perpendicular to the mean pin direction.
+    // Axial staggering does not count toward the center spacing.
+    let u=row_unit(sum)?
+    for site in mut sites {
+        let p=sub(site.p,center)
+        site.p=joint_step(p,u,-joint_dot(p,u))
+    }
+    let baseline=origin3()
+    for i in 0..n {
+        for k in (i+1)..n {
+            let delta=sub(sites[k].p,sites[i].p)
+            if length(delta)>length(baseline) {baseline=delta}
+        }
+    }
+    let order=row_unit(baseline)?
+    for site in mut sites {site.along=joint_dot(site.p,order)}
+    sites.sort_by {a,b => a.along.cmp(b.along)}
+    // Least squares direction and centroid for equally spaced stations.
+    let mid=(n.to_f64()-1.0)*0.5
+    let moment=origin3()
+    let norm=0.0f64
+    for i in 0..n {
+        if i>0 && sites[i].along-sites[i-1].along<1e-6 {reject("Ambiguous order. Select one row of distinct pin centers")?}
+        let w=i.to_f64()-mid
+        moment=joint_step(moment,sites[i].p,w)
+        norm+=w*w
+    }
+    let direction=row_unit(moment)?
+    let row=RigidRow{pitch_mm:pitch,observed_pitch_mm:length(moment)/norm,axis:u,direction,center,
+        note:"One centered straight row. Parallel axes, consecutive slots, fixed pitch in the plane normal to the pins. Only sampled spans are checked. Verify insertion, alignment, tolerances and actual fit."}
+    for i in 0..n {
+        let j=sites[i].index
+        if i>0 {
+            let k=sites[i-1].index
+            if (targets[k].pin_mm+targets[j].pin_mm)*0.5>pitch+1e-9 {reject("Neighboring hardware pins overlap at this pitch")?}
+            if joint_dot(sub(sites[i].p,sites[i-1].p),direction)<1e-6 {reject("Cannot place these openings in one unambiguous row")?}
+        }
+        let station=joint_step(center,direction,(i.to_f64()-mid)*pitch)
+        row.pins.push(fit_row_pin(targets[j],u,station,i+1,x)?)
+    }
+    row.pins.sort_by {a,b => a.opening.cmp(b.opening)}
+    move row
+}
+
+fn row_targets(goal:DetailGoal) -> Vec<SideTarget> {
+    let targets=goal.pins.clone()
+    for i in 0..goal.row.pins.len() {
+        let p=goal.row.pins[i]
+        targets[i].opening.start=p.start
+        targets[i].opening.end=p.end
+        targets[i].opening.gauge_mm=p.gauge_mm
+        targets[i].margin_mm=p.margin_mm
+    }
+    move targets
+}

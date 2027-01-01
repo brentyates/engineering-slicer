@@ -1,0 +1,155 @@
+namespace engineering_slicer
+
+@derive(Copy, std.Json)
+struct SupportRoute {
+    checked:u64=0, changed:u64=0, limited:u64=0
+    travel_before_mm:f64=0.0, travel_after_mm:f64=0.0
+    retract_before:u64=0, retract_after:u64=0
+}
+
+// A continuous extrusion is indivisible. Preserve ring starts, arc direction,
+// and the first and last runs so neighbouring features see identical endpoints.
+@derive(Copy)
+struct SupportRun {
+    start:u64, end:u64, a:XY, b:XY, reversible:bool=false, flipped:bool=false
+}
+
+fn flip_run(r:SupportRun) -> SupportRun {
+    SupportRun{start:r.start,end:r.end,a:r.b,b:r.a,reversible:r.reversible,flipped:!r.flipped}
+}
+
+fn support_gaps(runs:Vec<SupportRun>) -> (f64,u64) {
+    let total=0.0f64
+    let retract=0u64
+    for i in 1..runs.len() {
+        let gap=dist(runs[i-1].b,runs[i].a)
+        total+=gap
+        if gap>=1.0 {retract+=1}
+    }
+    (total,retract)
+}
+
+// Score a gap in equivalent travel mm using the packaged X1C retract pair
+// (1.6 mm at 30 mm/s) and 500 mm/s travel. Reject near-coincident joins
+// where the serializer might omit a positioning move.
+fn support_gap(a:XY,b:XY) -> f64 {
+    let d=dist(a,b)
+    if d<0.0011 {return 1e9}
+    if d>=1.0 {d+500.0*1.6/30.0} else {d}
+}
+
+fn visit_support(mut order:Vec<SupportRun>) {
+    let last=order.len()-1
+    for i in 1..last {
+        let from=order[i-1].b
+        let pick=i
+        let best=1e12f64
+        let reverse=false
+        for j in i..last {
+            let r=order[j]
+            let direct=support_gap(from,r.a)
+            if direct<best {pick=j;best=direct;reverse=false}
+            if r.reversible {
+                let back=support_gap(from,r.b)
+                if back<best {pick=j;best=back;reverse=true}
+            }
+        }
+        let chosen=order[pick]
+        order[pick]=order[i]
+        order[i]=if reverse {flip_run(chosen)} else {chosen}
+    }
+    // Relocate a run into a nearby gap when the total entry and exit cost
+    // falls. Avoid repeated global scans on dense layers.
+    for pass in 0..2u64 {
+        for n in 1..last {
+            let i=if pass==0 {n} else {last-n}
+            let r=order[i]
+            let a=order[i-1].b
+            let b=order[i+1].a
+            let remove=support_gap(a,r.a)+support_gap(r.b,b)
+            let best=remove-1e-7
+            let chosen=r
+            let place=i
+            if r.reversible {
+                let cost=support_gap(a,r.b)+support_gap(r.a,b)
+                if cost<best {best=cost;chosen=flip_run(r)}
+            }
+            let join=support_gap(a,b)
+            let low=if i>24 {i-24} else {1u64}
+            for j in low..std.num.min(last,i+24)+1 {
+                if j==i || j==i+1 {continue}
+                let prev=order[j-1].b
+                let next=order[j].a
+                let base=join-support_gap(prev,next)
+                let cost=base+support_gap(prev,r.a)+support_gap(r.b,next)
+                if cost<best {best=cost;place=j;chosen=r}
+                if r.reversible {
+                    let back=base+support_gap(prev,r.b)+support_gap(r.a,next)
+                    if back<best {best=back;place=j;chosen=flip_run(r)}
+                }
+            }
+            let k=i
+            while k>place {order[k]=order[k-1];k-=1}
+            while k+1<place {order[k]=order[k+1];k+=1}
+            order[k]=chosen
+        }
+    }
+}
+
+fn shorten_support(mut lines:Vec<Stroke>) -> SupportRoute {
+    route_support(mut lines,false)
+}
+
+fn route_support(mut lines:Vec<Stroke>,fold:bool) -> SupportRoute {
+    let report=SupportRoute{}
+    let first=0u64
+    while first<lines.len() && lines[first].kind!=.Support {first+=1}
+    if first==lines.len() {return report}
+    let i=first
+    let order=Vec.new<SupportRun>()
+    while i<lines.len() && lines[i].kind==.Support {
+        let start=i
+        i+=1
+        while i<lines.len() && lines[i].kind==.Support && dist(lines[i-1].b,lines[i].a)<0.0011 {i+=1}
+        let s=lines[start]
+        let reversible=i==start+1 || (fold && dist(s.a,lines[i-1].b)>0.001)
+        for j in start..i {
+            if lines[j].arc!=0 || lines[j].dry || lines[j].wipe!=0 {reversible=false;break}
+        }
+        order.push(SupportRun{start,end:i,a:s.a,b:lines[i-1].b,reversible})
+        if order.len()>1024 {report.limited=1;return report}
+    }
+    if order.len()<3 {return report}
+    let (before,old)=support_gaps(order)
+    report=SupportRoute{checked:1,travel_before_mm:before,travel_after_mm:before,retract_before:old,retract_after:old}
+    visit_support(mut order)
+    let (after,new_count)=support_gaps(order)
+    if after>=before-0.00001 || new_count>old {return report}
+    for j in 1..order.len() {
+        if dist(order[j-1].b,order[j].a)<0.0011 {return report}
+    }
+    let copy=Vec.with_capacity<Stroke>(i-first)
+    for r in order {
+        for k in r.start..r.end {
+            let s=lines[if r.flipped {r.end-1-(k-r.start)} else {k}]
+            if r.flipped {let prev=s.a;s.a=s.b;s.b=prev}
+            copy.push(s)
+        }
+    }
+    assert copy.len()==i-first
+    for j in 0..copy.len() {lines[first+j]=copy[j]}
+    report.changed=1
+    report.travel_after_mm=after
+    report.retract_after=new_count
+    report
+}
+
+fn count_routes(mut total:SupportRoute,r:SupportRoute) {
+    total.checked+=r.checked
+    total.changed+=r.changed
+    total.limited+=r.limited
+    total.travel_before_mm+=r.travel_before_mm
+    total.travel_after_mm+=r.travel_after_mm
+    total.retract_before+=r.retract_before
+    total.retract_after+=r.retract_after
+}

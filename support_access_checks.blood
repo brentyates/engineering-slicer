@@ -1,0 +1,157 @@
+namespace engineering_slicer
+
+fn chamber_section(extra:Vec<i64>) -> Section {
+    let paths:Vec<i64>=[4,0,0,30000,0,30000,24000,0,24000]
+    for v in extra {paths.push(v)}
+    Section{index:0,valid:true,paths:move paths}
+}
+
+fn chamber_box(x:i64,y:i64,w:i64,h:i64) -> Vec<i64> {
+    [4,x,y,x,y+h,x+w,y+h,x+w,y]
+}
+
+test "support access traces splits, merges, side exits and the open underside" {
+    let a=chamber_section(chamber_box(2000,3000,8000,12000))
+    let holes=chamber_box(2000,3000,8000,12000)
+    for v in chamber_box(18000,3000,8000,12000) {holes.push(v)}
+    let b=chamber_section(holes)
+    let joined=chamber_section(chamber_box(2000,3000,24000,12000))
+    let solid=chamber_section([])
+    let sealed=air_map([solid.clone(),b.clone(),b.clone(),solid.clone()],4)
+    assert sealed.checked && sealed.sealed_cavities==2
+    let separate=air_map([a.clone(),b.clone(),b.clone(),solid.clone()],4)
+    assert separate.sealed_cavities==1 && separate.levels[1].cells.len()==1
+    assert air_contains(separate.levels[1].cells[0],20000.0,7000.0)
+    let merged=air_map([a.clone(),b.clone(),joined.clone(),b.clone(),solid.clone()],5)
+    assert merged.checked && merged.sealed_cavities==0
+    let open=air_map([solid.clone(),b.clone(),joined.clone(),a.clone()],4)
+    assert open.checked && open.sealed_cavities==0
+    let narrow=Section{index:0,valid:true,paths:[4,0,0,16000,0,16000,24000,0,24000]}
+    let side=air_map([solid.clone(),b.clone(),narrow,solid.clone()],4)
+    assert side.sealed_cavities==1 && air_contains(side.levels[1].cells[0],6000.0,7000.0)
+}
+
+test "support access rejects edge contact and distinguishes a thin positive opening" {
+    let solid=chamber_section([])
+    let lower=chamber_section(chamber_box(2000,3000,8000,12000))
+    for x in [9990i64,10000,10001] {
+        let upper=chamber_section(chamber_box(x,3000,10000,12000))
+        let air=air_map([solid.clone(),lower.clone(),upper],3)
+        assert air.checked && (air.sealed_cavities==0)==(x<10000)
+    }
+    let diagonal=chamber_section(chamber_box(10000,15000,9000,6000))
+    assert air_map([solid,lower,diagonal],3).sealed_cavities==1
+}
+
+test "support access keeps nested material islands separate from the surrounding void" {
+    let outside=chamber_box(2000,2000,26000,20000)
+    for v in reverse_ring(chamber_box(7000,6000,16000,12000),0) {outside.push(v)}
+    let bore=chamber_box(12000,9000,6000,6000)
+    for v in bore {outside.push(v)}
+    let nested=chamber_section(outside)
+    let cap=chamber_section(bore)
+    let result=air_map([cap.clone(),nested.clone(),nested.clone(),cap],4)
+    assert result.checked && result.sealed_cavities==1
+    let level=result.levels[1]
+    assert level.cells.len()==1 && air_contains(level.cells[0],4000.0,11000.0)
+    assert !air_contains(level.cells[0],8000.0,11000.0)
+    assert !air_contains(level.cells[0],14000.0,11000.0)
+    let layer=Layer{part:0,angle:0.0,lost:false,arcs:[],lines:[
+        Stroke{a:XY{x:3.0,y:8.0},b:XY{x:3.0,y:16.0},kind:.Support},
+        Stroke{a:XY{x:13.0,y:10.0},b:XY{x:13.0,y:14.0},kind:.Support},
+        Stroke{a:XY{x:3.0,y:8.0},b:XY{x:3.0,y:16.0},kind:.Wall}
+    ]}
+    mark_enclosed(mut layer,level)
+    assert layer.lines[0].enclosed && !layer.lines[1].enclosed && !layer.lines[2].enclosed
+}
+
+test "support access exceeds analysis limits explicitly" {
+    let s=Vec.new<i64>()
+    for i in 0..513u64 {
+        for v in chamber_box(2+40*i.to_i64(),10,25,20) {s.push(v)}
+    }
+    let air=air_map([chamber_section(s)],1)
+    assert !air.checked && air.unresolved
+    assert !access_conflict(SupportAccess{unresolved:true},false).is_empty()
+}
+
+test "support access checks all six directions and blocks grazing rays" {
+    let solid=chamber_section([])
+    let opening=chamber_section(chamber_box(2000,3000,8000,12000))
+    let runs=access_runs([solid.clone(),opening.clone(),opening.clone(),solid.clone()],4)
+    assert runs.len()==3 && runs[1].last==2
+    let shape=runs[1].shape
+    assert !side_exit(shape.all,4000.0,7000.0)
+    assert side_exit(shape.all,32000.0,7000.0)
+    assert !vertical_exit(runs,1,4000.0,7000.0)
+    assert !blocked_column(shape,4000.0,7000.0)
+    for x in [0.0f64,2000.0,10000.0,30000.0] {assert blocked_column(shape,x,7000.0)}
+    assert blocked_column(shape,4000.0,24000.0)
+    let wider=chamber_section(chamber_box(1000,2000,12000,14000))
+    let top=access_runs([solid.clone(),opening.clone(),wider.clone()],3)
+    let base=access_runs([wider.clone(),opening.clone(),solid.clone()],3)
+    assert vertical_exit(top,1,4000.0,7000.0) && vertical_exit(base,1,4000.0,7000.0)
+}
+
+test "support access separates trapped support from air alone and clears stale previews" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/chamber.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/open-support.json","--plate","supertack"])?)?
+        let blocked:Option<()>=try slice_plate(mut d)
+        assert blocked.is_none() && !d.preview && d.layers.is_empty()
+        command(mut d,"review-report")?
+        assert !d.job.intent.review.confirmed
+        command(mut d,"review-confirm")?
+        command(mut d,"slice")?
+        let a=d.stats.support_access
+        assert a.checked && a.sealed_cavities==1 && a.enclosed_moves==702
+        assert a.first_layer==21 && a.last_layer==59 && a.affected_layers==39
+        assert a.indirect_moves==0 && a.direct_moves==0
+        assert (a.enclosed_mm3-d.stats.support_mm3).abs()<1e-6
+        assert d.current==20
+        command(mut d,"prepare")?
+        command(mut d,"review-open")?
+        assert d.layers.is_empty() && !d.job.intent.review.confirmed
+    }
+}
+
+test "support access classifies a side vent and prevents a stricter export" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/vented.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/open-support.json","--plate","supertack"])?)?
+        command(mut d,"slice")?
+        let a=d.stats.support_access
+        assert a.checked && a.sealed_cavities==0 && a.enclosed_moves==0
+        assert a.indirect_moves==382 && a.direct_moves==434
+        assert (a.indirect_mm3+a.direct_mm3-d.stats.support_mm3).abs()<1e-6
+        assert d.current==20
+        command(mut d,"prepare")?
+        command(mut d,"review-straight")?
+        command(mut d,"review-confirm")?
+        assert d.job.intent.review.access=="straight" && d.job.intent.review.confirmed
+        let blocked:Option<()>=try slice_plate(mut d)
+        assert blocked.is_none() && !d.preview && d.layers.is_empty()
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let report=orientation_costs(d.board,d.job,0.0,0.0)?
+            assert report.estimated==0 && report.recommended_up.is_empty()
+            for p in report.poses {assert p.support_access.indirect_moves>0 && p.status.contains("axial")}
+        }
+    }
+}
+
+test "support access strict mode accepts direct supports and leaves standard paths alone" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/channel.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--support"])?)?
+        command(mut d,"slice")?
+        assert !d.stats.support_access.checked
+        let e=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/channel.json","--plate","supertack"])?)?
+        e.job.intent.review.access="straight"
+        command(mut e,"slice")?
+        assert e.stats.support_access.checked && e.stats.support_access.direct_moves>0
+        assert e.stats.support_access.indirect_moves==0 && e.stats.support_access.enclosed_moves==0
+        e.job.intent.review.access="unknown"
+        let invalid:Option<()>=try check_intent(e.job,e.board.items)
+        assert invalid.is_none()
+    }
+}

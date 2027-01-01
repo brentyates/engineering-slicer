@@ -1,0 +1,170 @@
+namespace engineering_slicer
+
+test "classic channel opening, extrusion spacing and contact eligibility" {
+    provide { std.sys.Host } {
+        let job = to_job(arguments(["plan","examples/coupon.stl","--machine","x1c","--walls","2"])?,"plan","balanced")?
+        let thin:Vec<i64> = [4,0,0,1200,0,1200,25000,0,25000]
+        let wide:Vec<i64> = [4,0,0,1400,0,1400,25000,0,25000]
+        assert !foot_eligible(thin,job) && foot_eligible(wide,job)
+        let (pitch,step) = wall_pitches(0.42,0.45,0.2)
+        assert pitch==39207.0 && step==40707.0
+        for rotated in [false,true] {
+            let box = InfillBox { x:5.0,y:3.0,w:if rotated { 25.0 } else { 1.2 },h:if rotated { 1.2 } else { 25.0 } }
+            let channel = straight_channel(box,job,0.42,0.45,0.2,0.0,false)
+            assert channel.walls==1 && channel.gap.len()==1
+            let line = channel.gap[0]
+            assert line.kind==.Gap && (line.width.to_f64()-0.43088).abs()<0.000001
+            assert (dist(line.a,line.b)-24.18796).abs()<0.000001
+            if rotated { assert line.a.y==line.b.y && line.a.x>line.b.x }
+            else { assert line.a.x==line.b.x && line.a.y>line.b.y }
+        }
+        let box = InfillBox { x:0.0,y:0.0,w:2.0,h:25.0 }
+        let deep = straight_channel(box,job,0.42,0.45,0.2,0.0,false)
+        assert deep.walls==2 && deep.gap.len()==1
+        assert straight_channel(box,job,0.42,0.45,0.2,0.0,true).walls==0
+        job.gap_speed=0.0
+        assert straight_channel(box,job,0.42,0.45,0.2,0.0,false).gap.is_empty()
+    }
+}
+
+test "gap speed follows the X1C profile, desktop undo, CLI and saved process" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let o = arguments(["studio","examples/coupon.stl"])?
+        set_profile(mut o,r#"{"gap_infill_speed":["35","50"]}"#)?
+        assert to_job(o,"plan","balanced")?.gap_speed==35.0
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--gap-speed","35"])?)?
+        assert d.job.gap_speed==35.0
+        command(mut d,"dn20")?
+        assert d.job.gap_speed==30.0 && tools_list().contains("gap_speed")
+        let settings = arguments(["plan","examples/coupon.stl"])?
+        project_settings(mut settings,d.job)?
+        assert to_job(settings,"plan","balanced")?.gap_speed==30.0
+        command(mut d,"part-undo")?
+        assert d.job.gap_speed==35.0
+        let args = arguments(["plan","examples/coupon.stl","--gap-speed","21"])?
+        let job = to_job(args,"plan","balanced")?
+        assert extrusion_rate(job,.Gap,1,0.2,10,0.3).feed==1260
+    }
+}
+
+test "short variable gap wipes stop at the last change in width" {
+    let origin = XY { x:0.0,y:0.0 }
+    let a = XY { x:0.0,y:3.0 }
+    let b = XY { x:0.0,y:3.15 }
+    let run:Vec<Stroke> = [Stroke { a:origin,b:a,kind:.Gap,width:0.2f32 },Stroke { a,b,kind:.Gap,width:0.24f32 }]
+    let path = run_wipe(run.view_of(),origin,[])
+    assert path.len()==1 && dist(path[0],a)==0.0
+}
+
+test "X1C straight and tapered ribs match frozen programs at multiple widths and speeds" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let suite = check_suite(std.path.join(pack,"ribs"))?
+                assert suite.exact && suite.passed==10
+                for item in suite.results { assert item.exact && item.plates.len()==1 }
+            }
+        }
+    }
+}
+
+test "the full span alone recovers a centered half micron" {
+    assert (contour_delta(111.938,32.125,128.0,32.125)+0.0005).abs()<1e-10
+    assert contour_delta(111.938,32.124,128.0,32.125)==0.0
+    assert contour_delta(111.939,32.125,128.0,32.125)==0.0
+}
+
+test "minimum wall gap length is applied after opening and survives editing" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--filter-out-gap-fill","0.4"])?)?
+        assert d.job.filter_out_gap_fill==0.4
+        command(mut d,"up25")?
+        assert d.job.filter_out_gap_fill==0.5 && tools_list().contains("filter_out_gap_fill")
+        let settings = arguments(["plan","examples/coupon.stl"])?
+        project_settings(mut settings,d.job)?
+        assert to_job(settings,"plan","balanced")?.filter_out_gap_fill==0.5
+        command(mut d,"part-undo")?
+        assert d.job.filter_out_gap_fill==0.4
+        set_profile(mut settings,r#"{"filter_out_gap_fill":"24.2"}"#)?
+        let job = to_job(settings,"plan","balanced")?
+        let box = InfillBox{x:0.0,y:0.0,w:1.2,h:25.0}
+        assert job.filter_out_gap_fill==24.2
+        assert straight_channel(box,job,0.42,0.45,0.2,0.0,false).gap.is_empty()
+        job.filter_out_gap_fill=24.18
+        assert straight_channel(box,job,0.42,0.45,0.2,0.0,false).gap.len()==1
+        job.gap_speed=0.0
+        let speed = extrusion_rate(job,.Gap,1,0.2,10,0.14549)
+        assert speed.feed>0 && speed.nominal>0.0
+    }
+}
+
+test "surface gaps preserve both return chords with arc fitting disabled" {
+    provide { std.sys.Host } {
+        let job = to_job(arguments(["plan","examples/coupon.stl","--machine","x1c"])?,"plan","balanced")?
+        job.arc_fitting=false
+        let lines = Vec.new<Stroke>()
+        let bends = Vec.new<Bend>()
+        let wipes = Vec.new<WallWipe>()
+        let origin = XY{x:0.0,y:0.0}
+        let gap = SurfaceGap{path:[origin,XY{x:20000.0,y:10000.0},XY{x:40000.0,y:0.0}],width:0.2f32}
+        splice_surface(mut lines,mut bends,mut wipes,0,true,gap,origin,0.42,job)
+        assert lines.len()==2 && bends.is_empty()
+        let trace = run_wipe(lines.view_of(),origin,wipes)
+        assert trace.len()==2 && dist(trace[0],lines[1].a)==0.0 && dist(trace[1],lines[0].a)==0.0
+    }
+}
+
+test "two clipped corners preserve the grouped bend and split the narrow tip" {
+    let box = InfillBox{x:-0.20148,y:-13.66398,w:0.40296,h:27.32796}
+    let origin = XY{x:0.0,y:0.0}
+    let outer = Stroke{a:XY{x:-0.18263,y:13.24737},b:XY{x:0.18263,y:12.88211},kind:.Skin}
+    let inner = Stroke{a:XY{x:0.18263,y:12.34886},b:XY{x:-0.18263,y:12.71411},kind:.Skin}
+    let link = Stroke{a:outer.b,b:inner.a,kind:.Skin,dry:true}
+    let gap = cap_gap(box,origin,0.0,37707.0,0.2,outer,link,inner,true,false)
+    assert gap.is_some()
+    if gap is .Some(g) {
+        assert g.path.len()==6 && g.widths.len()==5
+        assert g.path[1].x==4439.0 && g.path[2].y==1352218.0
+        assert g.widths[0]==0.34577018f32 && g.widths[0]==g.widths[1]
+        assert g.widths[2]>g.widths[3] && g.widths[4]==0.23882087f32
+    }
+}
+
+test "grouped surface wipe follows both chords after travel reverses the path" {
+    provide { std.sys.Host } {
+        let job = to_job(arguments(["plan","examples/coupon.stl","--machine","x1c"])?,"plan","balanced")?
+        let origin = XY{x:0.0,y:0.0}
+        let lines = Vec.new<Stroke>()
+        let bends = Vec.new<Bend>()
+        let wipes = Vec.new<WallWipe>()
+        lines.push(Stroke{a:XY{x:0.8,y:0.0},b:XY{x:0.5,y:0.0},kind:.Skin})
+        let gap = SurfaceGap{path:[origin,XY{x:10000.0,y:8000.0},XY{x:20000.0,y:9000.0},XY{x:40000.0,y:0.0}],
+            width:0.3f32,widths:[0.3f32,0.3f32,0.24f32]}
+        splice_surface(mut lines,mut bends,mut wipes,1,false,gap,origin,0.42,job)
+        assert lines.len()==4 && lines[1].width==0.24f32 && lines[3].width==0.3f32
+        let trace = run_wipe(lines.view_of(),origin,wipes)
+        assert trace.len()==2 && dist(trace[0],lines[3].a)==0.0 && dist(trace[1],lines[2].a)==0.0
+    }
+}
+
+test "additional monotonic top gap and length filter programs" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let settings = std.path.join(pack,"surface-gaps/filter-1.2/settings.json")
+                let o = arguments(["package","rib.obj","--load-settings",settings,"--filter-out-gap-fill","30.0","--gap-speed","250"])?
+                let same = job_options(o,"","rib.obj")?
+                assert !same.studio_config.is_empty()
+                o.data.insert("filter_out_gap_fill","29.99")
+                let changed = job_options(o,"","rib.obj")?
+                assert changed.studio_config.is_empty()
+                let residual = check_suite(std.path.join(pack,"surface-gaps"))?
+                assert residual.exact && residual.passed==21
+                let fractional = check_suite(std.path.join(pack,"fractional-ribs"))?
+                assert fractional.exact && fractional.passed==24
+                let extended = check_suite(std.path.join(pack,"extended-ribs"))?
+                assert extended.results.len()==40 && extended.passed>=39
+            }
+        }
+    }
+}

@@ -1,0 +1,164 @@
+namespace engineering_slicer
+
+test "checked export separates replay agreement from motion and feature warnings" {
+    let r=ProjectCheck{passed:true,exact:true,replay_checked:true,passages_match:true,
+        program_sha256:"same",reopened_sha256:"same",cycle_checked:true,retractions_checked:true}
+    export_verdict(mut r)
+    assert r.checked_export_available
+    r.flow_excess=2
+    export_verdict(mut r)
+    assert r.passed && !r.checked_export_available && r.export_note.contains("2 flow")
+    r.flow_excess=0
+    r.wipe_excess=1
+    export_verdict(mut r)
+    assert !r.checked_export_available && r.export_note.contains("1 wipe")
+    r.wipe_excess=0
+    r.clearance.wider_conflicts=1
+    export_verdict(mut r)
+    assert !r.checked_export_available
+    r.clearance.wider_conflicts=0
+    r.under_target=1
+    export_verdict(mut r)
+    assert !r.checked_export_available
+    r.under_target=0
+    r.cycle_checked=false
+    export_verdict(mut r)
+    assert !r.checked_export_available
+    r.cycle_checked=true
+    r.retractions_checked=false
+    export_verdict(mut r)
+    assert !r.checked_export_available
+    r.retractions_checked=true
+    r.reopened_sha256="different"
+    export_verdict(mut r)
+    assert !r.checked_export_available
+}
+
+// Compare the ordered motion words, including startup, shutdown, arc centers,
+// wipes and E-only retractions. Scheduling can move progress reports.
+fn fixture_motion(bytes:[u8]) -> Vec<str> fails {std.Malformed} {
+    let out=Vec.new<str>()
+    let text=std.text.from_utf8_slice(bytes)?
+    for raw in text.lines() {
+        let row=raw.trim()
+        if !(row.starts_with("G0 ") || row.starts_with("G1 ") || row.starts_with("G2 ") || row.starts_with("G3 ")) {continue}
+        let words=row.split(" ")
+        let command=words[0].clone()
+        let move_word=false
+        for i in 1..words.len() {
+            let w=words[i]
+            if w.starts_with(";") {break}
+            if w.is_empty() || w.starts_with("F") {continue}
+            command.push(" ")
+            command.push(w)
+            move_word=true
+        }
+        if move_word {out.push(move command)}
+    }
+    move out
+}
+
+test "checked export blocks stale reviews and preserves the original process through undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--plate","supertack"])?)?
+        assert tools_list().contains("package_checked")
+        assert rate_warning(MotionAudit{})
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        command(mut d,"slice")?
+        assert can_apply_limits(d)
+        let original=std.json.encode(d.job)
+        command(mut d,"check-project")?
+        assert d.project_check.passed && !d.project_check.checked_export_available
+        assert d.project_check.flow_excess==2 && d.project_check.wipe_excess==747
+        let prior=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        let words=fixture_motion(prior.view_of())?
+        assert words.len()==10213
+        command(mut d,"apply-motion-limits")?
+        assert d.preview && !d.job.experimental && d.job.limit_flow && d.job.limit_wipes
+        assert d.project_check.checked_export_available && d.project_check.passed
+        assert d.project_check.moves==7096 && d.project_check.arcs==419
+        assert d.stats.flow_limited_moves==2 && !rate_warning(d.stats.x1c_motion)
+        let limited=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        assert prior!=limited && words==fixture_motion(limited.view_of())?
+        assert hex_digest(std.crypto.sha256(limited))==d.project_check.program_sha256
+        history(mut d,true)?
+        assert std.json.encode(d.job)==original && d.project_check.stage.is_empty() && !d.preview
+        history(mut d,false)?
+        command(mut d,"slice")?
+        assert !rate_warning(d.stats.x1c_motion)
+        command(mut d,"check-project")?
+        assert d.project_check.checked_export_available
+        let hash=d.project_check.program_sha256.clone()
+        let bytes=checked_download(d,hash,"supertack")?
+        assert hex_digest(std.crypto.sha256(checked_plate(move bytes)?))==hash
+        for bad in [[hash.clone(),"textured-pei"],["","supertack"],["wrong","supertack"]] {
+            let blocked:Option<Vec<u8>>=try checked_download(d,bad[0],bad[1])
+            assert blocked.is_none()
+        }
+        command(mut d,"prepare")?
+        let stale:Option<Vec<u8>>=try checked_download(d,hash,"supertack")
+        assert stale.is_none()
+    }
+}
+
+test "checked export validates named program and refuses an occupied destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("checked-export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--plate","supertack","--experimental","--limit-wipes","true","--limit-flow","true"])?)?
+        let project=std.path.join(tmp.path(),"part.3mf")
+        let dest=std.path.join(tmp.path(),"result.gcode.3mf")
+        std.sys.Fs.write_atomic(project,model_archive(d.board,d.plan,d.job)?)?
+        let o=arguments(["package-checked","part.3mf","--experimental","--plate","supertack","-o","result.gcode.3mf"])?
+        let missing:Option<ProjectCheck>=try checked_command(o,tmp.path())
+        assert missing.is_none() && !std.sys.Fs.exists(dest)?
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        o.data.insert("expect_sha256","0000000000000000000000000000000000000000000000000000000000000000")
+        let wrong=checked_command(o,tmp.path())?
+        assert !wrong.saved && !wrong.passed && wrong.stage=="baseline" && !std.sys.Fs.exists(dest)?
+        o.data.insert("expect_sha256",wrong.program_sha256.clone())
+        let report=checked_command(o,tmp.path())?
+        assert report.saved && report.passed && report.checked_export_available
+        assert report.download.attempted && report.download.matched && report.download.archive_sha256==report.archive_sha256
+        let verify=arguments(["check-project","part.3mf","--experimental","--plate","supertack","--download","result.gcode.3mf",
+            "--expect-sha256",report.program_sha256.clone(),"--expect-archive-sha256",report.archive_sha256.clone()])?
+        let checked=project_command(verify,tmp.path())?
+        assert checked.passed && checked.download.matched && checked.download.program_sha256==report.program_sha256 && !checked.saved
+        let viewer=verify.clone()
+        viewer.data.insert("output","preview.gcode")
+        let copy=viewer_command(viewer,tmp.path())?
+        let path=std.path.join(tmp.path(),"preview.gcode")
+        assert copy.passed && copy.viewer_saved && copy.viewer_sha256==report.program_sha256
+        assert std.bytes.eq(std.sys.Fs.read(path)?,checked_plate(std.sys.Fs.read(dest)?)?)
+        let existing:Option<ProjectCheck>=try viewer_command(viewer,tmp.path())
+        assert existing.is_none()
+        viewer.data.insert("output","../unsafe.gcode")
+        let escaped:Option<ProjectCheck>=try viewer_command(viewer,tmp.path())
+        assert escaped.is_none()
+        viewer.data.insert("output","wrong.gcode")
+        let _=viewer.data.remove("expect_sha256")
+        let unpinned:Option<ProjectCheck>=try viewer_command(viewer,tmp.path())
+        assert unpinned.is_none() && tools_list().contains("viewer_copy")
+        verify.data.insert("expect_archive_sha256","0000000000000000000000000000000000000000000000000000000000000000")
+        let held=project_command(verify,tmp.path())?
+        assert !held.passed && held.exact && !held.saved && held.download.matched && held.stage=="download"
+        assert !held.checked_export_available && held.download.archive_sha256==report.archive_sha256
+        let wrong_copy=verify.clone()
+        wrong_copy.data.insert("output","wrong.gcode")
+        let refused=viewer_command(wrong_copy,tmp.path())?
+        assert !refused.passed && !refused.viewer_saved && !std.sys.Fs.exists(std.path.join(tmp.path(),"wrong.gcode"))?
+        verify.data.insert("download","../result.gcode.3mf")
+        let outside:Option<ProjectCheck>=try project_command(verify,tmp.path())
+        assert outside.is_none()
+        let _=verify.data.remove("download")
+        let alone:Option<ProjectCheck>=try project_command(verify,tmp.path())
+        assert alone.is_none()
+        let again:Option<ProjectCheck>=try checked_command(o,tmp.path())
+        assert again.is_none()
+        let saved=std.sys.Fs.read(dest)?
+        assert hex_digest(std.crypto.sha256(saved))==report.archive_sha256
+        assert hex_digest(std.crypto.sha256(checked_plate(move saved)?))==report.program_sha256
+    }
+}

@@ -1,0 +1,281 @@
+namespace engineering_slicer
+
+// ClipperUtils uses a three-radius miter limit for these offsets.
+// Keep each inset and expansion separate on the 10 nm model lattice.
+fn shell_offset(source:Vec<XY>,inset:f64) -> Vec<XY> {
+    let p=source.clone()
+    short_edges(mut p,inset)
+    let raw=offset_vertices(p,inset,false,3.0)
+    let out=foot_clip(raw)
+    if inset<0.0 {join_tied_edges(mut out,raw,raw)}
+    move out
+}
+
+fn shell_clip(a:Vec<XY>,b:Vec<XY>,op:Boolean) -> Vec<XY> {
+    single_ring(combine_grid(integer_ring(a),integer_ring(b),op,true))
+}
+
+fn shell_close(p:Vec<XY>,r:f64) -> Vec<XY> {
+    shell_offset(shell_offset(p,-r),r)
+}
+
+// PerimeterGenerator::process. On an exposed top, carve the upcoming
+// recess out of the second perimeter. This path handles a single top
+// patch, two Classic walls and the standard 200% minimum patch width.
+fn projected_interior(ring:Vec<XY>,upper:Vec<XY>,job:Job,pitch:f64,h:f64) -> Vec<XY> {
+    single_ring(projected_sections(ring,upper,job,pitch,h))
+}
+
+// ClipperUtils discards a point only if its neighbours are outside
+// the same side of the subject box. Do this before offsetting the
+// upper layer because even a discarded vertex changes a miter.
+fn projection_sides(p:XY,lo:XY,hi:XY) -> u64 {
+    let side=0u64
+    if p.x<lo.x {side+=1}
+    if p.x>hi.x {side+=2}
+    if p.y<lo.y {side+=4}
+    if p.y>hi.y {side+=8}
+    side
+}
+
+fn projection_clip(upper:Vec<XY>,wall:Vec<XY>) -> Vec<XY> {
+    if upper.len()<3 || wall.len()<3 {return []}
+    let lo=wall[0]
+    let hi=lo
+    for p in wall {
+        lo.x=lo.x.min(p.x)
+        lo.y=lo.y.min(p.y)
+        hi.x=hi.x.max(p.x)
+        hi.y=hi.y.max(p.y)
+    }
+    lo.x-=10.0
+    lo.y-=10.0
+    hi.x+=10.0
+    hi.y+=10.0
+    let n=upper.len()
+    let prev=projection_sides(upper[n-1],lo,hi)
+    let keep=Vec.new<XY>()
+    for i in 0..n {
+        let q=upper[i]
+        let side=projection_sides(q,lo,hi)
+        let next=if i+1<n {upper[i+1]} else if !keep.is_empty() {keep[0]} else {return []}
+        if (prev & side & projection_sides(next,lo,hi))==0 {
+            keep.push(q)
+            prev=side
+        }
+    }
+    move keep
+}
+
+// Narrow necks can split the inset behind an exposed top into several
+// islands. Intersect them all with the closer layers before selecting a
+// single continuous cavity for a lower shell.
+fn projected_region(ring:Vec<XY>,upper:Vec<XY>,job:Job,h:f64) -> Vec<XY> {
+    if ring.len()<3 || job.walls!=2 {return []}
+    let (_,step)=wall_pitches(job.outer_width,job.inner_width,h)
+    let (unused,external)=wall_pitches(job.outer_width,job.outer_width,h)
+    let width=(job.outer_width.to_f32().to_f64()/0.00001).floor()
+    let minimum=external.max((job.inner_width.to_f32().to_f64()/0.00001).floor())
+    let resolution=job.arc_tolerance/0.00001
+    let surface=simplify_ring_from(ring,resolution*if job.arc_fitting {0.2} else {1.0},0)
+    let outer=shell_offset(surface,width*0.5)
+    if outer.is_empty() {return []}
+    if !upper.is_empty() {
+        if !job.single_top || !job.project_top {return []}
+        let clipped=projection_clip(upper,outer)
+        if clipped.len()<3 {return []}
+        let cover=shell_offset(shell_offset(clipped,-minimum),-10.0)
+        if cover.is_empty() {return []}
+        let top=shell_clip(outer,cover,.Difference)
+        if top.is_empty() {return []}
+        let allowance=(1.5*(width+step)).floor()-(0.9*step).floor()
+        let grow=allowance+minimum-(external*0.5).floor()
+        let reserved=shell_offset(shell_offset(top,-grow),-10.0)
+        if reserved.is_empty() {return []}
+        // The rounded intersection of two sloping edges can fall
+        // just outside the source contour. Studio clips again before
+        // constructing the inner wall.
+        let cut=shell_clip(outer,reserved,.Difference)
+        outer=shell_clip(cut,outer,.Intersection)
+    }
+    move outer
+}
+
+fn projected_wall(outer:Vec<XY>,job:Job,h:f64) -> Vec<XY> {
+    if outer.len()<3 {return []}
+    let (first,step)=wall_pitches(job.outer_width,job.inner_width,h)
+    let opening=(0.6*step).floor()*0.5-1.0
+    shell_offset(shell_offset(outer,first+opening),-opening)
+}
+
+fn projected_sections(ring:Vec<XY>,upper:Vec<XY>,job:Job,pitch:f64,h:f64) -> Vec<i64> {
+    let area=projected_region(ring,upper,job,h)
+    let wall=projected_wall(area,job,h)
+    projected_fill(wall,job,pitch,h)
+}
+
+fn projected_fill(wall:Vec<XY>,job:Job,pitch:f64,h:f64) -> Vec<i64> {
+    projected_opening(wall,job,pitch,h,false)
+}
+
+fn projected_opening(wall:Vec<XY>,job:Job,pitch:f64,h:f64,no_overlap:bool) -> Vec<i64> {
+    let (_,step)=wall_pitches(job.outer_width,job.inner_width,h)
+    let resolution=job.arc_tolerance/0.00001
+    if wall.len()<3 {return []}
+    let overlap=(((step*0.5).floor()+(pitch*0.5).floor())*0.15).floor()
+    let half=(0.6*pitch).floor()*0.5
+    let fill=simplify_ring_from(wall,resolution,0)
+    let amount=(step*0.5).floor()-overlap+half
+    short_edges(mut fill,amount)
+    let raw=offset_vertices(fill,amount,false,3.0)
+    let opened=combine_grid(integer_ring(raw),[],.Positive,true)
+    let covered=false
+    if job.gap_speed>0.0 && !opened.is_empty() && opened.len()>1+opened[0].to_u64()*2 {
+        let holes=projected_channels(wall,step,job,h,amount)
+        if !holes.is_empty() {
+            opened=combine_grid(opened,holes,.Difference,true)
+            covered=true
+        }
+    }
+    let pieces=fill_islands(opened)
+    let out=Vec.new<i64>()
+    for part in pieces {
+        let grown=if no_overlap {half-overlap} else {half}
+        if grown<=0.0 {return []}
+        let clipped=reduce_ring(part,0.0,false,true)
+        let expanded=if covered {
+            // Closing the notch between the gap butt and the wall
+            // can leave two edges tied until the lower scanline.
+            short_edges(mut clipped,grown)
+            let shifted=offset_vertices(clipped,-grown,false,3.0)
+            let merged=foot_clip(shifted)
+            scan_ties(mut merged,shifted,shifted,true)
+            move merged
+        } else {shell_offset(clipped,-grown)}
+        if expanded.len()<3 {return []}
+        for a in integer_ring(expanded) {out.push(a)}
+    }
+    move out
+}
+
+// PrintObject::detect_surfaces_type opens each exposed area by one
+// tenth of an external bead width. When the adjacent section is fully
+// inside the current one, shrink the outside and expand the hole
+// separately. Only the surviving regions cast a shadow on the fill.
+fn exposed_strips(current:Vec<XY>,neighbor:Vec<XY>,width:f64,pitch:f64) -> Vec<Vec<XY>> {
+    if current.len()<3 || neighbor.len()<3 {return []}
+    let cover=shell_offset(neighbor,-10.0)
+    let r=(width.to_f32().to_f64()*100000.0).floor().to_f32()/10.0f32
+    let strips=Vec.new<Vec<XY>>()
+    let parts=combine_grid(integer_ring(current),integer_ring(cover),.Difference,true)
+    if parts.is_empty() {return []}
+    let inner=fill_islands(parts)
+    if inner.is_empty() {
+        if !diff(integer_ring(cover),integer_ring(current)).is_empty() {return []}
+        let outer=shell_offset(current,r.to_f64())
+        let hole=shell_offset(cover,-r.to_f64())
+        inner=fill_islands(combine_grid(integer_ring(outer),integer_ring(hole),.Difference,true))
+    } else {
+        let opened=Vec.new<Vec<XY>>()
+        for p in inner {
+            // An opening can sever a thin neck. Keep both components
+            // so each one projects onto the adjacent fill independently.
+            let path=p.clone()
+            short_edges(mut path,r.to_f64())
+            let raw=offset_vertices(path,r.to_f64(),false,3.0)
+            for island in fill_islands(combine_grid(integer_ring(raw),[],.Positive,true)) {
+                opened.push(island.clone())
+            }
+        }
+        inner=move opened
+    }
+    for p in inner {
+        let surface=shell_offset(p,-r.to_f64())
+        let expanded=shell_offset(surface,-(0.05f32*pitch.to_f32()).to_f64())
+        if !expanded.is_empty() {strips.push(move expanded)}
+    }
+    move strips
+}
+
+// Project tops and bottoms onto the safety-expanded internal area
+// before regularization. Their intersections can add shallow turns
+// on long edges even when they barely extend outside the fill.
+fn projected_extent(plate:Vec<XY>,sections:Vec<Section>,start:u64,index:u64,high:u64,width:f64,pitch:f64) -> Vec<XY> {
+    let mask=integer_ring(shell_offset(plate,-10.0))
+    let extent=plate.clone()
+    for i in start..=high {
+        if i==index {continue}
+        let j=if i<index {i-1} else {i+1}
+        let a=sections[i]
+        let b=sections[j]
+        let current=if a.slope.is_empty() {a.projection.clone()} else {a.slope.clone()}
+        let next=if b.slope.is_empty() {b.projection.clone()} else {b.slope.clone()}
+        for strip in exposed_strips(current,next,width,pitch) {
+            let clipped=combine_grid(integer_ring(strip),mask,.Intersection,true)
+            if clipped.is_empty() {continue}
+            extent=single_ring(combine_grid(integer_ring(extent),clipped,.Union,true))
+            if extent.is_empty() {return []}
+        }
+    }
+    move extent
+}
+
+// Discover vertical shells when a growing cavity encounters a recess
+// from above. The lower projections limit the left side of the cavity.
+// The upper fill boundary supplies the opposite, reentrant side.
+fn projected_bands(plate:Vec<XY>,extent:Vec<XY>,cavity:Vec<XY>,bottom:Vec<XY>,previous:Vec<XY>,above:Vec<XY>,pitch:f64) -> Vec<Vec<XY>> {
+    if plate.len()<3 || !brim_convex(bottom) || cavity.len()<3 {return []}
+    let mask=shell_offset(shell_offset(bottom,-10.0),(0.05f32*pitch.to_f32()).to_f64())
+    let hole=shell_clip(cavity,mask,.Intersection)
+    if hole.is_empty() || brim_convex(hole) {return []}
+    let spacing=pitch.to_f32()*1.05f32
+    let narrow=0.5f32*0.65f32*spacing
+    let sparse=0.5f32*1.2f32*spacing
+    let over=0.2f32*spacing
+    let outline=reduce_ring(extent,0.0,false,true)
+    short_edges(mut outline,narrow.to_f64())
+    let core=joined_wall(outline,narrow.to_f64(),false,true)
+    let outer=joined_wall(hole,-narrow.to_f64(),false,true)
+    if core.is_empty() || outer.is_empty() {return []}
+    let parts=combine_grid(integer_ring(core),integer_ring(outer),.Difference,true)
+    let bands=Vec.new<Vec<XY>>()
+    let i=0u64
+    while i<parts.len() {
+        let n=parts[i].to_u64()
+        i+=1
+        if n<3 || i+2*n>parts.len() {return []}
+        let strip=Vec.new<XY>()
+        for j in 0..n {
+            strip.push(XY{x:parts[i].to_f64(),y:parts[i+1].to_f64()})
+            i+=2
+        }
+        if shell_area(strip)<=0.0 {return []}
+        // Each ClipperOffset pass applies its own shortest-edge filter.
+        // An intersection can leave adjacent contacts just one unit apart.
+        short_edges(mut strip,(narrow+sparse).to_f64())
+        let grown=joined_wall(strip,-(narrow+sparse).to_f64(),false,true)
+        short_edges(mut grown,(sparse-over).to_f64())
+        let regular=joined_wall(grown,(sparse-over).to_f64(),false,true)
+        // PrintObject::discover_vertical_shells filters the regularized
+        // shape before clipping it to the fill. A short enclosed patch
+        // can return to sparse infill if it does not cover the cavity.
+        let size=shell_area(regular)
+        if size<spacing.to_f64()*800000.0 {
+            let polygon=integer_ring(regular)
+            let enclosed=diff(polygon,integer_ring(previous)).is_empty() && diff(polygon,integer_ring(above)).is_empty()
+            if size<spacing.to_f64()*150000.0 || enclosed {
+                let expanded=shell_offset(regular,-spacing.to_f64())
+                if !diff(integer_ring(shell_close(plate,10.0)),integer_ring(expanded)).is_empty() {continue}
+            }
+        }
+        let band=shell_clip(plate,regular,.Intersection)
+        if !band.is_empty() {bands.push(move band)}
+    }
+    move bands
+}
+
+fn shell_area(p:Vec<XY>) -> f64 {
+    let area=0.0f64
+    for i in 0..p.len() {area+=bead_area(p[i],p[(i+1)%p.len()])}
+    area*0.5
+}

@@ -1,0 +1,159 @@
+namespace engineering_slicer
+
+fn replay_fixture() -> MachineScripts {
+    MachineScripts {
+        start:r#"G29.1 Z0
+M140 S[bed_temperature_initial_layer_single]
+M190 S[bed_temperature_initial_layer_single]
+M620 S[initial_no_support_extruder]A
+    T[initial_no_support_extruder]
+M621 S[initial_no_support_extruder]A
+G29.2 S1
+M1002 judge_flag g29_before_print_flag
+M622 J1
+G29 A X{first_layer_print_min[0]} Y{first_layer_print_min[1]} I{first_layer_print_size[0]} J{first_layer_print_size[1]}
+M623
+M1002 judge_flag g29_before_print_flag
+M622 J0
+G28
+M623
+{if curr_bed_type=="Textured PEI Plate"}
+G29.1 Z{-0.04}
+{endif}
+M109 S220"#,
+        end:r#"G1 Z{max_layer_z + 0.5} F900
+G1 X65 Y245 F12000
+M140 S0
+M106 P3 S0
+M104 S0
+{if (max_layer_z + 100.0) < 250}
+G1 Z{max_layer_z + 100.0} F600
+G1 Z{max_layer_z + 98.0}
+{else}
+G1 Z250 F600
+G1 Z248
+{endif}"#,
+        change:"; layer num/total_layer_count: {layer_num+1}/[total_layer_count]\nM73 L{layer_num+1}\nM991 S0 P{layer_num}",
+        timelapse:";========Date fixture\nM622 J1\nM971 S11 C10 O0\nM623\n"
+    }
+}
+
+fn replay_sample() -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let scripts=replay_fixture()
+    let box=[88.0f64,113.0,80.0,30.0]
+    let body=std.bytes.Bytes.new()
+    body.push_str("; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; LAYER_HEIGHT: 0.2\nG1 E-.8 F1800\n; layer num/total_layer_count: 1/1\nM73 L1\nM991 S0 P0\nG1 Z.4 F30000\n")
+    body.push_str(scripts.timelapse)
+    body.push_str("G1 X88 Y113\nG1 Z.2\nG1 E.8 F1800\nG1 F3000\nG1 X89 Y113 E.035\nG1 E-.8 F1800\nG17\nG3 Z.6 I1.217 J0 P1  F30000\n")
+    let code=machine_program(box,0.2,"supertack",scripts,body,Stats{strokes:1})?
+    let text=std.text.from_utf8_slice(code)?
+    "; HEADER_BLOCK_START\n; total layer number: 1\n; max_z_height: 0.20\n; curr_bed_type = Supertack Plate\n; EXECUTABLE_BLOCK_START\nM73 P0 R2\n${text}M73 P100 R0\n; EXECUTABLE_BLOCK_END\n\n"
+}
+
+fn replay_zip(text:str,plate:str) -> Vec<u8> fails {zip.Error} {
+    let archive=zip.Archive.new()
+    archive.put("Metadata/plate_1.gcode",text,.Deflated)?
+    archive.put("Metadata/plate_1.gcode.md5",hex_digest(std.crypto.md5(text)),.Deflated)?
+    archive.put("Metadata/plate_1.json","{\"nozzle_diameter\":0.4,\"bed_type\":\"$plate\",\"first_extruder\":0,\"filament_ids\":[0],\"is_seq_print\":false,\"bbox_all\":[88,113,168,143]}",.Deflated)?
+    archive.to_bytes()
+}
+
+fn replay_reject(text:str,key:str,value:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    let changed=text.replace(key,value)
+    assert changed!=text
+    let trial:Option<FinalAudit>=try replay_final(changed,replay_fixture(),[88.0f64,113.0,80.0,30.0],"supertack",1,1)
+    assert trial.is_none()
+}
+
+test "final plate checks stored bytes despite recomputed checksums and mismatched metadata" {
+    provide {std.sys.Host} {
+        let text=replay_sample()?
+        let scripts=replay_fixture()
+        let r=read_x1c(replay_zip(text,"supertack_plate")?,scripts,false,"")?
+        assert r.checksum_verified && r.x1c_audit.checked && r.x1c_audit.motion.deposited_moves==1
+        assert r.x1c_audit.layer_changes==1 && r.x1c_audit.bed_c==45 && r.x1c_audit.progress_updates==2
+        let bad=text.replace("M104 S0","M104 S220")
+        let _code=checked_plate(replay_zip(bad,"supertack_plate")?)?
+        let shutdown:Option<Evidence>=try read_x1c(replay_zip(bad,"supertack_plate")?,scripts,false,"")
+        let wrong:Option<Evidence>=try read_x1c(replay_zip(text,"textured_plate")?,scripts,false,"")
+        assert shutdown.is_none() && wrong.is_none()
+        assert tools_list().contains("x1c_audit")
+    }
+}
+
+test "final plate keeps progress separate from startup shutdown and extrusion" {
+    provide {std.sys.Host} {
+        let text=replay_sample()?
+        let added=text.replace("M109 S220","M73 P12 R1\nM109 S220").replace("M104 S0","M73 P99 R0\nM104 S0")
+        let clean=std.bytes.Bytes.new()
+        assert unwrap_progress(added,"",mut clean,"supertack",1,1)?==4
+        let empty=std.bytes.Bytes.new()
+        assert unwrap_progress(text,clean,mut empty,"supertack",1,1)?==2 && empty.len()==0
+        let mismatch:Option<u64>=try unwrap_progress(text.replace("E.035","E.030"),clean,mut empty,"supertack",1,1)
+        assert mismatch.is_none()
+        replay_reject(added,"P99 R0","P10 R0")?
+        replay_reject(added,"P99 R0","P99 R2")?
+        replay_reject(added,"M73 P12 R1","M73 P12 R1 M82")?
+        replay_reject(text,"M73 P100 R0","M73 P99 R0")?
+        replay_reject(text,"; total layer number: 1","G91")?
+        replay_reject(text,"M190 S45","M190 S55")?
+        replay_reject(text,"M83 ;","M82 ;")?
+        replay_reject(text,"; EXECUTABLE_BLOCK_END","; EXECUTABLE_BLOCK_END\nG91")?
+    }
+}
+
+test "final plate refuses broken layer notifications camera boundaries and lift order" {
+    provide {std.sys.Host} {
+        let t=replay_sample()?
+        replay_reject(t,"; Z_HEIGHT: 0.2","; Z_HEIGHT: 0.4")?
+        replay_reject(t,"M73 L1","M73 L2")?
+        replay_reject(t,"M991 S0 P0","M991 S0 P1")?
+        replay_reject(t,"M623\n","")?
+        replay_reject(t,"G17\n","")?
+        replay_reject(t,"G3 Z.6","G3 Z.4")?
+        replay_reject(t,"I1.217","I2.217")?
+        replay_reject(t,"P1  F30000","P2  F30000")?
+    }
+}
+
+test "final plate refuses modal changes duplicate words and unsupported model moves" {
+    provide {std.sys.Host} {
+        let t=replay_sample()?
+        for command in ["M82","G91","G20","G92 E10","T1","M104 S260","G1 F0","G1 X1 X89","G1 E.9","G1 E.1.2","G1 Y1e5","G1 X89 Q0","G1 X","G1 F600 G91"] {
+            replay_reject(t,"G1 F3000","G1 F3000\n$command")?
+        }
+        replay_reject(t,"G1 X89","G1 X251")?
+    }
+}
+
+test "final plate replays both real X1C profiles when installed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let scripts=x1c_scripts()?
+            for bed in ["supertack","textured-pei"] {
+                let opts=arguments(["package","examples/coupon.stl","--plate",bed.clone()])?
+                let data=Vec.new<u8>()
+                let report=execute_job("package",opts,"",true,mut data)?
+                let r=read_x1c(move data,scripts,false,"")?
+                assert r.x1c_audit.plate==bed && r.x1c_audit.layer_changes==40 && r.x1c_audit.helical_lifts==40
+                assert r.x1c_audit.motion.deposited_moves==report.stats.strokes && r.x1c_audit.motion.arc_moves==419
+            }
+        }
+    }
+}
+
+test "final plate distinguishes pocket transfers from end lifts and scheduled from deposited layers" {
+    provide {std.sys.Host} {
+        let text=replay_sample()?
+        let trip="G17\nG3 Z.6 I1.187 J-.27 P1  F30000\nG1 X91 Y114 Z.6\nG1 Z.2\n"
+        let added=text.replace("G17\n","${trip}G17\n")
+        let planned=added.replace("; max_z_height: 0.20","; max_z_height: 0.40").replace("1/1","1/2")
+        let box=[88.0f64,113.0,80.0,30.0]
+        let a=replay_final(planned,replay_fixture(),box,"supertack",1,1)?
+        assert a.motion.spiral_transfers==1 && a.helical_lifts==1 && a.layer_changes==1 && a.scheduled_layers==2
+        replay_reject(planned,"1/2","1/1")?
+        replay_reject(added,"I1.187","I1.987")?
+        replay_reject(added,"X91 Y114 Z.6","X91 Y114 Z.4")?
+        replay_reject(added,"G1 Z.2\nG17","G1 Z.4\nG17")?
+    }
+}

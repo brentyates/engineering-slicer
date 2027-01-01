@@ -1,0 +1,87 @@
+namespace engineering_slicer
+
+test "Pin routes reserve the correct plate coordinates, heights and tip sides" {
+    let pin=PinAudit{required_mm:1.7,start:V{x:129.4,y:126.0,z:1.9},end:V{x:129.4,y:126.0,z:4.0}}
+    let pins:Vec<PinAudit> = [pin.clone()]
+    let bed=strand_slice()
+    reserve_lanes(mut bed,pins,0,0.20,0)
+    for r in bed.rows {assert r.is_empty()}
+    let room=strand_slice()
+    reserve_lanes(mut room,pins,7,0.20,0)
+    assert strand_x(61)==128000 && strand_x(62)==130000
+    assert room.rows[61].is_empty() && room.rows[62].len()==1
+    assert room.rows[62][0].lo<=126935 && room.rows[62][0].hi>=129065
+    let tip=strand_slice()
+    reserve_lanes(mut tip,pins,7,0.20,1)
+    assert tip.rows[61].len()==1
+    let other=strand_slice()
+    reserve_lanes(mut other,pins,7,0.20,-1)
+    assert other.rows[61].is_empty()
+}
+
+test "Pin routes clip long oblique segments to each lane and each layer" {
+    let room=strand_slice()
+    let pins:Vec<PinAudit> = [PinAudit{required_mm:1.0,start:V{x: -372.0,y: -374.0,z:1.3},end:V{x:628.0,y:626.0,z:1.3}}]
+    reserve_lanes(mut room,pins,10,0.12,0)
+    for k in 0..122u64 {
+        assert room.rows[k].len()==1
+        let v=room.rows[k][0]
+        assert v.lo<=strand_x(k)-1429 && v.hi>=strand_x(k)+1429 && v.hi-v.lo<2900
+    }
+    let upper=strand_slice()
+    reserve_lanes(mut upper,pins,18,0.12,0)
+    assert upper.rows[61].is_empty()
+}
+
+test "Pin routes apply, verify, reopen with the job and clear without losing Strand support" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let f="examples/bore-x.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--experimental","--orientation","z","--support","--limit-wipes","true"])?)?
+        d.sides=side_catalog(d)?
+        let id=d.sides.openings[1].id.clone()
+        assert gauge_request(mut d,"group=pins&d-$id=6&g-$id=0.1&entry-$id=through&depth-$id=&extra-$id=0.03&reserve=true")?
+        assert d.job.pin_routes.is_empty() && d.orientations.routed.len()==1
+        assert d.orientations.insertions[0].through_mm>7.9
+        assert pose_allowed(d.orientations.poses[2])
+        command(mut d,"pose-2")?
+        assert d.job.support_base=="strand" && d.job.pin_routes[0].entry=="through"
+        let raw=model_archive(d.board,d.plan,d.job)?
+        let job=saved_job(raw,true)?
+        assert job.pin_routes.len()==1 && job.pin_routes[0].opening==id
+        slice_plate(mut d)?
+        let data=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        assert hex_digest(std.crypto.sha256(data))==d.gauge_sha256
+        assert job.pin_routes[0].support_extra_mm==0.03
+        check_clearance_form(mut d,"pin_edge_mm=0.05")?
+        let r=d.project_check
+        assert r.passed && r.clearance.checked && r.clearance.edge_mm==0.05 && r.clearance.routes.len()==1
+        assert r.clearance.routes[0].support_extra_mm==0.03 && r.clearance.routes[0].pin_mm==6.0
+        assert r.program_sha256==d.gauge_sha256
+        let tmp=std.r#test.TempDir.with_prefix("pin-trial")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"pin.3mf")
+        std.sys.Fs.write_atomic(path,raw)?
+        let opts=arguments(["check-project","pin.3mf","--plate","supertack","--experimental","--pin-edge-mm","0.05"])?
+        let cli=project_command(opts,tmp.path())?
+        assert cli.passed && std.json.encode(cli.clearance)==std.json.encode(r.clearance)
+        let args=std.json.Value.parse(r#"{"model":"pin.3mf","plate":"supertack","experimental":true,"pin_edge_mm":0.05}"#)?
+        let tool=call_tool("check_project",args,tmp.path())
+        assert tool.contains(std.json.encode(cli.clearance))
+        assert std.bytes.eq(std.sys.Fs.read(path)?,raw)
+        let altered=d.plan.clone()
+        altered.pin_axes[0].required_mm=20.0
+        let invalid:Option<bool>=try route_test(altered,d.job,data)
+        assert invalid.is_none()
+        d.preview=false
+        command(mut d,"clear-routes")?
+        assert d.job.pin_routes.is_empty() && d.job.support_base=="strand" && d.gauge_sha256.is_empty()
+        history(mut d,true)?
+        assert d.job.pin_routes.len()==1
+    }
+}
+
+fn route_test(plan:Plan,job:Job,data:[u8]) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    verify_routes(plan,job,data)?
+    true
+}

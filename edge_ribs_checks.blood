@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+test "edge ribs require a continuous requested inner perimeter between lanes" {
+    let sites=Vec.new<EdgeSite>()
+    let roof:Vec<i64>=[4,127958,39000,134000,39000,134000,50000,127958,50000]
+    let targets=Vec.new<RoofStrip>()
+    for i in 160..191u64 {targets.push(RoofStrip{row:i,left:128.0,right:129.0})}
+    edge_sites(roof,targets,5,mut sites)
+    assert sites.is_empty()
+    targets.push(RoofStrip{row:191,left:128.0,right:129.0})
+    edge_sites(roof,targets,5,mut sites)
+    assert sites.len()==1 && sites[0].x==128560 && sites[0].lo==40000 && sites[0].hi==48000
+    targets[18].right=128.30
+    edge_sites(roof,targets,5,mut sites)
+    assert sites.len()==1
+    targets[18].right=129.0
+    edge_sites([4,127398,39000,134000,39000,134000,50000,127398,50000],targets,5,mut sites)
+    assert sites.len()==1
+}
+
+test "edge ribs reject a blocked foundation and clip longer runs before ranking" {
+    let stack=Vec.new<Section>()
+    for i in 0..7u64 {stack.push(Section{index:i,valid:true,paths:[]})}
+    let s=EdgeSite{layer:5,x:128560,lo:40000,hi:50000}
+    let t=EdgeSite{layer:7,x:130800,lo:40000,hi:49000}
+    let a=edge_choice(stack.view_of(),[s,t],0)
+    assert a.layer==5 && a.hi-a.lo==10000
+    stack[1].paths=[4,128000,44000,129000,44000,129000,45000,128000,45000]
+    assert edge_choice(stack.view_of(),[s],0).layer==0
+    assert edge_choice(stack.view_of(),[s,t],0).layer==7
+    stack[1].paths=[]
+    stack[3].paths=[4,128000,49000,129000,49000,129000,50000,128000,50000]
+    let b=edge_choice(stack.view_of(),[s],0)
+    assert b.layer==5 && b.hi==48738 && b.lo==40000
+}
+
+test "edge ribs readback refuses duplicate or shortened midpoint lines" {
+    let grid=edge_grid()
+    let line=WallMark{a:XY{x:128.56,y:40.0},b:XY{x:128.56,y:50.0}}
+    let report=verify_canopy([[line],[line],[]],grid,ObliqueReport{},RingTip{})
+    assert report.unsupported_layer==0 && report.edge_planes==2 && report.edge_x_mm==128.56
+    let changed=WallMark{a:XY{x:128.56,y:40.0},b:XY{x:128.56,y:49.95}}
+    assert verify_canopy([[line],[changed]],grid,ObliqueReport{},RingTip{}).unsupported_layer==2
+    assert verify_canopy([[line,line]],grid,ObliqueReport{},RingTip{}).unsupported_layer==1
+    assert verify_canopy([[line],[],[line]],grid,ObliqueReport{},RingTip{}).unsupported_layer==3
+}
+
+test "edge ribs UI and MCP expose one opt-in process and preserve project settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/ledge.obj"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--experimental","--plate","supertack","--support","--orientation","z","--support-base","edge_ribs"])?)?
+        assert tools_list().contains("edge_ribs")
+        command(mut d,"up49")?
+        assert d.job.brim_type=="auto_brim"
+        let opts=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut opts,d.job)?
+        let saved=to_job(opts,"plan","balanced")?
+        assert saved.support_base=="edge_ribs" && edge_process(saved)
+        saved.brim_type="slotted_landings"
+        assert !edge_process(saved)
+        saved.brim_type="no_brim"
+        saved.walls=1
+        assert !edge_process(saved)
+        saved.walls=2
+        saved.nozzle_mm=0.6
+        assert !edge_process(saved)
+    }
+}
+
+// Optional replay with private, locally generated archives. A matched
+// count alone could hide a moved or missing original support. Subtract
+// the control multiset on every plane, preserving relative E and copies.
+test "edge archive replay preserves every slim line and adds one continuous column" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("EDGE_PAIRS") is .Some(dir) {
+            for name in ["cabR-fixed","cabL-fixed"] {
+                let left=checked_plate(std.sys.Fs.read("$dir/$name.control.3mf")?)?
+                let right=checked_plate(std.sys.Fs.read("$dir/$name.gcode.3mf")?)?
+                let a=deposit_ranges(left.view_of())?
+                let b=deposit_ranges(right.view_of())?
+                assert a.len()==b.len() && a.len()>=823
+                let l=DepositCursor{}
+                let r=DepositCursor{}
+                let first=""
+                let steady=""
+                for i in 0..a.len() {
+                    let x=deposit_layer(left.view_of()[a[i].begin..a[i].end],mut l,i+1)?
+                    let y=deposit_layer(right.view_of()[b[i].begin..b[i].end],mut r,i+1)?
+                    assert x.model==y.model && x.brim==y.brim && x.feeds==y.feeds && x.known && y.known
+                    if i>=821 {assert x.support==y.support;continue}
+                    assert y.support.len()==x.support.len()+1
+                    let j=0u64
+                    let extra=""
+                    for key in y.support {
+                        if j<x.support.len() && key==x.support[j] {j+=1;continue}
+                        assert extra.is_empty()
+                        extra=key.clone()
+                    }
+                    assert j==x.support.len()
+                    let fields=extra.split(" ")
+                    assert fields.len()==6 && fields[0]=="49" && fields[3]=="0" && fields[4]=="0"
+                    let start=seat_deposit(fields[1])
+                    let end=seat_deposit(fields[2])
+                    let is_right=name=="cabR-fixed"
+                    assert micron(start.x)==if is_right {72560} else {183440}
+                    assert start.x==end.x
+                    assert micron(start.y)==if is_right {84750} else {85500}
+                    assert micron(end.y)==if is_right {100750} else {100042}
+                    if i==0 {first=extra.clone()}
+                    else if i==1 {steady=extra.clone()}
+                    else {assert extra==steady}
+                }
+                std.sys.Stdio.write_out("$name first $first steady $steady\n")?
+            }
+        }
+    }
+}

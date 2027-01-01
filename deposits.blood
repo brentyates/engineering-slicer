@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+// The signed-off comparison remains verify_paths. This narrower comparison
+// accepts only our single-plate experimental X1C output and asks whether the
+// same deposition commands survived a support routing change.
+@derive(std.Json)
+struct DepositCheck {
+    command_prefix_layers:u64=0, command_prefix_count:u64=0, required_prefix:u64=0, prefix_passed:bool=false
+    command_note:str="Initial layer commands including travel, support order, retractions, fans and acceleration. Ignores comments, surrounding whitespace and M73 percent/time rows. Excludes startup and shutdown. No byte or physical equality implied."
+    model_prefix_layers:u64=0, model_prefix_moves:u64=0, model_feed_prefix_layers:u64=0
+    support_prefix_layers:u64=0
+    prefix_note:str="Consecutive shared layers from the bed. Feed prefix also requires a known equal modal F on each model extrusion. Support prefix uses the separate support comparison. These checks do not include fan state, actual velocity or thermal history."
+    same_above_first:bool=false, last_model_difference:u64=0, last_support_difference:u64=0
+    same_deposits:bool=false, same_model_and_support:bool=false, first_brim_difference:u64=0
+    reference_brim:u64=0, candidate_brim:u64=0
+    reference_layers:u64=0, candidate_layers:u64=0
+    reference_model:u64=0, candidate_model:u64=0
+    reference_support:u64=0, candidate_support:u64=0
+    first_model_difference:u64=0, first_support_difference:u64=0
+    note:str="Per layer, compare directed model deposits in order and support deposits with multiplicity, allowing straight support reversal. Checks geometry and relative E at export precision. Reports first-layer brim separately. Excludes travel, feed, cooling, machine actions and print quality."
+}
+
+struct DepositCursor {
+    feed:f32=0.0
+    step:f64=0.20
+    x:i64=0, y:i64=0, z:i64=0, positioned:bool=false, role:str=""
+}
+struct DepositLayer { feeds:Vec<f32> = [], known:bool=true, brim:Vec<str> = [], model:Vec<str> = [], support:Vec<str> = [] }
+
+fn deposit_layer(bytes:[u8],mut state:DepositCursor,number:u64) -> DepositLayer needs {std.sys.Stdio} fails {std.Malformed} {
+    let layer=DepositLayer{}
+    let pos=0u64
+    while pos<bytes.len() {
+        let end=std.num.min(bytes.len(),std.bytes.find(bytes,pos,bytes.len(),"\n"))
+        let row=bytes[pos..end]
+        pos=end+1
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            state.role=std.text.from_utf8_slice(row[11..])?
+        }
+        if row.len()<2 {continue}
+        if std.bytes.eq(row[..2],"T0") || std.bytes.eq(row[..2],"T1") ||
+           (row.len()>=3 && std.bytes.eq(row[..3],"M82")) {reject("Expected a single spool and relative E")?}
+        if row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+        if row.len()<3 || row[1]<48 || row[1]>51 || row[2]!=32 {reject("Unsupported X1C motion in model body")?}
+        let w=motion_words(row[3..])
+        if w.malformed || w.extra || (w.has_f && !(w.f>0.0 && w.f<=30000.0)) {reject("Invalid move in deposit comparison")?}
+        if w.has_f {state.feed=w.f}
+        let x=state.x
+        let y=state.y
+        if w.has_x {state.x=micron(w.x.to_f64())}
+        if w.has_y {state.y=micron(w.y.to_f64())}
+        if w.has_z {state.z=micron(w.z.to_f64())}
+        if !w.has_x && !w.has_y {continue}
+        if w.e>0.0 {
+            if !state.positioned || state.z!=micron(x1c_z(number,state.step)) || state.role.is_empty() || !w.has_x || !w.has_y || row[1]==48 {
+                reject("Expected labeled planar X1C deposits on the selected layer grid")?
+            }
+            let a=x*1000000+y
+            let b=state.x*1000000+state.y
+            let support=state.role=="support"
+            if support && row[1]==49 && a>b {let tmp=a;a=b;b=tmp}
+            let e=(w.e.to_f64()*100000.0).round().to_i64()
+            let key="${row[1]} $a $b ${micron(w.i.to_f64())} ${micron(w.j.to_f64())} $e"
+            if support {layer.support.push(move key)}
+            else if number==1 && state.role=="Brim" {layer.brim.push(move key)}
+            else {
+                layer.model.push("${state.role} $key")
+                layer.feeds.push(state.feed)
+                if state.feed<=0.0 {layer.known=false}
+            }
+        }
+        if w.has_x && w.has_y {state.positioned=true}
+    }
+    if layer.model.is_empty() && layer.support.is_empty() {reject("Empty deposition layer")?}
+    layer.support.sort()
+    move layer
+}
+
+fn deposit_ranges(data:[u8]) -> Vec<LayerSpan> needs {std.sys.Stdio} fails {std.Malformed} {
+    let spans=layer_spans(data)
+    if spans.is_empty() || spans[spans.len()-1].end==data.len() ||
+       std.bytes.find(data,0,data.len()," experimental X1C export. Hardware untested.")>=spans[0].begin ||
+       std.bytes.find(data,0,data.len(),"M83 ; use relative distances for extrusion")>=spans[0].begin {
+        reject("Use an Engineering Slicer experimental X1C package with relative E")?
+    }
+    move spans
+}
+
+// Old captures and minimal fixtures may omit the process header. They
+// must still deposit at 0.20 mm steps. A fine grid requires a declaration.
+fn deposit_step(data:[u8],end:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let key="\n; layer_height = "
+    let at=std.bytes.find(data,0,end,key)
+    if at>=end {return 0.20}
+    let start=at+key.len()
+    let stop=std.bytes.find(data,start,end,"\n")
+    if stop>=end || std.bytes.find(data,stop,end,key)<end {reject("Ambiguous X1C layer profile")?}
+    if std.bytes.eq(data[start..stop],"0.12") {return 0.12}
+    if !std.bytes.eq(data[start..stop],"0.2") {reject("Unsupported X1C layer profile")?}
+    0.20
+}
+
+fn compare_deposits(a:[u8],b:[u8]) -> DepositCheck needs {std.sys.Stdio} fails {std.Malformed} {
+    let left=deposit_ranges(a)?
+    let right=deposit_ranges(b)?
+    compare_indexed_deposits(a,b,left,right,false)?
+}
+
+// A height search reuses a validated reference index. Compare only the
+// overlapping layers there. A partial pass never grants whole-job equality.
+fn compare_indexed_deposits(a:[u8],b:[u8],left:Vec<LayerSpan>,right:Vec<LayerSpan>,prefix_only:bool) -> DepositCheck needs {std.sys.Stdio} fails {std.Malformed} {
+    if left.is_empty() || right.is_empty() {reject("Missing layer index")?}
+    let result=DepositCheck{reference_layers:left.len(),candidate_layers:right.len()}
+    let step=deposit_step(a,left[0].begin)?
+    if step!=deposit_step(b,right[0].begin)? {reject("Compare plates with equal layer spacing")?}
+    let l=DepositCursor{step}
+    let r=DepositCursor{step}
+    let end=if prefix_only {std.num.min(left.len(),right.len())} else {std.num.max(left.len(),right.len())}
+    for i in 0..end {
+        let x=if i<left.len() {deposit_layer(a[left[i].begin..left[i].end],mut l,i+1)?} else {DepositLayer{}}
+        let y=if i<right.len() {deposit_layer(b[right[i].begin..right[i].end],mut r,i+1)?} else {DepositLayer{}}
+        result.reference_brim+=x.brim.len()
+        result.candidate_brim+=y.brim.len()
+        if result.first_brim_difference==0 && x.brim!=y.brim {result.first_brim_difference=i+1}
+        result.reference_model+=x.model.len()
+        result.reference_support+=x.support.len()
+        result.candidate_model+=y.model.len()
+        result.candidate_support+=y.support.len()
+        let shared=i<left.len() && i<right.len()
+        if shared && result.command_prefix_layers==i {
+            let count=trial_commands(a[left[i].begin..left[i].end],b[right[i].begin..right[i].end])
+            if count>0 {result.command_prefix_layers+=1;result.command_prefix_count+=count}
+        }
+        if shared && result.model_prefix_layers==i && x.model==y.model {
+            result.model_prefix_layers+=1
+            result.model_prefix_moves+=x.model.len()
+            if result.model_feed_prefix_layers==i && x.known && y.known && x.feeds==y.feeds {
+                result.model_feed_prefix_layers+=1
+            }
+        }
+        if shared && result.support_prefix_layers==i && x.support==y.support {result.support_prefix_layers+=1}
+        if x.model!=y.model {
+            result.last_model_difference=i+1
+            if result.first_model_difference==0 {result.first_model_difference=i+1}
+        }
+        if x.support!=y.support {
+            result.last_support_difference=i+1
+            if result.first_support_difference==0 {result.first_support_difference=i+1}
+        }
+    }
+    if prefix_only {return move result}
+    result.same_above_first=left.len()==right.len() && left.len()>1 && result.last_model_difference<=1 && result.last_support_difference<=1
+    result.same_model_and_support=left.len()==right.len() && result.first_model_difference==0 && result.first_support_difference==0
+    result.same_deposits=result.same_model_and_support && result.first_brim_difference==0
+    move result
+}
+
+fn deposits(o:Options,root:str) -> DepositCheck needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    for k in o.data.keys_view() {if k!="model" && k!="reference" && k!="require_prefix" {reject("Expected two plate programs")?}}
+    let left=programs(scoped(root,opt(o,"reference",""))?)?
+    let right=programs(scoped(root,opt(o,"model",""))?)?
+    if left.names.len()!=1 || right.names.len()!=1 {reject("Choose one plate per file")?}
+    let .Some(a)=left.data.get_view(left.names[0]) else {fail std.Malformed{at:0}}
+    let .Some(b)=right.data.get_view(right.names[0]) else {fail std.Malformed{at:0}}
+    let result=compare_deposits(a.view_of(),b.view_of())?
+    require_prefix(mut result,integer(o,"require_prefix",0,1,2000)?)
+    move result
+}

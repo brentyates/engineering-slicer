@@ -1,0 +1,142 @@
+namespace engineering_slicer
+
+// Circle.cpp and ArcFitter.cpp. Coordinates are in mm, with constructed
+// circle centers and midpoints projected to Studio's 1e-5 mm grid.
+@derive(Copy)
+struct TowerFit { center:XY, radius:f64, score:f64 }
+struct TowerWall { contour:Vec<XY> = [], lines:Vec<Stroke> = [], arcs:Vec<Bend> = [], min_x:f64 = 0.0, min_y:f64 = 0.0 }
+
+fn tower_between(a:XY,b:XY,t:f64) -> XY {
+    XY {x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)}
+}
+
+fn tower_grid(p:XY) -> XY {
+    XY {x:(p.x*100000.0).round()/100000.0,y:(p.y*100000.0).round()/100000.0}
+}
+
+fn sample_circle(path:[XY],mid:XY,tolerance:f64) -> Option<TowerFit> {
+    let a = path[0]
+    let end = path[path.len()-1]
+    let x = mid.x-a.x
+    let y = mid.y-a.y
+    let dx = end.x-a.x
+    let dy = end.y-a.y
+    let area = x*dy-y*dx
+    if area.abs()<=0.0001 { return .None }
+    let u = x*x+y*y
+    let v = dx*dx+dy*dy
+    let raw = XY {x:a.x+(u*dy-v*y)/(2.0*area),y:a.y+(v*x-u*dx)/(2.0*area)}
+    let radius = dist(raw,a)
+    if radius>2000.0 { return .None }
+    let center = tower_grid(raw)
+    let score = 0.0
+    for i in 1..path.len() {
+        let p = path[i-1]
+        let q = path[i]
+        if i>1 {
+            let e = dist(p,center)-radius
+            if e.abs()>tolerance { return .None }
+            score+=e*e
+        }
+        let vx = q.x-p.x
+        let vy = q.y-p.y
+        let n = vx*vx+vy*vy
+        if n<=1e-14 { continue }
+        let t = ((center.x-p.x)*vx+(center.y-p.y)*vy)/n
+        if t>0.00001 && t<0.99999 {
+            let e = dist(tower_between(p,q,t),center)-radius
+            if e.abs()>tolerance { return .None }
+            score+=e*e
+        }
+    }
+    .Some(TowerFit {center,radius,score})
+}
+
+fn tower_mid(a:XY,b:XY) -> XY {
+    XY {x:(((a.x+b.x)*100000.0).round().to_i64()/2).to_f64()/100000.0,
+        y:(((a.y+b.y)*100000.0).round().to_i64()/2).to_f64()/100000.0}
+}
+
+fn fitted_circle(path:[XY],tolerance:f64) -> Option<TowerFit> {
+    let n = path.len()
+    if n<3 { return .None }
+    let k = n/2
+    let middle = if n==3 { path[k] } else { tower_mid(path[k-1],path[k+n%2]) }
+    let fit = sample_circle(path,middle,tolerance)
+    if n>3 && fit.is_none() {
+        let score = 1e9
+        for j in 1..n-1 {
+            if j==k { continue }
+            if sample_circle(path,path[j],tolerance) is .Some(c) {
+                if c.score<score { score=c.score;fit=.Some(c) }
+            }
+        }
+    }
+    fit
+}
+
+fn sample_bend(path:[XY],length_mm:f64,tolerance:f64) -> Option<Bend> {
+    let n=path.len()
+    let .Some(c) = fitted_circle(path,tolerance) else { return .None }
+    let a = path[0]
+    let b = path[n-1]
+    let i = c.center.x-a.x
+    let j = c.center.y-a.y
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let sweep = std.f64.atan2(j*dx-i*dy,i*(i-dx)+j*(j-dy))
+    if sweep.abs()<0.0001 || (sweep.abs()*c.radius-length_mm).abs()>=0.05*length_mm { return .None }
+    let p = path[n-2]
+    let theta = std.f64.atan2(j*(p.x-a.x)-i*(p.y-a.y),i*(i-p.x+a.x)+j*(j-p.y+a.y))
+    if theta*sweep<0.0 || theta.abs()>sweep.abs() { return .None }
+    .Some(Bend {offset:XY{x:i,y:j},radius:c.radius,sweep,error_mm:tolerance,segments:n-1})
+}
+
+// Compute the placement offset from the simplified vertices, including
+// interior points of fitted arcs. Their extrema can differ from the chord.
+fn wall_span(mut wall:TowerWall,path:[XY],curve:Option<Bend>,tolerance:f64) {
+    if path.len()<2 { return }
+    let reduced = Vec.with_capacity<Stroke>(path.len()-1)
+    for k in 1..path.len() { reduced.push(Stroke {a:path[k-1],b:path[k],kind:.Wall}) }
+    simplify_trail(mut reduced,0,tolerance)
+    wall.min_x = wall.min_x.min(path[0].x)
+    wall.min_y = wall.min_y.min(path[0].y)
+    for s in reduced {
+        wall.min_x = wall.min_x.min(s.b.x)
+        wall.min_y = wall.min_y.min(s.b.y)
+    }
+    if curve is .Some(arc) {
+        wall.arcs.push(arc)
+        wall.lines.push(Stroke {a:path[0],b:path[path.len()-1],kind:.Wall,arc:wall.arcs.len().to_u32()})
+    } else { for s in reduced { wall.lines.push(s) } }
+}
+
+fn fit_tower_wall(mut wall:TowerWall,path:Vec<XY>,arcs:bool) {
+    fit_sampled_wall(mut wall,path,arcs,0.1)
+}
+
+fn fit_sampled_wall(mut wall:TowerWall,path:Vec<XY>,arcs:bool,tolerance:f64) {
+    if path.len()<2 { return }
+    if !arcs { wall_span(mut wall,path,.None,tolerance);return }
+    let k = 0u64
+    let straight = 0u64
+    while k+2<path.len() {
+        let last:Option<Bend> = .None
+        let end = k+1
+        let length_mm = dist(path[k],path[end])
+        while end+1<path.len() {
+            length_mm+=dist(path[end],path[end+1])
+            let trial = sample_bend(path.view_of()[k..end+2],length_mm,tolerance)
+            if trial.is_none() { break }
+            last = trial
+            end+=1
+        }
+        if last.is_some() {
+            wall_span(mut wall,path.view_of()[straight..k+1],.None,tolerance)
+            wall_span(mut wall,path.view_of()[k..end+1],last,tolerance)
+            straight = end
+        }
+        k=end
+    }
+    wall_span(mut wall,path.view_of()[straight..],.None,tolerance)
+}

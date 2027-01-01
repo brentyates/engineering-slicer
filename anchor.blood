@@ -1,0 +1,157 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct AnchorReport {
+    loops:u64=0, pitch_mm:f64=0.0, width_mm:f64=0.0, gap_mm:f64=0.0
+    nominal_area_mm2:f64=0.0, layer2_overlap_mm2:f64=0.0,
+    trimmed_support_mm:f64=0.0, clipped_segments:u64=0
+}
+
+fn anchor_key(p:XY) -> i64 {
+    let x=(p.x*100000.0).round().to_i64()+500000000
+    let y=(p.y*100000.0).round().to_i64()+500000000
+    x*1000000000+y
+}
+
+// Work in plate coordinates after seam selection. A first-layer section
+// can be much wider than the toolpath actually deposited on a tapered tip.
+fn anchor_outline(layer:Layer) -> Vec<XY> {
+    let keys=Vec.new<i64>()
+    let seen=Set.new<i64>()
+    for line in layer.lines {
+        if line.dry || line.kind==.Support || line.kind==.Skirt || line.kind==.Brim {continue}
+        for p in [line.a,line.b] {
+            let key=anchor_key(p)
+            if seen.insert(key) {keys.push(key)}
+        }
+        if line.arc!=0 {
+            let bend=layer.arcs[line.arc.to_u64()-1]
+            // r * (1 - cos(theta/2)) <= r * theta² / 8, sagitta <= 2 µm.
+            let n=(bend.sweep.abs()*(bend.radius/0.016).sqrt()).ceil().to_u64()
+            for k in 1..n {
+                let key=anchor_key(arc_point(line.a,bend,k.to_f64()/n.to_f64()))
+                if seen.insert(key) {keys.push(key)}
+            }
+        }
+    }
+    keys.sort()
+    let hull=Vec.new<XY>()
+    hull_chain(keys,false,mut hull)
+    hull_chain(keys,true,mut hull)
+    for p in mut hull {p.x*=0.00001;p.y*=0.00001}
+    move hull
+}
+
+@derive(Copy)
+struct AnchorRay { base:XY, dir:XY }
+
+// Intersect consecutive tangents to the round offset. Reuse directions
+// at every radius, including the two support clearance boundaries. The
+// minimum normal spacing is the pitch even at a sharp convex corner.
+fn anchor_rays(hull:Vec<XY>,radius:f64) -> Vec<AnchorRay> {
+    let rays=Vec.new<AnchorRay>()
+    let n=hull.len()
+    let step=(0.032/radius).sqrt().min(0.16)
+    for i in 0..n {
+        let p=hull[i]
+        let u=normal(hull[(i+n-1)%n],p)
+        let v=normal(p,hull[(i+1)%n])
+        let angle=std.f64.atan2(u.x*v.y-u.y*v.x,u.x*v.x+u.y*v.y)
+        let pieces=(angle/step).ceil().max(1.0).to_u64()
+        let delta=angle/pieces.to_f64()
+        let scale=1.0/std.f64.cos(0.5*delta)
+        for k in 0..pieces {
+            let (s,c)=std.f64.sin_cos((k.to_f64()+0.5)*delta)
+            rays.push(AnchorRay{base:p,dir:XY{x:(u.x*c-u.y*s)*scale,y:(u.y*c+u.x*s)*scale}})
+        }
+    }
+    move rays
+}
+
+fn anchor_ring(rays:Vec<AnchorRay>,radius:f64) -> Vec<XY> {
+    let ring=Vec.new<XY>()
+    for r in rays {ring.push(XY{x:r.base.x+radius*r.dir.x,y:r.base.y+radius*r.dir.y})}
+    move ring
+}
+
+fn anchor_piece(mut out:Vec<Stroke>,source:Stroke,lo:f64,hi:f64) -> f64 {
+    let length=dist(source.a,source.b)*(hi-lo)
+    if length<0.1 {return 0.0}
+    let s=source
+    let dx=s.b.x-s.a.x
+    let dy=s.b.y-s.a.y
+    s.b=XY{x:s.a.x+hi*dx,y:s.a.y+hi*dy}
+    s.a=XY{x:s.a.x+lo*dx,y:s.a.y+lo*dy}
+    out.push(s)
+    length
+}
+
+// Subtract only the annulus. A support inside a bore or a reentrant
+// corner can lie inside the hull and must survive the cut.
+fn trim_anchor(mut out:Vec<Stroke>,s:Stroke,inner:Vec<XY>,outer:Vec<XY>) -> f64 {
+    let cut=inside_interval(s.a,s.b,outer)
+    if cut.hi<=cut.lo {out.push(s);return 0.0}
+    let core=inside_interval(s.a,s.b,inner)
+    if core.lo==0.0 && core.hi==1.0 {out.push(s);return 0.0}
+    let kept=anchor_piece(mut out,s,0.0,cut.lo)
+    kept+=anchor_piece(mut out,s,core.lo,core.hi)
+    kept+=anchor_piece(mut out,s,cut.hi,1.0)
+    (dist(s.a,s.b)-kept).max(0.0)
+}
+
+// Project the next model section onto the nominal band using the same
+// micron grid as sections. This flags possible welding under a flare.
+fn covered_section(rays:Vec<AnchorRay>,radius:f64,section:Vec<i64>) -> f64 {
+    let points=Vec.new<Point>()
+    for v in anchor_ring(rays,radius) {
+        points.push(Point{x:micron(v.x),y:micron(v.y)})
+    }
+    let boundary=Vec.new<i64>()
+    append_ring(mut boundary,points)
+    let cut=inside(section,boundary)
+    if cut.is_empty() {return 0.0}
+    contact_shape(cut).area
+}
+
+fn add_anchor(mut layer:Layer,job:Job,sections:Vec<Section>) -> AnchorReport needs {std.sys.Stdio} fails {std.Malformed} {
+    let hull=anchor_outline(layer)
+    if hull.len()<3 {reject("Anchor needs a printable first-layer outline")?}
+    let pitch=brim_pitch(job)*0.00001
+    let loops=(job.brim_width/pitch).floor().to_u64()
+    let width=loops.to_f64()*pitch
+    let gap=job.brim_object_gap
+    let report=AnchorReport{loops,pitch_mm:pitch,width_mm:width,gap_mm:gap}
+    let limit=width+gap+pitch+0.002
+    let rays=anchor_rays(hull,limit)
+    if sections.len()>1 && !sections[1].paths.is_empty() {
+        let top=sections[1].paths
+        let outside=covered_section(rays,gap+width+0.5*pitch,top)
+        let inside_area=covered_section(rays,gap+0.5*pitch,top)
+        report.layer2_overlap_mm2=(outside-inside_area).max(0.0)
+    }
+    let inner=if gap<=0.002 {hull.clone()} else {anchor_ring(rays,gap-0.002)}
+    let outer=anchor_ring(rays,limit)
+    let lines=Vec.new<Stroke>()
+    for j in 0..loops {
+        let ring=anchor_ring(rays,gap+(loops-j).to_f64()*pitch)
+        let a=ring[0]
+        let seam=true
+        for i in 1..ring.len()+1 {
+            let b=ring[i%ring.len()]
+            if arc_component(a.x)==arc_component(b.x) && arc_component(a.y)==arc_component(b.y) {continue}
+            lines.push(Stroke{a,b,kind:.Brim,seam})
+            report.nominal_area_mm2+=dist(a,b)*pitch
+            a=b
+            seam=false
+        }
+    }
+    for line in layer.lines {
+        if line.kind==.Support {
+            if line.arc!=0 || line.dry {reject("Anchor requires straight first-layer support strokes")?}
+            let removed=trim_anchor(mut lines,line,inner,outer)
+            if removed>0.0 {report.trimmed_support_mm+=removed;report.clipped_segments+=1}
+        } else {lines.push(line)}
+    }
+    layer.lines=move lines
+    move report
+}

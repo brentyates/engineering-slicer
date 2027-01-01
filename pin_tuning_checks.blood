@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+test "support loss charges samples individually even when the total is unchanged" {
+    let strips:Vec<RoofStrip>=[RoofStrip{row:60,left:80.0,right:81.0}]
+    let old=RoofPin{layer:9,target_sha256:roof_signature(9,strips),bands:"21"}
+    let candidate=old.clone()
+    candidate.bands="12"
+    let loss=SupportLoss{}
+    assert measure_pin_loss(mut loss,old,candidate,strips)
+    assert loss.points==1 && loss.near_mm2==0.125 && loss.new_far_mm2==0.0
+    assert loss.first_layer==9 && loss.first_x_mm==80.25 && loss.first_y_mm==13.125
+    let worse=SupportLoss{}
+    candidate.bands="20"
+    assert measure_pin_loss(mut worse,old,candidate,strips)
+    assert worse.points==1 && worse.near_mm2==0.0 && worse.new_far_mm2==0.125
+    candidate.bands="2"
+    assert !measure_pin_loss(mut worse,old,candidate,strips)
+    candidate.bands="22"
+    candidate.target_sha256="different"
+    assert !measure_pin_loss(mut worse,old,candidate,strips)
+}
+
+fn tune_bound(mm:f64) -> FitBound {
+    FitBound{margin_mm:mm,fits:true,model_margin_mm:0.12,removable_margin_mm:mm,model_layer:4,model_role:"Outer wall",removable_layer:2,removable_role:"support"}
+}
+fn tune_fixture(label:str,gap:f64) -> PinReplay {
+    PinReplay{label:label.clone(),opening:"$label-ABC",pin_mm:1.5,radial_mm:0.1,entry:"through",depth_mm:0.0,support_extra_mm:0.0,
+        nominal:tune_bound(gap+0.03),wider:tune_bound(gap)}
+}
+test "avoid ties, partial entries and limits in permanent material" {
+    let c=ClearanceCheck{checked:true,routes:[tune_fixture("X3",0.05),tune_fixture("X2",0.02)]}
+    assert weakest_route(c)==1 && pin_tune_target(c).is_empty()
+    c.routes[1].entry="either"
+    assert pin_tune_target(c)=="partial_entry"
+    c.routes[1].entry="through"
+    c.routes[1].wider.model_margin_mm=0.019
+    assert pin_tune_target(c)=="model_limited"
+    c.routes[1].wider=tune_bound(0.05)
+    assert pin_tune_target(c)=="tied_minimum"
+    c.routes[1].wider=tune_bound(0.01)
+    c.routes[1].wider.removable_role="Brim"
+    assert pin_tune_target(c)=="other_material"
+}
+test "rank the weakest verified margin then gross support loss then the smallest setting" {
+    let a=PinTrial{minimum_mm:0.02,clearance:ClearanceCheck{checked:true,routes:[tune_fixture("X1",0.02),tune_fixture("X2",0.05)]}}
+    let b=a.clone()
+    b.clearance.routes[0]=tune_fixture("X1",0.04)
+    b.extra_mm=0.02
+    b.minimum_mm=0.04
+    b.loss.near_mm2=0.125
+    assert pin_trial_status(a,b,0.0)=="coverage_budget"
+    b.status=pin_trial_status(a,b,0.125)
+    assert b.status=="eligible" && better_pin_trial(b,a)
+    let c=b.clone()
+    c.extra_mm=0.03
+    assert !better_pin_trial(c,b)
+    c.loss.near_mm2=0.10
+    assert better_pin_trial(c,b)
+    c.loss.new_far_mm2=0.12
+    assert pin_trial_status(a,c,2.0)=="new_uncovered_area"
+    c.loss.new_far_mm2=0.0
+    c.clearance.routes[1]=tune_fixture("X2",0.045)
+    assert pin_trial_status(a,c,2.0)=="pin_regression"
+    c.clearance.routes[1].pin_mm=1.49
+    assert pin_trial_status(a,c,2.0)=="different_pins"
+}
+
+test "tuning a saved pin sample preserves all mechanical inputs and reopens exactly" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_TUNE_KIT") else {return}
+        let tmp=std.r#test.TempDir.with_prefix("pin tune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let name="Left-X2.3mf"
+        let source=std.sys.Fs.read(std.path.join(dir,name))?
+        let path=std.path.join(tmp.path(),name)
+        std.sys.Fs.write_atomic(path,source)?
+        let o=arguments(["tune-pins",name.clone(),"--experimental","-o","new.3mf"])?
+        let r=tune_command(o,tmp.path())?
+        assert r.verified && r.saved && r.rows.len()==4 && r.selected==3
+        assert r.rows[0].minimum_mm==0.0145 && r.rows[3].minimum_mm==0.044
+        assert r.rows[3].loss.near_mm2==0.0
+        let trial=std.sys.Fs.read(std.path.join(tmp.path(),"new.3mf"))?
+        let result=saved_job(trial,true)?
+        let job=saved_job(source,true)?
+        job.pin_routes[0].support_extra_mm=0.06
+        assert std.json.encode(result)==std.json.encode(job)
+        let again:Option<PinTuneReport>=try tune_command(o,tmp.path())
+        assert again.is_none() && std.sys.Fs.read(path)? == source
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        d.pin_tune=pin_tune_form(d,"max_loss_mm2=0")?
+        assert d.pin_tune.project==trial
+        command(mut d,"prepare")?
+        assert !d.pin_tune.report.verified && d.pin_tune.project.is_empty()
+    }
+}

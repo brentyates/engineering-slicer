@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct RoofSite {
+    layer:u64=0,z_mm:f64=0.0,center:XY=XY{x:0.0,y:0.0},radius_mm:f64=0.0
+}
+@derive(std.Json)
+struct FullRoof {
+    target_z_mm:f64=0.0
+    candidates:Vec<RoofSite> = []
+    nearby:Vec<RoofSupport> = []
+    crossing:BoreCrossing=BoreCrossing{}
+    control_sha256:str="",control_source_sha256:str="",control_seconds:f64=0.0
+}
+@derive(std.Json)
+struct RoofSupport {
+    layer:u64,marks:u64=0,nearest_mm:f64=0.0
+}
+
+// Ignore other requests only if the whole strip is outside a
+// neighbourhood of the opening. Reject ambiguous strips at the rim.
+fn local_request(b:Bore,strips:Vec<RoofStrip>) -> bool {
+    let center=XY{x:b.x,y:b.y}
+    let hit=false
+    for strip in strips {
+        let y=strip.row.to_f64()*0.25+0.125
+        let a=XY{x:strip.left,y}
+        let d=XY{x:strip.right,y}
+        let r=b.radius+0.40
+        if segment_distance_sq(center,a,d)>r*r {continue}
+        if dist(center,a)>b.radius+0.10 || dist(center,d)>b.radius+0.10 {return false}
+        hit=true
+    }
+    hit
+}
+
+// Only standard layers at the two potential support planes and
+// the two crossing planes. Earlier fine layers still change the
+// ordinal of the wall and must be included in the replay schedule.
+fn crossing_grid_ok(g:MixedGrid,n:u64) -> bool {
+    if n<4 {return false}
+    for i in (n-3)..=n {
+        if fine_plane(g,i) {return false}
+    }
+    true
+}
+
+fn full_candidates(sections:Vec<Section>,roofs:Vec<Vec<RoofStrip>>,g:MixedGrid) -> Vec<RoofSite> {
+    let sites=Vec.new<RoofSite>()
+    for n in 4..std.num.min(sections.len(),roofs.len()) {
+        if !crossing_grid_ok(g,n) || roofs[n-2].is_empty() || roofs[n-1].is_empty() {continue}
+        let paths=sections[n-2].paths
+        let at=0u64
+        while at<paths.len() {
+            if ring_bore(paths,at) is .Some(b) {
+                if b.radius<=3.0 && local_request(b,roofs[n-2]) && local_request(b,roofs[n-1]) &&
+                    closing_profile(sections,n,b) {
+                    sites.push(RoofSite{layer:n,z_mm:replay_z(g,n,0.20),center:XY{x:b.x,y:b.y-2.0},radius_mm:b.radius})
+                }
+            }
+            at+=1+2*paths[at].to_u64()
+        }
+    }
+    move sites
+}
+
+fn roof_support(center:XY,layer:u64,groups:Vec<WallTrace>) -> RoofSupport {
+    let r=RoofSupport{layer}
+    for group in groups {
+        for mark in group.marks {
+            let d=segment_distance_sq(center,mark.a,mark.b).sqrt()
+            if r.marks==0 || d<r.nearest_mm {r.nearest_mm=d}
+            r.marks+=1
+        }
+    }
+    r
+}
+
+fn selected_roof(roof:FullRoof) -> Option<RoofSite> {
+    let pick=RoofSite{}
+    for site in roof.candidates {
+        if roof.target_z_mm>0.0 && (roof.target_z_mm-site.z_mm).abs()>0.001 {continue}
+        if pick.layer>0 {return .None}
+        pick=site
+    }
+    if pick.layer==0 {.None} else {.Some(pick)}
+}
+
+fn inspect_roof(src:[u8],g:MixedGrid,mut roof:FullRoof) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let b=selected_roof(roof) ?? RoofSite{}
+    if b.layer==0 {return "Choose one unambiguous crossing Z from the detected bores"}
+    let n=b.layer
+    let spans=layer_spans(src)
+    if n>=spans.len() || !crossing_grid_ok(g,n) {return "Unexpected crossing schedule"}
+    let window=BandWindow{first:n-2,last:n,step:0.20,band:g,collect_support:true}
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.20}
+    let _scan=scan_window(src,mut scene,mut window)?
+    if window.planes.len()!=3 || window.support.len()!=3 {return "Missing replayed support planes"}
+    for j in 0..2u64 {
+        let row=roof_support(b.center,n-2+j,window.support[j])
+        let close=row.marks>0 && row.nearest_mm<=b.radius_mm+0.75
+        roof.nearby.push(move row)
+        if close {return "A support path approaches the closing bore"}
+    }
+    roof.crossing.layer=n
+    roof.crossing.center=b.center
+    roof.crossing.radius_mm=b.radius_mm
+    if !crossing_lines(src,spans,window,mut roof.crossing)? {return "Ambiguous full-part crossing commands"}
+    crossing_guard(roof.crossing)
+}

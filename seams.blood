@@ -1,0 +1,248 @@
+namespace engineering_slicer
+
+// Rings retain their original winding. The first extrusion is marked so
+// Preview, machine export and the CLI can identify the same wall starts.
+fn seam_index(edges: [Stroke],mode: str,from: XY,layer: u64,part: u64,ring: u64) -> u64 {
+    if mode=="source" { return 0 }
+    if mode=="random" {
+        // Stable across worker counts. Sample by distance so highly tessellated
+        // portions do not attract a disproportionate share of starts.
+        let seed = (layer+1)*104729+(part+1)*65537+(ring+1)*15485863
+        let u = ((seed%2147483647)*48271)%2147483647
+        let fraction = ((u*u)%2147483647).to_f64()/2147483647.0
+        let total: f64 = 0.0
+        for edge in edges { total += dist(edge.a,edge.b) }
+        let along = fraction*total
+        for i in 0..edges.len() {
+            let len = dist(edges[i].a,edges[i].b)
+            if along<len { return if along<len*0.5 { i } else { (i+1)%edges.len() } }
+            along -= len
+        }
+        return 0
+    }
+    let best = 0u64
+    let rank: i64 = -1
+    let score: f64 = -1e30
+    for i in 0..edges.len() {
+        let a = edges[i].a
+        let priority = 0i64
+        let value = a.y
+        if mode=="nearest" {
+            let dx = a.x-from.x
+            let dy = a.y-from.y
+            value = -(dx*dx+dy*dy)
+        } else if mode=="aligned" {
+            // Material is on the left. Prefer an inward corner, then an
+            // outward corner, then use the back-most vertex of a smooth ring.
+            let prev = if i==0 { edges[edges.len()-1].a } else { edges[i-1].a }
+            let b = edges[i].b
+            let x = a.x-prev.x
+            let y = a.y-prev.y
+            let u = b.x-a.x
+            let v = b.y-a.y
+            let cross = x*v-y*u
+            let dot = x*u+y*v
+            if dot<=0.0 || cross.abs()>0.5*dot { priority = if cross<0.0 { 2 } else { 1 } }
+        }
+        if priority>rank || (priority==rank && (value>score || (value==score && a.x>edges[best].a.x))) {
+            best = i
+            score = value
+            rank = priority
+        }
+    }
+    best
+}
+
+fn reverse_edges(mut lines: Vec<Stroke>,begin: u64,end: u64) {
+    for k in 0..(end-begin)/2 {
+        let tmp = lines[begin+k]
+        lines[begin+k] = lines[end-1-k]
+        lines[end-1-k] = tmp
+    }
+}
+
+// Shorten along the original polyline before fitting. Do not erase a small
+// loop or leave a single isolated segment. Return the new exclusive end.
+fn clip_seam(mut lines: Vec<Stroke>,begin: u64,end: u64,gap: f64) -> u64 {
+    clip_wall(mut lines,begin,end,gap,.None)
+}
+
+fn clip_wall(mut lines: Vec<Stroke>,begin: u64,end: u64,gap: f64,origin:Option<XY>) -> u64 {
+    if gap<=0.0 { return end }
+    let left = gap
+    let stop = end
+    while stop>begin+1 {
+        let edge = lines[stop-1]
+        let len = dist(edge.a,edge.b)
+        if len>left+0.001 {
+            let f = left/len
+            let scale = if edge.a.x==edge.b.x || edge.a.y==edge.b.y { 1000000.0 } else { 1000.0 }
+            let p = XY { x:((edge.b.x+f*(edge.a.x-edge.b.x))*scale).round()/scale,
+                         y:((edge.b.y+f*(edge.a.y-edge.b.y))*scale).round()/scale }
+            if origin is .Some(at) {
+                p = clip_local(XY { x:edge.b.x+f*(edge.a.x-edge.b.x),y:edge.b.y+f*(edge.a.y-edge.b.y) },at)
+            }
+            // Keep at least eight times the gap in original perimeter length.
+            let total = gap+len-left
+            let i = begin
+            while i<stop-1 && total<8.0*gap { total += dist(lines[i].a,lines[i].b); i += 1 }
+            if total<8.0*gap { return end }
+            lines[stop-1].b = p
+            return stop
+        }
+        left = (left-len).max(0.0)
+        stop -= 1
+    }
+    end
+}
+
+// Compact in place. Every output range ends before the next unread ring.
+fn finish_walls(mut lines: Vec<Stroke>,mut arcs: Vec<Bend>,mut wipes:Vec<WallWipe>,job: Job,layer: u64,part: u64,incoming: XY,origin:XY,channel:Option<u64>,bores:Vec<BoreAim>,load_angle:f64) {
+    let tol = if job.arc_fitting && job.machine=="x1c" { job.arc_tolerance } else { 0.0 }
+    // A precise loop may restore one dropped lip vertex and split one
+    // edge for the seam. Reserve room for both before reading.
+    let read = 0u64
+    if !bores.is_empty() && !job.arc_fitting && !lines.is_empty() {
+        let size=lines.len()
+        for edge in lines {if edge.seam {read+=2}}
+        let pad=lines[0]
+        for _ in 0..read {lines.push(pad)}
+        for i in 0..size {lines[size+read-1-i]=lines[size-1-i]}
+    }
+    let n = lines.len()
+    let write = 0u64
+    let distributed=job.seam_position=="distributed"
+    let mode=if distributed {"aligned"} else {job.seam_position.clone()}
+    let loop_id = 0u64
+    let pos = incoming
+    while read<n {
+        if !lines[read].seam || lines[read].kind==.Brim {
+            pos = lines[read].b
+            if read!=write { lines[write] = lines[read] }
+            read += 1
+            write += 1
+            continue
+        }
+        let end = read+1
+        while end<n && !lines[end].seam && lines[end].kind==lines[read].kind { end += 1 }
+        let hole = job.machine=="x1c" && wall_loop(lines,read,end,0).hole
+        let start = read+seam_index(lines.view_of()[read..end],mode,pos,layer,part,loop_id)
+        if channel is .Some(at) {
+            if !hole && lines[read].kind==.Wall && mode=="aligned" && at<end-read { start=read+at }
+        }
+        let code=0u16
+        if hole && mode=="aligned" {
+            // For a smooth bore start at the front of the offset polygon.
+            // Keep the concave-corner choice on polygonal holes.
+            let smooth = true
+            let front = read
+            for k in read..end {
+                let edge = lines[k]
+                let prev = lines[if k==read { end-1 } else { k-1 }]
+                let a = normal(edge.a,edge.b)
+                let b = normal(prev.a,prev.b)
+                if a.x*b.x+a.y*b.y<0.9 { smooth=false;break }
+                if edge.a.y<lines[front].a.y || (edge.a.y==lines[front].a.y && edge.a.x<lines[front].a.x) { front=k }
+            }
+            if smooth {
+                start=front
+                if distributed {
+                    let depth=lines[read].wall_depth.to_u64()
+                    if distributed_start(lines.view_of()[read..end],layer,depth,load_angle) is .Some(placement) {
+                        start=read+placement.vertex
+                        code=placement.angle_code
+                    }
+                }
+            }
+        }
+        if start!=read {
+            lines[read].seam = false
+            reverse_edges(mut lines,read,start)
+            reverse_edges(mut lines,start,end)
+            reverse_edges(mut lines,read,end)
+            lines[read].seam = true
+        }
+        if job.machine=="x1c" && hole!=job.print_in_clockwise { turn_loop(mut lines,read,end) }
+        if code!=0 {lines[read].bore_angle=code}
+        if hole && !bores.is_empty() {
+            let placed=Vec.new<Stroke>()
+            if projected_bore(lines.view_of()[read..end],bores,job.seam_gap*0.004,job.arc_tolerance,origin,job.arc_fitting,mut placed,mut arcs,mut wipes) {
+                for edge in placed {lines[write]=edge;write+=1}
+                pos=lines[write-1].b
+                read=end
+                loop_id+=1
+                continue
+            }
+        }
+        let stop = clip_wall(mut lines,read,end,job.seam_gap*0.004,if channel.is_some() { .Some(origin) } else { .None })
+        pos = lines[stop-1].b
+        let raw = if tol>0.0 && stop-read>4 && dist(pos,lines[read].a)<=0.4 {
+            wipe_points(lines.view_of()[read..stop],origin)
+        } else { Vec.new<XY>() }
+        let begin = write
+        write = if hole && !job.experimental && job.seam_position=="aligned" && job.seam_gap>0.0 {
+            compact_bore(mut lines,mut arcs,read,stop,write,tol)
+        } else { compact_ring(mut lines,mut arcs,read,stop,write,tol) }
+        if write-begin<stop-read && !raw.is_empty() {
+            wipes.push(WallWipe { end:pos,points:move raw })
+            lines[begin].wipe=wipes.len().to_u32()
+        }
+        read = end
+        loop_id += 1
+    }
+    lines.truncate(write)
+}
+
+test "wall placement chooses concave corners, back, or nearest and clips in microns" {
+    let ring: Vec<i64> = [6,0,0,12000,0,12000,6000,6000,6000,6000,12000,0,12000]
+    let arcs = Vec.new<Bend>()
+    let lines = Vec.new<Stroke>()
+    perimeter(mut lines,ring,.Wall,mut arcs,0.0)
+    let from = XY { x:12.0,y:0.1 }
+    let aligned = seam_index(lines,"aligned",from,0,0,0)
+    let rear = seam_index(lines,"back",from,0,0,0)
+    let nearest = seam_index(lines,"nearest",from,0,0,0)
+    assert lines[aligned].a.x==6.0 && lines[aligned].a.y==6.0
+    assert lines[rear].a.y==12.0
+    assert lines[nearest].a.x==12.0 && lines[nearest].a.y==0.0
+    let end = clip_seam(mut lines,0,6,0.06)
+    assert end==6 && (dist(lines[5].b,lines[0].a)-0.06).abs()<0.00001
+}
+
+test "seams cross short edges without dropping small rings" {
+    let v = XY { x:0.0,y:0.0 }
+    let p = XY { x:0.01,y:0.0 }
+    let q = XY { x:0.9,y:0.0 }
+    let r = XY { x:0.9,y:0.8 }
+    let lines: Vec<Stroke> = [Stroke { a:v,b:r,kind:.Inner },Stroke { a:r,b:q,kind:.Inner },Stroke { a:q,b:p,kind:.Inner },Stroke { a:p,b:v,kind:.Inner }]
+    let original = lines.clone()
+    assert clip_seam(mut lines,0,4,0.4)==4 && lines[3].b.x==0.0
+    assert clip_seam(mut original,0,4,0.06)==3 && (original[2].b.x-0.06).abs()<1e-7
+}
+
+test "wall modes preserve preview, arc limits and the measured extrusion" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        for mode in ["aligned","nearest","random","source","back"] {
+            let args: Vec<str> = ["studio","examples/coupon.stl","--seam-position",mode.clone()]
+            let d = workspace_for(args[1],arguments(args)?)?
+            slice_plate(mut d)?
+            let before = d.spool.to_str()?
+            assert d.stats.wall_seams==237 && d.stats.max_arc_error_mm<=0.012
+            let report = inspect_program(before,0.0,false)?
+            assert report.arc_moves==d.stats.arc_moves && report.arc_moves>0
+            assert report.extrusion_moves==d.stats.strokes
+            let expected = d.stats.strokes+d.stats.moves_saved
+            assert d.stats.max_flow<=12.0 && (report.path_filament_mm-d.stats.filament_mm).abs()<0.01
+            for op in ["speed","seams","travel","flow","retract","type"] { command(mut d,op)? }
+            assert d.preview && d.spool.to_str()? == before
+            if mode=="random" {
+                slice_plate(mut d)?
+                assert d.spool.to_str()? == before
+            }
+            command(mut d,"up11")?
+            assert !d.preview && !d.job.arc_fitting && d.spool.len()==0
+            slice_plate(mut d)?
+            assert d.stats.strokes==expected && d.stats.arc_moves==0
+        }
+    }
+}

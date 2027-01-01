@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+// A disk around a protected sample contains every possible centerline
+// position satisfying its band. A square is excluded if it misses that
+// disk, or one capsule around a mesh edge contains the entire square.
+// The second condition follows from the 1-Lipschitz distance to an edge.
+// Unresolved leaves never count as a proof.
+@derive(Copy)
+struct TipObstacle { line:WallMark, pad:f64 }
+
+fn tip_obstacles(paths:Vec<i64>,pad:f64,mut out:Vec<TipObstacle>) {
+    for e in edges(paths) {
+        let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+        let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+        out.push(TipObstacle{line:WallMark{a,b},pad})
+    }
+}
+
+fn tip_box_closed(near:Vec<TipObstacle>,t:TipTarget,center:XY,half:f64,mut budget:u64) -> bool {
+    if budget==0 {return false}
+    budget-=1
+    let dx=((center.x-t.p.x).abs()-half).max(0.0)
+    let dy=((center.y-t.p.y).abs()-half).max(0.0)
+    if dx*dx+dy*dy>t.radius*t.radius+1e-9 {return true}
+    let corner=half*1.414213563+0.000001
+    let free=true
+    for edge in near {
+        let d=segment_distance_sq(center,edge.line.a,edge.line.b)
+        let limit=edge.pad-corner
+        if limit>0.0 && d<limit*limit {return true}
+        if d<(edge.pad+corner)*(edge.pad+corner) {free=false}
+    }
+    if free || half<0.0001 {return false}
+    let h=half*0.5
+    for sx in [-1.0f64,1.0] {
+        for sy in [-1.0f64,1.0] {
+            if !tip_box_closed(near,t,XY{x:center.x+sx*h,y:center.y+sy*h},h,mut budget) {return false}
+        }
+    }
+    true
+}
+
+fn tip_blocked_by_edges(all:Vec<TipObstacle>,t:TipTarget) -> bool {
+    let near=Vec.new<TipObstacle>()
+    for edge in all {
+        let limit=t.radius+edge.pad
+        if segment_distance_sq(t.p,edge.line.a,edge.line.b)<limit*limit {near.push(edge)}
+    }
+    let budget=16384u64
+    tip_box_closed(near,t,t.p,t.radius,mut budget)
+}
+
+fn tip_obstructions(sections:[Section],z:u64) -> Vec<TipObstacle> {
+    let blockers=Vec.new<TipObstacle>()
+    tip_obstacles(sections[z].paths,if z==0 {0.672} else {0.632},mut blockers)
+    if z+1<sections.len() {tip_obstacles(sections[z+1].paths,if z==0 {0.252} else {0.212},mut blockers)}
+    move blockers
+}
+
+@derive(Copy,std.Json)
+struct TipGap {
+    checked:bool=false, center_to_model_mm:f64=0.0, center_to_next_mm:f64=0.0
+}
+
+// Plane-wide minima from a support centerline to the nominal part
+// section, not a prediction of the gap between two extruded beads.
+fn tip_model_gap(runs:Vec<WallMark>,boundary:Vec<Edge>) -> f64 {
+    let best=500.0f64
+    for m in runs {
+        if winding(boundary,m.a.x*1000.0,m.a.y*1000.0)!=0 {return 0.0}
+        for e in boundary {
+            let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+            let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+            best=best.min(gap_between(m.a,m.b,a,b))
+        }
+    }
+    best
+}
+
+fn tip_gap(runs:Vec<WallMark>,sections:[Section],z:u64) -> TipGap {
+    if runs.is_empty() || z+1>=sections.len() || sections[z].paths.is_empty() || sections[z+1].paths.is_empty() ||
+        runs.len()*(sections[z].paths.len()+sections[z+1].paths.len())>4000000 {return TipGap{}}
+    TipGap{checked:true,center_to_model_mm:tip_model_gap(runs,edges(sections[z].paths)),
+        center_to_next_mm:tip_model_gap(runs,edges(sections[z+1].paths))}
+}
+
+// Given a confirmed conflict, find a tighter same-plane exclusion by
+// bisection. "excluded_um" is a proved impossibility at that clearance.
+// A smaller value that failed to certify does not establish feasibility.
+@derive(Copy,std.Json)
+struct TipLimit { point:XY, excluded_um:i64 }
+
+fn tip_exclusion(all:Vec<TipObstacle>,t:TipTarget) -> TipLimit {
+    let near=Vec.new<TipObstacle>()
+    for edge in all {
+        let r=t.radius+edge.pad
+        if segment_distance_sq(t.p,edge.line.a,edge.line.b)<r*r {near.push(edge)}
+    }
+    let fixed=near.clone()
+    let high=632i64
+    let low=0i64
+    while high-low>1 {
+        let budget=16384u64
+        let mid=(low+high)/2
+        for j in 0..near.len() {
+            if fixed[j].pad>0.6 {near[j].pad=mid.to_f64()*0.001}
+        }
+        if tip_box_closed(near,t,t.p,t.radius,mut budget) {high=mid} else {low=mid}
+    }
+    TipLimit{point:XY{x:t.p.x,y:t.p.y-2.0},excluded_um:high}
+}

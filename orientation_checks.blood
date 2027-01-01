@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+test "supports stop at the highest printable layer without hiding a real ledge" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--support"])?)?
+        let sections=Vec.new<Section>()
+        for i in 0..3u64 {
+            sections.push(Section{index:i,valid:true,paths:[4,0,0,4000,0,4000,4000,0,4000]})
+        }
+        // A long, narrow horizontal projection that cannot hold a bead.
+        sections.push(Section{index:3,valid:true,paths:[4,0,0,9000,0,9000,250,0,250]})
+        let n=sections.len()-empty_terminal_layers(sections,d.job)
+        assert n==3
+        let flat=pillars(sections.view_of()[..n],d.job,0.2)
+        assert flat.overhangs.is_empty() && flat.masks.len()==3
+        for m in flat.masks {assert m.is_empty()}
+        sections[3].paths=[4,0,0,9000,0,9000,2000,0,2000]
+        assert empty_terminal_layers(sections,d.job)==0
+        let ledge=pillars(sections.view_of(),d.job,0.2)
+        assert ledge.overhangs.len()==1 && ledge.masks[2].is_empty()
+        assert !ledge.masks[0].is_empty() && !ledge.masks[1].is_empty()
+        assert inside(ledge.masks[1],offset(sections[1].paths,d.job.width-0.001)).is_empty()
+    }
+}
+
+test "orientation frontier preserves ties, tradeoffs and explicitly requested coverage" {
+    let a=OrientationCost{orientation:"z",status:"estimated",seconds:100.0,grams:6.0,support_grams:0.5,within_budget:true,uses_requested_seams:true}
+    let b=a.clone()
+    assert !dominates(a,b)
+    b.seconds=110.0
+    assert dominates(a,b) && !dominates(b,a)
+    a.load_z_fraction=0.2
+    assert !dominates(a,b)
+    a.load_z_fraction=0.0
+    a.within_budget=false
+    assert !dominates(a,b)
+    a.within_budget=true
+    a.uses_requested_seams=false
+    assert !dominates(a,b)
+    a.uses_requested_seams=true
+    a.support_grams=1.0
+    assert !dominates(a,b)
+}
+
+test "orientation comparison is read only and requires exactly one part" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let rejected:Vec<Vec<str>>=[["orient",p.clone(),"--copies","2"],["orient",p.clone(),"--orientation","x"],["orient",p.clone(),"-o","no.gcode.3mf"],["orient",p.clone(),"--reference","ignored"]]
+        for options in rejected {
+            let bad:Option<OrientationReport>=try orient(arguments(options.clone())?,"")
+            assert bad.is_none()
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let opts=arguments(["orient",p.clone(),"--plate","supertack","--experimental","--load","1","0","0","--seam-position","distributed","--max-grams","0.01"])?
+            let report=orient(opts,"")?
+            assert report.poses.len()==6 && report.estimated>0
+            for row in report.poses {assert !row.frontier && !row.within_budget}
+            assert report.poses[2].status=="load is vertical" && report.poses[3].status=="load is vertical"
+        }
+    }
+}
+
+test "idler support and pose estimates reproduce the selected machine costs and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+            let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+            let opts=arguments(["studio",model.clone(),"--support","--plate","supertack"])?
+            let d=workspace_for(model,opts)?
+            command(mut d,"orient")?
+            assert d.orientations.estimated==6
+            assert d.layers.is_empty() && d.undo.is_empty() && d.plan.selected.axis==0
+            for i in 0..2u64 {
+                let row=d.orientations.poses[i]
+                assert row.layers==189 && row.empty_top==1 && row.repaired_bottom==1 && row.brim_skipped
+                assert row.support_grams>0.0 && row.support_layers>0 && !row.frontier
+            }
+            let y=d.orientations.poses[4].clone()
+            assert y.frontier && y.layers==89 && y.support_layers==48
+            assert y.base_model_mm3>4.0 && y.support_grams<0.31
+            command(mut d,"pose-4")?
+            assert d.orientations.poses.is_empty() && d.job.orientation==4 && d.plan.selected.axis==4
+            command(mut d,"slice")?
+            assert d.stats.estimated_total_seconds==y.seconds && d.stats.estimated_grams_pla==y.grams
+            assert d.stats.support_mm3*0.00124==y.support_grams
+            assert d.stats.first_support_layer>0 && d.stats.first_support_layer<=d.stats.last_support_layer
+            assert d.stats.last_support_layer<d.layers.len()
+            command(mut d,"layer${d.stats.last_support_layer}")?
+            let support=false
+            for line in d.layers[d.current].objects[0].lines {
+                if line.kind==.Support {support=true}
+            }
+            assert support
+            command(mut d,"prepare")?
+            command(mut d,"part-undo")?
+            assert d.plan.selected.axis==0 && d.orientations.poses.is_empty()
+            command(mut d,"slice")?
+            assert d.plan.empty_top==1 && d.layers.len()==189 && scheduled_layers(d.plan)==190
+            assert d.stats.support_layers==175
+            let raw=d.board.assets[0]
+            assert closed_source(raw)
+            let again=decode_board("idler.3mf",model_archive(d.board,d.plan,d.job)?)?
+            let copy=again.assets[0]
+            assert copy.faces.len()==raw.faces.len() && copy.skipped==2 && closed_source(copy)
+            for i in 0..raw.faces.len() {
+                assert source_key(copy.faces[i].a)==source_key(raw.faces[i].a)
+                assert source_key(copy.faces[i].b)==source_key(raw.faces[i].b)
+                assert source_key(copy.faces[i].c)==source_key(raw.faces[i].c)
+            }
+        }
+    }
+}
+
+test "a closed submicron edge survives editable 3MF while open source edges stay welded" {
+    provide {std.sys.Host} {
+        let mesh=read_text_mesh("v 0 0 0\nv 3 0 0\nv 0 4 0\nv 0 0 5\nv -0.0001 -0.0001 -0.0001\nf 5 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\nf 3 5 1\nf 1 5 2\n",true)?
+        validate(mesh)?
+        assert mesh.faces.len()==4 && mesh.skipped==2 && closed_source(mesh)
+        let board=single_board("edge.obj",move mesh)
+        let job=to_job(arguments(["export","edge.obj"])?,"export","balanced")?
+        let plan=arrange(board.assets,board.items,job)?
+        let reopened=decode_board("edge.3mf",model_archive(board,plan,job)?)?
+        validate(reopened.assets[0])?
+        assert closed_source(reopened.assets[0]) && reopened.assets[0].skipped==2
+        assert reopened.assets[0].faces[0].a.x==board.assets[0].faces[0].a.x
+        assert reopened.assets[0].faces[1].a.x==0.0
+        board.assets[0].fine.truncate(1)
+        assert !closed_source(board.assets[0])
+        let welded=decode_board("edge.3mf",model_archive(board,plan,job)?)?
+        validate(welded.assets[0])?
+        assert welded.assets[0].skipped==0
+    }
+}

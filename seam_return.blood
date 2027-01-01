@@ -1,0 +1,160 @@
+namespace engineering_slicer
+
+// Split wall edges against both support boundaries. The lower
+// wall can be concave here, with several crossings along the same edge.
+fn seam_spans(ring:Vec<XY>,lower:Vec<XY>,job:Job,width:f64) -> Vec<WallSpan> {
+    support_spans(ring,lower,job,width,false)
+}
+
+fn support_spans(ring:Vec<XY>,lower:Vec<XY>,job:Job,width:f64,retain:bool) -> Vec<WallSpan> {
+    if ring.len()<3 || lower.len()<3 {return []}
+    let inset=0.5*width-0.1*(0.2+0.5*width)
+    let base=shell_offset(lower,(inset*100000.0).round())
+    let reach=shell_offset(lower,-20000.0)
+    if base.len()<3 || reach.len()<3 {return []}
+    let outside=edges(integer_ring(reach))
+    let inside=edges(integer_ring(base))
+    let spans=Vec.new<WallSpan>()
+    let tolerance=job.arc_tolerance*100000.0
+    for i in 0..ring.len() {
+        let a=ring[i]
+        let b=ring[(i+1)%ring.len()]
+        let cuts:Vec<XY>=[a,b]
+        for boundary in [0u64,1u64] {
+            let q=if boundary==0 {base.view_of()} else {reach.view_of()}
+            for k in 0..q.len() {
+                if tower_crossing(a,b,q[k],q[(k+1)%q.len()]) is .Some(c) {
+                    let j=cuts.len()
+                    cuts.push(c)
+                    while j>1 && bead_dist2(c,a)<bead_dist2(cuts[j-1],a) {
+                        cuts[j]=cuts[j-1]
+                        j-=1
+                    }
+                    cuts[j]=c
+                }
+            }
+        }
+        for j in 1..cuts.len() {
+            let u=cuts[j-1]
+            let v=cuts[j]
+            let c=span_point(u,v,0.5)
+            if winding(outside,c.x,c.y)==0 {add_span(mut spans,u,v,5.0,true,tolerance)}
+            else if !job.enable_overhang_speed || winding(inside,c.x,c.y)!=0 {add_span(mut spans,u,v,0.0,false,if retain {0.0} else {tolerance})}
+            else {graded_span(mut spans,u,v,base,(0.2+inset)*100000.0,tolerance)}
+        }
+    }
+    move spans
+}
+
+// SeamPlacer::calculate_overhangs_and_layer_embedding at a 45 degree
+// threshold. Positive values measure the unsupported distance.
+fn seam_overhang(point:XY,lower:Vec<XY>,width:f64,height:f64) -> f64 {
+    let best=1e30f64
+    let side=1.0f64
+    for i in 0..lower.len() {
+        let a=lower[i]
+        let b=lower[(i+1)%lower.len()]
+        let d=segment_distance_sq(point,a,b)
+        if d<best {
+            best=d
+            side=if (b.x-a.x)*(point.y-a.y)>(b.y-a.y)*(point.x-a.x) {-1.0} else {1.0}
+        }
+    }
+    (side*best.sqrt()+(0.6*width-height)*100000.0).max(0.0)
+}
+
+fn seam_support(below:Vec<Vec<XY>>,target:XY,reach:f64) -> u64 {
+    let closest=1e30f64
+    let index=below.len()
+    for i in 0..below.len() {
+        if below[i].len()<3 {continue}
+        let q=below[i].view_of()
+        for j in 0..q.len() {
+            let d=segment_distance_sq(target,q[j],q[(j+1)%q.len()])
+            if d<closest {closest=d;index=i}
+        }
+    }
+    if closest<reach*reach {index} else {below.len()}
+}
+
+// SeamPlacer measures the arms on the emitted perimeter, after
+// OverhangDetector has introduced support-band vertices.
+fn supported_turn(ring:Vec<XY>,below:Vec<Vec<XY>>,point:XY,angle:f64,job:Job) -> f64 {
+    let index=seam_support(below,point,job.outer_width*400000.0)
+    if index==below.len() {return angle}
+    let spans=seam_spans(ring,below[index],job,job.outer_width)
+    let p=Vec.with_capacity<XY>(spans.len())
+    for span in spans {p.push(span.a)}
+    if p.len()<3 {return angle}
+    for i in 0..p.len() {
+        if dist(p[i],point)<1.0 {return candidate_angle(p,i)}
+    }
+    angle
+}
+
+// Continue from a sharp corner onto a smooth return. Test original
+// support vertices and midpoints of long edges. Prefer the nearest
+// acceptable point, then the best supported one in the search radius.
+fn seam_return(outlines:Vec<Vec<XY>>,below:Vec<Vec<XY>>,target:XY,job:Job) -> Option<(XY,f64)> {
+    let width=job.outer_width
+    let reach=width*400000.0
+    let tolerance=job.arc_tolerance*100000.0
+    let inset=(width.to_f32().to_f64()/0.00001).floor()*0.5
+    let index=seam_support(below,target,reach)
+    if index==below.len() {return .None}
+    let nearest=reach
+    let penalty=1e30f64
+    let best=1e30f64
+    let point=target
+    let angle=0.0f64
+    let selected:Option<(XY,f64)>=.None
+    for outline in outlines {
+        if outline.len()<3 {continue}
+        let base=simplify_ring_from(outline,tolerance*if job.arc_fitting {0.2} else {1.0},0)
+        if base.len()<3 {continue}
+        let ring=reduce_ring(shell_offset(base,inset),0.0,false,true)
+        if ring.len()<3 {continue}
+        let nearby=false
+        for k in 0..ring.len() {
+            if segment_distance_sq(target,ring[k],ring[(k+1)%ring.len()])<reach*reach {nearby=true;break}
+        }
+        if !nearby {continue}
+        let spans=seam_spans(ring,below[index],job,job.outer_width)
+        let p=Vec.new<XY>()
+        for span in spans {p.push(span.a)}
+        if p.len()<3 {continue}
+        for k in 0..p.len() {
+            let a=p[k]
+            let b=p[(k+1)%p.len()]
+            for mid in [false,true] {
+                if mid && dist(a,b)<=width*reach {continue}
+                let v=if mid {tower_between(a,b,0.5)} else {a}
+                let d=dist(target,v)
+                if d>=reach {continue}
+                let turn=if mid {0.0f64} else {candidate_angle(p,k)}
+                let over=seam_overhang(v,below[index],width,job.layer)
+                if d<nearest {
+                    nearest=d
+                    penalty=over
+                    selected=if turn.abs()<std.f64.PI/6.0 {.Some((v,turn))} else {.None}
+                }
+                if turn.abs()<std.f64.PI/6.0 && over<best {best=over;point=v;angle=turn}
+            }
+        }
+    }
+    let limit=0.1*width*100000.0
+    if penalty<=limit && selected.is_some() {return selected}
+    if best<=limit {return .Some((point,angle))}
+    .None
+}
+
+test "smooth seam support uses the nearest nonempty lower contour" {
+    let box=single_ring([4,0,0,200000,0,200000,200000,0,200000])
+    let a=XY{x:100000.0,y:10000.0}
+    let b=XY{x:100000.0,y: -10000.0}
+    let islands:Vec<Vec<XY>>=[[],box.clone()]
+    assert seam_support(islands,a,168000.0)==1
+    assert seam_support(islands,b,5000.0)==islands.len()
+    assert seam_overhang(a,box,0.42,0.2)==0.0
+    assert (seam_overhang(b,box,0.42,0.2)-15200.0).abs()<0.001
+}

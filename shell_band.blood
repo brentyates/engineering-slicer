@@ -1,0 +1,128 @@
+namespace engineering_slicer
+
+// PrintObject::discover_vertical_shells, for a convex deposit whose
+// supported region grows out from the same side over successive layers.
+// The earlier interior can contain sparse material only where the
+// projected bottom surface and the earlier wall bands both leave room.
+struct ShellBand { solid:Vec<XY> = [], sparse:Vec<XY> = [] }
+
+fn earlier_interior(ring:Vec<XY>,job:Job,pitch:f64,h:f64) -> Vec<XY> {
+    if !slope_convex(ring) {return []}
+    let (first,step)=wall_pitches(job.outer_width,job.inner_width,h)
+    let opening=(0.6*step).floor()*0.5-1.0
+    let wall=classic_inset(ring,job)
+    for j in 1..job.walls {
+        let offset=if j==1 {first} else {step}
+        wall=foot_reduce(brim_miter(brim_inset(wall,offset+opening),opening),0.0)
+        if !brim_convex(wall) {return []}
+    }
+    let overlap=(((step*0.5).floor()+(pitch*0.5).floor())*0.15).floor()
+    let half=(0.6*pitch).floor()*0.5
+    brim_miter(brim_inset(wall,(step*0.5).floor()-overlap+half),half)
+}
+
+// Select a single connected grid region. Tiny leftover corners return
+// to the shell under the stock 15 mm² minimum sparse infill area.
+fn sparse_island(parts:Vec<i64>) -> Vec<XY> {
+    one_island(parts,300000000000.0)
+}
+
+fn one_island(parts:Vec<i64>,minimum_twice_area:f64) -> Vec<XY> {
+    let result=Vec.new<XY>()
+    let i=0u64
+    while i<parts.len() {
+        let n=parts[i].to_u64()
+        i+=1
+        if n<3 || i+2*n>parts.len() {return []}
+        let polygon=Vec.new<XY>()
+        let sum=0.0
+        for j in 0..n {
+            let q=XY{x:parts[i].to_f64(),y:parts[i+1].to_f64()}
+            if j>0 {sum+=bead_area(polygon[j-1],q)}
+            polygon.push(q)
+            i+=2
+        }
+        sum+=bead_area(polygon[n-1],polygon[0])
+        if sum<0.0 {return []}
+        if sum>minimum_twice_area {
+            if !result.is_empty() {return []}
+            result=move polygon
+        }
+    }
+    move result
+}
+
+fn open_band(inside:Vec<XY>,hole:Vec<XY>,pitch:f64) -> ShellBand {
+    if !brim_convex(hole) || !brim_convex(inside) {return ShellBand{}}
+    let spacing=pitch.to_f32()*1.05f32
+    let narrow=0.5f32*0.65f32*spacing
+    let sparse=0.5f32*1.2f32*spacing
+    let over=0.2f32*spacing
+    // Eroding a shell shrinks the outside and grows its hole. The two
+    // meet on the thin side, leaving one open strip with reflex corners.
+    let core=foot_wall(inside,narrow.to_f64())
+    let outer=corner_offset(hole,narrow.to_f64(),true)
+    let cut=single_ring(combine_grid(integer_ring(core),integer_ring(outer),.Difference,true))
+    if cut.is_empty() {return ShellBand{}}
+    let grown=joined_wall(cut,-(narrow+sparse).to_f64(),false,true)
+    let regular=joined_wall(grown,(sparse-over).to_f64(),false,true)
+    if regular.is_empty() {return ShellBand{}}
+    let field=sparse_island(combine_grid(integer_ring(inside),integer_ring(regular),.Difference,true))
+    if field.is_empty() {return ShellBand{}}
+    let shell=single_ring(combine_grid(integer_ring(inside),integer_ring(regular),.Intersection,true))
+    ShellBand{solid:move shell,sparse:move field}
+}
+
+fn shell_band(inside:Vec<XY>,sections:Vec<Section>,i:u64,job:Job,pitch:f64,h:f64) -> ShellBand {
+    if !job.fixed_layers || job.bottom<2 || i<=job.bottom || i+job.top>=sections.len() ||
+       job.pattern!="grid" || job.direction!=45.0 || job.density>=1.0 {return ShellBand{}}
+    let start=i+1-job.bottom
+    if !brim_convex(sections[start-1].slope) {return ShellBand{}}
+    let prior=earlier_interior(sections[start].slope,job,pitch,h)
+    if !brim_convex(prior) {return ShellBand{}}
+    let projection=brim_inset(brim_miter(sections[start-1].slope,10.0),(0.05f32*pitch.to_f32()).to_f64())
+    let hole=single_ring(combine_grid(integer_ring(prior),integer_ring(projection),.Intersection,true))
+    if !brim_convex(hole) {return ShellBand{}}
+    // The oldest projection must be the limiting one. Reject a second
+    // obstruction instead of silently intersecting disjoint cavities.
+    for j in start+1..i {
+        let next=earlier_interior(sections[j].slope,job,pitch,h)
+        if !brim_convex(next) || !diff(integer_ring(hole),integer_ring(next)).is_empty() {return ShellBand{}}
+    }
+    open_band(inside,hole,pitch)
+}
+
+// PrintObject::bridge_over_infill reserves solid support under the rim of
+// the next internal bridge, but only within one solid pitch of a perimeter.
+fn support_rim(area:Vec<XY>,upper:Vec<XY>,pitch:f64) -> Vec<i64> {
+    if pitch<=0.0 || area.len()<3 || upper.len()<3 {return []}
+    let outer=foot_wall(area,-10.0)
+    let inner=foot_wall(outer,pitch)
+    let neck=foot_wall(upper,pitch)
+    if inner.len()<3 || neck.len()<3 {return []}
+    let rim=combine_grid(integer_ring(upper),integer_ring(neck),.Difference,true)
+    let support=combine_grid(rim,integer_ring(inner),.Difference,true)
+    combine_grid(support,integer_ring(outer),.Intersection,true)
+}
+
+fn reinforce_band(area:Vec<XY>,band:ShellBand,upper:Vec<XY>,pitch:f64) -> ShellBand {
+    let support=support_rim(area,upper,pitch)
+    if support.is_empty() {return ShellBand{}}
+    let solid=single_ring(combine_grid(integer_ring(band.solid),support,.Union,true))
+    let sparse=single_ring(combine_grid(integer_ring(band.sparse),support,.Difference,true))
+    ShellBand{solid:move solid,sparse:move sparse}
+}
+
+// Rebuild the two grid chords after the solid gained support material.
+// Both bridge processing and the subsequent fill pass add a safety offset.
+fn reinforced_grid(band:ShellBand,spacing:f64,density:f64,odd:bool) -> Vec<XY> {
+    if band.solid.is_empty() || band.sparse.is_empty() {return []}
+    let occupied=shell_offset(shell_offset(band.solid,-10.0),-10.0)
+    if occupied.is_empty() {return []}
+    let rest=shell_clip(band.sparse,occupied,.Difference)
+    let raw=offset_vertices(rest,(spacing*0.5).floor(),false,3.0)
+    // A narrow return can disappear on inset. Ignore only remnants
+    // smaller than a single extrusion footprint.
+    let field=one_island(combine_grid(integer_ring(raw),[],.Positive,true),2.0*spacing*spacing)
+    band_grid(field,spacing,density,odd)
+}

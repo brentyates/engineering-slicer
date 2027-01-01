@@ -1,0 +1,265 @@
+namespace engineering_slicer
+
+// Relative filament from the first CHANGE_LAYER only. Unknown roles
+// remain visible rather than inflating the model or support totals.
+@derive(std.Json)
+struct BaseExtrusion {
+    model_e_mm:f64=0.0, wall_e_mm:f64=0.0, gap_e_mm:f64=0.0, support_e_mm:f64=0.0
+    brim_e_mm:f64=0.0, skirt_e_mm:f64=0.0, other_e_mm:f64=0.0
+    model_moves:u64=0, gap_moves:u64=0, support_moves:u64=0, brim_moves:u64=0
+}
+
+fn base_amount(mut base:BaseExtrusion,role:str,e:f64) {
+    if role=="Brim" {base.brim_e_mm+=e;base.brim_moves+=1;return}
+    if role=="Skirt" {base.skirt_e_mm+=e;return}
+    if role=="support" || role=="Support" || role=="Support interface" || role=="Support transition" {
+        base.support_e_mm+=e
+        base.support_moves+=1
+        return
+    }
+    if role=="Gap infill" {base.gap_e_mm+=e;base.gap_moves+=1}
+    else if role=="Outer wall" || role=="Inner wall" || role=="Overhang wall" {base.wall_e_mm+=e}
+    else if !among(["Bottom surface","Top surface","Internal solid infill","Sparse infill","Bridge","Floating vertical shell","collar","tie","local"],role) {
+        base.other_e_mm+=e
+        return
+    }
+    base.model_moves+=1
+    base.model_e_mm+=e
+}
+
+@derive(std.Json)
+struct Evidence {
+    bed_audit:BedAudit=BedAudit{}
+    x1c_audit:FinalAudit=FinalAudit{}
+    support_audit:BearingAudit=BearingAudit{}
+    first_layer:BaseExtrusion=BaseExtrusion{}
+    layers: u64, top_z: f64, filament_mm: f64, outer_layers: u64, inner_layers: u64
+    path_filament_mm: f64, extrusion_moves: u64, arc_moves: u64, layer_notifications: u64
+    start_marker: bool, end_marker: bool, checksum_verified: bool
+    sparse_layers: u64, bottom_layers: u64, top_layers: u64, bridge_layers: u64
+}
+@derive(std.Json)
+struct Comparison { studio: Evidence, slicer_result: Evidence, filament_difference_percent: f64, path_difference_percent: f64, same_layer_count: bool, same_height: bool }
+
+fn evidence(path: str, length: f64) -> Evidence needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, zip.Error } {
+    read_plate(path,length,"",false)?
+}
+
+fn inspect_plate(o:Options,root:str) -> Evidence needs {std.sys.Env,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,zip.Error,std.json.Bad} {
+    let path=scoped(root,opt(o,"model",""))?
+    let dest=opt(o,"preview","")
+    let map=opt(o,"support_map","")
+    let bed=opt(o,"bed_map","")
+    let ref=opt(o,"bed_reference","")
+    let check_bed=flag(o,"bed_audit",false)? || !bed.is_empty() || !ref.is_empty()
+    if !bed.is_empty() && (!dest.is_empty() || !map.is_empty()) {reject("Choose one map per inspection")?}
+    let focus=real(o,"support_z",0.0,0.001,250.0)?
+    let gap=real(o,"support_gap_mm",-1.0,0.0,0.6)?
+    let wall_brim=flag(o,"wall_brim",false)?
+    let wall_open=flag(o,"wall_open",false)?
+    let wall_contact=flag(o,"wall_contact",false)?
+    let wall_audit=wall_contact || wall_brim || wall_open || flag(o,"wall_audit",false)?
+    let audit=wall_audit || gap>=0.0 || flag(o,"support_audit",false)? || !map.is_empty() || focus>0.0
+    let strict=flag(o,"x1c_audit",false)?
+    if !dest.is_empty() && !map.is_empty() {reject("Choose either a first-layer preview or a support map")?}
+    let name=if !bed.is_empty() {bed.clone()} else if map.is_empty() {dest.clone()} else {map.clone()}
+    let out=""
+    if !name.is_empty() {
+        if !name.ends_with(".svg") {reject("Use .svg for an inspection map")?}
+        out=scoped(root,name)?
+        if std.path.resolve(out)?==std.path.resolve(path)? {reject("Cannot replace the inspected input")?}
+        if std.sys.Fs.exists(out)? && (!root.is_empty() || !flag(o,"force",false)?) {reject("Preview already exists")?}
+    }
+    let reference=Vec.new<BedPlane>()
+    if !ref.is_empty() {
+        let other=scoped(root,ref)?
+        if !out.is_empty() && std.path.resolve(other)?==std.path.resolve(out)? {reject("Cannot replace the reference")?}
+        reference=bed_reference(other)?
+    }
+    let scene=SupportScene{wall_audit,wall_contact,wall_open,wall_brim,enabled:!map.is_empty(),focus,gap,bed_audit:check_bed,bed_map:!bed.is_empty()}
+    let preview=if dest.is_empty() {""} else {out.clone()}
+    let report=if strict {read_x1c_scene(std.sys.Fs.read(path)?,x1c_scripts()?,audit,preview,mut scene)?}
+        else {read_scene(path,0.0,preview,audit,mut scene)?}
+    if !ref.is_empty() {report.bed_audit.comparison=compare_bed(scene.bed_layers,reference)?}
+    if scene.enabled {std.sys.Fs.write_atomic(out,span_svg(scene))?}
+    if scene.bed_map {std.sys.Fs.write_atomic(out,bed_svg(scene))?}
+    move report
+}
+
+fn plate_report(src:str,length:f64,checked:bool,dest:str,audit:bool,mut scene:SupportScene) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed} {
+    let report=inspect_program(src,length,checked)?
+    if audit {report.support_audit=scan_support(src,mut scene)?}
+    if scene.bed_audit {
+        if scene.bed_map {scene.wall_audit=false;scene.gap= -1.0;scene.model=WallTrace{}}
+        report.bed_audit=bed_paths(src,mut scene)?
+    }
+    if !dest.is_empty() {std.sys.Fs.write_atomic(dest,base_map(src)?)?}
+    move report
+}
+
+fn read_plate(path:str,length:f64,dest:str,audit:bool) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let scene=SupportScene{}
+    read_scene(path,length,dest,audit,mut scene)?
+}
+
+fn read_scene(path:str,length:f64,dest:str,audit:bool,mut scene:SupportScene) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    if path.ends_with(".3mf") || path.ends_with(".3MF") {
+        let code=checked_plate(std.sys.Fs.read(path)?)?
+        return plate_report(std.text.from_utf8_slice(code)?,length,true,dest,audit,mut scene)?
+    }
+    if !path.ends_with(".gcode") && !path.ends_with(".GCODE") { reject("Expected G-code or a sliced 3MF archive")? }
+    plate_report(std.sys.Fs.read_text(path)?,length,false,dest,audit,mut scene)?
+}
+
+// Sum only positive, relative E on model XY strokes. This isolates geometry
+// from start-line extrusion, E-only unretracts, negative wipes and shutdown.
+fn inspect_program(source: str,length: f64,checked: bool) -> Evidence needs { std.sys.Stdio } fails { std.Malformed } {
+    let rows = source.lines()
+    let relative = false
+    let ending = false
+    let started = false
+    let base=BaseExtrusion{}
+    let role=""
+    let moves = 0u64
+    let arcs = 0u64
+    let changes = 0u64
+    let paths: f64 = 0.0
+    let n = 0u64
+    let z: f64 = 0.0
+    let filament = length
+    let outer = Set.new<u64>()
+    let inner = Set.new<u64>()
+    let sparse = Set.new<u64>()
+    let top = Set.new<u64>()
+    let bottom = Set.new<u64>()
+    let bridges = Set.new<u64>()
+    for row in rows {
+        if row == "; MACHINE_START_GCODE_END" { started = true }
+        if row == "; MACHINE_END_GCODE_START" { ending = true }
+        if row == "M83" || row.starts_with("M83 ") { relative = true }
+        if row == "M82" || row.starts_with("M82 ") { relative = false }
+        if n==1 && row.starts_with("; FEATURE: ") {role=row[11..].trim().clone()}
+        if n > 0 && !ending {
+            if row.starts_with("M73 L") { changes += 1 }
+            let arc = row.starts_with("G2 ") || row.starts_with("G3 ")
+            if arc || row.starts_with("G1 ") || row.starts_with("G0 ") {
+                let line = if (try row.find(";")) is .Ok(at) { row[..at] } else { row }
+                if (line.contains(" X") || line.contains(" Y")) && (try line.find(" E")) is .Ok(at) {
+                    if !relative { reject("Inspection requires relative extrusion (M83)")? }
+                    let tail = line[at+2..]
+                    let word = if (try tail.find(" ")) is .Ok(stop) { tail[..stop] } else { tail }
+                    let amount = std.num.parse_f64(word.trim())?
+                    if amount>0.0 {
+                        if n==1 {base_amount(mut base,role,amount)}
+                        moves += 1
+                        paths += amount
+                        if arc { arcs += 1 }
+                    }
+                }
+            }
+        }
+        if row == "; CHANGE_LAYER" { n += 1 }
+        if row.starts_with("; Z_HEIGHT: ") { z = std.num.parse_f64(row[12..].trim())? }
+        if row.starts_with("; total filament length [mm] : ") {
+            filament = 0.0
+            for value in row.split(":")[1].split(",") { filament += std.num.parse_f64(value.trim())? }
+        }
+        if row == "; FEATURE: Inner wall" { let _ = inner.insert(n) }
+        if row == "; FEATURE: Outer wall" { let _ = outer.insert(n) }
+        if row == "; FEATURE: Sparse infill" { let _ = sparse.insert(n) }
+        if row == "; FEATURE: Top surface" { let _ = top.insert(n) }
+        if row == "; FEATURE: Bottom surface" { let _ = bottom.insert(n) }
+        if row == "; FEATURE: Bridge" { let _ = bridges.insert(n) }
+    }
+    if filament <= 0.0 { filament = paths }
+    if n == 0 || paths <= 0.0 { reject("Missing reference G-code metrics")? }
+    Evidence { first_layer:move base,path_filament_mm: paths,extrusion_moves: moves,arc_moves: arcs,layer_notifications: changes,start_marker:started,end_marker:ending,checksum_verified:checked,
+        layers: n, top_z: z, filament_mm: filament, outer_layers: outer.len(), inner_layers: inner.len(), sparse_layers: sparse.len(), bottom_layers: bottom.len(), top_layers: top.len(), bridge_layers: bridges.len() }
+}
+fn comparison(r: Report, a: Evidence) -> Comparison needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, zip.Error } {
+    let b = evidence(r.settings.output,r.stats.filament_mm)?
+    Comparison { same_layer_count: a.layers == b.layers, same_height: (a.top_z-b.top_z).abs() < 0.001,
+        path_difference_percent: (b.path_filament_mm/a.path_filament_mm-1.0)*100.0,
+        filament_difference_percent: (b.filament_mm/a.filament_mm-1.0)*100.0, studio: a.clone(), slicer_result: move b }
+}
+
+// SVG flips the machine Y axis. Preserve G2/G3 direction and include all
+// traversed cardinal extrema in the view box. Split a full turn because a
+// single SVG arc with coincident endpoints is invisible.
+fn svg_arc(mut segments:str,mut lo:XY,mut hi:XY,a:XY,b:XY,offset:XY,clockwise:bool,color:str) {
+    let sweep=directed_sweep(a,b,offset,clockwise)
+    let radius=(offset.x*offset.x+offset.y*offset.y).sqrt()
+    let center=XY{x:a.x+offset.x,y:a.y+offset.y}
+    let start=std.f64.atan2(-offset.y,-offset.x)
+    let sign=if clockwise {-1.0f64} else {1.0f64}
+    let turn=2.0*std.f64.PI
+    for k in 0..4u64 {
+        let theta=k.to_f64()*std.f64.HALF_PI
+        if std.f64.rem_euclid(sign*(theta-start),turn)>sweep.abs() {continue}
+        let (s,c)=std.f64.sin_cos(theta)
+        let x=center.x+c*radius
+        let y=center.y+s*radius
+        lo.x=lo.x.min(x)
+        lo.y=lo.y.min(y)
+        hi.x=hi.x.max(x)
+        hi.y=hi.y.max(y)
+    }
+    let flag=if clockwise {"1"} else {"0"}
+    let large=if sweep.abs()>std.f64.PI {"1"} else {"0"}
+    segments.push("<path stroke='$color' d='M${a.x} ${-a.y}")
+    if a.x==b.x && a.y==b.y {
+        let opposite=XY{x:center.x+offset.x,y:center.y+offset.y}
+        segments.push("A$radius $radius 0 0 $flag ${opposite.x} ${-opposite.y}A$radius $radius 0 0 $flag ${b.x} ${-b.y}")
+    } else {
+        segments.push("A$radius $radius 0 $large $flag ${b.x} ${-b.y}")
+    }
+    segments.push("'/>")
+}
+
+fn preview_svg(path: str, dest: str, pose: Pose, index: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let n = 0u64
+    let color = "#97d6e3"
+    let pos = XY { x: 0.0,y: 0.0 }
+    let segments = ""
+    let lo = XY { x: 1e6,y: 1e6 }
+    let hi = XY { x: 0.0,y: 0.0 }
+    for line in src.lines() {
+        if line == "; CHANGE_LAYER" { n += 1 }
+        let arc = line.starts_with("G2 X") || line.starts_with("G3 X")
+        if n < index {
+            if arc || line.starts_with("G1 X") || line.starts_with("G0 X") {
+                let coords = line.split(" ")
+                pos = XY { x: std.num.parse_f64(coords[1][1..])?, y: std.num.parse_f64(coords[2][1..])? }
+            }
+            continue
+        }
+        if n > index { break }
+        if line.starts_with("; FEATURE: ") {
+            color = match line[11..] {
+                "Bridge" => "#f3a7dc", "Floating vertical shell" => "#4bd7cc", "Sparse infill" => "#579ab5", "tie" => "#ff5b3c", "collar" => "#ffad47",
+                "local" => "#bbee48", "support" => "#bf94e4", "Inner wall" => "#85bccc",
+                "Outer wall" => "#a0dcea", _ => "#89daba"
+            }
+        }
+        if arc || line.starts_with("G0 X") || line.starts_with("G1 X") {
+            let parts = line.split(" ")
+            let x = std.num.parse_f64(parts[1][1..])?
+            let y = std.num.parse_f64(parts[2][1..])?
+            lo.x = lo.x.min(x)
+            lo.y = lo.y.min(y)
+            hi.x = hi.x.max(x)
+            hi.y = hi.y.max(y)
+            if arc {
+                let u = std.num.parse_f64(parts[3][1..])?
+                let v = std.num.parse_f64(parts[4][1..])?
+                svg_arc(mut segments,mut lo,mut hi,pos,XY{x,y},XY{x:u,y:v},line.starts_with("G2 "),color)
+            } else if line.starts_with("G1") && line.contains(" E") {
+                segments.push("<path stroke='${color}' d='M${pos.x} ${-pos.y}L$x ${-y}'/>")
+            }
+            pos = XY { x,y }
+        }
+    }
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='${lo.x-2.0} ${-hi.y-2.0} ${hi.x-lo.x+4.0} ${hi.y-lo.y+4.0}'><title>Layer $index of ${pose.size.z} mm part</title><rect x='${lo.x-2.0}' y='${-hi.y-2.0}' width='100%' height='100%' fill='#112731'/><g stroke-width='0.34' stroke-linecap='round'>$segments</g></svg>"
+    std.sys.Fs.write_atomic(dest,svg)?
+}

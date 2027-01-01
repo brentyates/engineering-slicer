@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+fn cycle_fixture(scripts:MachineScripts,plate:str,z:f64,slot:u64) -> MachineCycle needs {std.sys.Stdio} fails {std.Malformed} {
+    let body=std.bytes.Bytes.new()
+    let marker="; CYCLE_TEST_BODY\n"
+    body.push_str(marker)
+    let box=[88.00142f64,113.0031,80.00003,30.0]
+    let file=machine_for_slot(box,z,plate,scripts,body,Stats{strokes:1},slot,"")?
+    let k=std.bytes.find(file,0,file.len(),marker)
+    if k>=file.len() {fail std.Malformed{at:0}}
+    audit_cycle(file.view_of()[..k],file.view_of()[k+marker.len()..],box,plate,slot,z)?
+}
+
+test "machine cycle checks plate trim, tool, bed, conditional leveling and the tall part parking cap" {
+    provide {std.sys.Host} {
+        let scripts=replay_fixture()
+        for plate in ["supertack","textured-pei"] {
+            for z in [0.2f64,0.32,22.2,149.8,150.0,150.2,245.0] {
+                for slot in 1..3u64 {
+                    let a=cycle_fixture(scripts,plate,z,slot)?
+                    assert a.checked && a.first_slot==slot && a.nozzle_wait_c==220 && a.peak_command_c==220
+                    assert a.bed_wait_c==plate_heat(plate) && a.home_alternative && a.leveling_box_mm.len()==4
+                    assert a.heaters_off && a.fans_off && (a.clearance_z_mm-z-0.5).abs()<0.00001
+                    if plate=="textured-pei" {assert a.trim_mm== -0.04} else {assert a.trim_mm==0.0}
+                    if z>=150.0 {assert a.drop_z_mm==250.0 && a.park_z_mm==248.0}
+                    else {assert (a.drop_z_mm-z-100.0).abs()<0.00001 && (a.park_z_mm-z-98.0).abs()<0.00001}
+                }
+            }
+        }
+        let a=replay_final(replay_sample()?,scripts,[88.0f64,113.0,80.0,30.0],"supertack",1,1)?
+        assert a.cycle.checked && a.cycle.park_z_mm==98.2
+    }
+}
+
+test "machine cycle refuses incorrect template expansions before emitting a plate" {
+    provide {std.sys.Host} {
+        for change in [
+            ["M140 S[bed_temperature_initial_layer_single]","M140 S55"],
+            ["M190 S[bed_temperature_initial_layer_single]","M190 S55"],
+            ["M109 S220","M104 S220"],
+            ["M109 S220","M109 S220\nM104 S140"],
+            ["M109 S220","M104 S251\nM109 S220"],
+            ["M109 S220","M104 S9999999999999999999999999\nM109 S220"],
+            ["M109 S220","M622 J1\nM109 S220\nM623"],
+            ["G29.1 Z0","G29.1 Z-0.04"],
+            ["G29.2 S1","G29.2 S0"],
+            ["G29 A X{first_layer_print_min[0]}","G29 A X88.01"],
+            ["M622 J1","M622 J0"],
+            ["G28",";G28"],
+            ["T[initial_no_support_extruder]","T1"],
+            ["M621 S[initial_no_support_extruder]A","M621 S1A"],
+            ["M109 S220","M109 S220\nM622 J0"]
+        ] {
+            let s=replay_fixture()
+            let changed=s.start.replace(change[0],change[1])
+            assert changed!=s.start
+            s.start=move changed
+            let result:Option<MachineCycle>=try cycle_fixture(s,"supertack",22.2,1)
+            assert result.is_none()
+        }
+        for change in [
+            ["M140 S0","M140 S45"],
+            ["M104 S0",";M104 S0"],
+            ["M104 S0","M622 J1\nM104 S0\nM623"],
+            ["M104 S0","M104 S0\nM104 S220"],
+            ["M106 P3 S0","M106 P3 S100"],
+            ["G1 Z{max_layer_z + 0.5}","G1 Z22.2"],
+            ["G1 Z{max_layer_z + 0.5}","G1 X30 Y32\nG1 Z22.7"],
+            ["G1 Z{max_layer_z + 0.5}","G91\nG1 Z22.7"],
+            ["G1 Z{max_layer_z + 100.0}","G1 Z251"],
+            ["G1 Z{max_layer_z + 98.0}","G1 Z122.2"]
+        ] {
+            let s=replay_fixture()
+            let changed=s.end.replace(change[0],change[1])
+            assert changed!=s.end
+            s.end=move changed
+            let result:Option<MachineCycle>=try cycle_fixture(s,"supertack",22.2,1)
+            assert result.is_none()
+        }
+    }
+}
+
+test "machine cycle checks pinned single and dual templates without sending a command" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for dual in [false,true] {
+            let scripts=x1c_templates(dual)?
+            for plate in ["supertack","textured-pei"] {
+                let slot=if dual {2u64} else {1u64}
+                let a=cycle_fixture(scripts,plate,22.2,slot)?
+                assert a.checked && a.first_slot==slot && a.peak_command_c==250 && a.nozzle_wait_c==220
+                assert a.clearance_z_mm==22.7 && a.drop_z_mm==122.2 && a.park_z_mm==120.2
+            }
+        }
+    }
+}

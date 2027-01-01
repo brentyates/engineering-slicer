@@ -1,0 +1,394 @@
+namespace engineering_slicer
+
+// GCode/SeamPlacer.cpp, aligned seams where a flat supported edge
+// opens into a notch. Positions are local lattice units throughout.
+// Evaluate the Gaussian and sigmoid together on [-pi,pi].
+fn penalty_weight(a:f64) -> f64 {
+    let s=1.0/(3.0*a*a+1.0)
+    let base=1.0f64
+    let gauss=1.0f64
+    for j in 1..=24u64 {
+        let i=(25-j).to_f64()
+        gauss=1.0+s*gauss/i
+        base=1.0-a*base/i
+    }
+    1.0/(0.1+(gauss-1.0)/(std.f64.E-1.0)+1.0/(2.0+base))
+}
+
+fn candidate_angle(p:Vec<XY>,k:u64) -> f64 {
+    let n=p.len()
+    let a=k
+    let b=k
+    let da=0.0f64
+    let db=0.0f64
+    for _ in 0..n {
+        let i=(a+n-1)%n
+        da+=dist(p[i],p[a])
+        a=i
+        if da>=40000.0 {break}
+    }
+    for _ in 0..n {
+        let i=(b+1)%n
+        db+=dist(p[i],p[b])
+        b=i
+        if db>=40000.0 {break}
+    }
+    let u=normal(p[a],p[k])
+    let v=normal(p[k],p[b])
+    std.f64.atan2(u.x*v.y-u.y*v.x,u.x*v.x+u.y*v.y)
+}
+
+@derive(Copy)
+struct SeamSample { at:XY, angle:f64, layer:u64 }
+
+@derive(Copy)
+struct SeamTarget { tip:XY, aligned:XY }
+
+// SeamPlacer gradually snaps the fitted curve to the chosen corner.
+// Sharp turns retain their original vertex.
+fn corner_blend(p:SeamSample,fit:XY) -> XY {
+    let strength=(p.angle.abs()/(55.0*std.f64.PI/180.0)).min(1.0)
+    tower_between(fit,p.at,strength*strength*strength)
+}
+
+// Use the actual layer distance, including gaps in the observations.
+// Clamp both outer basis functions onto the end controls.
+// Solve the small weighted normal system for X and Y together.
+fn seam_fit(p:Vec<SeamSample>,segments:u64) -> Option<Vec<SeamTarget>> {
+    let n=p.len()
+    if n<6 || segments==0 || segments>=n {return .None}
+    if p[0].layer>=p[n-1].layer {return .None}
+    let cols=segments+1
+    let mat=Vec.new<f64>()
+    let width=cols+2
+    for _ in 0..cols*width {mat.push(0.0)}
+    let basis=Vec.with_capacity<Vec<f64>>(n)
+    for i in 0..n {
+        if i>0 && p[i].layer<=p[i-1].layer {return .None}
+        let x=(p[i].layer-p[0].layer).to_f64()*segments.to_f64()/(p[n-1].layer-p[0].layer).to_f64()
+        let row=Vec.new<f64>()
+        for _ in 0..cols {row.push(0.0)}
+        for k in 0..cols+2 {
+            let d=(k.to_f64()-1.0-x).abs()
+            if d>=2.0 {continue}
+            let j=if k==0 {0u64} else if k>cols {cols-1} else {k-1}
+            let r=2.0-d
+            row[j]+=if d>=1.0 {r*r*r/6.0} else {(4.0-6.0*d*d+3.0*d*d*d)/6.0}
+        }
+        row.push(p[i].at.x)
+        row.push(p[i].at.y)
+        let w=penalty_weight(p[i].angle)
+        for j in 0..cols {
+            for k in 0..width {mat[j*width+k]+=w*row[j]*row[k]}
+        }
+        basis.push(move row)
+    }
+    for i in 0..cols {
+        let m=mat[i*width+i]
+        if m.abs()<1e-12 {return .None}
+        for j in i..width {mat[i*width+j]/=m}
+        for k in 0..cols {
+            if i==k {continue}
+            let factor=mat[k*width+i]
+            for j in i..width {mat[k*width+j]-=factor*mat[i*width+j]}
+        }
+    }
+    // Evaluate the same spline at every observed height. Keep the
+    // original corner for the inner-wall bisector even after blending.
+    let targets=Vec.with_capacity<SeamTarget>(n)
+    for i in 0..n {
+        let fit=XY{x:0.0,y:0.0}
+        for j in 0..cols {
+            fit.x+=basis[i][j]*mat[j*width+cols]
+            fit.y+=basis[i][j]*mat[j*width+cols+1]
+        }
+        targets.push(SeamTarget{tip:p[i].at,aligned:corner_blend(p[i],fit)})
+    }
+    .Some(move targets)
+}
+
+fn seam_segments(obs:Vec<SeamSample>,height:f64) -> u64 {
+    let step=height*100000.0
+    let length=0.0f64
+    for k in 1..obs.len() {
+        let a=obs[k-1].at
+        let b=obs[k].at
+        let dz=step*(obs[k].layer.to_f64()-obs[k-1].layer.to_f64())
+        let d=(bead_dist2(a,b)+dz*dz).sqrt()
+        let sign=1.0f64
+        if k+1<obs.len() && obs[k].angle.abs()<std.f64.PI/2.0 {
+            let c=obs[k+1].at
+            let next=step*(obs[k+1].layer.to_f64()-obs[k].layer.to_f64())
+            let e=(bead_dist2(b,c)+next*next).sqrt()
+            let dot=(b.x-a.x)*(c.x-b.x)+(b.y-a.y)*(c.y-b.y)+dz*next
+            if dot<d*e*std.f64.cos(2.0*obs[k].angle) {sign= -0.8}
+        }
+        length+=sign*d
+    }
+    (length/400000.0).max(1.0).to_u64()
+}
+
+// Follow the recess until it divides the outline, then continue at
+// the closest sharp corner. Count nearby loops to distinguish the
+// split from the first unambiguous corner on the new branch.
+fn next_corner(outlines:Vec<Vec<XY>>,below:Vec<Vec<XY>>,target:XY,job:Job,initial:bool,split:bool) -> Option<(XY,f64,u64)> {
+    let reach=job.outer_width*400000.0
+    let distance=reach
+    let point=target
+    let angle=0.0f64
+    let count=0u64
+    let tolerance=job.arc_tolerance*100000.0
+    let inset=(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5
+    for outline in outlines {
+        if outline.len()<3 {continue}
+        let base=simplify_ring_from(outline,tolerance*if job.arc_fitting {0.2} else {1.0},0)
+        if base.len()<3 {continue}
+        short_edges(mut base,inset)
+        if base.len()<3 {continue}
+        let raw=offset_vertices(base,inset,false,3.0)
+        let parts=fill_islands(combine_grid(integer_ring(raw),[],.Positive,true))
+        for part in parts {
+            let ring=reduce_ring(part,0.0,false,true)
+            let p=simplify_ring_from(ring,tolerance,0)
+            if p.len()<3 {continue}
+            let nearby=false
+            for k in 0..p.len() {
+                let d=dist(target,p[k])
+                if !initial && d>=reach {continue}
+                nearby=true
+                let a=candidate_angle(p,k)
+                if a< -std.f64.PI/6.0 && a<angle {
+                    point=p[k]
+                    distance=d
+                    angle=a
+                } else if !initial && angle>=0.0 && a>std.f64.PI*55.0/180.0 && d<distance {
+                    point=p[k]
+                    distance=d
+                    angle=if split {supported_turn(ring,below,point,a,job)} else {a}
+                }
+            }
+            if nearby {count+=1}
+        }
+    }
+    if angle==0.0 || (split && angle<0.0) {return .None}
+    .Some((point,angle,count))
+}
+
+// find_seam_string reverses on a failed lookup by setting the next
+// layer to seed-1 and then advancing by -1. The first backward lookup
+// therefore visits seed-2. Reaching the top normally has no such skip.
+// For a split notch, approximate the seed by the first isolated corner.
+fn reverse_seam_lookup(mut samples:Vec<SeamSample>,seed:u64,reach:f64) {
+    if seed<2 || seed>=samples.len() || dist(samples[seed-2].at,samples[seed].at)>=reach {return}
+    for k in seed..samples.len() {samples[k-1]=samples[k]}
+    samples.truncate(samples.len()-1)
+}
+
+// A detached tip can appear one layer before it can admit an outer
+// wall. Accept only one printable island. Reject holes and ambiguous
+// contours even when their bounds are smaller than a single line.
+fn single_wall_island(paths:Vec<i64>,width:f64) -> bool {
+    let limit=(width*1000.0).ceil().to_i64()
+    let i=0u64
+    let found=false
+    while i<paths.len() {
+        let n=paths[i].to_u64()
+        i+=1
+        if n<3 || n>(paths.len()-i)/2 {return false}
+        let x=paths[i]
+        let y=paths[i+1]
+        let left=x
+        let right=x
+        let bottom=y
+        let top=y
+        let area=0i64
+        for k in 0..n {
+            let j=i+2*((k+1)%n)
+            let u=paths[j]
+            let v=paths[j+1]
+            area+=x*v-y*u
+            left=std.num.min(left,u)
+            right=std.num.max(right,u)
+            bottom=std.num.min(bottom,v)
+            top=std.num.max(top,v)
+            x=u
+            y=v
+        }
+        if area<=0 {return false}
+        if right-left>=limit && top-bottom>=limit {
+            if found {return false}
+            found=true
+        }
+        i+=2*n
+    }
+    found
+}
+
+fn notch_alignment(sections:Vec<Section>,idx:Index,i:u64,p:Placement,job:Job) -> Option<Vec<SeamTarget>> {
+    let next=sections[i+1].projection.clone()
+    if next.len()<3 || brim_convex(next) {return .None}
+    let ring=classic_inset(sections[i].slope,job)
+    if ring.len()<3 || !slope_convex(ring) {return .None}
+    let upper=Vec.new<Vec<XY>>()
+    upper.push(move next)
+    let anchor=next_corner(upper,[],ring[0],job,true,false)
+    if anchor is .Some((tip,angle,_)) {
+        let spans=split_support(ring,sections[i-1].slope,job.outer_width,job.enable_overhang_speed,job.arc_tolerance*100000.0)
+        let reach=job.outer_width*400000.0
+        let start=tip
+        let distance=reach
+        for span in spans {
+            if span.degree!=0.0 || dist(span.a,span.b)<=reach*job.outer_width {continue}
+            let mid=tower_between(span.a,span.b,0.5)
+            if dist(mid,tip)<distance {distance=dist(mid,tip);start=mid}
+        }
+        if distance>=reach {return .None}
+        let points:Vec<SeamSample>=[SeamSample{at:start,angle:0.0,layer:i},SeamSample{at:tip,angle,layer:i+1}]
+        let split=false
+        let smooth=false
+        let seed=0u64
+        let below=Vec.new<Vec<XY>>()
+        for k in i+2..sections.len() {
+            if points.len()>=64 || sections[k].paths.len()>512 {break}
+            let cut=model_section(idx,k,p)
+            if !cut.valid {break}
+            let outlines=Vec.new<Vec<XY>>()
+            for raw in fill_islands(cut.paths) {
+                let contour=brim_reduce(raw,1e-7,false)
+                if contour.len()>=3 {outlines.push(close_surface(contour))}
+            }
+            let last=points[points.len()-1].at
+            let corner:Option<(XY,f64,u64)>=if smooth {.None} else {next_corner(outlines,below,last,job,false,split)}
+            if corner is .Some((q,a,count)) {
+                if split && seed==0 && count==1 {seed=points.len()}
+                if count>1 && a>0.0 {split=true}
+                points.push(SeamSample{at:q,angle:a,layer:k})
+            } else if split {
+                if seam_return(outlines,below,last,job) is .Some((q,a)) {
+                    points.push(SeamSample{at:q,angle:a,layer:k})
+                    smooth=true
+                } else {
+                    if smooth {reverse_seam_lookup(mut points,seed,reach)}
+                    break
+                }
+            } else {break}
+            if split {below=move outlines}
+        }
+        if seam_fit(points,seam_segments(points,job.layer)) is .Some(fit) {
+            if dist(fit[0].aligned,start)>=reach {return .None}
+            // Continue only through contiguous, single-island concavities.
+            // A skipped sample or a new branch needs its own wall order.
+            for j in 1..points.len() {
+                let k=i+j
+                if points[j].layer!=k || points[j].angle>=0.0 ||
+                   sections[k].projection.is_empty() || !single_wall_island(sections[k].paths,job.outer_width) {
+                    fit.truncate(j)
+                    break
+                }
+            }
+            if fit.len()>1 {return .Some(move fit)}
+        }
+    }
+    .None
+}
+
+fn align_span(mut spans:Vec<WallSpan>,point:XY,gap:f64) -> Option<u64> {
+    let best=1e30f64
+    let index=0u64
+    for i in 0..spans.len() {
+        let s=spans[i]
+        let d=segment_distance_sq(point,s.a,s.b)
+        if d<best {best=d;index=i}
+    }
+    let s=spans[index]
+    if s.degree!=0.0 {return .None}
+    let v=bead_project(s.a,s.b,point)
+    if dist(v,s.a)<=gap || dist(v,s.b)<=gap || dist(v,s.a)+dist(v,s.b)>dist(s.a,s.b)+1.0 {return .None}
+    let out=Vec.with_capacity<WallSpan>(spans.len()+1)
+    for i in 0..spans.len() {
+        if i==index {
+            out.push(WallSpan{a:s.a,b:v,degree:0.0})
+            out.push(WallSpan{a:v,b:s.b,degree:0.0})
+        } else {out.push(spans[i])}
+    }
+    spans=move out
+    .Some(index+1)
+}
+
+test "aligned leads require six samples and preserve a constant offset" {
+    let a=XY{x:34001.0,y: -79554.0}
+    let obs=Vec.new<SeamSample>()
+    for k in 0..5u64 {obs.push(SeamSample{at:a,angle:0.0,layer:k})}
+    assert seam_fit(obs,1).is_none()
+    obs.push(SeamSample{at:a,angle: -1.0,layer:5})
+    assert seam_segments(obs,0.2)==1
+    if seam_fit(obs,1) is .Some(p) {
+        assert p.len()==obs.len()
+        for target in p {assert dist(a,target.aligned)<1e-6}
+    } else {assert false}
+    assert penalty_weight(-1.0)>penalty_weight(1.0)
+}
+
+test "supported seam splits preserve the complete edge and respect the gap" {
+    let a=XY{x:100.0,y: -40000.0}
+    let b=XY{x:100.0,y:40000.0}
+    let spans:Vec<WallSpan>=[WallSpan{a,b,degree:0.0}]
+    assert align_span(mut spans,XY{x:300.0,y:35000.0},6000.0).is_none()
+    assert spans.len()==1
+    if align_span(mut spans,XY{x:500.0,y:9000.0},6000.0) is .Some(i) {
+        assert i==1 && spans.len()==2
+        assert dist(spans[0].a,a)==0.0 && dist(spans[1].b,b)==0.0
+        assert dist(spans[0].b,spans[1].a)==0.0 && spans[1].a.y==9000.0
+    } else {assert false}
+    assert lattice_even(-3.5)== -4.0 && lattice_even(2.5)==2.0
+}
+
+test "a sparse bead supports vertices within its extrusion radius" {
+    let tracks:Vec<XY>=[XY{x:10000.0,y:50000.0},XY{x:90000.0,y:50000.0}]
+    let below=FloatingSupport{voids:edges([4,0,0,100000,0,100000,100000,0,100000]),tracks:[move tracks],radius:21000.0}
+    assert !unsupported_vertex(XY{x:50000.0,y:71000.0},below)
+    assert unsupported_vertex(XY{x:50000.0,y:71001.0},below)
+    assert !unsupported_vertex(XY{x: -10000.0,y:80000.0},below)
+}
+
+test "a reverse lookup skips the adjacent layer without compressing the spline" {
+    let points=Vec.new<SeamSample>()
+    for k in 0..7u64 {
+        let t=k.to_f64()/6.0
+        let y=1.0+3.0*t+3.0*t*t-2.0*t*t*t
+        points.push(SeamSample{at:XY{x:8.0,y},angle:0.0,layer:k+10})
+    }
+    reverse_seam_lookup(mut points,3,0.1)
+    assert points.len()==7
+    reverse_seam_lookup(mut points,3,10.0)
+    assert points.len()==6 && points[1].layer==11 && points[2].layer==13
+    if seam_fit(points,1) is .Some(v) {
+        assert (v[0].aligned.y-1.0).abs()<1e-8
+    } else {assert false}
+    points[2].layer=11
+    assert seam_fit(points,1).is_none()
+}
+
+test "a detached narrow tip does not end the aligned wall track" {
+    let rings:Vec<i64>=[4,0,0,1000,0,1000,1000,0,1000,3,1200,0,1619,0,1200,1600]
+    assert single_wall_island(rings,0.42)
+    rings[12]=1620
+    assert !single_wall_island(rings,0.42)
+    assert !single_wall_island([4,0,0,1000,0,1000,1000,0,1000,3,100,100,100,200,200,100],0.42)
+    assert !single_wall_island([3,0,0,10,0,10,10],0.42)
+}
+
+test "seam fitting snaps sharp corners after the first two observations" {
+    let points=Vec.new<SeamSample>()
+    for k in 0..9u64 {
+        let y=if k==4 {350.0} else {0.0}
+        let angle=if k==4 { -1.2 } else {0.0}
+        points.push(SeamSample{at:XY{x:k.to_f64()*100.0,y},angle,layer:2*k})
+    }
+    if seam_fit(points,2) is .Some(targets) {
+        assert targets.len()==9
+        assert targets[4].aligned.y==350.0
+        assert targets[3].aligned.y>0.0 && targets[5].aligned.y>0.0
+        assert targets[3].tip.y==0.0 && targets[5].tip.y==0.0
+    } else {assert false}
+}

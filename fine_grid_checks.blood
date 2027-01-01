@@ -1,0 +1,147 @@
+namespace engineering_slicer
+
+test "fine grid X1C process keeps first layer, project and undo" {
+    provide {std.sys.Host} {
+        let file="examples/coupon.stl"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z"])?)?
+        assert d.plan.layers==40
+        change_setting(mut d,41,1)?
+        assert d.job.layer==0.12 && d.job.experimental && d.job.bottom==5 && d.job.top==5
+        assert d.plan.layers==66 && d.plan.first==0.2
+        assert layer_z(d.plan,65)==8.0 && x1c_z(66,0.12)==8.0
+        let o=arguments(["plan",file.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        let restored=to_job(o,"plan","balanced")?
+        assert restored.layer==0.12 && restored.initial_height==0.2 && restored.bottom==5
+        history(mut d,true)?
+        assert d.plan.layers==40 && d.job.layer==0.20 && !d.job.experimental && d.job.bottom==3
+        history(mut d,false)?
+        assert d.plan.layers==66 && d.job.bottom==5
+    }
+}
+
+test "fine grid refuses incompatible X1C process combinations" {
+    provide {std.sys.Host} {
+        let file="examples/coupon.stl"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z","--experimental","--layer","0.12"])?)?
+        assert d.job.bottom==5 && d.job.top==5
+        let box=x1c_bounds(d.plan,d.job)?
+        assert box.len()==4
+        for i in 0..10u64 {
+            let j=d.job.clone()
+            match i {
+                0=>j.experimental=false, 1=>j.support=true, 2=>j.classic_walls=false,
+                3=>j.bottom=4, 4=>j.top=4, 5=>j.layer=0.16, 6=>j.fixed_layers=false,
+                7=>j.initial_height=0.12, 8=>{j.build_plate="textured-pei";j.bed_temp=55},
+                _=>j.layer=0.20
+            }
+            let bad:Option<Vec<f64>>=try x1c_bounds(d.plan,j)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "fine grid maps contour samples from physical Z and flags a wrong step" {
+    provide {std.sys.Host} {
+        let src="; CHANGE_LAYER\nG1 X10 Y10 Z.2\n; FEATURE: Outer wall\nG1 X12 Y10 E.04\n; CHANGE_LAYER\nG1 Z.32\nG1 X12 Y11 E.03\n; CHANGE_LAYER\nG1 Z.44\nG1 X13 Y12 E.03\n"
+        let s=TraceScore{step_mm:0.12}
+        let t=outer_trace(src,3,XY{x:0.0,y:0.0},mut s)
+        assert s.off_grid==0 && t[1].marks.len()==1 && t[2].marks.len()==1
+        let wrong=TraceScore{}
+        let _old=outer_trace(src,3,XY{x:0.0,y:0.0},mut wrong)
+        assert wrong.off_grid==2
+    }
+}
+
+test "fine grid controls agree on layer spacing and refuse mixed heights" {
+    provide {std.sys.Host} {
+        let standard=guard_example()
+        let fine=standard.replace("M83 ;","; layer_height = 0.12\nM83 ;").replace("G1 Z.4","G1 Z.32")
+        let limited=fine.replace("F3960","F2400")
+        let cap=WallLimit{speed:40,start:2,end:2}
+        let r=compare_wall_feeds(fine,limited,cap)?
+        assert r.passed && r.slower==2
+        assert compare_deposits(fine,limited)?.same_deposits
+        let mismatch=compare_wall_feeds(standard,limited,cap)?
+        assert !mismatch.passed && mismatch.first.reason=="layer_spacing"
+        let bad:Option<DepositCheck>=try compare_deposits(standard,limited)
+        assert bad.is_none()
+        for broken in [limited.replace("Z.32","Z.4"),limited.replace("0.12","0.18"),limited.replace("0.12","0.12\n; layer_height = 0.12")] {
+            let wrong:Option<FinishGuard>=try compare_wall_feeds(fine,broken,cap)
+            assert wrong.is_none()
+        }
+    }
+}
+
+test "fine grid replays actual model heights on the coupon and rejects altered motion" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/coupon.stl"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z"])?)?
+        change_setting(mut d,41,1)?
+        slice_plate(mut d)?
+        let scripts=replay_fixture()
+        let bytes=preview_archive(d,scripts)?
+        let src=std.text.from_utf8(checked_plate(bytes.clone())?)?
+        let report=read_x1c(move bytes,scripts,false,"")?
+        let audit=report.x1c_audit
+        assert audit.checked && audit.layer_mm==0.12 && audit.scheduled_layers==66 && audit.helical_lifts==66
+        assert audit.motion.deposited_moves==d.stats.strokes
+        let box=x1c_bounds(d.plan,d.job)?
+        for wrong in [src.replace("layer_height = 0.12","layer_height = 0.2"),src.replace("0.12 mm","0.20 mm"),
+           src.replace("initial_layer_print_height = 0.2","initial_layer_print_height = 0.12"),
+           src.replace("Z_HEIGHT: 0.32","Z_HEIGHT: 0.4"),src.replace("LAYER_HEIGHT: 0.12","LAYER_HEIGHT: 0.2"),
+           src.replace("G1 Z.32\n","G1 Z.4\n"),src.replace("G3 Z.72 I1.217","G3 Z.8 I1.217"),
+           src.replace("max_z_height: 8.00","max_z_height: 8.12")] {
+            assert wrong!=src
+            let bad:Option<FinalAudit>=try replay_final(wrong,scripts,box,"supertack",66,d.stats.strokes)
+            assert bad.is_none()
+        }
+        let config=Options{data:Map.new<str,str>()}
+        merge_json(mut config,r#"{"bbox_objects":[{"id":1,"name":"part","bbox":[0,0,1,1],"layer_height":0.2}]}"#)?
+        let bad:Option<()>=try check_object_grid(config,0.12)
+        assert bad.is_none()
+    }
+}
+
+test "fine grid compares Preview to CLI with installed profiles and optional Cab" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let scripts=x1c_scripts()?
+            let cab=std.sys.Env.var("ENGINEERING_SLICER_FINE_CAB") ?? ""
+            for file in ["examples/coupon.stl",cab.clone()] {
+                if file.is_empty() {continue}
+                let opts=arguments(["package",file.clone(),"--plate","supertack","--experimental","--orientation","z","--layer","0.12",
+                    "--walls","3","--brim-type","no_brim","--finish-speed","40"])?
+                let d=workspace_for(file,opts)?
+                opts.data.insert("finish_control","auto")
+                slice_plate(mut d)?
+                let data=Vec.new<u8>()
+                let result=execute_job("package",opts,"",true,mut data)?
+                assert result.finish_guard.passed && result.finish_guard.compared==d.stats.strokes
+                assert checked_plate(data.clone())?==checked_plate(preview_archive(d,scripts)?)?
+                let report=read_x1c(move data,scripts,false,"")?
+                assert report.x1c_audit.motion.checked_layers==d.plan.layers && report.x1c_audit.layer_mm==0.12
+                if file==cab {assert d.plan.layers==274 && d.stats.trimmed_corners==44 && d.stats.strokes==9555}
+            }
+        }
+    }
+}
+
+test "fine grid trims short reversals across the closing edge of a ring" {
+    let shape:Vec<i64>=[4,0,0,5000,0,5000,5000,0,5000]
+    let wall:Vec<i64>=[5,4900,212,4790,210,4790,4790,210,4790,210,210]
+    let clipped:Vec<i64>=[4,4790,210,4790,4790,210,4790,210,210]
+    assert trim_fine_corners(mut wall,shape,0.21)==1 && wall==clipped
+    assert trim_fine_corners(mut wall,shape,0.21)==0 && wall==clipped
+}
+
+test "fine grid keeps distant and obstructed corners unchanged" {
+    let shape:Vec<i64>=[4,0,0,5000,0,5000,5000,0,5000]
+    let long:Vec<i64>=[5,210,210,5200,210,4790,210,4790,4790,210,4790]
+    let blocked:Vec<i64>=[5,210,210,4900,212,4790,210,4790,4790,210,4790,4,1000,100,1000,300,1300,300,1300,100]
+    let near:Vec<i64>=[5,210,150,4900,152,4790,150,4790,4790,210,4790]
+    for original in [long,blocked,near] {
+        let wall=original.clone()
+        assert trim_fine_corners(mut wall,shape,0.21)==0 && wall==original
+    }
+}

@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+fn extra_pair(z:f64) -> std.bytes.Bytes {
+    let data=header()
+    let faces=trial_tetrahedron()
+    for f in faces {write_face(mut data,f)}
+    let t=faces[0]
+    let q=V{x:1.0,y:0.25,z}
+    write_face(mut data,Tri{a:t.a,b:t.b,c:q})
+    write_face(mut data,Tri{a:q,b:t.b,c:t.a})
+    data.put_u32_le(80,6)
+    move data
+}
+
+test "clean import is explicit, never modifies source and agrees with dry run" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("opposed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"part.stl")
+        let copy=std.path.join(tmp.path(),"fixed.stl")
+        let raw=extra_pair(0.75)
+        std.sys.Fs.write_atomic(file,raw)?
+        let o=arguments(["plan",file.clone(),"--orientation","z"])?
+        let ordinary:Option<Report> = try execute("plan",o,"")
+        assert ordinary.is_none()
+        let check=clean_copy(arguments(["clean",file.clone(),"--dry-run","true"])?, "")?
+        assert !std.sys.Fs.exists(copy)? && check.examples.len()==1
+        assert check.examples[0].first==5 && check.examples[0].second==6
+        let both:Option<Cleanup> = try clean_copy(arguments(["clean",file.clone(),"--dry-run","true","-o",copy.clone()])?, "")
+        assert both.is_none() && !std.sys.Fs.exists(copy)?
+        o.data.insert("cancel_opposed","true")
+        let run=execute("plan",o,"")?
+        assert run.plan.triangles==4 && run.plan.parts[0].cleanup.len()==1
+        assert std.json.encode(run.plan.parts[0].cleanup[0])==std.json.encode(check)
+        let report=clean_copy(arguments(["clean",file.clone(),"-o",copy.clone()])?, "")?
+        assert report.result_sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(copy)?))
+        assert report.source_sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(file)?))
+        let already:Option<Cleanup> = try clean_copy(arguments(["clean",file.clone(),"-o",file.clone()])?, "")
+        assert already.is_none() && std.sys.Fs.read(file)?==std.bytes.Bytes.into_vec(move raw)
+    }
+}
+
+test "clean import keeps the active model after failure and reports matching project geometry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        let form=Upload{name:"opposed.stl",bytes:std.bytes.Bytes.into_vec(extra_pair(0.75))}
+        let rejected:Option<()> = try load_document(mut d,form.clone(),false,false,false)
+        assert rejected.is_none() && d.model==p
+        load_document(mut d,form.clone(),false,true,false)?
+        assert d.model=="opposed.stl"
+        let file=model_archive(d.board,d.plan,d.job)?
+        let saved=decode_board("part.3mf",file)?
+        assert saved.assets[0].cleanup[0].from_project
+        assert saved.assets[0].cleanup[0].geometry_sha256==mesh_digest(saved.assets[0])
+        let m=saved.assets[0].clone()
+        m.cleanup.clear()
+        m.faces[0].a.x+=0.125
+        let denied:Option<()> = try restore_cleanup(mut m,saved.assets[0].cleanup[0])
+        assert denied.is_none()
+        let before=std.json.encode(d.plan)
+        let bad=Upload{name:"bad.stl",bytes:std.bytes.Bytes.into_vec(extra_pair(5.0))}
+        let failed:Option<()> = try load_document(mut d,bad.clone(),false,true,false)
+        assert failed.is_none() && std.json.encode(d.plan)==before
+    }
+}
+
+test "clean import refuses a submicron near match or a change to the precise bounds" {
+    provide {std.sys.Host} {
+        let data=extra_pair(0.75)
+        data.put_u32_le(96+5*50+8,std.f32.to_bits(0.7500001f32))
+        let bad:Option<Board> = try checked_board("near.stl",std.bytes.Bytes.into_vec(move data),true)
+        assert bad.is_none()
+        let outside:Option<Board> = try checked_board("outside.stl",std.bytes.Bytes.into_vec(extra_pair(4.00001)),true)
+        assert outside.is_none()
+        let obj:Option<Board> = try checked_board("model.obj",std.bytes.Bytes.into_vec(extra_pair(0.75)),true)
+        assert obj.is_none()
+    }
+}
+
+test "clean import Cab halves preserve all surviving facet records and reload without another repair" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(paths)=std.sys.Env.var("ENGINEERING_SLICER_RAW_CAB") else {return}
+        for path in paths.split(";") {
+            let raw=std.sys.Fs.read(path)?
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--cancel-opposed","true"])?)?
+            let report=d.plan.parts[0].cleanup[0]
+            assert report.opposed_pairs==2 && report.examples.len()==2 && report.input_triangles==report.output_triangles+4
+            assert report.source_mm3==report.result_mm3
+            let out=std.bytes.Bytes.new()
+            let result=cancel_opposed(raw.view_of(),mut out)?
+            assert result.result_sha256==report.result_sha256
+            let n=0u64
+            for i in 0..report.input_triangles {
+                let skip=false
+                for p in report.examples {if p.first==i+1 || p.second==i+1 {skip=true}}
+                if skip {continue}
+                let at=84+i*50
+                for j in 0..50u64 {assert raw[at+j]==out.byte(84+n*50+j)}
+                n+=1
+            }
+            assert n==report.output_triangles
+            let saved=decode_board("cab.3mf",model_archive(d.board,d.plan,d.job)?)?
+            assert saved.assets[0].cleanup[0].geometry_sha256==report.geometry_sha256
+            assert saved.assets[0].fine.len()==d.board.assets[0].fine.len()
+        }
+    }
+}

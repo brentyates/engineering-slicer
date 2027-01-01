@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+fn finish_sample(path:str,limit:f64) -> FinishFile needs {std.sys.Stdio} fails {std.Malformed} {
+    let code=std.bytes.Bytes.new()
+    code.push_str("M83\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n; FEATURE: Outer wall\nG1 X10 Y10 Z0.2 F2400\n")
+    code.push_str(path)
+    finish_trace(code,limit)?
+}
+
+test "finish comparison ignores path splitting and interleaved support at another Z" {
+    provide {std.sys.Host} {
+        let a=finish_sample("G1 X20 E1\n; CHANGE_LAYER\nG1 Z0.32\nG1 X10 E1\n",40.0)?
+        let b=finish_sample("G1 X15 E0.5\nG1 X20 E0.5\n; CHANGE_LAYER\n; FEATURE: Support\nG1 Z0.28\nG1 X25 E1 F1800\n; CHANGE_LAYER\n; FEATURE: Outer wall\nG1 X20 Z0.32\nG1 X10 E1\n",40.0)?
+        let review=compare_finish(a,b,0.001,40.0)
+        assert review.report.passed && review.report.paired==2
+        assert review.report.reference_to_candidate.max_mm<0.00001
+        assert (review.report.candidate_outer.mean_mm_s-35.0).abs()<0.001
+        assert (review.report.candidate_outer.sd_mm_s-5.0).abs()<0.001
+        assert finish_svg(review).contains("Largest sampled shift")
+    }
+}
+
+test "finish comparison detects a removed wall in the reference direction" {
+    provide {std.sys.Host} {
+        let a=finish_sample("G1 X20 E1\nG1 Y14\nG1 X10 E1\n",0.0)?
+        let b=finish_sample("G1 X20 E1\n",0.0)?
+        let review=compare_finish(a,b,0.05,0.0)
+        let r=review.report
+        assert !r.passed && r.speed_passed && r.over_limit_z.len()==1
+        assert r.reference_to_candidate.max_mm==4.0 && r.candidate_to_reference.max_mm<0.00001
+        assert r.reference_to_candidate.point.y==14.0
+    }
+}
+
+test "finish comparison reports missing and added physical heights separately" {
+    provide {std.sys.Host} {
+        let a=finish_sample("G1 X20 E1\nG1 Z0.32\nG1 X10 E1\n",0.0)?
+        let b=finish_sample("G1 X20 E1\nG1 Z0.34\nG1 X10 E1\n",0.0)?
+        let review=compare_finish(a,b,0.05,0.0)
+        let r=review.report
+        assert !r.passed && r.paired==1
+        assert r.reference_only_z[0]==0.32 && r.candidate_only_z[0]==0.34
+    }
+}
+
+test "finish comparison refines an excursion invisible to endpoint probes" {
+    let a=WallTrace{marks:[WallMark{a:XY{x:10.0,y:10.0},b:XY{x:10.08,y:10.0}}]}
+    let b=WallTrace{marks:[WallMark{a:XY{x:10.0,y:10.0},b:XY{x:10.0,y:11.0}},WallMark{a:XY{x:10.08,y:10.0},b:XY{x:10.08,y:11.0}}]}
+    let r=wall_distance(a,b,0.2,0.02)
+    assert r.extra_probes==1 && r.over_limit==1 && (r.max_mm-0.04).abs()<0.00001
+    let ok=wall_distance(a,b,0.2,0.05)
+    assert ok.extra_probes==0 && ok.over_limit==0 && ok.uncertain_intervals==0
+}
+
+test "finish comparison compares split arcs and keeps overhang feeds distinct" {
+    provide {std.sys.Host} {
+        let a=finish_sample("G3 X20 Y10 I5 J0 E1\n",40.0)?
+        let b=finish_sample("G3 X15 Y5 I5 J0 E0.5 F2700\n; FEATURE: Overhang wall\nG3 X20 Y10 I0 J5 E0.5 F600\n",40.0)?
+        let review=compare_finish(a,b,0.01,40.0)
+        let r=review.report
+        assert !r.passed && r.geometry_passed && !r.speed_passed
+        assert r.candidate_outer.above_cap_e_mm==0.5 && r.candidate_overhang.mean_mm_s==10.0
+    }
+}
+
+test "finish comparison box traversal agrees with exhaustive segment distances" {
+    let marks=Vec.new<WallMark>()
+    let boxes=Vec.new<WallBox>()
+    for i in 0..91u64 {
+        let a=XY{x:(i%7).to_f64(),y:(i/7).to_f64()}
+        marks.push(WallMark{a,b:XY{x:a.x+0.6,y:a.y+0.85}})
+    }
+    let _=wall_boxes(mut boxes,marks,0,marks.len())
+    for i in 0..241u64 {
+        let p=XY{x:(i*31%100).to_f64()*0.1,y:(i*43%144).to_f64()*0.1}
+        let best=1e5f64
+        for m in marks {best=best.min(segment_distance_sq(p,m.a,m.b))}
+        let found=closest_wall(p,marks,boxes,i%marks.len())
+        assert (found.d-best.sqrt()).abs()<0.0000001
+    }
+}
+
+test "finish comparison invalid planar motion is rejected" {
+    provide {std.sys.Host} {
+        for src in ["G91\nG1 X20 E1","M82\nG1 X20 E1","G1 X20 Z0.32 E1","G1 X20 X22 E1","G3 X20 Y20 R1 E1","G3 X20 I1 E1","G1 X20 E1\nG1 Z0.1\nG1 X22 E1"] {
+            let bad:Option<FinishFile>=try finish_sample(src,40.0)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "finish comparison Studio doors optional" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("ENGINEERING_SLICER_FINISH_REFERENCE") is .Some(file) {
+            let .Some(candidate)=std.sys.Env.var("ENGINEERING_SLICER_FINISH_CANDIDATE") else {fail std.Malformed{at:0}}
+            let report=finish_check(arguments(["finish",candidate.clone(),"--reference",file.clone(),"--max-outer-speed","40"])?,"")?
+            assert report.paired==1410 && report.passed && report.reference_only_z.is_empty()
+            assert report.candidate_outer.peak_mm_s==40.0 && report.reference_outer.peak_mm_s==60.0
+            assert report.reference_to_candidate.max_mm<0.003 && report.candidate_to_reference.max_mm<0.003
+        }
+    }
+}
+
+test "finish comparison accepts a Studio spiral lift but rejects extruding turns" {
+    provide {std.sys.Host} {
+        let a=finish_sample("G1 X20 E1\nG3 Z0.6 I1.217 J0 P1 F30000\nG1 Z0.32\nG92 E0\nG1 X10 E1 F2400",40.0)?
+        assert a.planes.len()==2 && a.outer.peak_mm_s==40.0
+        let bad:Option<FinishFile>=try finish_sample("G3 Z0.6 I1.217 J0 P1 E1 F30000",40.0)
+        assert bad.is_none()
+    }
+}

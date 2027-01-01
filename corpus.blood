@@ -1,0 +1,380 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct FrozenFile { file: str, sha256: str }
+@derive(std.Json)
+struct Fixture {
+    name: str, models: Vec<FrozenFile>, filament_ids: Vec<u64>, settings: FrozenFile, reference: FrozenFile
+}
+@derive(std.Json)
+struct CaseResult { comparison_only:bool=false, cooled_plates:Vec<PlateCheck> = [], covered:bool = false, colour:Vec<ColourCheck> = [], name: str, status: str, exact: bool = false, plates: Vec<PlateCheck> = [] }
+@derive(std.Json)
+struct Suite { covered:u64 = 0, exact: bool = false, passed: u64 = 0, failed: u64 = 0, results: Vec<CaseResult> = [] }
+
+fn frozen_path(root: str,item: FrozenFile) -> str needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    if item.file.contains(";") { reject("Use a single fixture path")? }
+    let path = scoped(root,item.file)?
+    if hex_digest(std.crypto.sha256(std.sys.Fs.read(path)?))!=item.sha256 {
+        reject("Frozen input changed: ${item.file}")?
+    }
+    path
+}
+
+// A frozen reference can itself request motion outside our export limits.
+// Compare the independently rendered bytes only in memory, and only after
+// confirming that the strict model replay actually failed. Return no archive.
+fn frozen_diagnostic(model:str,opts:Options,reference:str) -> Verdict needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let d=workspace_for(model,opts)?
+    if d.job.experimental || d.studio_config.is_empty() {reject("Expected a frozen Studio profile")?}
+    slice_plate(mut d)?
+    let scripts=x1c_scripts()?
+    let stats=Stats{}
+    let body=preview_body(d,scripts,mut stats)?
+    let box=x1c_bounds(d.plan,d.job)?
+    let audited:Option<MotionAudit>=try replay_spool(body,d.plan.layers,scheduled_layers(d.plan),stats.strokes,scripts)
+    if audited.is_some() {reject("Frozen case failed outside motion replay")?}
+    let program=machine_program(box,layer_z(d.plan,d.plan.layers-1),d.job.build_plate,scripts,body,stats)?
+    let schedule=predict_x1c(program)
+    apply_prediction(mut stats,schedule)
+    let archive=priced_archive(d.board,d.plan,d.job,program,schedule,stats,d.studio_config,box)?
+    verify_programs(programs(reference)?,parse_programs("comparison.3mf",move archive)?)
+}
+
+// Re-slice from geometry and resolved settings. The reference is read for
+// validation and comparison only, and never passed to the path generator.
+fn check_fixture(root: str,f: Fixture) -> CaseResult needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed,std.json.Bad,zip.Error } {
+    let reference = frozen_path(root,f.reference)?
+    let settings = frozen_path(root,f.settings)?
+    if f.models.is_empty() || f.models.len()!=f.filament_ids.len() { reject("Supply a filament slot for each model")? }
+    let models = Vec.new<str>()
+    for model in f.models { models.push(frozen_path(root,model)?) }
+    for slot in f.filament_ids {
+        if slot!=1 {
+            let args:Vec<str> = ["studio",models[0].clone(),"--orientation","z","--filament-ids",std.json.encode(f.filament_ids),"--load-settings",settings.clone()]
+            for i in 1..models.len() { args.push("--add"); args.push(models[i].clone()) }
+            let desk = workspace_for(models[0],arguments(args)?)?
+            slice_plate(mut desk)?
+            let check = colour_reference(desk.plan,desk.job,desk.layers,desk.change_script,programs(reference)?)?
+            return CaseResult { name:f.name.clone(),status:"multicolour_preview_only",colour:[move check] }
+        }
+    }
+    let args: Vec<str> = ["package",models[0].clone(),"--plate","textured-pei","--orientation","z","--load-settings",settings.clone()]
+    for i in 1..models.len() { args.push("--add"); args.push(models[i].clone()) }
+    let opts = arguments(args)?
+    let raw=Vec.new<u8>()
+    let rendered: Option<Report> = try execute_job("package",opts,"",true,mut raw)
+    let .Some(report) = rendered else {
+        let diag:Option<Verdict>=try frozen_diagnostic(models[0],opts,reference)
+        let .Some(v)=diag else {return CaseResult{name:f.name.clone(),status:"slice_failed"}}
+        return CaseResult{name:f.name.clone(),status:if v.exact {"exact"} else {"different"},comparison_only:true,
+            exact:v.exact,covered:v.exact,plates:move v.plates}
+    }
+    let verdict = verify_programs(programs(reference)?,parse_programs("candidate.3mf",move raw)?)
+    let item = CaseResult { name:f.name.clone(),status:if verdict.exact { "exact" } else { "different" },exact:verdict.exact,covered:verdict.exact,plates:move verdict.plates }
+    // Keep the default result and exit status independent of variant coverage.
+    if !item.exact && report.stats.has_roof_variant && report.settings.roof_path=="bridge" {
+        let alt=Vec.new<u8>()
+        opts.data.insert("roof_path","cooled")
+        let other:Option<Report> = try execute_job("package",opts,"",true,mut alt)
+        if other.is_some() {
+            let second = verify_programs(programs(reference)?,parse_programs("cooled.3mf",move alt)?)
+            item.covered = second.exact
+            item.cooled_plates = move second.plates
+        }
+    }
+    move item
+}
+
+fn check_suite(root: str) -> Suite needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed,std.json.Bad } {
+    let manifest = std.sys.Fs.read_text(std.path.join(root,"cases.json"))?
+    let cases = std.json.decode<Vec<Fixture>>(manifest)?
+    if cases.is_empty() { reject("An empty oracle suite cannot pass")? }
+    let result = Suite {}
+    let names = Set.new<str>()
+    for fixture in cases {
+        if fixture.name.is_empty() || names.contains(fixture.name) { reject("Use unique fixture names")? }
+        let _ = names.insert(fixture.name.clone())
+        let item = check_fixture(root,fixture) ?? CaseResult { name:fixture.name.clone(),status:"fixture_error" }
+        if item.covered { result.covered += 1 }
+        if item.exact { result.passed += 1 } else { result.failed += 1 }
+        result.results.push(move item)
+    }
+    result.exact = result.failed==0 && result.passed>0
+    move result
+}
+
+test "experimental settings require opt in and never enter the baseline gate" {
+    provide { std.sys.Host } {
+        let request = arguments(["slice","examples/coupon.stl","--load","1","0","0"])?
+        let disabled: Option<Job> = try to_job(request,"slice","strength")
+        assert disabled.is_none()
+        request.data.insert("experimental","true")
+        assert to_job(request,"slice","strength")?.experimental
+        let excluded: Option<Job> = try to_job(request,"compare","strength")
+        assert excluded.is_none()
+    }
+}
+
+// Supplemental metrics for incomplete jobs. Even a perfect match of all
+// swaps does not pass the job. Only verify_paths can award an exact result.
+@derive(std.Json)
+struct ColourCheck {
+    clock:ColourClock=ColourClock {}
+    tower:TowerCheck = TowerCheck {}
+    reference_layers:u64, preview_layers:u64, ordered_layers:u64 = 0
+    changes:u64, reference_changes:u64 = 0, raw_change_matches:u64 = 0, matches_without_progress:u64 = 0
+    first_change_difference:u64 = 0, first_difference_line:u64 = 0
+    reference_line:str = "", generated_line:str = ""
+    requested_mm3:f64, reference_flush_blocks:u64 = 0, generated_flush_blocks:u64 = 0
+}
+
+fn colour_reference(plan:Plan,job:Job,layers:Vec<PlateLayer>,script:str,files:Programs) -> ColourCheck needs { std.sys.Stdio } fails { std.Malformed } {
+    if job.ams_fit_tower || job.ams_order!="studio" {reject("Restore the tower position and switch to Studio order before comparing two-color paths")?}
+    if script.is_empty() || !plan.tools.preview_only || plan.tools.changes.is_empty() {
+        reject("Load the resolved Studio X1C profile with two Generic PLA slots and a matching two-colour model")?
+    }
+    if files.names.len()!=1 { reject("Choose a single-plate reference")? }
+    let .Some(bytes) = files.data.get_view(files.names[0]) else { reject("Missing plate")?;fail std.Malformed {at:0} }
+    let reference = std.text.from_utf8_slice(bytes.view_of())?
+    if !reference.contains("; CHANGE_LAYER\n") || !reference.contains("; FilamentChangeGCodeStart\n") {
+        reject("Expected Studio G-code with filament changes")?
+    }
+    colour_check(plan,job,layers,script,reference)?
+}
+
+fn colour_check(plan:Plan,job:Job,layers:Vec<PlateLayer>,script:str,reference:str) -> ColourCheck needs { std.sys.Stdio } fails { std.Malformed } {
+    let labels = Vec.new<str>()
+    for row in reference.lines() {
+        if row.starts_with("; model label id: ") { labels = row.split(": ")[1].split(","); break }
+    }
+    if labels.len()!=plan.parts.len() { reject("Expected one Studio label per input model")? }
+    let blocks = reference.split("; CHANGE_LAYER\n")
+    let changes = plan.tools.changes.len()
+    let result = ColourCheck { reference_layers:blocks.len()-1,preview_layers:layers.len(),changes,requested_mm3:plan.tools.requested_mm3 }
+    let current = plan.tools.first_slot[0]
+    let intervals=Vec.new<str>()
+    let tower_cache=Vec.new<TowerText>()
+    let cursor = 0u64
+    for i in 0..std.num.max(layers.len(),blocks.len()-1) {
+        let expected = ""
+        let actual = ""
+        if i<layers.len() {
+            for obj in layers[i].objects {
+                let part = plan.parts[obj.part]
+                if part.item.filament!=current {
+                    current = part.item.filament
+                    actual.push(" T${current-1}")
+                }
+                actual.push(" #${labels[obj.part]}")
+            }
+        }
+        let capture = ""
+        if i+1<blocks.len() {
+            let block = blocks[i+1]
+            for row in block.lines() {
+                if row.starts_with("; OBJECT_ID: ") { expected.push(" #${row[13..]}") }
+                if row.starts_with("T") && (std.num.parse_u64(row[1..]) ?? 255)<255 { expected.push(" $row") }
+                if row=="; FLUSH_START" { result.reference_flush_blocks+=1 }
+            }
+            let segments = block.split("; FilamentChangeGCodeStart\n")
+            result.reference_changes += segments.len()-1
+            if segments.len()==2 {
+                let end = segments[1].split("; FilamentChangeGCodeEnd\n")
+                if end.len()==2 { capture = "; FilamentChangeGCodeStart\n${end[0]}; FilamentChangeGCodeEnd\n" }
+            }
+        }
+        if expected==actual && i<layers.len() && i+1<blocks.len() { result.ordered_layers+=1 }
+        if cursor<changes && plan.tools.changes[cursor].layer==i+1 {
+            let generated = change_text(script,plan,cursor)?
+            if i<plan.tools.tower.layers && i+1<blocks.len() {
+                intervals.push(compare_tower(mut result.tower,plan.tools.tower,job,plan.tools.changes[cursor],blocks[i+1],generated,mut tower_cache))
+            }
+            result.generated_flush_blocks += generated.split("; FLUSH_START\n").len()-1
+            let motion = ""
+            for row in capture.lines() {
+                if !row.starts_with("M73 P") { motion.push("$row\n") }
+            }
+            if motion==generated { result.matches_without_progress+=1 }
+            if generated==capture { result.raw_change_matches+=1 }
+            else if result.first_change_difference==0 {
+                result.first_change_difference = cursor+1
+                let a = capture.split("\n")
+                let b = generated.split("\n")
+                for k in 0..std.num.min(a.len(),b.len()) {
+                    if a[k]!=b[k] {
+                        result.first_difference_line = k+1
+                        result.reference_line = a[k].clone()
+                        result.generated_line = b[k].clone()
+                        break
+                    }
+                }
+            }
+            cursor += 1
+        }
+    }
+    if result.reference_layers==result.preview_layers && result.ordered_layers==layers.len() && result.reference_changes==changes {
+        result.clock=colour_clock(reference,plan.tools.changes,intervals)
+    }
+    move result
+}
+
+@derive(std.Json)
+struct TowerCheck {
+    returns_exact:u64 = 0, returns_without_progress:u64 = 0
+    transitions_exact:u64 = 0, transitions_without_progress:u64 = 0
+    first_return_difference:str = ""
+    layers:u64 = 0, wipe_blocks_exact:u64 = 0, wipe_without_progress:u64 = 0
+    fill_moves:u64 = 0, reference_fill_moves:u64 = 0, fill_matches:u64 = 0
+    shell_layers_exact:u64 = 0
+    shell_blocks_exact:u64 = 0, shell_without_progress:u64 = 0, ordered_blocks:u64 = 0
+    first_shell_layer:u64 = 0, shell_differences:Vec<str> = []
+    shell_moves:u64 = 0, reference_shell_moves:u64 = 0, shell_matches:u64 = 0
+    first_fill_difference:str = "", first_shell_difference:str = ""
+}
+
+fn deposit_rows(text:str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for row in text.lines() {
+        if row.starts_with("G") && row.contains(" E") && !row.contains(" E-") && (row.contains(" X") || row.contains(" Y")) { out.push(row.clone()) }
+    }
+    move out
+}
+
+// On this fixed-height two-slot profile the four opening directions
+// repeat after the brim ends. Cache only our own invariant tower output.
+// Machine changes, Z moves and the reference remain per layer.
+struct TowerText { phase:u64, slot:u64, shell:str, wipe:str }
+
+fn compare_tower(mut report:TowerCheck,t:PrimeTower,job:Job,swap:Swap,block:str,change:str,mut cache:Vec<TowerText>) -> str {
+    let i=swap.layer-1
+    for pair in cache {
+        if pair.phase==i%4 {
+            return compare_course(mut report,t,job,swap,block,change,pair)
+        }
+    }
+    let course=tower_course(job,t,swap)
+    let pair=TowerText {phase:i%4,slot:course.wall_slot,shell:tower_shell_text(t,job,course,i),wipe:tower_wipe_text(t,job,course,i)}
+    let text=compare_course(mut report,t,job,swap,block,change,pair)
+    if i>0 && course.brims.is_empty() {cache.push(move pair)}
+    move text
+}
+
+fn compare_course(mut report:TowerCheck,t:PrimeTower,job:Job,swap:Swap,block:str,change:str,pair:TowerText) -> str {
+    let i=swap.layer-1
+    let generated=pair.wipe
+    let shell=pair.shell
+    let text=if !change.is_empty() {
+        compare_transition(mut report,t,i,job,block,change,generated)
+    } else {""}
+    let wipe = ""
+    let wall = ""
+    // Each change also opens a tower block before its machine script.
+    // Retain only a complete, separate shell block, including both markers.
+    let pending = ""
+    let inside_fill = false
+    let wall_first = false
+    let lines = block.split("\n")
+    for k in 0..lines.len()-1 {
+        let row = lines[k]
+        if row=="; WIPE_TOWER_START" { pending="; WIPE_TOWER_START\n";continue }
+        if row=="; FilamentChangeGCodeStart" { pending="" }
+        if row.starts_with("; CP_TOOLCHANGE_WIPE ") { inside_fill=true;pending="" }
+        if inside_fill { wipe.push("$row\n") }
+        else if !pending.is_empty() { pending.push("$row\n") }
+        if row=="; WIPE_TOWER_END" {
+            if !pending.is_empty() { wall_first=wipe.is_empty();wall.push(pending);pending="" }
+            inside_fill=false
+        }
+    }
+    report.layers+=1
+    if !wall.is_empty() && !wipe.is_empty() && wall_first==(swap.previous==pair.slot) { report.ordered_blocks+=1 }
+    if wipe==generated { report.wipe_blocks_exact+=1 }
+    if wall==shell { report.shell_blocks_exact+=1 }
+    if tower_without_progress(wipe)==generated { report.wipe_without_progress+=1 }
+    let motion = tower_without_progress(wall)
+    if motion==shell { report.shell_without_progress+=1 }
+    else if report.shell_differences.len()<8 {
+        if report.first_shell_layer==0 { report.first_shell_layer=i+1 }
+        let expected = motion.split("\n")
+        let actual = shell.split("\n")
+        for j in 0..std.num.max(expected.len(),actual.len()) {
+            let a = if j<expected.len() { expected[j].clone() } else { "end" }
+            let b = if j<actual.len() { actual[j].clone() } else { "end" }
+            if a!=b {
+                report.shell_differences.push("Layer ${i+1}, line ${j+1} · Studio $a · Blood $b")
+                break
+            }
+        }
+    }
+    for fill in [true,false] {
+        let expected = if fill { deposit_rows(wipe) } else { deposit_rows(wall) }
+        let actual = if fill { deposit_rows(generated) } else { deposit_rows(shell) }
+        let same = 0u64
+        let first = ""
+        for j in 0..std.num.max(expected.len(),actual.len()) {
+            let a = if j<expected.len() { expected[j].clone() } else { "end" }
+            let b = if j<actual.len() { actual[j].clone() } else { "end" }
+            if a==b { same+=1 }
+            else if first.is_empty() { first="Layer ${i+1}, move ${j+1} · Studio $a · Blood $b" }
+        }
+        if fill {
+            report.fill_moves+=actual.len()
+            report.reference_fill_moves+=expected.len()
+            report.fill_matches+=same
+            if report.first_fill_difference.is_empty() { report.first_fill_difference=move first }
+        } else {
+            if first.is_empty() && !actual.is_empty() { report.shell_layers_exact+=1 }
+            report.shell_moves+=actual.len()
+            report.reference_shell_moves+=expected.len()
+            report.shell_matches+=same
+            if report.first_shell_difference.is_empty() { report.first_shell_difference=move first }
+        }
+    }
+    move text
+}
+
+fn tower_without_progress(text:str) -> str {
+    let out = ""
+    let rows = text.split("\n")
+    for k in 0..rows.len()-1 {
+        if !rows[k].starts_with("M73 P") { out.push("${rows[k]}\n") }
+    }
+    move out
+}
+
+// Compare one continuous interval. Keep all lines between the three
+// sections so that an extra move at either handoff is a real difference.
+fn compare_transition(mut report:TowerCheck,t:PrimeTower,i:u64,job:Job,block:str,change:str,wipe:str) -> str {
+    let restore=return_text(t,i,(i+1).to_f64()*job.layer,job.retraction_minimum_travel)
+    if restore.is_empty() {return ""}
+    let transition=transfer_sequence(change,restore,wipe)
+    let start="; FilamentChangeGCodeStart\n"
+    let end="; CP TOOLCHANGE END\n;------------------\n"
+    let parts=block.split(start)
+    if parts.len()!=2 {return transition}
+    let after=parts[1].split(end)
+    if after.len()!=2 {return transition}
+    let span="$start${after[0]}$end"
+    if span==transition {report.transitions_exact+=1}
+    if tower_without_progress(span)==transition {report.transitions_without_progress+=1}
+    let prefix=after[0].split("; FilamentChangeGCodeEnd\n")
+    if prefix.len()!=2 {return transition}
+    let before=prefix[1].split("; CP_TOOLCHANGE_WIPE ")
+    if before.len()!=2 {return transition}
+    if restore==before[0] {report.returns_exact+=1}
+    let motion=tower_without_progress(before[0])
+    if motion==restore {report.returns_without_progress+=1}
+    else if report.first_return_difference.is_empty() {
+        let a=motion.split("\n")
+        let b=restore.split("\n")
+        for j in 0..std.num.max(a.len(),b.len()) {
+            let x=if j<a.len() {a[j].clone()} else {"end"}
+            let y=if j<b.len() {b[j].clone()} else {"end"}
+            if x!=y {
+                report.first_return_difference="Layer ${i+1}, line ${j+1} · Studio $x · Blood $y"
+                break
+            }
+        }
+    }
+    move transition
+}

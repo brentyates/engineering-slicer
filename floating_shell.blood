@@ -1,0 +1,295 @@
+namespace engineering_slicer
+
+// For a floating concentric fill start at the beginning of the
+// longest supported run. Inner rings prefer the supported start
+// nearest the previous split. Use the lowest tip for an unbroken run.
+struct FloatingSupport {
+    voids:Vec<Edge>, tracks:Vec<Vec<XY>>, radius:f64
+}
+
+fn unsupported_vertex(p:XY,below:FloatingSupport) -> bool {
+    if winding(below.voids,p.x,p.y)==0 {return false}
+    for path in below.tracks {
+        for j in 1..path.len() {
+            if segment_distance_sq(p,path[j-1],path[j])<=below.radius*below.radius {return false}
+        }
+    }
+    true
+}
+
+fn floating_start(ring:Vec<BeadPoint>,below:FloatingSupport,at:XY,outer:bool) -> XY {
+    let n=ring.len()
+    let first=0u64
+    let gap=n
+    let free=Vec.new<bool>()
+    for i in 0..n {
+        let p=ring[i].at
+        if p.y<ring[first].at.y {first=i}
+        free.push(unsupported_vertex(p,below))
+        if free[i] {gap=i}
+    }
+    if gap==n {return ring[first].at}
+    let best= -1e30f64
+    let start=n
+    let length=0.0f64
+    for j in 1..=n {
+        let i=(gap+j)%n
+        let p=ring[i].at
+        if free[i] {start=n;continue}
+        if start==n {start=i;length=0.0}
+        else {length+=dist(ring[(i+n-1)%n].at,p)}
+        let score=if outer {length} else {-dist(ring[start].at,at)}
+        if (outer || length>0.0) && score>best {first=start;best=score}
+    }
+    ring[first].at
+}
+
+// Central edges and local maxima set the bead count. A two-bead
+// strip shares the width equally, a third bead runs on the centerline
+// and a fourth divides the remainder between two inner paths.
+fn shell_flows(nodes:Vec<RibVertex>,arcs:Vec<Vec<RibArc>>,pitch:f64,h:f64,peak:u64,outer:bool) -> Vec<RibFlow> {
+    let flows=Vec.new<RibFlow>()
+    let order=rib_order(nodes)
+    let (cap,unused)=std.f64.sin_cos(std.f64.PI/36.0)
+    let minimum=bead_minimum(pitch,h)
+    let nominal=RibFlow{width:pitch,shift:if outer {(pitch*0.5).floor()} else {pitch+(pitch*0.5).floor()}}
+    for i in 0..nodes.len() {
+        let a=nodes[i]
+        let flow=RibFlow{}
+        let maximum=true
+        let parallel=false
+        for arc in arcs[i] {
+            let b=nodes[arc.to]
+            if b.radius>a.radius {maximum=false}
+            if (a.radius-b.radius).abs()<cap*dist(a.center,b.center).floor() {parallel=true}
+        }
+        let r=a.radius
+        if i==peak {flow=nominal}
+        else if maximum || parallel {
+            if r<minimum || r>=2.0*pitch+0.5*minimum {return []}
+            if r<pitch+0.5*minimum {
+                flow=RibFlow{width:r,shift:if outer {(r*0.5).floor()} else {r+(r*0.5).floor()}}
+            } else if r<pitch+minimum {
+                flow=if outer {nominal} else {RibFlow{width:2.0*(r-pitch),shift:r}}
+            } else {
+                let w=r-pitch
+                flow=if outer {nominal} else {RibFlow{width:w,shift:pitch+(w*0.5).floor()}}
+            }
+        }
+        flows.push(flow)
+    }
+    for i in order {
+        let a=nodes[i]
+        if flows[i].width==0.0 {continue}
+        for arc in arcs[i] {
+            let j=arc.to
+            if flows[j].width>0.0 || nodes[j].radius<=a.radius {continue}
+            let f=flows[i]
+            f.up+=dist(a.center,nodes[j].center).floor()
+            flows[j]=f
+        }
+    }
+    order.reverse()
+    for i in order {
+        let a=nodes[i]
+        for arc in arcs[i] {
+            let j=arc.to
+            let b=nodes[j]
+            if b.radius>=a.radius {continue}
+            let f=flows[j]
+            if f.width>0.0 && f.up==0.0 {continue}
+            flows[j]=rib_downhill(flows[i],f,dist(a.center,b.center).floor())
+        }
+    }
+    move flows
+}
+
+// Three beads leave an open center strand between the two sides
+// of the shell. Rank these strands against the next closed loop.
+fn shell_arms(mut wall:TowerWall,mut arms:Vec<Vec<BeadPoint>>,mut at:XY,goal:Option<XY>,h:f64,job:Job) -> bool {
+    while !arms.is_empty() {
+        let best=1e30f64
+        if goal is .Some(next) {best=bead_dist2(at,next)}
+        let pick=arms.len()
+        for j in 0..arms.len() {
+            let d=bead_dist2(at,arms[j][0].at)
+            if d<best {pick=j;best=d}
+        }
+        if pick==arms.len() {break}
+        let path=arms.remove(pick) ?? {return false}
+        let spans=band_spans(reduce_junctions(path,false))
+        if !bead_fit_spans(mut wall,spans,h,job,true) {return false}
+        at=path[path.len()-1].at
+    }
+    true
+}
+
+// Follow a dominant peak and its narrower side branches. Each
+// deeper loop uses the same contact graph at a greater offset.
+fn floating_shell(mut wall:TowerWall,p:Vec<XY>,below:FloatingSupport,origin:XY,pitch:f64,h:f64,job:Job) -> bool {
+    let nodes=medial_vertices(p)
+    let arcs=sampled_rib_graph(p,mut nodes,true)
+    let n=nodes.len()
+    if n==0 || arcs.len()!=n || pitch<=0.0 {return false}
+    let peak=n
+    let links=0u64
+    let variable=false
+    let peaks=0u64
+    let (cap,unused)=std.f64.sin_cos(std.f64.PI/36.0)
+    for i in 0..n {
+        let maximum=true
+        for arc in arcs[i] {
+            let a=nodes[i]
+            let b=nodes[arc.to]
+            if i<arc.to {links+=1}
+            if (a.radius-b.radius).abs()<cap*dist(a.center,b.center).floor() {variable=true}
+            if b.radius>a.radius {maximum=false}
+        }
+        if maximum {
+            peaks+=1
+            if peak==n || nodes[i].radius>nodes[peak].radius {peak=i}
+        }
+    }
+    if links+1!=n || peak>=n {return false}
+    if peaks>1 {variable=true}
+    let r=nodes[peak].radius
+    let count=(r/pitch).floor()
+    let center=2.0*(r-count*pitch)
+    if (variable && count<3.0) || count<1.0 || center<bead_minimum(pitch,h) || center>=2.0*bead_minimum(pitch,h) {return false}
+    let at=XY{x:0.0,y:0.0}
+    let arms=Vec.new<Vec<BeadPoint>>()
+    for k in 0..count.to_u64() {
+        let shift=(0.5*pitch).floor()+k.to_f64()*pitch
+        let flows=Vec.new<RibFlow>()
+        if variable && k<2 {
+            flows=shell_flows(nodes,arcs,pitch,h,peak,k==0)
+            if flows.len()!=n {return false}
+        } else {
+            for _ in nodes {flows.push(RibFlow{width:pitch,shift})}
+        }
+        let raw=rib_loop(p,nodes,arcs,flows,pitch,false)
+        let ring=reduce_junctions(raw,true)
+        if ring.len()<3 {return false}
+        // The first graph contact is arbitrary. Test the closing chord
+        // too before ranking runs of supported corners.
+        if ring.len()>3 && segment_distance_sq(ring[0].at,ring[ring.len()-1].at,ring[1].at)<=10000.0 {
+            ring.reverse()
+            ring.truncate(ring.len()-1)
+            ring.reverse()
+        }
+        if k==1 && peaks>1 {
+            arms=rib_arms(nodes,arcs,flows)
+            if arms.is_empty() {return false}
+            for path in mut arms {
+                if path[0].at.y>path[path.len()-1].at.y {path.reverse()}
+            }
+        }
+        let next=floating_start(ring,below,at,k==0)
+        if !shell_arms(mut wall,mut arms,mut at,.Some(next),h,job) {return false}
+        at=floating_start(ring,below,at,k==0)
+        if variable && k>=2 {
+            // A fully supported loop has no unsupported break. Use
+            // the rightmost contact for the reentrant branch.
+            let supported=true
+            let tip=ring[0].at
+            for pt in ring {
+                if unsupported_vertex(pt.at,below) {supported=false;break}
+                if pt.at.x>tip.x {tip=pt.at}
+            }
+            if supported {at=tip}
+        }
+        let spans=rib_spans(raw,at)
+        if !bead_fit_spans(mut wall,spans,h,job,true) {return false}
+    }
+    let trace=Vec.new<XY>()
+    if !bead_center(mut wall,mut trace,nodes[peak].center,center,origin,h,job) {return false}
+    at=nodes[peak].center
+    if !shell_arms(mut wall,mut arms,mut at,.None,h,job) {return false}
+    for line in mut wall.lines {line.kind=.Floating}
+    true
+}
+
+fn suspended_pocket(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,wall:Vec<XY>,area:Vec<XY>,no_overlap:Vec<XY>,sections:Vec<Section>,index:u64,job:Job,origin:XY,pitch:f64,h:f64,spacing:f64,lower:Vec<XY>) -> bool {
+    if index<3 || lower.is_empty() || sections[index-2].slope.is_empty() {return false}
+    let prior=projected_interior(sections[index-2].slope,[],job,pitch,h)
+    let bridge=shelf_bridge(sections,index-1,job,pitch,h,prior,spacing)
+    if bridge.zone.is_empty() {
+        bridge.bands=regular_shelves(sections,index-2,job,h,pitch,prior,lower)
+        if bridge.bands.is_empty() {return false}
+    }
+    let occupied=Vec.new<i64>()
+    for band in bridge.bands {for a in integer_ring(band) {occupied.push(a)}}
+    let field=combine_grid(integer_ring(lower),occupied,.Difference,true)
+    let below=combine_grid(field,integer_ring(bridge.zone),.Difference,true)
+    if below.is_empty() {return false}
+    let support_mask=Vec.new<i64>()
+    for poly in fill_islands(below) {
+        for v in integer_ring(shell_offset(poly,10.0)) {support_mask.push(v)}
+    }
+    if support_mask.is_empty() {return false}
+    let tracks=Vec.new<Vec<XY>>()
+    if bridge.zone.is_empty() {
+        let exclude=Vec.new<i64>()
+        for band in bridge.bands {for v in integer_ring(shell_offset(band,-10.0)) {exclude.push(v)}}
+        let open=single_ring(combine_grid(integer_ring(lower),exclude,.Difference,true))
+        let inset=shell_offset(open,(spacing*0.5).floor())
+        if brim_convex(lower) {tracks.push(contour_grid(inset,spacing,job.density))}
+        else {tracks=grid_runs(inset,open,spacing,job.density,true,index%2==0)}
+        for path in mut tracks {
+            for q in mut path {q.x=(q.x*100000.0).round();q.y=(q.y*100000.0).round()}
+        }
+    }
+    let gaps=FloatingSupport{voids:edges(support_mask),tracks:move tracks,radius:(job.sparse_width*50000.0).floor()}
+    let bands=regular_shelves(sections,index-1,job,h,pitch,lower,area)
+    if bands.is_empty() {return false}
+    let used=Vec.new<i64>()
+    let shelves=Vec.new<TowerWall>()
+    let saved=wipes.len()
+    let floating=false
+    for band in bands {
+        let grow=shell_offset(band,-10.0)
+        let mask=integer_ring(grow)
+        for a in mask {used.push(a)}
+        let p=solid_outline(grow,no_overlap)
+        let shelf=TowerWall{}
+        let ok=false
+        if combine_grid(mask,below,.Intersection,true).is_empty() {
+            ok=shelf_paths(mut shelf,mut wipes,p,origin,pitch,h,job)
+        } else {
+            floating=true
+            ok=floating_shell(mut shelf,p,gaps,origin,pitch,h,job)
+        }
+        if !ok {wipes.truncate(saved);return false}
+        shelves.push(move shelf)
+    }
+    let sparse=single_ring(combine_grid(integer_ring(area),used,.Difference,true))
+    let field=shell_offset(sparse,(spacing*0.5).floor())
+    let paths=Vec.new<Vec<XY>>()
+    if !brim_convex(area) {
+        // A split grid is an ordered collection. Preserve the direction
+        // of its boundary links when ranking it against the shelves.
+        for run in grid_runs(field,sparse,spacing,job.density,true,index%2==1) {
+            let path=TowerWall{}
+            let tolerance=if job.arc_fitting {0.04f64} else {job.arc_tolerance}
+            if !fit_bead_path(mut path,run,job.sparse_width.to_f32(),false,false,job.arc_fitting,tolerance) {
+                wipes.truncate(saved)
+                return false
+            }
+            for s in mut path.lines {s.kind=.Core}
+            shelves.push(move path)
+        }
+        if shelves.len()<=bands.len() {wipes.truncate(saved);return false}
+    } else {
+        let grid=contour_grid(field,spacing,job.density)
+        if grid.is_empty() {wipes.truncate(saved);return false}
+        paths.push(move grid)
+    }
+    let at=lines[lines.len()-1].b
+    let start=XY{x:at.x-origin.x,y:at.y-origin.y}
+    let result=TowerWall{}
+    if !floating || !order_shelves(mut result,mut paths,mut shelves,start,job,0.0f32) {
+        wipes.truncate(saved)
+        return false
+    }
+    append_pocket(mut lines,mut arcs,result,wall,origin,job)
+}

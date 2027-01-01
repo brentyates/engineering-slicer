@@ -1,0 +1,144 @@
+namespace engineering_slicer
+
+// Each selected opening keeps its circular lower arc. Above the two
+// 45 degree tangent points, cut the triangle between those tangents.
+@derive(std.Json)
+struct HoleRoof {
+    id:str, label:str, along_x:bool, x_mm:f64, y_mm:f64, length_mm:f64
+    diameter_mm:f64, center_z_mm:f64, tangent_z_mm:f64, peak_z_mm:f64
+    added_height_mm:f64, cover_guard_mm:f64, slope_degrees:f64=45.0
+    local_wall:bool=false, back_min:bool=false, back_max:bool=false
+    cut_min_mm:f64=0.0, cut_max_mm:f64=0.0, core_min_mm:f64=0.0, core_max_mm:f64=0.0
+    first_layer:u64=0, last_layer:u64=0, changed_layers:u64=0, last_gap_mm:f64=0.0
+}
+
+fn round_box(h:HoleRoof,left:f64,right:f64,extra:f64) -> Vec<i64> {
+    let t=h.length_mm*0.5+extra
+    let x0=micron(h.x_mm+if h.along_x {-t} else {left})
+    let x1=micron(h.x_mm+if h.along_x {t} else {right})
+    let y0=micron(h.y_mm+if h.along_x {left} else {-t})
+    let y1=micron(h.y_mm+if h.along_x {right} else {t})
+    if x1<=x0 || y1<=y0 {return []}
+    [4i64,x0,y0,x1,y0,x1,y1,x0,y1]
+}
+
+fn roof_limit(r:SideRun,p:Placement,job:Job) -> str {
+    let x=r.label.starts_with("X")
+    let along=if p.item.turns%2==0 {x} else {!x}
+    let extent=if along {p.size.x} else {p.size.y}
+    let start=if x {r.start.x} else {r.start.y}
+    let end=if x {r.end.x} else {r.end.y}
+    let drift=if x {r.end.y-r.start.y} else {r.end.x-r.start.x}
+    let radius=0.5*r.diameter_mm
+    let z=0.5*(r.start.z+r.end.z)
+    if radius<1.0 || radius>30.0 {return "needs a diameter of 2–60 mm"}
+    if (r.end.z-r.start.z).abs()>0.005 || drift.abs()>0.005 {return "is tilted relative to the print plane"}
+    if r.gauge_mm<r.diameter_mm-0.16 || end<=start ||
+        (r.low_mm-z+radius).abs()>0.05 || (r.high_mm-z-radius).abs()>0.05 {
+        return "needs a consistent circular cross section"
+    }
+    let cover=(job.outer_width+job.inner_width).max(0.8)
+    if z-radius<0.4 {return "is too close to the first layer"}
+    if z+radius*2.0f64.sqrt()+cover>p.size.z {return "has insufficient material above the peak"}
+    let local=start> -extent*0.5+job.layer+0.001 || end<extent*0.5-job.layer-0.001
+    if (if local {end-start} else {extent})<cover {return "has too little axial depth"}
+    ""
+}
+
+fn roof_geometry(r:SideRun,p:Placement,job:Job) -> HoleRoof {
+    let x=r.label.starts_with("X")
+    let along=if p.item.turns%2==0 {x} else {!x}
+    let extent=if along {p.size.x} else {p.size.y}
+    let start=if x {r.start.x} else {r.start.y}
+    let end=if x {r.end.x} else {r.end.y}
+    let across=if x {r.start.y} else {r.start.x}
+    let radius=0.5*r.diameter_mm
+    let z=0.5*(r.start.z+r.end.z)
+    let local=start> -extent*0.5+job.layer+0.001 || end<extent*0.5-job.layer-0.001
+    let len=if local {end-start} else {extent}
+    let middle=if local {(start+end)*0.5} else {0.0f64}
+    let center=placed_feature(Feature{name:"",role:"",x:if x {middle} else {across},y:if x {across} else {middle}},p)
+    let diagonal=radius*2.0f64.sqrt()
+    let cover=(job.outer_width+job.inner_width).max(0.8)
+    HoleRoof{id:r.id.clone(),label:r.label.clone(),along_x:along,local_wall:local,x_mm:center.x,y_mm:center.y,length_mm:len,
+        diameter_mm:r.diameter_mm,center_z_mm:z,tangent_z_mm:z+diagonal*0.5,peak_z_mm:z+diagonal,
+        added_height_mm:diagonal-radius,cover_guard_mm:cover}
+}
+
+// Screening uses the exact cut and clearance calculations on pristine
+// sections. Only a combined selection or final slice modifies the paths.
+fn cut_round_roof(mut sections:Vec<Section>,mut h:HoleRoof,plan:Plan,apply:bool) -> RoofBlock {
+    let radius=h.diameter_mm*0.5
+    let checked_cover=0u64
+    if h.local_wall {
+        let at=((h.center_z_mm+radius*0.4-plan.first)/plan.step+1.0).floor().max(0.0).to_u64()
+        if at>=sections.len() || !sections[at].valid {return roof_block(h,"is missing a local section",at+1)}
+        let issue=local_limits(mut h,sections[at].paths,plan.step)
+        if !issue.is_empty() {return roof_block(h,issue,at+1)}
+    }
+    for i in 0..sections.len() {
+        let z=layer_z(plan,i)-layer_h(plan,i)*0.5
+        if z<h.center_z_mm || z>h.peak_z_mm+h.cover_guard_mm {continue}
+        if !sections[i].valid {return roof_block(h,"has an invalid slice here",i+1)}
+        let dz=z-h.center_z_mm
+        let circle=(radius*radius-dz*dz).max(0.0).sqrt()
+        // A side scan can miss a thin web between its sample planes. Check
+        // the upper passage along its full length before cutting the crown.
+        if z<=h.tangent_z_mm {
+            let bore=if h.local_wall {roof_slab(h,h.cut_min_mm,h.cut_max_mm,circle-0.15)} else {round_box(h,-circle+0.15,circle-0.15,0.01)}
+            if !inside(bore,sections[i].paths).is_empty() {
+                return roof_block(h,"has an obstruction in the horizontal passage",i+1)
+            }
+        }
+        if z<h.tangent_z_mm {continue}
+        let half=(h.peak_z_mm-z).max(0.0)
+        let outer=half+h.cover_guard_mm
+        let field=round_box(h,-outer,outer,-0.01)
+        let guard=if circle>0.0 {diff(field,round_box(h,-circle-0.08,circle+0.08,0.01))} else {field.clone()}
+        if h.local_wall {
+            if !local_cover(h,sections[i].paths,outer,circle) {
+                return roof_block(h,"needs a clear mouth, continuous wall and intact backing",i+1)
+            }
+        } else if !diff(guard,sections[i].paths).is_empty() {
+            return roof_block(h,"would cut a neighboring void or break through a thin wall",i+1)
+        }
+        if half<=0.0 {checked_cover+=1;continue}
+        let window=if h.local_wall {roof_slab(h,h.cut_min_mm,h.cut_max_mm,half)} else {round_box(h,-half,half,0.1)}
+        if window.is_empty() || inside(sections[i].paths,window).is_empty() {continue}
+        let changed=if h.local_wall {combine_grid(sections[i].paths,window,.Difference,true)} else {diff(sections[i].paths,window)}
+        if changed.is_empty() {return roof_block(h,"would erase an entire section",i+1)}
+        if apply {sections[i].paths=move changed}
+        if h.first_layer==0 {h.first_layer=i+1}
+        h.last_layer=i+1
+        h.changed_layers+=1
+        h.last_gap_mm=micron(half*2.0).to_f64()/1000.0
+    }
+    if checked_cover<2 || h.changed_layers<2 || h.last_gap_mm>plan.step*2.0+0.003 {
+        return roof_block(h,"needs more printable layers at the peak",0)
+    }
+    RoofBlock{}
+}
+
+fn prepare_hole_roofs(mut sections:Vec<Section>,board:Board,job:Job,mut plan:Plan) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let probe=job.clone()
+    probe.roundness_holes.clear()
+    let catalog=measure_sides(board,probe,plan)?
+    selected_roofs(mut sections,catalog,job,mut plan)?
+}
+
+fn selected_roofs(mut sections:Vec<Section>,catalog:SideCatalog,job:Job,mut plan:Plan) needs {std.sys.Stdio} fails {std.Malformed} {
+    for id in job.roundness_holes {
+        let target=select_side(catalog,id,"visual",0.0,0.0)?
+        let limit=roof_limit(target.opening,plan.parts[0],job)
+        if !limit.is_empty() {reject("${target.opening.label} $limit")?}
+        let h=roof_geometry(target.opening,plan.parts[0],job)
+        for prev in plan.hole_roofs {
+            if prev.id==id {reject("Select each roundness hole only once")?}
+            if prev.along_x!=h.along_x && prev.center_z_mm+prev.diameter_mm>=h.center_z_mm-h.diameter_mm &&
+               h.center_z_mm+h.diameter_mm>=prev.center_z_mm-prev.diameter_mm {reject("Crossing hole roofs need separate clearance")?}
+        }
+        let issue=cut_round_roof(mut sections,mut h,plan,true)
+        if !issue.reason.is_empty() {reject(block_text(issue))?}
+        plan.hole_roofs.push(move h)
+    }
+}

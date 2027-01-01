@@ -1,0 +1,73 @@
+namespace engineering_slicer
+
+test "pin targets keep half micron margins and stop at the reservation cap" {
+    assert !meets_pin_target(0.0245,25) && meets_pin_target(0.025,25)
+    assert !meets_pin_target(0.0295,30) && meets_pin_target(0.0305,30)
+    assert target_steps(0.200,true).is_empty()
+    assert target_steps(0.1995,true)==[200u64]
+    assert target_steps(0.180,false)==[190u64,200u64]
+    assert target_steps(0.185,false)==[195u64,200u64]
+    assert target_steps(0.030,false)==[40u64,50u64,60u64]
+    let steps=target_steps(0.030,true)
+    assert steps.len()==30 && steps[0]==31 && steps[29]==60
+    let grid=target_steps(0.0305,true)
+    assert grid[0]==31 && grid[29]==60
+}
+
+test "support projection uses printed coordinates, offset, depth and the wider trial" {
+    provide {std.sys.Host} {
+        let job=to_job(arguments(["estimate","examples/coupon.stl","--experimental"])?,"estimate","balanced")?
+        let pin=PinAudit{start:V{x:50.0,y:40.0,z:0.1},end:V{x:53.0,y:40.0,z:0.1},required_mm:1.7,
+            removable:PinLimit{diameter_mm:3.0},model:PinLimit{diameter_mm:3.0}}
+        let mark=WallMark{a:XY{x:51.0,y:43.1554},b:XY{x:51.0,y:45.0}}
+        let s=Supports{folds:[[mark]],targets:[[]],masks:[[]],overhangs:[]}
+        let base=projected_support_margin(s,pin,job,0.0)
+        let wider=projected_support_margin(s,pin,job,0.030)
+        assert base>0.054 && base<=0.055 && wider>0.024 && wider<=0.025
+        assert (base-wider-0.03).abs()<1e-9
+        s.folds[0][0]=WallMark{a:mark.b,b:mark.a}
+        assert projected_support_margin(s,pin,job,0.030)==wider
+        assert pin.removable.diameter_mm==3.0
+    }
+}
+
+test "targeted pin tuning checks the UI form, preserves an adequate sample and refuses impossible output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_TUNE_KIT") else {return}
+        let tmp=std.r#test.TempDir.with_prefix("target pin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let name="Left-X2.3mf"
+        let path=std.path.join(tmp.path(),name)
+        let source=std.sys.Fs.read(std.path.join(dir,name))?
+        std.sys.Fs.write_atomic(path,source)?
+        let out=std.path.join(tmp.path(),"copy.3mf")
+        for value in ["-1","1.5","201","abc"] {
+            let bad=arguments(["tune-pins",name.clone(),"--experimental","--min-margin-um",value.clone(),"-o","copy.3mf"])?
+            let r:Option<PinTuneReport>=try tune_command(bad,tmp.path())
+            assert r.is_none() && !std.sys.Fs.exists(out)?
+        }
+        let keep=arguments(["tune-pins",name.clone(),"--experimental","--min-margin-um","14","-o","copy.3mf"])?
+        let a=tune_command(keep,tmp.path())?
+        assert a.status=="already_met" && a.target_met && !a.saved && !a.verified && a.rows.len()==1
+        assert a.probes.is_empty() && !std.sys.Fs.exists(out)?
+        let fail_case=arguments(["tune-pins",name.clone(),"--experimental","--min-margin-um","200","--refine","false","-o","copy.3mf"])?
+        let b=tune_command(fail_case,tmp.path())?
+        assert b.status=="target_unmet" && !b.target_met && b.probes.len()==3 && b.selected==0
+        assert !b.saved && !b.verified && !std.sys.Fs.exists(out)?
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        for form in ["max_loss_mm2=0&min_margin_um=201","min_margin_um=25","max_loss_mm2=0&min_margin_um=1&min_margin_um=25",
+            "max_loss_mm2=0&min_margin_um=","max_loss_mm2=0&refine=true","max_loss_mm2=0&output=bad"] {
+            let bad:Option<PinTune>=try pin_tune_form(d,form)
+            assert bad.is_none()
+        }
+        d.pin_tune=pin_tune_form(d,"max_loss_mm2=0&min_margin_um=20&refine=false")?
+        assert d.pin_tune.report.target_met && d.pin_tune.report.verified && d.pin_tune.report.selected==1
+        assert d.pin_tune.report.rows[1].minimum_mm>=0.020 && d.pin_tune.report.rows[1].extra_mm==0.040
+        assert tools_list().contains("min_margin_um")
+        let o=arguments(["tune-pins",name.clone(),"--experimental","--min-margin-um","20","--refine","false","-o","copy.3mf"])?
+        let ok=tune_command(o,tmp.path())?
+        assert ok.saved && ok.target_met && ok.verified && std.sys.Fs.read(out)?==d.pin_tune.project
+        assert std.sys.Fs.read(path)?==source
+    }
+}

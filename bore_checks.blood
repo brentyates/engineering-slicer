@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+fn bore_fixture(clockwise:bool,count:u64) -> Vec<Stroke> {
+    let path=Vec.new<Stroke>()
+    let a=XY{x:35.0,y:30.0}
+    let sign=if clockwise {-1.0f64} else {1.0f64}
+    for i in 1..=count {
+        let (s,c)=std.f64.sin_cos(sign*std.f64.PI*i.to_f64()/32.0)
+        let b=XY{x:arc_component(30.0+5.0*c),y:arc_component(30.0+5.0*s)}
+        path.push(Stroke{a,b,kind:.Inner,seam:i==1})
+        a=b
+    }
+    move path
+}
+
+test "major bore arcs preserve direction, every chord and the clipped seam" {
+    for clockwise in [true,false] {
+        let edges=bore_fixture(clockwise,64)
+        let end=clip_seam(mut edges,0,64,0.06)
+        let before=edges.clone()
+        let arcs=Vec.new<Bend>()
+        assert compact_bore(mut edges,mut arcs,0,end,0,0.012)==2
+        assert arcs.len()==1 && edges[0].arc==1 && edges[0].seam
+        let arc=arcs[0]
+        assert arc.segments==63 && (arc.sweep<0.0)==clockwise
+        assert arc.sweep.abs()>6.18 && arc.sweep.abs()<6.19
+        assert dist(edges[1].b,before[63].b)<1e-8 && dist(edges[0].b,edges[1].a)<1e-8
+        assert dist(arc_point(edges[0].a,arc,1.0),edges[0].b)<=0.001
+        let center=XY{x:edges[0].a.x+arc.offset.x,y:edges[0].a.y+arc.offset.y}
+        for i in 0..63u64 {
+            for k in 0..=16u64 {
+                let p=tower_between(before[i].a,before[i].b,k.to_f64()/16.0)
+                assert (dist(p,center)-arc.radius).abs()<=arc.error_mm+1e-9
+            }
+        }
+        assert fit_sweep(before.view_of()[0..63],0.001,true).is_none()
+        assert fit_sweep(bore_fixture(clockwise,64),0.012,true).is_none()
+        assert fit_sweep(bore_fixture(clockwise,74),0.012,true).is_none()
+        // Vertex 16 is at a Y extremum. Perturb it radially by 50 µm.
+        before[15].b.y+=0.05
+        before[16].a=before[15].b
+        assert fit_sweep(before.view_of()[0..63],0.012,true).is_none()
+    }
+}
+
+test "SVG preview follows G2 and G3 past the opposite quadrant and renders full circles" {
+    let start=XY{x:35.0,y:30.0}
+    let offset=XY{x:-5.0,y:0.0}
+    for cw in [true,false] {
+        let stop=XY{x:30.0,y:if cw {35.0} else {25.0}}
+        let turn=directed_sweep(start,stop,offset,cw)
+        assert (turn.abs()-1.5*std.f64.PI).abs()<1e-9 && (turn<0.0)==cw
+        let lo=start
+        let hi=start
+        let body=""
+        svg_arc(mut body,mut lo,mut hi,start,stop,offset,cw,"red")
+        assert body.contains(if cw {" 0 1 1 "} else {" 0 1 0 "})
+        assert lo.x==25.0 && lo.y==25.0 && hi.x==35.0 && hi.y==35.0
+        body=""
+        svg_arc(mut body,mut lo,mut hi,start,stop,offset,!cw,"red")
+        assert body.contains(if cw {" 0 0 0 "} else {" 0 0 1 "})
+        body=""
+        svg_arc(mut body,mut lo,mut hi,start,start,offset,cw,"red")
+        assert body.split("A").len()==3
+    }
+}
+
+test "motion audit catches a boundary crossed only by the long arc" {
+    provide {std.sys.Host} {
+        let head="; CHANGE_LAYER\nG1 Z.2 F600\nG1 X248 Y40\n"
+        let short=audit_spool("${head}G3 X242 Y46 I-6 J0 E.3\n",1,1)?
+        assert short.arc_moves==1
+        let upper="; CHANGE_LAYER\nG1 Z.2 F600\nG1 X246 Y46\n"
+        let ok=audit_spool("${upper}G3 X240 Y40 I0 J-6 E.3\n",1,1)?
+        assert ok.max_x==246.0
+        let long:Option<MotionAudit>=try audit_spool("${upper}G2 X240 Y40 I0 J-6 E.3\n",1,1)
+        assert long.is_none()
+    }
+}
+
+test "precise bore rejects changes of winding, depth, continuity and wall location" {
+    let ring=bore_fixture(false,64)
+    let origin=XY{x:30.0,y:30.0}
+    let pts=Vec.new<XY>()
+    for e in bore_fixture(true,64) {
+        pts.push(XY{x:((e.a.x-30.0)*100000.0).round(),y:((e.a.y-30.0)*100000.0).round()})
+    }
+    let aim=BoreAim{center:origin,radius:4.5,target:ring[0].a,inner:ring[0].a,pitch:5.0,profile:move pts}
+    ring[39].wall_depth=1
+    let fine=precise_loop(ring,aim,0.012,origin)
+    assert fine.len()==64 && fine[0].wall_depth==1
+    assert precise_loop(bore_fixture(true,64),aim,0.012,origin).is_empty()
+    ring[39].wall_depth=2
+    assert precise_loop(ring,aim,0.012,origin).is_empty()
+    ring[39].wall_depth=1
+    ring[30].a.y+=0.01
+    assert precise_loop(ring,aim,0.012,origin).is_empty()
+    ring[30].a=ring[29].b
+    aim.profile[16].y-=5000.0
+    assert precise_loop(ring,aim,0.012,origin).is_empty()
+}
+
+test "precision check includes planned vertices outside the fit and the formatted IJ" {
+    let ring=bore_fixture(false,64)
+    let span=ring.view_of()[0..63]
+    let .Some(arc)=fit_sweep(span,0.012,true) else {assert false;return}
+    assert verified_bore(arc,span,ring,0.012).is_some()
+    let moved=arc
+    moved.offset.x+=0.025
+    assert verified_bore(moved,span,ring,0.012).is_none()
+    let changed=ring.clone()
+    changed[24].a.x-=0.05
+    changed[23].b=changed[24].a
+    assert verified_bore(arc,span,changed,0.012).is_none()
+}

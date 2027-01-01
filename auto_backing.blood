@@ -1,0 +1,146 @@
+namespace engineering_slicer
+
+// Decisions travel with a rendered layer for preview replay. Only the
+// requested mode is stored in a project. Always recalculate after edits.
+@derive(std.Json)
+struct BackingDecision {
+    attempts:u64=0, selected_trial:u64=0, added_mm:f64=0.0
+    first_veto_seat:u64=0, first_reason:str="", first_trial:BridgeLanding=BridgeLanding{}
+    seat:u64=0, status:str="manual", reason:str="", veto_seat:u64=0
+    before:BridgeLanding=BridgeLanding{}, trial:BridgeLanding=BridgeLanding{}
+}
+
+fn backing_veto(base:PassageCheck,trial:PassageCheck,number:u64) -> str {
+    if trial.bridge_moves!=base.bridge_moves || trial.head.path_mm<base.head.path_mm || trial.path_mm<base.path_mm {
+        return "clearance"
+    }
+    let a=base.landing
+    let b=trial.landing
+    if a.layer!=number {return ""}
+    if b.layer!=number || a.ends==0 || b.ends!=a.ends || b.minimum_mm<a.minimum_mm ||
+       b.uncovered>a.uncovered || b.under_target>a.under_target {return "contact_loss"}
+    if a.under_target>0 && b.under_target==a.under_target {return "no_gain"}
+    ""
+}
+
+// Reuse the exact emitter and the rounded motion audit in scratch space.
+// Trials never advance the real nozzle state, charge filament or save files.
+fn trial_contacts(plate:PlateLayer,job:Job,plan:Plan,i:u64,origin:XY,scripts:MachineScripts,prior:Stats) -> Vec<PassageCheck> needs {std.sys.Stdio} fails {std.Malformed} {
+    let scratch=Stats{strokes:prior.strokes,effects:prior.effects.clone()}
+    let bytes=std.bytes.Bytes.new()
+    let pos=origin
+    emit(mut bytes,mut scratch,mut pos,plate,i,job,plan,scripts)
+    let checks=prior.passage_checks.clone()
+    check_passage_layer(bytes.view_of(),plate,i,job,plan,origin,mut checks)?
+    move checks
+}
+
+fn choose_backing(mut layer:PlateLayer,job:Job,jobs:Vec<Job>,plan:Plan,sections:Vec<Vec<Section>>,supports:Vec<Supports>,i:u64,origin:XY,scripts:MachineScripts,prior:Stats) needs {std.sys.Stdio} fails {std.Malformed} {
+    let number=i+1
+    let active=false
+    for s in plan.counterbores {if s.first_layer==number+1 {active=true;break}}
+    if !active {return}
+    if i==0 || prior.passage_checks.len()!=plan.counterbores.len() {reject("Missing counterbore history for adaptive backing.")?}
+    let before=trial_contacts(layer,job,plan,i,origin,scripts,prior)?
+    let targets=Vec.new<u64>()
+    let records=Vec.new<BackingDecision>()
+    for j in 0..before.len() {
+        let s=plan.counterbores[j]
+        if s.first_layer!=number+1 {continue}
+        let a=before[j].landing
+        if a.layer!=number || a.ends==0 {reject("Missing counterbore contact samples on layer $number.")?}
+        records.push(BackingDecision{seat:j+1,status:"standard",reason:"at_target",before:a})
+        if a.under_target>0 {targets.push(j)}
+    }
+    if !targets.is_empty() {
+        let groups=Vec.new<BackingGroup>()
+        groups.push(BackingGroup{ids:move targets})
+        let best=BackingReview{veto:1}
+        let attempts=0u64
+        while attempts<groups.len() {
+            let group=groups[attempts].clone()
+            attempts+=1
+            let chosen=Vec.new<bool>()
+            for _ in 0..before.len() {chosen.push(false)}
+            let mask=BackingMask{extra:group.extra}
+            for j in group.ids {
+                chosen[j]=true
+                mask.seats.push(plan.counterbores[j])
+            }
+            let other=plate_layer(jobs,plan,sections,supports,i,mask)
+            order_incoming(mut other,job,plan,i,origin)
+            for obj in other.objects {
+                if obj.intent_failed || obj.lost {reject("Invalid trial layer for automatic bridge backing.")?}
+            }
+            let trial=trial_contacts(other,job,plan,i,origin,scripts,prior)?
+            let review=review_backing(before,trial,number,chosen)
+            if attempts==1 && review.veto!=0 {
+                // Keep the evidence for the rejected full border even
+                // if the eventual replay uses a different candidate.
+                for d in mut records {
+                    d.first_veto_seat=review.veto
+                    d.first_reason=review.why.clone()
+                    d.first_trial=trial[d.seat-1].landing
+                    d.trial=d.first_trial
+                    d.veto_seat=review.veto
+                    if d.before.under_target>0 {
+                        d.status="retained"
+                        d.reason=review.why.clone()
+                    }
+                }
+                let more=backing_retries(group.ids,plan.counterbores,review.veto)
+                for proposal in move more {groups.push(move proposal)}
+            }
+            if !better_backing(review,best) {continue}
+            for d in mut records {
+                let j=d.seat-1
+                d.veto_seat=0
+                d.selected_trial=attempts
+                d.trial=trial[j].landing
+                d.added_mm=if chosen[j] {group.extra} else {0.0}
+                if d.before.under_target==0 {continue}
+                if chosen[j] {
+                    d.status="widened"
+                    d.reason="fewer_weak_ends"
+                } else {
+                    d.status="retained"
+                    d.reason="excluded"
+                }
+            }
+            layer=move other
+            best=move review
+            if attempts==1 || best.weak==0 {break}
+        }
+        for d in mut records {d.attempts=attempts}
+    }
+    layer.decisions=move records
+}
+
+// A passing neighbor can be affected by a shared hatch even when its own
+// window stayed standard. Verify the selected whole layer on actual replay.
+fn record_backing(plate:PlateLayer,number:u64,mut checks:Vec<PassageCheck>) needs {std.sys.Stdio} fails {std.Malformed} {
+    for d in plate.decisions {
+        if d.seat==0 || d.seat>checks.len() {reject("Unknown seat in automatic backing replay.")?}
+        if d.attempts>10 || d.selected_trial>d.attempts || d.veto_seat>checks.len() || d.first_veto_seat>checks.len() ||
+           (d.attempts>0 && (d.selected_trial==0)==(d.veto_seat==0)) ||
+           (d.attempts>1 && d.first_veto_seat==0) ||
+           (d.status=="widened" && (d.selected_trial==0 || !(d.added_mm>0.0 && d.added_mm<=0.48))) ||
+           (d.status!="widened" && d.added_mm!=0.0) {
+            reject("Invalid selection in automatic backing replay.")?
+        }
+        let expected=if d.selected_trial>0 {d.trial} else {d.before}
+        let a=checks[d.seat-1].landing
+        if a.layer!=number || expected.layer!=number || a.ends!=expected.ends || a.minimum_mm!=expected.minimum_mm ||
+           a.under_target!=expected.under_target || a.uncovered!=expected.uncovered {
+            reject("Bridge contact changed after automatic backing on layer $number.")?
+        }
+        checks[d.seat-1].backing=d.clone()
+    }
+}
+
+fn verify_backing(job:Job,checks:Vec<PassageCheck>) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !job.auto_backing {return}
+    for j in 0..checks.len() {
+        if checks[j].backing.seat!=j+1 {reject("Automatic backing did not verify every counterbore.")?}
+    }
+}

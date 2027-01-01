@@ -1,0 +1,179 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct ObliqueReport {
+    isolated:bool=false, limits:Vec<TipLimit> = []
+    split:Vec<WallMark> = [], offset_um:i64=0
+    clearance:TipGap=TipGap{}
+    layer:u64=0, proposals:u64=0, recovered:u64=0
+    clearance_conflicts:Vec<XY> = [], strokes:Vec<WallMark> = []
+}
+
+// Orient a candidate halfway between two opposite faces of an open
+// channel. Require an overlap along the diagonal and matching directions
+// to within about 0.6 degrees. Positions here are in bed coordinates.
+fn slot_bisector(a:WallMark,b:WallMark) -> Option<WallMark> {
+    let len=dist(a.a,a.b)
+    let other=dist(b.a,b.b)
+    if len<0.8 || other<0.8 {return .None}
+    let dx=(a.b.x-a.a.x)/len
+    let dy=(a.b.y-a.a.y)/len
+    if dx.abs()<0.01 || dy.abs()<0.01 {return .None}
+    let x=b.b.x-b.a.x
+    let y=b.b.y-b.a.y
+    if dx*x+dy*y>0.0 || (dx*y-dy*x).abs()>0.01*other {return .None}
+    let gap=(b.a.x-a.a.x)*dy-(b.a.y-a.a.y)*dx
+    if gap<1.26 || gap>4.0 {return .None}
+    let lo=((b.b.x-a.a.x)*dx+(b.b.y-a.a.y)*dy).max(0.0)
+    let hi=((b.a.x-a.a.x)*dx+(b.a.y-a.a.y)*dy).min(len)
+    if hi-lo<0.8 {return .None}
+    let mid=XY{x:a.a.x+dy*gap*0.5,y:a.a.y-dx*gap*0.5}
+    .Some(WallMark{a:XY{x:mid.x+lo*dx,y:mid.y+lo*dy},b:XY{x:mid.x+hi*dx,y:mid.y+hi*dy}})
+}
+
+fn slot_local(p:XY,o:XY,u:XY) -> Point {
+    let x=p.x-o.x
+    let y=p.y-o.y
+    Point{x:micron(y*u.x-x*u.y),y:micron(x*u.x+y*u.y)}
+}
+
+fn slot_cut(mut cuts:Vec<StrandSpan>,o:XY,u:XY,m:WallMark,pad:i64) {
+    let p=slot_local(m.a,o,u)
+    let q=slot_local(m.b,o,u)
+    let a=if p.x<q.x {p} else {q}
+    let b=if p.x<q.x {q} else {p}
+    if a.x>pad || b.x< -pad {return}
+    let slope=if a.x==b.x {0.0} else {(b.y-a.y).to_f64()/(b.x-a.x).to_f64()}
+    let tangent=pad.to_f64()*slope/(1.0+slope*slope).sqrt()
+    cuts.push(lane_capsule(a,b,0,pad,slope,tangent))
+}
+
+fn slot_bed_pad(job:Job) -> i64 {
+    if job.brim_type=="no_brim" {return 672}
+    std.num.max(672i64,micron(job.brim_width+job.brim_object_gap)+772)
+}
+
+fn slot_model_pad(job:Job,i:u64,top:u64) -> i64 {
+    if i==0 {return slot_bed_pad(job)}
+    if i>top {212i64} else {632i64}
+}
+
+// Intersect every layer's exclusion capsules with the proposed axis.
+// A small extra margin covers both transforms through micron coordinates.
+// A second pass in world coordinates checks the actual rounded endpoints.
+fn slot_spans(line:WallMark,sections:[Section],layers:Vec<Vec<WallMark>>,top:u64,job:Job) -> Vec<WallMark> {
+    let length=dist(line.a,line.b)
+    let u=XY{x:(line.b.x-line.a.x)/length,y:(line.b.y-line.a.y)/length}
+    let cuts=Vec.new<StrandSpan>()
+    for z in 0..=top+1 {
+        let pad=slot_model_pad(job,z,top)+3
+        if z==0 || z==1 || z==top+1 || sections[z].paths!=sections[z-1].paths {
+            for e in edges(sections[z].paths) {
+                let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+                let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+                slot_cut(mut cuts,line.a,u,WallMark{a,b},pad)
+            }
+        }
+        if z<=top {
+            for r in layers[z] {slot_cut(mut cuts,line.a,u,r,if z==0 {503i64} else {423i64})}
+        }
+        if cuts.len()>40000 {return []}
+    }
+    strand_sort(mut cuts)
+    let open=lane_grow([StrandSpan{lo:0,hi:micron(length)}],cuts,0,0)
+    let result=Vec.new<WallMark>()
+    for r in open {
+        let a=reach_point(tower_between(line.a,line.b,r.lo.to_f64()*0.001/length))
+        let b=reach_point(tower_between(line.a,line.b,r.hi.to_f64()*0.001/length))
+        if (a.x-b.x).abs()<0.001 || (a.y-b.y).abs()<0.001 || dist(a,b)<0.8 {continue}
+        result.push(WallMark{a,b})
+    }
+    move result
+}
+
+fn slot_clear(line:WallMark,sections:[Section],layers:Vec<Vec<WallMark>>,top:u64,job:Job) -> bool {
+    if !fold_clear(line.a.x,line.a.y) || !fold_clear(line.b.x,line.b.y) ||
+        (line.a.x.min(line.b.x)<18.5 && line.a.y.min(line.b.y)<30.5) {return false}
+    for z in 0..=top+1 {
+        if z==0 || sections[z].paths!=sections[z-1].paths {
+            let model=edges(sections[z].paths)
+            if winding(model,line.a.x*1000.0,line.a.y*1000.0)!=0 {return false}
+            let pad=slot_model_pad(job,z,top).to_f64()*0.001
+            for e in model {
+                let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+                let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+                if gap_between(line.a,line.b,a,b)<pad {return false}
+            }
+        }
+        if z<=top {
+            let width=if z==0 {0.50} else {0.42}
+            for r in layers[z] {if gap_between(line.a,line.b,r.a,r.b)<width {return false}}
+        }
+    }
+    true
+}
+
+fn slot_serves(m:WallMark,t:TipTarget) -> bool {
+    segment_distance_sq(t.p,m.a,m.b)<=t.radius*t.radius+1e-10
+}
+
+fn slot_covered(lines:Vec<WallMark>,t:TipTarget) -> bool {
+    for m in lines {if slot_serves(m,t) {return true}}
+    false
+}
+
+fn fit_oblique(mut s:Supports,sections:[Section],job:Job,pin:RoofPin,diagnose:bool) -> ObliqueReport {
+    let top=pin.layer-3
+    let report=ObliqueReport{}
+    if top==0 || top+1>=sections.len() || top>=s.targets.len() {return move report}
+    let pts=tip_targets(pin,s.targets[top],512)
+    if pts.is_empty() {return move report}
+    report.layer=pin.layer
+    let obstacles=tip_obstructions(sections,top)
+    let pending=Vec.new<TipTarget>()
+    for t in pts {
+        if slot_covered(s.folds[top],t) {continue}
+        if tip_blocked_by_edges(obstacles,t) {
+            report.clearance_conflicts.push(XY{x:t.p.x,y:t.p.y-2.0})
+            if diagnose && report.limits.len()<64 {report.limits.push(tip_exclusion(obstacles,t))}
+        }
+        else {pending.push(t)}
+    }
+    if pending.is_empty() || top>255 {return move report}
+    let faces=Vec.new<WallMark>()
+    for e in obstacles {
+        if e.pad<0.63 || dist(e.line.a,e.line.b)<0.8 {continue}
+        for t in pending {
+            if segment_distance_sq(t.p,e.line.a,e.line.b)<16.0 {faces.push(e.line);break}
+        }
+        if faces.len()>256 {return move report}
+    }
+    for i in 0..faces.len() {
+        for j in i+1..faces.len() {
+            let .Some(axis)=slot_bisector(faces[i],faces[j]) else {continue}
+            let relevant=false
+            for t in pending {if slot_serves(axis,t) {relevant=true;break}}
+            if !relevant {continue}
+            report.proposals+=1
+            let runs=slot_spans(axis,sections,s.folds,top,job)
+            for m in runs {
+                let gain=0u64
+                for t in pending {if slot_serves(m,t) {gain+=1}}
+                if gain==0 || !slot_clear(m,sections,s.folds,top,job) {continue}
+                for z in 0..=top {s.folds[z].push(m)}
+                report.strokes.push(m)
+                report.recovered+=gain
+                let keep=Vec.new<TipTarget>()
+                for t in pending {if !slot_serves(m,t) {keep.push(t)}}
+                pending=move keep
+                if pending.is_empty() || report.strokes.len()==8 {break}
+            }
+            if pending.is_empty() || report.strokes.len()==8 || report.proposals==32 {break}
+        }
+        if pending.is_empty() || report.strokes.len()==8 || report.proposals==32 {break}
+    }
+    if pin.surface=="concealed" && report.strokes.len()==1 {
+        split_tip(mut s,mut report,sections,pts,top)
+    }
+    move report
+}

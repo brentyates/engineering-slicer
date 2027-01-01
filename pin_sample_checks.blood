@@ -1,0 +1,93 @@
+namespace engineering_slicer
+
+test "pin sample requires one shell and preserves exact triangles under quarter turns" {
+    provide {std.sys.Host} {
+        let m=load_model("examples/ledge.obj")?
+        assert coupon_connected(m)
+        let data=header()
+        for dx in [0.0f64,110.0] {
+            for f in m.faces {
+                let q=f
+                q.a.x+=dx
+                q.b.x+=dx
+                q.c.x+=dx
+                write_face(mut data,q)
+            }
+        }
+        let separate=finish_mesh(mut data)?
+        assert paired_source(separate) && !coupon_connected(separate)
+        for axis in [1i64,2,3,4,5] {
+            let edge=sample_plane(m,axis)
+            let side=coupon_edge(m,axis,edge)?
+            assert paired_source(side) && coupon_connected(side)
+            let turned=coupon_rotation(side,axis,0)?
+            assert (turned.hi.z-edge).abs()<0.00001
+            assert coupon_contact(turned)>=0.0
+        }
+    }
+}
+fn sample_plane(m:Mesh,axis:i64) -> f64 {
+    let a=rotate(m.lo,axis)
+    let b=rotate(m.hi,axis)
+    0.47*a.z+0.53*b.z
+}
+
+test "pin sample records the complete mesh limit including triangle interiors" {
+    provide {std.sys.Host} {
+        let m=load_model("examples/ledge.obj")?
+        let a=m.lo
+        let b=m.lo
+        a.z-=10.0
+        b.z=m.hi.z+10.0
+        a.x+=0.5
+        b.x+=0.5
+        a.y+=0.5
+        b.y+=0.5
+        let gap=0.0f64
+        let faces=coupon_faces(m,a,b,0.1,mut gap)
+        assert faces.is_empty() && gap==0.0
+        a.x=m.hi.x+1.25
+        b.x=a.x
+        let _=coupon_faces(m,a,b,1.5,mut gap)
+        assert gap==2.50
+    }
+}
+
+test "pin sample CLI MCP and preview yield one checked geometry and protect originals" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_PIN_KIT") else {return}
+        let tmp=std.r#test.TempDir.with_prefix("pin coupon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for side in ["Left","Right"] {
+            let file="$side-extra.3mf"
+            let path=std.path.join(tmp.path(),file)
+            let raw=std.sys.Fs.read(std.path.join(dir,file))?
+            std.sys.Fs.write_atomic(path,raw)?
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+            slice_plate(mut d)?
+            let id=d.plan.pin_axes[1].opening.clone()
+            assert d.plan.pin_axes[1].label=="X2"
+            let form="opening=$id&span_mm=26.5"
+            d.pin_sample=pin_sample_form(d,form)?
+            let r=d.pin_sample.report
+            assert r.checked && r.protected_faces==539 && r.base_layers==65 && r.contact_mm2>48.0 && r.diameter_mm>=1.996
+            let cmd=arguments(["pin-sample",file.clone(),"--experimental","--opening",id.clone(),"-o","$side.stl"])?
+            let cli=pin_sample_command(cmd,tmp.path())?
+            assert cli==std.json.encode(r)
+            let original=std.sys.Fs.read(std.path.join(tmp.path(),"$side.stl"))?
+            assert original==d.pin_sample.stl
+            let duplicate:Option<str>=try pin_sample_command(cmd,tmp.path())
+            assert duplicate.is_none()
+            let args=std.json.Value.parse("{\"model\":\"$file\",\"opening\":\"$id\",\"experimental\":true,\"output\":\"$side-tool.stl\"}")?
+            assert call_tool("pin_sample",args,tmp.path()).contains(r.stl_sha256)
+            assert std.sys.Fs.read(std.path.join(tmp.path(),"$side-tool.stl"))? == original
+            for bad in ["opening=missing&span_mm=26","opening=$id&span_mm=0","$form&extra=yes","opening=${d.plan.pin_axes[0].opening}&span_mm=26.5"] {
+                let attempt:Option<PinSample>=try pin_sample_form(d,bad)
+                assert attempt.is_none()
+            }
+            command(mut d,"prepare")?
+            assert !d.preview && !d.pin_sample.report.checked && d.pin_sample.stl.is_empty()
+            assert std.sys.Fs.read(path)? == raw
+        }
+    }
+}

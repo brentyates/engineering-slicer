@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+test "passage gauge includes the interior of directed arcs and straight spans" {
+    let a=XY{x:1.0,y:0.0}
+    let b=XY{x:-1.0,y:0.0}
+    let center=XY{x:0.0,y:1.25}
+    assert shaft_distance(center,a,b,b,false)==0.25
+    assert shaft_distance(center,b,a,a,true)==0.25
+    assert shaft_distance(center,a,b,b,true)>1.5
+    assert shaft_distance(center,a,b,XY{x:0.0,y:0.0},true)==1.25
+    assert lower_mm(4.299999)==4.299 && lower_mm(-1.0)==0.0
+}
+
+test "passage gauge tests the rail against both independent limits with ordinary support retained" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--recipe","examples/bolt-gauge.json","--orientation","z","--experimental","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        assert d.stats.passage_checks.len()==2 && d.stats.support_mm3>0.0
+        for g in d.stats.passage_checks {
+            assert g.layers_checked==40 && g.required_mm==4.2 && g.clear_mm>=4.2 && g.clear_mm<4.4
+            assert g.path_mm>=g.clear_mm && g.tight_layer>=21 && g.tight_layer<=40
+            if g.passage==2 {assert !g.after_film && g.bridge_moves==42}
+            else {assert g.passage==6 && g.after_film && g.bridge_moves==26}
+        }
+        assert !passage_blocked(d.stats.passage_checks)
+        command(mut d,"tight-seat-2")?
+        assert d.current+1==d.stats.passage_checks[1].tight_layer && d.camera.seat==2
+        let other=Stats{}
+        let body=preview_body(d,MachineScripts{},mut other)?
+        assert std.json.encode(other.passage_checks)==std.json.encode(d.stats.passage_checks)
+        assert body.len()>0
+        // Test an altered stream without changing the plan.
+        let checks=Vec.new<PassageCheck>()
+        let wrong:Option<()> = try check_passage_layer("G0 Z0.2\nG1 X100 Y100 E1\n",d.layers[0],0,d.job,d.plan,XY{x:0.0,y:0.0},mut checks)
+        assert wrong.is_none()
+        // Reinsert a support line inside the head recess, outside the
+        // smaller through passage. Even a perfectly matching plan and
+        // byte stream must fail when the bead clips the recessed head.
+        let s=d.plan.counterbores[0]
+        let fault=d.layers[0].clone()
+        fault.objects[0].lines.push(Stroke{kind:.Support,a:XY{x:s.x-1.0,y:s.y+4.3},b:XY{x:s.x+1.0,y:s.y+4.3}})
+        let stream=std.bytes.Bytes.new()
+        let stats=Stats{}
+        let origin=XY{x:0.0,y:0.0}
+        let pos=origin
+        emit(mut stream,mut stats,mut pos,fault,0,d.job,d.plan,MachineScripts{})
+        let seen=Vec.new<PassageCheck>()
+        let support:Option<()> = try check_passage_layer(stream.view_of(),fault,0,d.job,d.plan,origin,mut seen)
+        assert support.is_none()
+        // An unrelated bridge in the film window cannot claim the exemption.
+        for line in mut d.layers[20].objects[0].lines {
+            if line.kind==.Bridge && line.intent_id==6 {line.intent_id=0;break}
+        }
+        let changed=Stats{}
+        let altered:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut changed)
+        assert altered.is_none()
+    }
+}
+
+test "passage gauge editor preserves intent, identifies a failed minimum and prevents handoff" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let o=arguments(["studio",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        for op in ["purpose-scan","purpose-open1","purpose-gaugeon1","purpose-gaugeup1","purpose-gaugeup1"] {command(mut d,op)?}
+        assert d.job.intent.features[1].min_passage_mm==4.2
+        let saved=project_info(zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?)?
+        assert saved.settings.intent.features[1].min_passage_mm==4.2
+        command(mut d,"purpose-plain1")?
+        assert d.job.intent.features[1].min_passage_mm==0.0
+        command(mut d,"part-undo")?
+        assert d.job.intent.features[1].min_passage_mm==4.2
+        command(mut d,"purpose-gaugeup1")?
+        command(mut d,"purpose-gaugeup1")?
+        slice_plate(mut d)?
+        assert passage_blocked(d.stats.passage_checks)
+        let other=Stats{}
+        let rejected:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut other)
+        assert rejected.is_none()
+        command(mut d,"prepare")?
+        command(mut d,"purpose-gaugeoff1")?
+        slice_plate(mut d)?
+        assert !passage_blocked(d.stats.passage_checks)
+    }
+}
+
+test "passage gauge rejects invalid diameters and unbridged or cosmetic holes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--orientation","z","--support"])?
+        let scan=features(o,"")?
+        rail_intent(mut scan.intent)
+        for k in 0..4u64 {
+            let design=scan.intent.clone()
+            if k==0 {design.features[1].min_passage_mm=7.1}
+            if k==1 {design.features[1].min_passage_mm= -0.1}
+            if k==2 {design.features[2].min_passage_mm=3.0}
+            if k==3 {design.features[5].min_passage_mm=4.4}
+            let trial=o.clone()
+            trial.data.insert("intent",std.json.encode(design))
+            let rejected:Option<Report> = try execute("plan",trial,"")
+            assert rejected.is_none()
+        }
+    }
+}

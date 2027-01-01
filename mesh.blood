@@ -1,0 +1,131 @@
+namespace engineering_slicer
+
+@derive(Copy, std.Json)
+struct V { x: f64, y: f64, z: f64 }
+@derive(Copy)
+struct Tri { a: V, b: V, c: V }
+
+fn sub(a: V, b: V) -> V { V { x: a.x-b.x, y: a.y-b.y, z: a.z-b.z } }
+fn cross(a: V, b: V) -> V {
+    V { x: a.y*b.z-a.z*b.y, y: a.z*b.x-a.x*b.z, z: a.x*b.y-a.y*b.x }
+}
+fn length(a: V) -> f64 { (a.x*a.x+a.y*a.y+a.z*a.z).sqrt() }
+
+fn scalar(data: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64()
+}
+fn vertex(data: [u8], at: u64) -> V {
+    V { x: scalar(data, at), y: scalar(data, at+4), z: scalar(data, at+8) }
+}
+
+// Keep submicron facets for 3MF exchange and exact topology retries.
+// They do not contribute to placement or orientation scoring.
+struct Mesh { shell_ends:Vec<u64> = [], cleanup:Vec<Cleanup> = [], fine:Vec<Tri> = [], skipped: u64, faces: Vec<Tri>, lo: V, hi: V }
+
+fn same_vertex(a: V, b: V) -> bool {
+    micron(a.x) == micron(b.x) && micron(a.y) == micron(b.y) && micron(a.z) == micron(b.z)
+}
+
+fn read_mesh(data: [u8]) -> Mesh needs { std.sys.Stdio } fails { std.Malformed } {
+    if data.len() < 84 { reject("Truncated mesh")? }
+    let n = std.bytes.load_u32_le(data, 80).to_u64()
+    if n < 4 || n > 4000000 || data.len() != 84 + n*50 { reject("Invalid triangle count")? }
+    let faces = Vec.with_capacity<Tri>(n)
+    let fine=Vec.new<Tri>()
+    let skipped = 0u64
+    let lo = V { x: 1e9, y: 1e9, z: 1e9 }
+    let hi = V { x: -1e9, y: -1e9, z: -1e9 }
+    for i in 0..n {
+        let at = 96 + i*50
+        let t = Tri { a: vertex(data,at), b: vertex(data,at+12), c: vertex(data,at+24) }
+        for v in [t.a,t.b,t.c] {
+            if !(v.x.abs() <= 1e6 && v.y.abs() <= 1e6 && v.z.abs() <= 1e6) {
+                reject("Invalid coordinates")?
+            }
+        }
+        if same_vertex(t.a,t.b) || same_vertex(t.a,t.c) || same_vertex(t.b,t.c) {
+            if length(cross(sub(t.b,t.a),sub(t.c,t.a)))>0.0 {fine.push(t)}
+            skipped += 1
+            continue
+        }
+        for v in [t.a,t.b,t.c] {
+            lo.x = lo.x.min(v.x)
+            lo.y = lo.y.min(v.y)
+            lo.z = lo.z.min(v.z)
+            hi.x = hi.x.max(v.x)
+            hi.y = hi.y.max(v.y)
+            hi.z = hi.z.max(v.z)
+        }
+        faces.push(t)
+    }
+    if faces.len() < 4 || lo.x == hi.x || lo.y == hi.y || lo.z == hi.z { reject("No volume")? }
+    Mesh { fine:move fine, skipped, faces: move faces, lo, hi }
+}
+
+// Six proper rotations, indexed by the original axis that points up.
+fn rotate(p: V, axis: i64) -> V {
+    match axis {
+        0 => p,
+        1 => V { x: p.x, y: -p.y, z: -p.z },
+        2 => V { x: -p.z, y: p.y, z: p.x },
+        3 => V { x: p.z, y: p.y, z: -p.x },
+        4 => V { x: p.x, y: -p.z, z: p.y },
+        _ => V { x: p.x, y: p.z, z: -p.y }
+    }
+}
+
+@derive(Copy, std.Json)
+struct Pose {
+    axis: i64, size: V, origin: V, fits: bool, contact_mm2: f64, overhang_mm2: f64
+    load_z_fraction: f64, score: f64, angle: f64
+}
+@derive(std.Json)
+struct Plan { band:MixedGrid=MixedGrid{}, finish_axis:FinishAxis=FinishAxis{}, pin_axes:Vec<PinAudit> = [], hole_roofs:Vec<HoleRoof> = [], counterbores:Vec<Counterbore> = [], source_layers:u64=0, recovered_sections:u64=0, tools: ToolPlan = ToolPlan {}, empty_top:u64 = 0, parts: Vec<Placement> = [], center: XY = XY { x:0.0, y:0.0 }, trimmed: u64 = 0, skipped_degenerate: u64, selected: Pose, choices: Vec<Pose>, triangles: u64, layers: u64, first: f64, step: f64 }
+
+fn evaluate(mesh: Mesh, job: Job, axis: i64) -> Pose {
+    let a = rotate(mesh.lo, axis)
+    let b = rotate(mesh.hi, axis)
+    let size = V { x: (a.x-b.x).abs(), y: (a.y-b.y).abs(), z: (a.z-b.z).abs() }
+    let origin = V { x: (a.x+b.x-job.bed)*0.5, y: (a.y+b.y-job.bed)*0.5, z: a.z.min(b.z) }
+    let contact = 0.0
+    let over = 0.0
+    for t in mesh.faces {
+        let normal = rotate(cross(sub(t.b,t.a),sub(t.c,t.a)), axis)
+        let z = rotate(t.a,axis).z.max(rotate(t.b,axis).z).max(rotate(t.c,axis).z)
+        if z <= origin.z + 0.001 {
+            contact += normal.z.abs()*0.5
+        } else if normal.z < -0.707107*length(normal) {
+            over -= normal.z*0.5
+        }
+    }
+    let force = rotate(V { x: job.load[0], y: job.load[1], z: job.load[2] },axis)
+    let fraction = force.z.abs()/length(force).max(1e-9)
+    let angle = std.f64.atan2(force.y,force.x)*180.0/std.f64.PI
+    let base = size.x*size.y
+    let weight = if job.strength { 3.0 } else { 1.0 }
+    let score = over/base + 0.15*size.z/job.height - 0.3*contact/base + weight*fraction
+    // Reserve a corner for cutter access on body-only profiles.
+    let fits = in_bounds(job,(job.bed-size.x)*0.5,(job.bed-size.y)*0.5,size.x,size.y) && size.z <= job.height && size.z >= 0.08
+    Pose { axis, origin, size, fits, score, contact_mm2: contact, overhang_mm2: over, load_z_fraction: fraction, angle }
+}
+
+fn layer_plan(job: Job,best: Pose,move choices: Vec<Pose>,triangles:u64,skipped:u64) -> Plan needs { std.sys.Stdio } fails { std.Malformed } {
+    let first = job.initial_height.min(best.size.z)
+    let rest = best.size.z-first
+    if job.fixed_layers && rest >= job.layer*0.5 {
+        let extra = (rest/job.layer).round().to_u64()
+        if first+job.layer*extra.to_f64() > job.height+1e-6 { reject("Final layer would exceed build height")? }
+        return Plan { skipped_degenerate: skipped, selected: best, choices: move choices, triangles, layers: extra+1, first, step: job.layer }
+    }
+    let extra = (rest/job.layer).round().max((rest/0.30).ceil()).to_u64()
+    let layers = if rest < 0.08 { 1u64 } else { extra+1 }
+    let step = if layers == 1 { best.size.z } else { rest/(layers-1).to_f64() }
+    Plan { skipped_degenerate: skipped, selected: best, choices: move choices, triangles, layers, first: if layers == 1 { step } else { first }, step }
+}
+
+// The layer-change macro and max_z_height use the physical Z grid.
+// The G-code header count and end script use the last deposited layer.
+fn scheduled_layers(plan:Plan) -> u64 { plan.layers+plan.empty_top }
+
+fn layer_z(plan: Plan,i: u64) -> f64 { if plan.band.blocks>0 {mixed_z(plan.band,i)} else {plan.first+i.to_f64()*plan.step} }
+fn layer_h(plan: Plan,i: u64) -> f64 { if i == 0 { plan.first } else if fine_plane(plan.band,i) {0.12} else { plan.step } }

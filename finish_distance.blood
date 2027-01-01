@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+// Boxes follow extrusion order. A rejected subtree jumps directly to
+// the next sibling, so nearest queries require no per-sample allocation.
+@derive(Copy)
+struct WallBox {
+    lo:XY,hi:XY,first:u64,last:u64,next:u64=0
+}
+
+fn wall_boxes(mut boxes:Vec<WallBox>,marks:[WallMark],first:u64,last:u64) -> WallBox {
+    let at=boxes.len()
+    let node=WallBox{lo:marks[first].a,hi:marks[first].a,first,last}
+    boxes.push(node)
+    if last-first<=6 {
+        for i in first..last {
+            let e=marks[i]
+            node.lo.x=node.lo.x.min(e.a.x.min(e.b.x))
+            node.lo.y=node.lo.y.min(e.a.y.min(e.b.y))
+            node.hi.x=node.hi.x.max(e.a.x.max(e.b.x))
+            node.hi.y=node.hi.y.max(e.a.y.max(e.b.y))
+        }
+    } else {
+        let mid=first+(last-first)/2
+        let a=wall_boxes(mut boxes,marks,first,mid)
+        let b=wall_boxes(mut boxes,marks,mid,last)
+        node.lo=XY{x:a.lo.x.min(b.lo.x),y:a.lo.y.min(b.lo.y)}
+        node.hi=XY{x:a.hi.x.max(b.hi.x),y:a.hi.y.max(b.hi.y)}
+    }
+    node.next=boxes.len()
+    boxes[at]=node
+    node
+}
+
+@derive(Copy)
+struct WallHit {index:u64,d:f64}
+
+fn closest_wall(p:XY,marks:[WallMark],boxes:[WallBox],seed:u64) -> WallHit {
+    let index=seed
+    let e=marks[index]
+    let best=segment_distance_sq(p,e.a,e.b)
+    let j=0u64
+    while j<boxes.len() && best>0.0 {
+        let b=boxes[j]
+        let x=(b.lo.x-p.x).max(p.x-b.hi.x).max(0.0)
+        let y=(b.lo.y-p.y).max(p.y-b.hi.y).max(0.0)
+        if x*x+y*y>=best {j=b.next;continue}
+        if b.next==j+1 {
+            for k in b.first..b.last {
+                let m=marks[k]
+                let d=segment_distance_sq(p,m.a,m.b)
+                if d<best {best=d;index=k}
+            }
+        }
+        j+=1
+    }
+    WallHit{index,d:best.sqrt()}
+}
+
+@derive(Copy,std.Json)
+struct WallDelta {
+    samples:u64=0,over_limit:u64=0,uncertain_intervals:u64=0
+    max_mm:f64=0.0,z_mm:f64=0.0,point:XY=XY{x:0.0,y:0.0}
+    length_mm:f64=0.0,extra_probes:u64=0
+}
+
+fn note_wall(mut r:WallDelta,p:XY,d:f64,z:f64,limit:f64) {
+    r.samples+=1
+    if d>limit {r.over_limit+=1}
+    if d>r.max_mm || r.samples==1 {r.max_mm=d;r.point=p;r.z_mm=z}
+}
+
+// For a fixed target segment, distance along a straight line is convex.
+// Otherwise the distance to a union is 1-Lipschitz, so at every point
+// between probes the distance is at most (left + right + spacing)/2.
+// Refine intervals which could hide an excursion between passing samples.
+fn resolve_interval(mut r:WallDelta,marks:[WallMark],boxes:[WallBox],a:XY,b:XY,l:WallHit,h:WallHit,len:f64,z:f64,limit:f64,depth:u64) {
+    if l.d>limit || h.d>limit || l.index==h.index || l.d+h.d+len<=2.0*limit {return}
+    // At a junction either end can tie with another segment.
+    let m=marks[l.index]
+    let n=marks[h.index]
+    if segment_distance_sq(b,m.a,m.b)<=limit*limit || segment_distance_sq(a,n.a,n.b)<=limit*limit {return}
+    if depth==0 || r.extra_probes>=5000000 {r.uncertain_intervals+=1;return}
+    let p=tower_between(a,b,0.5)
+    let hit=closest_wall(p,marks,boxes,l.index)
+    note_wall(mut r,p,hit.d,z,limit)
+    r.extra_probes+=1
+    resolve_interval(mut r,marks,boxes,a,p,l,hit,len*0.5,z,limit,depth-1)
+    resolve_interval(mut r,marks,boxes,p,b,hit,h,len*0.5,z,limit,depth-1)
+}
+
+fn wall_distance(src:WallTrace,target:WallTrace,z:f64,limit:f64) -> WallDelta {
+    let boxes=Vec.new<WallBox>()
+    let marks=target.marks.view_of()
+    let _=wall_boxes(mut boxes,marks,0,marks.len())
+    let r=WallDelta{}
+    let seed=0u64
+    for e in src.marks {
+        let len=dist(e.a,e.b)
+        r.length_mm+=len
+        let count=(len/0.1).ceil().max(1.0).to_u64()
+        let step=len/count.to_f64()
+        let last=e.a
+        let prev=closest_wall(e.a,marks,boxes,seed)
+        note_wall(mut r,e.a,prev.d,z,limit)
+        for k in 1..=count {
+            let p=if k==count {e.b} else {tower_between(e.a,e.b,k.to_f64()/count.to_f64())}
+            let hit=closest_wall(p,marks,boxes,prev.index)
+            note_wall(mut r,p,hit.d,z,limit)
+            resolve_interval(mut r,marks,boxes,last,p,prev,hit,step,z,limit,6)
+            prev=hit
+            last=p
+        }
+        seed=prev.index
+    }
+    r
+}
+
+fn add_wall_delta(mut total:WallDelta,y:WallDelta) {
+    if total.samples==0 || y.max_mm>total.max_mm {total.point=y.point;total.z_mm=y.z_mm;total.max_mm=y.max_mm}
+    total.samples+=y.samples
+    total.extra_probes+=y.extra_probes
+    total.over_limit+=y.over_limit
+    total.uncertain_intervals+=y.uncertain_intervals
+    total.length_mm+=y.length_mm
+}

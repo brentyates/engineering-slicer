@@ -1,0 +1,136 @@
+namespace engineering_slicer
+
+// Primary candidates still come from the long buried-run search. Expand
+// that local group by one main lane on either side when a point can see
+// vertically but the requested tool would intersect the model.
+@derive(std.Json)
+struct NarrowExit {
+    x_mm:f64,y_mm:f64,down_layer:u64,up_layer:u64
+}
+@derive(std.Json)
+struct AccessTool {
+    diameter_mm:f64=0.0
+    added:Vec<NarrowExit> = []
+    first_layer:u64=0,last_layer:u64=0
+    first_z_mm:f64=0.0,last_z_mm:f64=0.0
+    planes:u64=0
+}
+
+fn tool_size(o:Options,enabled:bool) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if !enabled && o.data.contains("access_diameter_mm") {reject("Specify a tool only with route_access enabled")?}
+    real(o,"access_diameter_mm",0.0,0.5,2.0)?
+}
+
+fn tool_block(sections:Vec<Section>,n:u64,i:u64,p:XY,radius:f64,down:bool) -> u64 {
+    let j=i
+    loop {
+        if !strand_clear_section(p,p,sections[j].paths,radius) {return j+1}
+        if down {
+            if j==0 {break}
+            j-=1
+        } else {
+            j+=1
+            if j==n {break}
+        }
+    }
+    0
+}
+
+// Require overlap and at least one bead of room between the stems.
+// Adjacent X coordinates alone could select a different compartment.
+fn tool_neighbor(m:WallMark,group:Vec<WallMark>,boundary:Vec<Edge>) -> bool {
+    let x=micron(m.a.x)
+    let grid=LaneGrid{}
+    if m.a.x!=m.b.x || m.a.y>=m.b.y || x<grid.origin || (x-grid.origin)%grid.pitch!=0 {return false}
+    for stem in group {
+        if (micron(stem.a.x)-x).abs()!=grid.pitch {continue}
+        let lo=stem.a.y.max(m.a.y)
+        let hi=stem.b.y.min(m.b.y)
+        if hi-lo<0.42 {continue}
+        let p=XY{x:m.a.x,y:(lo+hi)*0.5}
+        let q=XY{x:stem.a.x,y:p.y}
+        let open=true
+        for e in boundary {
+            let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+            let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+            if gap_between(p,q,a,b)<0.21 {open=false;break}
+        }
+        if open {return true}
+    }
+    false
+}
+
+fn tool_group(mut group:Vec<WallMark>,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,i:u64,mut tool:AccessTool) -> bool {
+    if group.is_empty() || folds.len()>sections.len() || i>=folds.len() {return false}
+    let seed=group.clone()
+    let boundary=edges(sections[i].paths)
+    let radius=tool.diameter_mm*0.5+0.01
+    for line in folds[i] {
+        if !tool_neighbor(line,seed,boundary) {continue}
+        let p=tower_between(line.a,line.b,0.5)
+        if side_exit(boundary,p.x*1000.0,p.y*1000.0) {continue}
+        let known=false
+        for m in group {if same_stem(m,line) {known=true;break}}
+        if known {continue}
+        let down=tool_block(sections,folds.len(),i,p,radius,true)
+        if down==0 {continue}
+        let up=tool_block(sections,folds.len(),i,p,radius,false)
+        if up==0 {continue}
+        if group.len()>=5 {return false}
+        for m in group {if m.a.x==line.a.x {return false}}
+        group.push(line)
+        tool.added.push(NarrowExit{x_mm:p.x,y_mm:p.y-2.0,down_layer:down,up_layer:up})
+    }
+    true
+}
+
+// Evaluate a fixed approach at all sampled heights. Only a stroke
+// overlapping the original replacement and covering the exact midpoint
+// is the target. A separate stroke or a missing target stops the run.
+fn tool_plane(target:WallMark,positive:bool,radius:f64,lines:Vec<WallMark>,paths:Vec<i64>) -> bool {
+    let p=tower_between(target.a,target.b,0.5)
+    let q=XY{x:p.x,y:if positive {260.0f64} else {-4.0f64}}
+    if !strand_clear_section(p,q,paths,radius) {return false}
+    let hits=0u64
+    for m in lines {
+        if same_stem(m,target) && m.a.y<=p.y && m.b.y>=p.y {hits+=1;continue}
+        if gap_between(p,q,m.a,m.b)<radius+0.25 {return false}
+    }
+    hits==1
+}
+
+fn tool_plane_all(lanes:Vec<AccessLane>,radius:f64,lines:Vec<WallMark>,paths:Vec<i64>) -> bool {
+    for lane in lanes {
+        let p=XY{x:lane.x_mm,y:lane.new_y_mm+2.0}
+        let target=WallMark{a:p,b:p}
+        if !tool_plane(target,lane.approach=="+Y",radius,lines,paths) {return false}
+    }
+    !lanes.is_empty()
+}
+
+// Intersect all approach windows before subtracting tool thickness.
+// Use actual slab heights so fine bands cannot overstate the window.
+fn tool_window(d:AccessDetour,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,plan:Plan,mut tool:AccessTool) -> bool {
+    if d.first_layer==0 || d.first_layer>d.section_layer || d.last_layer<d.section_layer ||
+        d.last_layer>folds.len() || folds.len()>sections.len() || folds.len()!=plan.layers {return false}
+    let radius=tool.diameter_mm*0.5+0.01
+    let mid=d.section_layer-1
+    let lo=mid
+    let hi=mid
+    if !tool_plane_all(d.selected,radius,folds[mid],sections[mid].paths) {return false}
+    while lo>0 && lo+1+10>d.first_layer && tool_plane_all(d.selected,radius,folds[lo-1],sections[lo-1].paths) {lo-=1}
+    while hi+1<plan.layers && hi+1<d.last_layer+10 && tool_plane_all(d.selected,radius,folds[hi+1],sections[hi+1].paths) {hi+=1}
+    let bottom=layer_z(plan,lo)-layer_h(plan,lo)
+    let top=layer_z(plan,hi)
+    let found=false
+    for k in (d.first_layer-1)..d.last_layer {
+        let z=layer_z(plan,k)-0.5*layer_h(plan,k)
+        if z-radius<bottom || z+radius>top {continue}
+        if k==mid {found=true}
+        if tool.planes==0 {tool.first_layer=k+1;tool.first_z_mm=z}
+        tool.planes+=1
+        tool.last_layer=k+1
+        tool.last_z_mm=z
+    }
+    found
+}

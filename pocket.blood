@@ -1,0 +1,184 @@
+namespace engineering_slicer
+
+// A final Classic inset can leave a small bridge beside one tapered
+// channel. Keep all clipping in model units until the travel is ordered.
+fn scan_crossings(polygon:Vec<XY>,x:f64) -> Vec<XY> {
+    let hits=Vec.new<XY>()
+    for i in 0..polygon.len() {
+        let a=polygon[i]
+        let b=polygon[(i+1)%polygon.len()]
+        if (a.x<=x && b.x>x) || (b.x<=x && a.x>x) {
+            hits.push(span_point(a,b,(x-a.x)/(b.x-a.x)))
+        }
+    }
+    if hits.len()==2 && hits[0].y>hits[1].y { return [hits[1],hits[0]] }
+    move hits
+}
+
+// Use the least supported edge as the scan direction.
+fn pocket_bridge(surface:Vec<XY>,lower:Vec<XY>,origin:XY,pitch:f64,height:f64,shell:f64) -> Vec<Stroke> {
+    let zone=bridge_zone(surface,lower,pitch,shell)
+    bridge_scans(surface,lower,zone,origin,pitch,height)
+}
+
+// Connect each pair of parallel scans along alternating sides of the
+// inner offset. Only the free ends extend to the outer offset.
+fn bridge_scans(surface:Vec<XY>,lower:Vec<XY>,zone:Vec<XY>,origin:XY,pitch:f64,height:f64) -> Vec<Stroke> {
+    bridge_trail(surface,lower,zone,origin,pitch,height,true)
+}
+
+fn bridge_trail(surface:Vec<XY>,lower:Vec<XY>,zone:Vec<XY>,origin:XY,pitch:f64,height:f64,simplify:bool) -> Vec<Stroke> {
+    let best=0.0
+    let angle=0.0
+    for i in 0..surface.len() {
+        let a=surface[i]
+        let b=surface[(i+1)%surface.len()]
+        let hit=inside_interval(a,b,lower)
+        let unsupported=(1.0-hit.hi+hit.lo)*dist(a,b)
+        if unsupported>best {
+            best=unsupported
+            angle=std.f64.atan2(b.y-a.y,b.x-a.x)
+            if angle<0.0 { angle+=2.0*std.f64.PI }
+        }
+    }
+    // On an expanded bridge the unsupported edge sets the direction.
+    // The final inset below determines whether a full strand fits.
+    if best<1.0 || (simplify && best<pitch) { return [] }
+    let (s,c)=std.f64.sin_cos((angle.to_f32()+(std.f64.PI*0.5).to_f32()).to_f64())
+    parallel_bridge(zone,SolidFrame {center:origin,s,c},pitch,height,simplify,false)
+}
+
+fn parallel_bridge(zone:Vec<XY>,frame:SolidFrame,pitch:f64,height:f64,simplify:bool,internal:bool) -> Vec<Stroke> {
+    let local=Vec.new<XY>()
+    let lo:f64=1e30
+    let hi:f64= -1e30
+    if zone.is_empty() { return [] }
+    for p in zone {
+        let q=rotate_solid(frame,p.x,p.y)
+        lo=lo.min(q.x)
+        hi=hi.max(q.x)
+        local.push(q)
+    }
+    let span=hi-lo-0.0001
+    let count=(span/pitch).floor().to_u64()
+    if count<2 || count>32 { return [] }
+    let step=(span/count.to_f64()).floor().min((pitch*1.2).round())
+    // ClipperOffset also applies the minimum edge length when the
+    // initial inset follows the rotation of the source polygon.
+    if simplify {short_edges(mut local,(0.05*pitch).floor())}
+    let outer=offset_wall(local,(0.05*pitch).floor(),true)
+    let inner=offset_wall(outer,(0.5*pitch).floor()-(0.05*pitch).floor(),true)
+    if outer.len()<3 || inner.len()<3 { return [] }
+    let x=lo+((step+10.0)*0.5).floor()
+    if !scan_crossings(inner,x+count.to_f64()*step).is_empty() { return [] }
+    let trail=Vec.new<XY>()
+    for k in 0..count {
+        let u=x+k.to_f64()*step
+        let starts=k%2
+        let ends=1-starts
+        let rim=scan_crossings(outer,u)
+        let span_hits=scan_crossings(inner,u)
+        if rim.len()!=2 || span_hits.len()!=2 { return [] }
+        trail.push(if k==0 { rim[starts] } else { span_hits[starts] })
+        trail.push(if k+1==count { rim[ends] } else { span_hits[ends] })
+        if k+1==count { break }
+        let corners=Vec.new<XY>()
+        for q in inner {
+            if q.x<=u || q.x>=u+step { continue }
+            let hits=scan_crossings(inner,q.x)
+            if hits.len()==2 && hits[ends].y==q.y { corners.push(q) }
+        }
+        while !corners.is_empty() {
+            let first=0u64
+            for j in 1..corners.len() { if corners[j].x<corners[first].x { first=j } }
+            trail.push(corners[first])
+            corners[first]=corners[corners.len()-1]
+            corners.truncate(corners.len()-1)
+        }
+    }
+    let width=step.to_f32()*0.00001f32+if internal {-0.05f32} else {height.to_f32()*(1.0-std.f64.PI*0.25).to_f32()}
+    let lines=Vec.new<Stroke>()
+    let prev=solid_point(frame,trail[0].x,trail[0].y)
+    for i in 1..trail.len() {
+        let next=solid_point(frame,trail[i].x,trail[i].y)
+        if dist(prev,next)<0.000001 { continue }
+        lines.push(Stroke { a:prev,b:next,kind:.Bridge })
+        prev=next
+    }
+    if simplify { simplify_trail(mut lines,0,0.0025) }
+    for line in mut lines {
+        if simplify && dist(line.a,line.b)<0.001 { return [] }
+        line.width=width
+        line.fixed_speed=true
+    }
+    move lines
+}
+
+fn wall_pocket(mut lines:Vec<Stroke>,wall:Vec<XY>,lower:Vec<XY>,job:Job,origin:XY,step:f64,opening:f64,h:f64) -> bool {
+    if job.gap_speed==0.0 || job.density==0.0 || lines.is_empty() { return false }
+    let third=brim_miter(brim_inset(wall,step+opening),opening)
+    if !brim_convex(third) { return false }
+    let main=brim_inset(wall,step*0.5)
+    let cover=brim_miter(third,step*0.5+10.0)
+    let rest=single_ring(diff(integer_ring(main),integer_ring(cover)))
+    if !brim_convex(rest) { return false }
+    let solved=solve_channel(rest,XY{x:0.0,y:0.0},job.inner_width,h,2.0*step,job.filter_out_gap_fill)
+    if solved.len()<2 { return false }
+    let reverse=solved[0].width>solved[solved.len()-1].width
+    let gap=Vec.new<Stroke>()
+    for j in 0..solved.len() {
+        let line=solved[if reverse { solved.len()-j-1 } else { j }]
+        let a=if reverse { line.b } else { line.a }
+        let b=if reverse { line.a } else { line.b }
+        gap.push(Stroke {a:XY{x:(a.x*100000.0).round(),y:(a.y*100000.0).round()},
+                        b:XY{x:(b.x*100000.0).round(),y:(b.y*100000.0).round()},kind:.Gap,width:line.width})
+    }
+    let last=gap[gap.len()-1]
+    let (unused,pitch)=wall_pitches(job.solid_line_width,job.solid_line_width,h)
+    let overlap=(((step*0.5).floor()+(pitch*0.5).floor())*0.15).floor()
+    let half=(0.6*pitch).floor()*0.5
+    let shrink=(step*0.5).floor()-overlap+half
+    let trimmed=trim_pocket(wall,last.b,last.a,last.width.to_f64()*50000.0+10.0,shrink)
+    if !brim_convex(trimmed) { return false }
+    let surface=brim_miter(trimmed,half)
+    if !brim_convex(surface) { return false }
+    let (unused_outer,outer_pitch)=wall_pitches(job.outer_width,job.outer_width,h)
+    let shell=(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5+outer_pitch+(job.walls-1).to_f64()*step
+    let bridge=pocket_bridge(surface,lower,origin,pitch,h,shell)
+    if bridge.is_empty() { return false }
+    for edge in gap {
+        lines.push(Stroke { a:brim_point(origin,edge.a),b:brim_point(origin,edge.b),kind:.Gap,width:edge.width })
+    }
+    for edge in bridge { lines.push(edge) }
+    true
+}
+
+// Clipper::BuildIntersectList sorts by integer X at the next scanline.
+// For an inward corner the two displaced edges are separated by the
+// excursion through the old vertex. If they meet in a tie at the upper
+// endpoint without changing order earlier, the join is that endpoint.
+fn close_scan_corners(mut ring:Vec<XY>,raw:Vec<XY>) {
+    let n=raw.len()
+    if n<5 {return}
+    for i in 0..n {
+        let a=raw[i]
+        let b=raw[(i+1)%n]
+        let c=raw[(i+3)%n]
+        let d=raw[(i+4)%n]
+        if !(a.y<c.y && c.y<b.y && b.y<d.y) || !same_scan(a,b,c,d,c.y) {continue}
+        let u=(b.x-a.x)/(b.y-a.y)
+        let v=(d.x-c.x)/(d.y-c.y)
+        if v>=u || b.x<=c.x+((b.y-c.y)*v).round() {continue}
+        let y=c.y+(c.x-b.x-(c.y-b.y)*u)/(u-v)
+        if y<=c.y || y>=b.y { continue }
+        let changed=false
+        for p in raw {
+            if p.y>c.y && p.y<y && !same_scan(a,b,c,d,p.y) {changed=true;break}
+        }
+        if changed {continue}
+        let x=(b.x+(y-b.y)*u).round()
+        for p in mut ring {
+            if p.x==x && p.y==y.round() {p=c;break}
+        }
+    }
+}

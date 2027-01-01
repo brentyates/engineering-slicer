@@ -1,0 +1,139 @@
+namespace engineering_slicer
+
+// The map is always indexed in the original unturned bed frame. A
+// quarter turn is an isometry about (128,128), before machine Y offset.
+// Preserve sub-micron sample locations until measuring deposited lines.
+fn roof_turn(p:XY,angle:u64) -> XY {
+    match angle {
+        90 => XY{x:256.0-p.y,y:p.x},
+        180 => XY{x:256.0-p.x,y:256.0-p.y},
+        270 => XY{x:p.y,y:256.0-p.x},
+        _ => p
+    }
+}
+
+// Undo the quarter turn BEFORE computing the offset and sampling the
+// underside. Offset round-off and scan phase must not define new sites.
+fn roof_unturn(paths:Vec<i64>,angle:u64) -> Vec<i64> {
+    let p=paths.clone()
+    let i=0u64
+    while i<p.len() {
+        let end=i+1+2*p[i].to_u64()
+        i+=1
+        while i<end {
+            let x=p[i]
+            let y=p[i+1]
+            if angle==90 {p[i]=y;p[i+1]=256000-x}
+            else if angle==180 {p[i]=256000-x;p[i+1]=256000-y}
+            else if angle==270 {p[i]=256000-y;p[i+1]=x}
+            i+=2
+        }
+    }
+    move p
+}
+
+fn source_roof(sections:[Section],job:Job,step:f64,pin:RoofPin) -> Vec<RoofStrip> {
+    if pin.layer>sections.len() {return []}
+    let i=pin.layer-2
+    let pair:Vec<Section>=[
+        Section{index:0,valid:true,paths:roof_unturn(sections[i].paths,pin.rotation)},
+        Section{index:1,valid:true,paths:roof_unturn(sections[i+1].paths,pin.rotation)}
+    ]
+    let check=clearance(pair.view_of(),job,step,0)
+    let unused=FoldField{top:[],stop:[]}
+    fold_scan(check.need,mut unused,false)
+}
+
+@derive(std.Json)
+struct TurnRecipe {
+    orientation:str, edits:Vec<Edit>, roof_pins:Vec<RoofPin>
+}
+
+// Reject only when the entire disk of possible contact centers has
+// been excluded. Otherwise run the full solver and motion checks.
+fn screen_turn(mut row:OrientationCost,sections:[Section],job:Job,step:f64) -> bool {
+    for p in job.roof_pins {
+        let targets=source_roof(sections,job,step,p)
+        let count=0u64
+        for r in targets {count+=roof_count(r)}
+        if targets.is_empty() || count!=p.bands.len() || roof_signature(p.layer,targets)!=p.target_sha256 {
+            row.status="roof ${p.layer} changed"
+            return false
+        }
+        row.samples+=count
+        let pts=tip_targets(p,targets,512)
+        if pts.is_empty() {continue}
+        let obstacles=tip_obstructions(sections,p.layer-3)
+        if p.surface=="concealed" {
+            for e in mut obstacles {if e.pad>0.6 {e.pad=0.54}}
+        }
+        for t in pts {
+            if tip_blocked_by_edges(obstacles,t) {row.excluded+=1}
+        }
+    }
+    if row.excluded!=0 {row.status="clearance excludes ${row.excluded} sites";return false}
+    true
+}
+
+fn turn_eligible(p:OrientationCost) -> bool {
+    p.status=="estimated" && p.within_budget && p.uses_requested_seams &&
+        p.repaired_bottom==0 && p.empty_top==0 && !p.tiny_base && p.loads.min_margin>= -1e-9
+}
+
+fn choose_turn(mut report:OrientationReport,item:Piece,job:Job) {
+    let best=report.poses.len()
+    let priority=if job.intent.review.required {job.intent.review.priority.clone()} else {"time"}
+    report.priority=priority.clone()
+    for i in 0..report.poses.len() {
+        let p=report.poses[i]
+        if !turn_eligible(p) {continue}
+        if best==report.poses.len() || prefer_pose(p,report.poses[best],priority) {best=i}
+    }
+    if best==report.poses.len() {
+        report.warnings.push("No bed rotation passed the protected roof, process and budget checks.")
+        return
+    }
+    let choice=report.poses[best]
+    let pins=job.roof_pins.clone()
+    for p in mut pins {p.rotation=choice.rotation}
+    report.recommended_up=choice.orientation.clone()
+    report.apply.push(TurnRecipe{orientation:choice.orientation.clone(),roof_pins:move pins,
+        edits:[Edit{part:1,rotate:choice.rotation,scale:item.scale,x:0.0,y:0.0}]})
+}
+
+fn pose_failed(report:OrientationReport) -> bool {
+    if report.wall_contact {report.recommended_up.is_empty()}
+    else if report.bed_rotations {report.apply.is_empty()} else {report.estimated==0}
+}
+
+// Merge pose-specific Studio evidence into one common lower bound. The
+// working desk is local to the request. No reference motion is executed.
+fn reference_turns(o:Options,root:str,input:str) -> OrientationReport needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    let files=std.json.decode<Vec<str>>(opt(o,"turn_references","[]"))?
+    if files.len()!=4 {reject("Supply exactly four Studio plates in 0, 90, 180, 270 degree order.")?}
+    let request=o.clone()
+    let _removed=request.data.remove("turn_references")
+    let d=scoped_desk(input,request,root)?
+    if d.job.roof_pins.len()!=1 || d.job.support_base!="canopy" || d.board.items.len()!=1 ||
+        d.job.roof_pins[0].rotation!=90*d.board.items[0].turns {
+        reject("Four Studio comparisons require a single matching Canopy pin.")?
+    }
+    let initial=d.board.items[0].turns
+    let axis=d.plan.parts[0].axis
+    let layer=d.job.roof_pins[0].layer
+    let sources=Vec.new<RoofSource>()
+    d.job.orientation=axis
+    d.board.items[0].axis= -2
+    for k in 0..4u64 {
+        d.board.items[0].turns=k
+        d.job.roof_pins[0].rotation=90*k
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        sources.push(roof_reference(mut d,scoped(root,files[k])?,layer)?)
+    }
+    d.board.items[0].turns=initial
+    d.job.roof_pins[0].rotation=90*initial
+    let report=orientation_costs(d.board,d.job,real(o,"max_grams",1e9,0.01,50000.0)?,real(o,"max_minutes",1e9,0.01,50000.0)?)?
+    report.references=move sources
+    report.warnings.push("Each pose must cover the pointwise maximum of the input pin and all four aligned Studio captures. Elapsed search time excludes reference import.")
+    move report
+}

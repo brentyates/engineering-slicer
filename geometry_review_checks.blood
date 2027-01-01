@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+test "outline locations carry actual skipped inset points and let live agents focus each part without editing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/thin-spur.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},true)?
+        let r=s.d.stats.outline
+        assert r.folded_walls==6 && r.missing_planes==6 && r.locations.len()==12
+        assert r.locations[0].kind=="skipped_loop" && r.locations[1].kind=="missing_edge"
+        let .Some(point)=r.locations[0].point_mm else {assert false;return}
+        assert point.x>128.0 && r.locations[0].layer==3
+        let original=s.d.spool.clone()
+        assert desktop_action(mut s,LiveAction{action:"outline-layer"},true)?
+        assert current_location(s.d)==2 && s.d.current==2
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"outline-point","value":"1"}"#)?,s.revision)?
+        assert desktop_action(mut s,step,true)?
+        assert current_location(s.d)==1 && !s.dirty && s.d.undo.is_empty()
+        assert !desktop_action(mut s,step,true)?
+        let cam=projection(s.d.camera,s.d.job,s.d.plan,true)
+        let p=screen_point(cam,point.x,point.y)
+        assert (p.x-720.0).abs()<0.01 && (p.y-540.0).abs()<0.01
+        let frame=view_canvas(s.d,false)
+        assert frame.pixels[540*1440+720]==0xff76b6
+        assert !desktop_action(mut s,LiveAction{action:"outline-point",value:"13"},true)?
+        assert std.bytes.eq(s.d.spool.view_of(),original.view_of())
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        assert !desktop_action(mut s,LiveAction{action:"outline-layer"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"outline-point",value:"1"},true)?
+    }
+}
+
+test "wall reference overlay follows paired model heights, exposes a bounded live page and clears on edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-motion-limits"},true)?
+        let digest=s.d.project_check.program_sha256.clone()
+        let bytes=checked_download(s.d,digest,"supertack")?
+        wall_reference_upload(mut s.d,digest,Upload{name:"test.3mf",bytes:bytes.clone()})
+        assert overlay_available(s.d) && !s.d.show_reference && s.d.wall_overlay.len()==40
+        assert s.d.wall_overlay[0].marks.is_empty() && !s.d.wall_overlay[1].marks.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"reference-walls"},true)?
+        assert s.d.show_reference && !has_wall_target(s.d,"wall-extent") && !has_wall_target(s.d,"wall-increase")
+        assert !view_canvas(s.d,false).pixels.is_empty()
+        assert checked_download(s.d,digest,"supertack")?==bytes
+        let report=s.d.project_check.outline
+        for i in 0..35u64 {
+            report.locations.push(OutlineLocation{number:i+1,part:1,layer:i+1,z_mm:0.2,kind:"unmeasured"})
+        }
+        s.d.project_check.outline=move report
+        let two=std.json.Value.parse(inspect_live(s,2))?
+        assert two.get("outline_total")?.as_u64()==.Some(35u64)
+        let subset=two.get("outline")?.get("locations")?
+        assert subset.len()==3 && subset.at(0)?.get("number")?.as_u64()==.Some(33u64)
+        assert !inspect_live(s,1).contains("marks") && !among(live_actions(),"compare-walls")
+        assert desktop_action(mut s,LiveAction{action:"undo"},true)?
+        assert !s.d.show_reference && s.d.wall_overlay.is_empty() && !overlay_available(s.d)
+    }
+}
+
+test "wall centers catch translation even when the spans and Z grid agree" {
+    provide {std.sys.Host} {
+        let a=wall_fixture("10",false)
+        let v=wall_comparison(a,wall_fixture("11",true))?
+        assert v.aligned && v.offset_planes==1 && v.placement_warning && !v.extent_warning
+        let r=ProjectCheck{passed:true,exact:true,replay_checked:true,passages_match:true,
+            program_sha256:"same",reopened_sha256:"same",cycle_checked:true,retractions_checked:true}
+        r.outline=OutlineCheck{attention:true,folded_walls:1,first_folded_layer:4}
+        r.walls=PlateWalls{attention:true,layer:2}
+        r.bores.attention=true
+        export_verdict(mut r)
+        assert r.checked_export_available && r.export_note.contains("Skipped 1") && r.export_note.contains("isolated walls") && r.export_note.contains("openings")
+    }
+}
+
+test "cab fascia edge emerges as a taper at layer 563" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(path)=std.sys.Env.var("ENGINEERING_SLICER_FASCIA") else {return}
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z","--support"])?)?
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+        let sections=cut_instance(idx,d.job,0)?
+        assert sections.len()==614 && (idx.bins[562].z-112.5).abs()<0.00001
+        // Model section widths along Y in plate space. Measure the source
+        // independent of wall generation and of the Studio reference.
+        let xs:Vec<f64>=[43.0,48.0,53.0,58.0,63.0,66.0,67.0]
+        let onset:Vec<f64>=[0.095,0.110,0.135,0.196,0.293,0.381,0.420]
+        let above:Vec<f64>=[1.332,1.349,1.374,1.460,1.557,1.665,1.703]
+        for k in 561..564u64 {
+            let paths=sections[k].paths
+            for i in 0..xs.len() {
+                let x=xs[i]
+                let ys=Vec.new<f64>()
+                let j=0u64
+                while j<paths.len() {
+                    let end=j+1+2*paths[j].to_u64()
+                    let a=point(paths,end-2)
+                    j+=1
+                    while j<end {
+                        let b=point(paths,j)
+                        if (a.x<=x && b.x>x) || (b.x<=x && a.x>x) {
+                            ys.push(a.y+(b.y-a.y)*(x-a.x)/(b.x-a.x))
+                        }
+                        a=b
+                        j+=2
+                    }
+                }
+                if k==561 {assert ys.is_empty();continue}
+                assert ys.len()==2
+                let width=(ys[0]-ys[1]).abs()
+                let expected=if k==562 {onset[i]} else {above[i]}
+                assert (width-expected).abs()<0.002
+                std.sys.Stdio.eprintln("Layer ${k+1} · Z ${mm3dp(idx.bins[k].z)} · X ${mm3dp(x)} · Y span ${mm3dp(width)} mm")
+            }
+        }
+    }
+}

@@ -1,0 +1,191 @@
+namespace engineering_slicer
+
+// Inspect the start of a part from deposited G-code. A support-only
+// change at an intermediate Z must never become the next model plane.
+@derive(std.Json)
+struct BedAudit {
+    comparison:BedMatch=BedMatch{}
+    checked:bool=false
+    planes:Vec<Bearing> = []
+    outer:Vec<Bearing> = []
+    bridges:Vec<Bearing> = []
+    endpoints:Vec<BedBridge> = []
+    worst_role:str="",worst_marks:u64=0,bridge_miss_mm:f64=0.0
+    base_mm:f64=0.0,miss_mm:f64=0.0,outer_miss_mm:f64=0.0
+    worst_layer:u64=0,longest_mm:f64=0.0
+    note:str=""
+}
+
+struct BedPlane {
+    z:f64=0.0,model:WallTrace=WallTrace{},outer:WallTrace=WallTrace{}
+    bridges:WallTrace=WallTrace{},roles:Vec<u8> = []
+    cuts:Vec<u64> = [],wall_cuts:Vec<u64> = [],bridge_cuts:Vec<u64> = []
+}
+
+fn bed_paths(src:[u8],mut scene:SupportScene) -> BedAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=BedAudit{}
+    let layers=Vec.new<BedPlane>()
+    let pos=0u64
+    let active=false
+    let relative=false
+    let absolute=true
+    let have_x=false
+    let have_y=false
+    let p=XY{x:0.0,y:0.0}
+    let z=0.0f64
+    let actual=0.0f64
+    let height=0.0f64
+    let walls=WallTrace{}
+    let role=""
+    let started=false
+    let join=false
+    let complete=false
+    let bridge_join=false
+    let wall_join=false
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let stop=if end>pos && src[end-1]==13 {end-1} else {end}
+        let row=src[pos..stop]
+        pos=end+1
+        if std.bytes.eq(row,"; CHANGE_LAYER") || std.bytes.eq(row,"; MACHINE_END_GCODE_START") {
+            if layers.len()==3 {complete=true;break}
+            if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {break}
+            walls.marks.clear()
+            bridge_join=false
+            active=true
+            started=false
+            join=false
+            wall_join=false
+            z=0.0
+            height=0.0
+            continue
+        }
+        if row.len()<3 {continue}
+        if row.len()==3 || row[3]==32 {
+            if std.bytes.eq(row[..3],"M83") {relative=true}
+            if std.bytes.eq(row[..3],"M82") {relative=false}
+            if std.bytes.eq(row[..3],"G90") {absolute=true;continue}
+            if std.bytes.eq(row[..3],"G91") {absolute=false;continue}
+        }
+        if !active {continue}
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {role=std.text.from_utf8_slice(row[11..])?}
+        if row.len()>12 && std.bytes.eq(row[..12],"; Z_HEIGHT: ") {z=std.num.parse_f64(std.text.from_utf8_slice(row[12..])?.trim())?}
+        if row.len()>16 && std.bytes.eq(row[..16],"; LAYER_HEIGHT: ") {height=std.num.parse_f64(std.text.from_utf8_slice(row[16..])?.trim())?}
+        if row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+        if row[1]<48 || row[1]>51 || row[2]!=32 || !absolute {reject("Bed audit needs absolute X1C coordinates")?}
+        let w=motion_words(row[3..])
+        if w.malformed {reject("Malformed bed motion")?}
+        if w.has_z {actual=w.z.to_f64()}
+        let q=p
+        if w.has_x {q.x=micron(w.x.to_f64()).to_f64()*0.001}
+        if w.has_y {q.y=micron(w.y.to_f64()).to_f64()*0.001}
+        if w.e>0.0 && (row[1]==50 || row[1]==51) && !w.has_x && !w.has_y {
+            reject("Bed audit requires explicit arc endpoints")?
+        }
+        let model=false
+        if (w.has_x || w.has_y) && w.e>0.0 {
+            let base=BaseExtrusion{}
+            base_amount(mut base,role,w.e.to_f64())
+            if base.other_e_mm>0.0 {reject("Unknown extrusion role in bed audit")?}
+            model=base.model_moves>0
+        }
+        if model {
+            if !relative || !have_x || !have_y || row[1]==48 || !(height>0.0 && height<=0.40) ||
+                !(z>0.0 && z<=1.0) || (z-actual).abs()>0.005 || w.has_z ||
+                p.x.min(q.x)<0.0 || p.y.min(q.y)<0.0 || p.x.max(q.x)>256.0 || p.y.max(q.y)>256.0 {
+                reject("Bed audit needs planar model deposits at declared heights in relative E")?
+            }
+            if !started {
+                layers.push(BedPlane{z})
+                if layers.len()>1 {result.endpoints.push(BedBridge{layer:layers.len()})}
+                started=true
+            }
+            let k=layers.len()-1
+            let prior=if k>0 {layers[k-1].z} else {0.0f64}
+            if z!=layers[k].z || z<=prior || (z-prior-height).abs()>0.005 || (k==0 && (z-0.20).abs()>0.005) {
+                reject("Bed audit expects a 0.20 mm base and contiguous model planes")?
+            }
+            if row[1]!=49 {
+                let center=XY{x:p.x+w.i.to_f64(),y:p.y+w.j.to_f64()}
+                if w.has_p || w.extra || dist(center,p)<=0.0 || dist(center,p)>10000.0 ||
+                   (dist(center,p)-dist(center,q)).abs()>0.025 {reject("Expected a valid I/J model arc")?}
+            }
+            let outer=role=="Outer wall" || role=="Overhang wall"
+            let n=layers[k].model.marks.len()
+            if !join {layers[k].cuts.push(n)}
+            trace_mark(mut layers[k].model,p,q,row[1],w)
+            if outer {
+                let start=layers[k].outer.marks.len()
+                if !wall_join {layers[k].wall_cuts.push(start)}
+                for i in n..layers[k].model.marks.len() {layers[k].outer.marks.push(layers[k].model.marks[i])}
+            }
+            if outer || role=="Inner wall" {
+                for i in n..layers[k].model.marks.len() {walls.marks.push(layers[k].model.marks[i])}
+            }
+            let bridge=role=="Bridge"
+            if k>0 && bridge {
+                let count=result.endpoints[k-1].passes
+                bed_pass(mut result.endpoints[k-1],layers[k-1].model,walls,p,q,row[1]==49)
+                if result.endpoints[k-1].passes>count {
+                    trace_bridge_pass(mut result.endpoints[k-1],p,q,walls,layers[k-1].model,layers[0].model)
+                }
+            }
+            if bridge {
+                let start=layers[k].bridges.marks.len()
+                if !bridge_join {layers[k].bridge_cuts.push(start)}
+                for i in n..layers[k].model.marks.len() {layers[k].bridges.marks.push(layers[k].model.marks[i])}
+            }
+            let kind=if bridge {1u8} else if outer {2u8} else if role=="Inner wall" {3u8} else {4u8}
+            for _ in n..layers[k].model.marks.len() {layers[k].roles.push(kind)}
+            bridge_join=bridge
+            join=true
+            wall_join=outer
+        } else if w.has_x || w.has_y || w.has_z || w.has_e {join=false;wall_join=false;bridge_join=false}
+        have_x=have_x || w.has_x
+        have_y=have_y || w.has_y
+        p=q
+    }
+    if !complete || layers.len()!=3 {reject("Bed audit requires three model layers")?}
+    for e in layers[0].model.marks {result.base_mm+=dist(e.a,e.b)}
+    if result.base_mm<=0.0 {reject("No deposited base in bed audit")?}
+    for i in 1..3u64 {
+        let prev=layers[i-1].z
+        let r=bearing_paths(layers[i-1].model,layers[i].model,layers[i].cuts.view_of(),i+1,layers[i].z,prev)
+        let skin=bearing_paths(layers[i-1].model,layers[i].outer,layers[i].wall_cuts.view_of(),i+1,layers[i].z,prev)
+        if r.length_mm<=0.0 {reject("Empty model plane in bed audit")?}
+        let bridge=bearing_paths(layers[i-1].model,layers[i].bridges,layers[i].bridge_cuts.view_of(),i+1,layers[i].z,prev)
+        result.bridges.push(bridge)
+        result.bridge_miss_mm+=bridge.miss_mm
+        result.planes.push(r)
+        result.outer.push(skin)
+        result.miss_mm+=r.miss_mm
+        result.outer_miss_mm+=skin.miss_mm
+        if result.worst_layer==0 || r.longest_mm>result.longest_mm {
+            result.worst_layer=i+1
+            result.longest_mm=r.longest_mm
+            if r.longest_mm>0.0 {
+                let role_id=layers[i].roles[r.longest.first_mark]
+                result.worst_marks=r.longest.last_mark-r.longest.first_mark+1
+                for j in r.longest.first_mark..=r.longest.last_mark {
+                    if layers[i].roles[j]!=role_id {role_id=0}
+                }
+                result.worst_role=match role_id {
+                    1=>"Bridge",2=>"Outer or overhang wall",3=>"Inner wall",4=>"Other model",_=>"Mixed"
+                }
+            }
+            if scene.bed_map {
+                scene.pair=r
+                scene.below.marks=layers[i-1].model.marks.clone()
+                scene.upper.marks=layers[i].model.marks.clone()
+            }
+        }
+    }
+    result.checked=true
+    result.note="Model layers 2 and 3 against the immediately preceding model deposits. Machine XY, sampled every 0.10 mm or less. Near <=0.20 mm. Miss >0.40 mm, including bridges. Outer includes overhang walls. Path scoring excludes support, brim, skirt and same-plane neighbors. The separate endpoint check counts straight bridge commands >=1 mm. It looks within 0.40 mm of previous model paths, then walls already emitted at this height. Traced counts require a chain through every prior model plane to the base. At each hop try the nearest point on each candidate segment within 0.40 mm. Allow at most one earlier same-plane wall at the start. Open means a miss without backing on both flanks of the same continuous extrusion. Longest is continuous travel along an extrusion path, including turns. Marks are linear segments after arc subdivision. Distances are centerline proxies. No prediction of sag or adhesion."
+    scene.bed_layers=move layers
+    move result
+}
+
+fn bed_svg(scene:SupportScene) -> str {
+    span_svg(scene).replace("Support at Z","Model at Z").replace("Support before","Backing before").replace("Support after","Backing after").replace("Neither side supported","No backed flank")
+}

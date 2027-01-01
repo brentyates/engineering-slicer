@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+fn gauge_layers(radius:f64) -> Section {
+    let paths:Vec<i64> = [4,10000,10000,50000,10000,50000,50000,10000,50000,96]
+    for i in 0..96u64 {
+        let (s,c)=std.f64.sin_cos(i.to_f64()*std.f64.TAU/96.0)
+        paths.push(micron(30.0+radius*c))
+        paths.push(micron(30.0-radius*s))
+    }
+    Section{index:0,paths:move paths,valid:true}
+}
+
+fn gauge_wall(mut scan:BoreScan,k:u64) {
+    let a=XY{x:32.2,y:28.0}
+    bore_deposit(mut scan,k,a,a,51,motion_words("I-2.2 J0"),0.4,true,true,"Outer wall")
+}
+
+test "bore review checks every wall layer and separates shafts from seats" {
+    let scan=BoreScan{}
+    observe_bores(mut scan,[[gauge_layers(2.0),gauge_layers(2.0),gauge_layers(4.0),gauge_layers(4.0)]])
+    assert scan.probes.len()==2
+    gauge_wall(mut scan,1)
+    gauge_wall(mut scan,1)
+    let missing=finish_bores(scan)
+    assert missing.checked && missing.attention && missing.zones[0].wall_layers==1 && !missing.zones[0].measured
+    gauge_wall(mut scan,2)
+    for i in 3u64..=4 {
+        let a=XY{x:34.2,y:28.0}
+        bore_deposit(mut scan,i,a,a,50,motion_words("I-4.2 J0"),0.4,true,true,"Outer wall")
+    }
+    let clear=finish_bores(scan)
+    assert !clear.attention && clear.zones[0].axis==clear.zones[1].axis
+    assert clear.zones[0].opening_mm>3.99 && clear.zones[0].opening_mm<=4.0 && clear.zones[1].opening_mm>7.99
+    assert clear.zones[0].first==1 && clear.zones[0].last==2 && clear.zones[1].first==3 && clear.zones[1].last==4
+    bore_deposit(mut scan,2,XY{x:27.0,y:29.5},XY{x:33.0,y:29.5},49,MotionWords{},0.4,false,true,"Internal solid infill")
+    let hit=finish_bores(scan)
+    assert hit.attention && hit.zones[0].tight_layer==2 && hit.zones[0].role=="Internal solid infill"
+    assert hit.zones[0].opening_mm>2.598 && hit.zones[0].opening_mm<=2.6 && !hit.zones[1].attention
+}
+
+test "bore review measures major arcs beyond their endpoint bounds and counts brim" {
+    let scan=BoreScan{}
+    observe_bores(mut scan,[[gauge_layers(2.0),gauge_layers(2.0)]])
+    gauge_wall(mut scan,1)
+    gauge_wall(mut scan,2)
+    let a=XY{x:37.0,y:28.0}
+    let b=XY{x:36.4,y:29.8}
+    bore_deposit(mut scan,2,a,b,51,motion_words("I-3 J0"),0.4,false,true,"Top surface")
+    assert !finish_bores(scan).attention
+    bore_deposit(mut scan,2,a,b,50,motion_words("I-3 J0"),0.4,false,true,"Top surface")
+    let arc=finish_bores(scan)
+    assert arc.attention && arc.zones[0].opening_mm>=1.599 && arc.zones[0].opening_mm<=1.6
+    bore_deposit(mut scan,1,XY{x:26.0,y:28.0},XY{x:34.0,y:28.0},49,MotionWords{},0.4,false,false,"Brim")
+    let blocked=finish_bores(scan)
+    assert blocked.zones[0].opening_mm==0.0 && blocked.zones[0].role=="Brim"
+}
+
+test "bore review excludes islands, one-plane contours and partial scans" {
+    let island=gauge_layers(2.0)
+    for v in [4i64,29500,29500,30500,29500,30500,30500,29500,30500] {island.paths.push(v)}
+    let scan=BoreScan{}
+    observe_bores(mut scan,[[island.clone(),island.clone(),gauge_layers(2.0)]])
+    assert !finish_bores(scan).checked
+    let parts=Vec.new<Vec<Section>>()
+    for _ in 0..65u64 {parts.push([gauge_layers(2.0),gauge_layers(2.0)])}
+    let many=BoreScan{}
+    observe_bores(mut many,parts)
+    let capped=finish_bores(many)
+    assert capped.partial && capped.attention && capped.zones.len()==64
+}
+
+test "bore review focuses the chosen axis and keeps the checked file unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let p="examples/bolt-rail.obj"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--plate","supertack"])?)?
+        command(mut d,"prepare-project")?
+        let digest=d.project_check.program_sha256.clone()
+        assert digest=="9FE2FAE3FBC2CA0DFD3EE4E5BE521DD9DC998BF0DF1CD71F33660D49119166DA"
+        let r=d.project_check.bores.clone()
+        assert r.checked && !r.attention && r.zones.len()==6 && d.bore_centers.len()==6
+        for i in 0..6u64 {
+            let z=r.zones[i]
+            assert z.measured && z.wall_layers==20 && z.role=="Outer wall"
+            let want=if i<3 {4.393f64} else {8.388f64}
+            assert z.opening_mm==want && z.section_mm==want
+            command(mut d,"bore-zone-${i+1}")?
+            assert d.current+1==z.tight_layer && d.camera.bore==i+1
+            let cam=bore_view(d,projection(d.camera,d.job,d.plan,true))
+            let c=d.bore_centers[i]
+            assert dist(screen_point(cam,c.x,c.y),XY{x:720.0,y:540.0})<0.01
+        }
+        command(mut d,"fit")?
+        command(mut d,"bore-zone-7")?
+        assert d.camera.bore==0
+        let data=checked_download(d,digest,"supertack")?
+        assert hex_digest(std.crypto.sha256(checked_plate(move data)?))==digest
+        command(mut d,"prepare")?
+        command(mut d,"bore-zone-2")?
+        assert d.camera.bore==0 && !d.project_check.bores.checked
+    }
+}
+
+test "bore review preserves a second obstruction behind support" {
+    let scan=BoreScan{}
+    observe_bores(mut scan,[[gauge_layers(2.0),gauge_layers(2.0)]])
+    gauge_wall(mut scan,1)
+    gauge_wall(mut scan,2)
+    bore_deposit(mut scan,2,XY{x:27.0,y:29.5},XY{x:33.0,y:29.5},49,MotionWords{},0.4,false,true,"Bridge")
+    bore_deposit(mut scan,1,XY{x:27.0,y:28.0},XY{x:33.0,y:28.0},49,MotionWords{},0.4,false,false,"Support interface")
+    let r=finish_bores(scan)
+    let z=r.zones[0]
+    assert z.measured && z.attention && r.attention && z.opening_mm==0.0
+    assert z.tight_layer==1 && z.role=="Support interface"
+    assert z.model_layer==2 && z.model_role=="Bridge"
+    assert z.model_opening_mm>=2.598 && z.model_opening_mm<=2.6
+    let p=OrientationCost{orientation:"z",status:"estimated",layers:2,within_budget:true,uses_requested_seams:true,
+        frontier:true,seconds:10.0,grams:1.0,walls:PlateWalls{checked:true,planes:1},bores:r.clone()}
+    p.exclusion=pose_contact_issue(p)
+    assert p.exclusion.contains("Support interface") && !pose_allowed(p)
+    let q=p.clone()
+    q.orientation="-z"
+    q.seconds=20.0
+    q.bores=BoreReview{}
+    q.exclusion=pose_contact_issue(q)
+    assert pose_allowed(q) && !dominates(p,q)
+    let all=OrientationReport{wall_contact:true,poses:[p.clone(),q.clone()]}
+    suggest_contact(mut all)
+    assert all.recommended_up=="-z"
+    all.poses[1].bores=BoreReview{partial:true,attention:true}
+    suggest_contact(mut all)
+    assert all.recommended_up.is_empty()
+}

@@ -1,0 +1,157 @@
+namespace engineering_slicer
+
+// Dimensions and layer numbers are in plate space, after placement.
+// Each side band has an integral number of 0.38 mm pitches. The 0.42 mm
+// rounded bead at 0.20 mm height has an effective pitch of 0.377 mm.
+@derive(Copy,std.Json)
+struct Counterbore {
+    section_head_mm:f64=0.0, pocket:HeadPocket=HeadPocket{}
+    exit_layer:u64=0, mesh_passage_mm:f64=0.0, section_passage_mm:f64=0.0
+    passage:u64=0, head:u64=0, part:u64, first_layer:u64, last_layer:u64, x:f64, y:f64,
+    recess_mm:f64, bore_mm:f64, half_window_mm:f64, rows:u64
+}
+
+fn seat_window(s:Counterbore,extra:f64) -> Vec<i64> {
+    let h=s.half_window_mm+extra
+    let a=micron(s.x-h)
+    let b=micron(s.x+h)
+    let c=micron(s.y-h)
+    let d=micron(s.y+h)
+    [4i64,a,c,b,c,b,d,a,d]
+}
+
+// The only missing material in the guard square must be the round void.
+// An exterior edge, a second hole or even an island invalidates the rim.
+fn seat_rim(poly:Vec<i64>,s:Counterbore,r:f64) -> bool {
+    let gap=diff(seat_window(s,1.0),poly)
+    if gap.is_empty() || gap[0]<20 || gap.len()!=1+2*gap[0].to_u64() {return false}
+    let c=XY{x:s.x,y:s.y}
+    for j in 0..gap[0].to_u64() {
+        if (dist(c,point(gap,1+2*j))-r).abs()>0.09 {return false}
+    }
+    true
+}
+
+
+fn seat_geometry(part:u64,first:u64,count:u64,b:Bore,big:Bore) -> Counterbore {
+    let rows=((big.radius+0.65-b.radius)/0.38).ceil().to_u64()
+    Counterbore{part,first_layer:first,last_layer:first+count-1,x:b.x,y:b.y,
+        bore_mm:2.0*b.radius,recess_mm:2.0*big.radius,half_window_mm:b.radius+0.38*rows.to_f64()+(if count==2 {0.02} else {0.0}),rows}
+}
+
+fn claim_seat(mut plan:Plan,s:Counterbore) needs {std.sys.Stdio} fails {std.Malformed} {
+    for old in plan.counterbores {
+        let gap=old.half_window_mm+s.half_window_mm+1.002
+        if (old.x-s.x).abs()>gap || (old.y-s.y).abs()>gap {continue}
+        if old.part==s.part && !inside(seat_window(old,0.5),seat_window(s,0.5)).is_empty() {
+            reject("Adjacent counterbore bridge windows would share anchors")?
+        }
+    }
+    plan.counterbores.push(s)
+}
+
+fn automatic_seats(mesh:Mesh,sections:Vec<Section>,mut plan:Plan,part:u64,count:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let index=SeatLookup{}
+    let indexed=false
+    for i in 2u64..sections.len() {
+        if i+count+2>sections.len() || sections[i].paths==sections[i-1].paths {continue}
+        let bores=seat_bores(sections[i].paths)
+        if bores.is_empty() {continue}
+        let below=seat_bores(sections[i-1].paths)
+        for b in bores {
+            if b.radius<1.2 || b.radius>3.5 {continue}
+            let c=XY{x:b.x,y:b.y}
+            let same=false
+            for big in below {
+                if (big.radius-b.radius).abs()<=0.025 && dist(c,XY{x:big.x,y:big.y})<=0.025 {same=true;break}
+            }
+            if same {continue}
+            for big in below {
+                if dist(c,XY{x:big.x,y:big.y})>0.025 || big.radius-b.radius<0.8 || big.radius>7.0 {continue}
+                if !indexed && bores.len()>=4 {
+                    index=seat_lookup(mesh,plan.parts[part],sections,bores.len())
+                    indexed=true
+                }
+                let s=seat_geometry(part+1,i+1,count,b,big)
+                if indexed_seat(mesh,plan.parts[part],sections,mut s,index,plan) {claim_seat(mut plan,s)?}
+            }
+        }
+    }
+}
+
+fn prepare_counterbores(mesh:Mesh,mut sections:Vec<Section>,job:Job,mut plan:Plan,part:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !job.experimental || job.machine!="x1c" || plan.tools.preview_only || !job.classic_walls ||
+       !job.fixed_layers || job.layer!=0.2 || job.support_base!="standard" || job.sample_layers!=0 ||
+       job.walls<2 || plan.parts[part].item.walls==1 || job.top==0 || job.bottom==0 {
+        reject("Counterbore bridges need experimental single-spool X1C, fixed 0.20 mm Classic, two or more walls, top and bottom shells, standard support base and a full part.")?
+    }
+    let start=plan.counterbores.len()
+    if job.counterbore_hole_bridging!="none" {
+        if !job.intent.features.is_empty() || bridge_count(job.counterbore_hole_bridging)==0 {
+            reject("Turn off automatic counterbores and assign bridge on each bolt passage in Part intent.")?
+        }
+        automatic_seats(mesh,sections,mut plan,part,bridge_count(job.counterbore_hole_bridging))?
+    } else {
+        let count=0u64
+        for f in job.intent.features {if f.bridge!="none" {count+=1}}
+        let index=seat_lookup(mesh,plan.parts[part],sections,count)
+        for k in 0..job.intent.features.len() {
+            let f=job.intent.features[k]
+            if f.bridge=="none" {continue}
+            let .Some(s)=named_seat(mesh,sections,job.intent,plan.parts[part],k,bridge_count(f.bridge),index,plan) else {
+                reject("Cannot bridge ${f.name}. Rescan both full tracks and check orientation, step, rim, shaft exit and adjacent holes.")?
+                return
+            }
+            if job.intent.features[s.head-1].role!="bolt" {reject("Assign both the head and passage of ${f.name} as bolts first.")?}
+            claim_seat(mut plan,s)?
+        }
+    }
+    // Reserve the full window for straight strokes. The ordinary wall
+    // generator must never try to draw a floating circle on the shoulder.
+    for j in start..plan.counterbores.len() {
+        let s=plan.counterbores[j]
+        for i in s.first_layer-1..s.last_layer {
+            sections[i].seats.push(s)
+            sections[i].paths=diff(sections[i].paths,seat_window(s,0.0))
+            sections[i].bores.clear()
+            sections[i].recess=.None
+        }
+    }
+}
+
+fn seat_line(mut lines:Vec<Stroke>,s:Counterbore,vertical:bool,t:f64,lo:f64,hi:f64,reverse:bool) {
+    let a=if reverse {hi} else {lo}
+    let b=if reverse {lo} else {hi}
+    let p=if vertical {XY{x:s.x+t,y:s.y+a}} else {XY{x:s.x+a,y:s.y+t}}
+    let q=if vertical {XY{x:s.x+t,y:s.y+b}} else {XY{x:s.x+b,y:s.y+t}}
+    lines.push(Stroke{a:p,b:q,intent_id:s.passage.to_u8(),kind:.Bridge,width:0.42f32})
+}
+
+fn bridge_seat(mut lines:Vec<Stroke>,s:Counterbore,i:u64) {
+    let h=s.half_window_mm
+    let r=s.bore_mm*0.5+0.02
+    let cross=i+1!=s.first_layer
+    if s.first_layer==s.last_layer {
+        let n=(2.0*h/0.38).round().to_u64()
+        for j in 0..n {
+            seat_line(mut lines,s,false,(j.to_f64()+0.5)*2.0*h/n.to_f64()-h,-h,h,j%2==1)
+        }
+        return
+    }
+    // Two support ledges in X, then a Y span between those ledges.
+    // Traverse both banks in order so the one travel across the slot
+    // is on the solid rim. Keep the bolt axis open on both layers.
+    for j in 0..2*s.rows {
+        let t=if j<s.rows {-h+(j.to_f64()+0.5)*0.38} else {r+((j-s.rows).to_f64()+0.5)*0.38}
+        seat_line(mut lines,s,cross,t,-h,h,j%2==1)
+    }
+    if cross {
+        // Close the two ends along the ledges already printed. A line
+        // ending at the aperture would leave half its bead in the bore.
+        // The closest centerline is now a full 0.21 mm from its edge.
+        for j in 0..2*s.rows {
+            let t=if j<s.rows {-h+(j.to_f64()+0.5)*0.38} else {r+((j-s.rows).to_f64()+0.5)*0.38}
+            seat_line(mut lines,s,false,t,-r+0.15,r-0.15,j%2==1)
+        }
+    }
+}

@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+fn corner_options() -> Options needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    arguments(["plan","examples/mount-16.obj","--experimental","--orientation","z","--plate","supertack","--support","--recipe","examples/corners.json"])?
+}
+
+test "copy bridge validates every target before applying either member" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=corner_options()?
+        let d=workspace_for("examples/mount-16.obj",o)?
+        for reason in 0..9u64 {
+            let a=d.job.intent.clone()
+            let last=7u64
+            if reason==0 {a.features[6].role="cosmetic"}
+            if reason==1 {a.features[7].role="bolt"}
+            if reason==2 {a.features[6].diameter+=0.1}
+            if reason==3 {a.features[7].diameter+=0.1}
+            if reason==4 {a.features[7].last_layer-=1}
+            if reason==5 {a.features[7].shift_x=0.1}
+            if reason==6 {last=1}
+            if reason==7 {last=31}
+            if reason==8 {last=32}
+            let before=std.json.encode(a)
+            let problem=bridge_selection(mut a,1.0,40,31,[1u64,last])
+            assert !problem.is_empty() && std.json.encode(a)==before
+        }
+        let b=d.job.intent.clone()
+        b.features[30].walls=3
+        b.features[31].walls=5
+        b.features[31].bridge="sacrificiallayer"
+        b.review.confirmed=true
+        assert bridge_selection(mut b,1.0,40,31,[1u64,7,25]).is_empty()
+        assert !b.review.confirmed
+        for k in [1u64,7,25] {
+            assert b.features[k-1].walls==3 && b.features[k].walls==5 && b.features[k].bridge=="sacrificiallayer"
+            assert b.features[k].min_passage_mm==4.2 && b.features[k].min_head_mm==8.0 && b.features[k].min_head_depth_mm==3.9
+            assert b.features[k].x==d.job.intent.features[k].x && b.features[k].y==d.job.intent.features[k].y
+        }
+    }
+}
+
+test "copy bridge keeps independent limits, blocks stale edits and undoes as a group" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=workspace_for("examples/mount-16.obj",corner_options()?)?
+        let version=bridge_revision(d.job.intent,1.0,31)
+        let prefix="source=32&revision=$version"
+        let form="$prefix&target=2&target=8&target=26"
+        for bad in [prefix.clone(),"$prefix&target=2&target=2","$prefix&target=2&target=3","$prefix&target=32"] {
+            copy_bridge_form(mut d,bad)?
+            assert d.undo.is_empty() && d.job.intent.features[1].role=="unassigned"
+        }
+        for bad in ["$prefix&target=0","$prefix&source=2&target=8","$prefix&target=33","$prefix&target=2&unexpected=1"] {
+            let attempt:Option<()>=try copy_bridge_form(mut d,bad)
+            assert attempt.is_none() && d.undo.is_empty()
+        }
+        copy_bridge_form(mut d,form)?
+        assert d.undo.len()==1 && d.job.intent.features[1].min_head_mm==8.0
+        copy_bridge_form(mut d,"$prefix&target=4")?
+        assert d.status.contains("changed") && d.undo.len()==1 && d.job.intent.features[3].role=="unassigned"
+        let saved=std.json.encode(d.job.intent)
+        command(mut d,"part-undo")?
+        assert std.json.encode(d.job.intent)!=saved && d.job.intent.features[1].role=="unassigned"
+        command(mut d,"part-redo")?
+        assert std.json.encode(d.job.intent)==saved
+        let archive=project_info(zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?)?
+        assert std.json.encode(archive.settings.intent)==saved
+        apply_head_fit(mut d,"id=32&diameter=8.5&depth=3.9")?
+        slice_plate(mut d)?
+        assert d.stats.passage_checks.len()==4 && passage_blocked(d.stats.passage_checks)
+        for g in d.stats.passage_checks {
+            assert head_blocked(g.head)==(g.passage==32)
+        }
+        let stats=Stats{}
+        let denied:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut stats)
+        assert denied.is_none()
+    }
+}
+
+test "copy bridge matches explicit corners and respects cosmetic controls" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=corner_options()?
+        o.data.insert("copy_bridge","H32,H2,H8,H26")
+        let r=execute("plan",o,"")?
+        assert r.stats.support_layers==19 && r.stats.passage_checks.len()==4
+        assert tools_list().contains("copy_bridge")
+        for g in r.stats.passage_checks {
+            assert g.bridge_moves==42 && g.layers_checked==40 && !g.after_film
+            assert g.clear_mm>4.39 && g.head.clear_mm>8.38 && g.head.depth_mm==4.0
+        }
+        let explicit=corner_options()?
+        let design=std.json.decode<Intent>(opt(explicit,"intent",""))?
+        for k in [1u64,7,25] {
+            design.features[k-1].role="bolt"
+            design.features[k-1].walls=4
+            design.features[k].role="bolt"
+            design.features[k].walls=4
+            design.features[k].bridge="partiallybridge"
+            design.features[k].min_head_mm=8.0
+            design.features[k].min_head_depth_mm=3.9
+            design.features[k].min_passage_mm=4.2
+        }
+        assert std.json.encode(r.settings.intent)==std.json.encode(design)
+        explicit.data.insert("intent",std.json.encode(design))
+        let other=execute("plan",explicit,"")?
+        assert std.json.encode(other.stats.effects)==std.json.encode(r.stats.effects)
+        assert std.json.encode(other.stats.passage_checks)==std.json.encode(r.stats.passage_checks)
+        assert std.json.encode(other.plan.counterbores)==std.json.encode(r.plan.counterbores)
+        for bad in ["H32","H2,H8","H32,H2,H2","H32,H31","H32,unknown","H32,,H2"] {
+            o.data.insert("copy_bridge",bad.clone())
+            let rejected:Option<Report> = try execute("plan",o,"")
+            assert rejected.is_none()
+        }
+        let rail=arguments(["plan","examples/bolt-rail.obj","--experimental","--orientation","z","--support","--plate","supertack","--recipe","examples/bolt-fit.json","--copy-bridge","H2,H4"])?
+        let conflict:Option<Report> = try execute("plan",rail,"")
+        assert conflict.is_none()
+    }
+}

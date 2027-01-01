@@ -1,0 +1,76 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct FinishReport {
+    checked:bool=false,passed:bool=false,geometry_passed:bool=false,speed_passed:bool=false
+    max_shift_mm:f64=0.05,max_outer_speed:f64=0.0,paired:u64=0
+    reference_only_z:Vec<f64> = [],candidate_only_z:Vec<f64> = []
+    over_limit_z:Vec<f64> = [],unresolved_z:Vec<f64> = []
+    reference_to_candidate:WallDelta=WallDelta{},candidate_to_reference:WallDelta=WallDelta{}
+    reference_outer:FinishSpeed=FinishSpeed{},candidate_outer:FinishSpeed=FinishSpeed{}
+    reference_overhang:FinishSpeed=FinishSpeed{},candidate_overhang:FinishSpeed=FinishSpeed{}
+    note:str="Same XY frame. Outer and Overhang wall centerlines at rounded micron Z, sampled both ways at <=0.10 mm with bounded refinement on tessellated segments. Missing planes and unresolved intervals fail geometry. Speed is filament-weighted commanded feed. Optional cap applies only to candidate Outer wall. Not a bead, finish, strength, exact-program or machine safety check."
+}
+
+struct FinishRow {missing:bool=false,z:f64,shift:f64,before:f64,after:f64,flag:bool}
+struct FinishReview {
+    report:FinishReport=FinishReport{},rows:Vec<FinishRow> = []
+    reference:str="",candidate:str=""
+}
+
+fn compare_finish(a:FinishFile,b:FinishFile,limit:f64,cap:f64) -> FinishReview {
+    let review=FinishReview{}
+    let r=FinishReport{checked:true,max_shift_mm:limit,max_outer_speed:cap,reference_outer:a.outer,candidate_outer:b.outer,reference_overhang:a.overhang,candidate_overhang:b.overhang}
+    let i=0u64
+    let j=0u64
+    while i<a.planes.len() || j<b.planes.len() {
+        let x=if i<a.planes.len() {a.planes[i].z} else {999999i64}
+        let y=if j<b.planes.len() {b.planes[j].z} else {999999i64}
+        let z=(if x<y {x} else {y}).to_f64()/1000.0
+        if x!=y {
+            if x<y {r.reference_only_z.push(z);i+=1}
+            else {r.candidate_only_z.push(z);j+=1}
+            review.rows.push(FinishRow{missing:true,z,shift:0.0,before:0.0,after:0.0,flag:true})
+            continue
+        }
+        let left=wall_distance(a.planes[i].trace,b.planes[j].trace,z,limit)
+        let right=wall_distance(b.planes[j].trace,a.planes[i].trace,z,limit)
+        add_wall_delta(mut r.reference_to_candidate,left)
+        add_wall_delta(mut r.candidate_to_reference,right)
+        let shift=left.max_mm.max(right.max_mm)
+        let unresolved=left.uncertain_intervals>0 || right.uncertain_intervals>0
+        if shift>limit {r.over_limit_z.push(z)}
+        if unresolved {r.unresolved_z.push(z)}
+        review.rows.push(FinishRow{z,shift,before:a.planes[i].speed.mean_mm_s,after:b.planes[j].speed.mean_mm_s,flag:unresolved || shift>limit})
+        r.paired+=1
+        i+=1
+        j+=1
+    }
+    r.geometry_passed=r.paired>0 && r.reference_only_z.is_empty() && r.candidate_only_z.is_empty() && r.over_limit_z.is_empty() && r.unresolved_z.is_empty()
+    r.speed_passed=cap==0.0 || (b.outer.e_mm>0.0 && b.outer.unknown_e_mm==0.0 && b.outer.above_cap_e_mm==0.0)
+    r.passed=r.geometry_passed && r.speed_passed
+    review.report=move r
+    move review
+}
+
+fn finish_check(o:Options,root:str) -> FinishReport needs {std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    for k in o.data.keys_view() {
+        if !among(["model","reference","max_shift_mm","max_outer_speed","chart","force"],k) {reject("Unknown finish option $k")?}
+    }
+    let limit=real(o,"max_shift_mm",0.05,0.001,256.0)?
+    let cap=real(o,"max_outer_speed",0.0,0.0,1000.0)?
+    let src=scoped(root,opt(o,"reference",""))?
+    let file=scoped(root,opt(o,"model",""))?
+    let chart=opt(o,"chart","")
+    let dest=""
+    if !chart.is_empty() {
+        dest=scoped(root,chart)?
+        if !dest.ends_with(".svg") || std.path.resolve(dest)?==std.path.resolve(src)? || std.path.resolve(dest)?==std.path.resolve(file)? {reject("Use a separate .svg file for the chart")?}
+        if std.sys.Fs.exists(dest)? && (!root.is_empty() || !flag(o,"force",false)?) {reject("Chart already exists")?}
+    }
+    let a=finish_input(src,std.sys.Fs.read(src)?,cap)?
+    let b=finish_input(file,std.sys.Fs.read(file)?,cap)?
+    let review=compare_finish(a,b,limit,cap)
+    if !dest.is_empty() {std.sys.Fs.write_atomic(dest,finish_svg(review))?}
+    move review.report
+}

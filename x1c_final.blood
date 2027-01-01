@@ -1,0 +1,219 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct FinalAudit {
+    checked:bool=false, plate:str="", bed_c:u64=0, nozzle_c:u64=0
+    layer_mm:f64=0.0,band:MixedGrid=MixedGrid{},source_sha256:str=""
+    progress_updates:u64=0, scheduled_layers:u64=0, layer_changes:u64=0, helical_lifts:u64=0
+    motion:MotionAudit=MotionAudit{}, cycle:MachineCycle=MachineCycle{}
+    retractions:RetractionAudit=RetractionAudit{}
+    footprint:FirstFootprint=FirstFootprint{}
+    program_sha256:str=""
+}
+
+// Progress messages can occur inside the startup and shutdown scripts.
+// Copy contiguous spans only for a saved file. During export compare them
+// directly against the already audited program, without a second spool.
+fn unwrap_progress(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u64,scheduled:u64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    unwrap_grid(file,expected,mut clean,bed,n,scheduled,0.2)?
+}
+
+fn unwrap_grid(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u64,scheduled:u64,step:f64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    unwrap_schedule(file,expected,mut clean,bed,n,scheduled,step,MixedGrid{})?
+}
+
+fn unwrap_schedule(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u64,scheduled:u64,step:f64,g:MixedGrid) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let mixed=g.blocks>0
+    if mixed {check_band(g,n)?}
+    let tag=""
+    let marker="; EXECUTABLE_BLOCK_START\n"
+    let finish="; EXECUTABLE_BLOCK_END\n\n"
+    let split=std.bytes.find(file,0,file.len(),marker)
+    if split>=file.len() || file.len()<finish.len() || !at_bytes(file,file.len()-finish.len(),finish) ||
+       !at_bytes(file,0,"; HEADER_BLOCK_START\n") || n==0 || n>scheduled || replay_z(g,scheduled,step)>245.000001 {reject("Invalid X1C executable boundaries")?}
+    let header=file[..split]
+    let at=0u64
+    let plates=0u64
+    let totals=0u64
+    let heights=0u64
+    let profiles=0u64
+    let steps=0u64
+    let first=0u64
+    while at<header.len() {
+        let end=std.num.min(header.len(),std.bytes.find(header,at,header.len(),"\n"))
+        let row=header[at..end]
+        if row.len()>0 && row[0]!=59 {reject("Command before X1C executable block")?}
+        if at_bytes(row,0,"; curr_bed_type = ") {
+            if !std.bytes.eq(row,"; curr_bed_type = ${plate_label(bed)}") {reject("X1C plate header mismatch")?}
+            plates+=1
+        }
+        if at_bytes(row,0,"; total layer number: ") {
+            if !std.bytes.eq(row,"; total layer number: $n") {reject("X1C layer count mismatch")?}
+            totals+=1
+        }
+        if at_bytes(row,0,"; layer_height = ") {
+            if !std.bytes.eq(row,"; layer_height = ${mm3dp(step)}") {reject("X1C layer profile mismatch")?}
+            steps+=1
+        }
+        if at_bytes(row,0,"; engineering_slicer_band") {
+            if !mixed || !tag.is_empty() || row.len()>120 {reject("Unexpected mixed tag")?}
+            tag=std.text.from_utf8_slice(row)?
+        }
+        if step==0.12 || mixed {
+            if at_bytes(row,0,"; print_settings_id = ") {
+                if !std.bytes.eq(row,"; print_settings_id = Engineering Slicer ${fixed2(step)} mm") {reject("Unexpected X1C fine profile")?}
+                profiles+=1
+            }
+            if at_bytes(row,0,"; initial_layer_print_height = ") {
+                if !std.bytes.eq(row,"; initial_layer_print_height = 0.2") {reject("Unexpected initial height")?}
+                first+=1
+            }
+        }
+        if at_bytes(row,0,"; max_z_height: ") {
+            if !std.bytes.eq(row,"; max_z_height: ${fixed2(replay_z(g,scheduled,step))}") {reject("X1C height mismatch")?}
+            heights+=1
+        }
+        at=end+1
+    }
+    if steps>1 || (mixed && step!=0.2) || ((step==0.12 || mixed) && (bed!="supertack" || n<2 || n!=scheduled || profiles!=1 || first!=1 || steps!=1)) {
+        reject("Inconsistent X1C layer profile")?
+    }
+    if at!=split || plates!=1 || totals!=1 || heights!=1 {reject("Incomplete X1C header")?}
+    let stop=file.len()-finish.len()
+    let updates=check_progress(file,split+marker.len(),stop,expected,mut clean)?
+    if mixed {
+        let wanted=if expected.len()==0 {band_tag(g,clean.view_of())} else {band_tag(g,expected)}
+        if tag!=wanted {reject("Mixed program digest or schedule mismatch")?}
+    }
+    updates
+}
+
+// Also used for the standalone timed AMS executable. No header or footer
+// is required when comparing against the original in-memory instructions.
+fn check_progress(file:[u8],start:u64,stop:u64,expected:[u8],mut clean:std.bytes.Bytes) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let at=start
+    if stop>file.len() || at>=stop || !at_bytes(file,at,"M73 P0 R") {reject("Missing X1C start progress")?}
+    let count=0u64
+    let written=0u64
+    let pct=0u64
+    let minutes=std.u64.MAX
+    while at<stop {
+        let k=std.bytes.find(file,at,stop,"M73 P")
+        if k>=stop || (k>0 && file[k-1]!=10) {reject("Invalid X1C progress boundary")?}
+        let span=file[at..k]
+        if expected.len()==0 {clean.push_bytes(span)}
+        else if !at_bytes(expected,written,span) {reject("X1C program changed during progress insertion")?}
+        written+=span.len()
+        let end=std.bytes.find(file,k,stop,"\n")
+        if end>=stop || end-k>30 {reject("Malformed X1C progress row")?}
+        let row=std.text.from_utf8_slice(file[k..end])?
+        let r=std.bytes.find(file,k+5,end," R")
+        if r>=end || r+2>=end {reject("Malformed X1C progress fields")?}
+        let p=std.num.parse_u64(row[5..r-k]) ?? std.u64.MAX
+        let m=std.num.parse_u64(row[r-k+2..]) ?? std.u64.MAX
+        if p<pct || p>100 || m==std.u64.MAX || m>minutes || row!="M73 P$p R$m" {reject("Invalid X1C progress sequence")?}
+        count+=1
+        pct=p
+        minutes=m
+        at=end+1
+    }
+    if count<2 || pct!=100 || minutes!=0 || (expected.len()!=0 && written!=expected.len()) {reject("Incomplete X1C executable")?}
+    count
+}
+
+fn replay_final(file:[u8],scripts:MachineScripts,box:[f64],bed:str,n:u64,strokes:u64) -> FinalAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    replay_saved(file,scripts,box,bed,n,strokes,MixedGrid{})?
+}
+
+fn replay_saved(file:[u8],scripts:MachineScripts,box:[f64],bed:str,n:u64,strokes:u64,g:MixedGrid) -> FinalAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let clean=std.bytes.Bytes.with_capacity(file.len())
+    let tag="; max_z_height: "
+    let pos=std.bytes.find(file,0,file.len(),tag)
+    if pos>=file.len() {reject("Missing X1C scheduled height")?}
+    let end=std.bytes.find(file,pos,file.len(),"\n")
+    if end>=file.len() || end-pos>32 {reject("Invalid X1C scheduled height")?}
+    let top=std.num.parse_f64(std.text.from_utf8_slice(file[pos+tag.len()..end])?)?
+    if !(top>=0.2 && top<=245.0) {reject("X1C scheduled Z exceeds limits")?}
+    let split=std.bytes.find(file,0,file.len(),"; EXECUTABLE_BLOCK_START\n")
+    if split>=file.len() {reject("Missing X1C executable")?}
+    let fine=std.bytes.find(file,0,split,"\n; layer_height = 0.12\n")<split
+    let step=if fine {0.12f64} else {0.20f64}
+    let scheduled=if g.blocks>0 {n} else {1+((top-0.20)/step).round().to_u64()}
+    let count=unwrap_schedule(file,"",mut clean,bed,n,scheduled,step,g)?
+    let code=std.bytes.Bytes.into_vec(move clean)
+    let token=std.bytes.Bytes.new()
+    token.push_str("; MODEL_SLOT\n")
+    let frame=machine_program(box,replay_z(g,n,step),bed,scripts,token,Stats{strokes:1})?
+    let shell=std.bytes.Bytes.into_vec(move frame)
+    let marker="; MODEL_SLOT\n"
+    let start=std.bytes.find(shell,0,shell.len(),marker)
+    if start>=shell.len() || code.len()<shell.len() || !at_bytes(code,0,shell.view_of()[..start]) {
+        reject("X1C startup differs from the installed plate profile")?
+    }
+    let tail=shell.view_of()[start+marker.len()..]
+    let stop=code.len()-tail.len()
+    if !at_bytes(code,stop,tail) {reject("X1C shutdown differs from the installed plate profile")?}
+    let cycle=audit_cycle(code.view_of()[..start],code.view_of()[stop..],box,bed,1,replay_z(g,n,step))?
+    let footprint=FirstFootprint{}
+    let state=FilamentState{}
+    let motion=replay_schedule(code.view_of()[start..stop],n,scheduled,strokes,scripts,WallLimit{},step,FinishAxis{},mut footprint,mut state,g)?
+    check_footprint(mut footprint,cycle.leveling_box_mm)?
+    let source=if g.blocks>0 {hex_digest(std.crypto.sha256(code.view_of()))} else {""}
+    FinalAudit{checked:true,band:g,source_sha256:source,retractions:move state.report,footprint:move footprint,cycle:move cycle,layer_mm:step,plate:bed.clone(),bed_c:plate_heat(bed),nozzle_c:220,
+        progress_updates:count,scheduled_layers:scheduled,layer_changes:n,helical_lifts:n,motion:move motion,program_sha256:hex_digest(std.crypto.sha256(file))}
+}
+
+fn read_x1c(move data:Vec<u8>,scripts:MachineScripts,audit:bool,dest:str) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let scene=SupportScene{}
+    read_x1c_scene(move data,scripts,audit,dest,mut scene)?
+}
+
+@derive(std.Json)
+struct ArchiveObjectGrid {bbox:Vec<f64>, id:u64, layer_height:f64, name:str}
+
+fn check_object_grid(config:Options,step:f64) needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if !config.data.contains("bbox_objects") && step==0.20 {return}
+    let objects=std.json.decode<Vec<ArchiveObjectGrid>>(opt(config,"bbox_objects","[]"))?
+    if objects.is_empty() {reject("Missing X1C object layer metadata")?}
+    for obj in objects {
+        if obj.layer_height!=step {reject("X1C object metadata disagrees with deposited layer spacing")?}
+    }
+}
+
+fn read_x1c_scene(move data:Vec<u8>,scripts:MachineScripts,audit:bool,dest:str,mut scene:SupportScene) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let (report,_code)=read_x1c_program(move data,scripts,audit,dest,mut scene)?
+    move report
+}
+
+// The detail search compares the same decompressed bytes that passed replay.
+fn read_x1c_program(move data:Vec<u8>,scripts:MachineScripts,audit:bool,dest:str,mut scene:SupportScene) -> (Evidence,Vec<u8>) needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let archive=zip.Archive.from_bytes_with(data,plate_zip_options())?
+    let files=Set.new<str>()
+    for entry in archive.entries() {
+        let name=entry.path
+        if files.contains(name) || ((name.ends_with(".gcode") || name.ends_with(".GCODE")) && name!="Metadata/plate_1.gcode") {
+            reject("Expected one unambiguous X1C plate")?
+        }
+        let _=files.insert(name.clone())
+    }
+    let code=archive_plate(archive)?
+    let config=Options{data:Map.new<str,str>()}
+    merge_json(mut config,std.text.from_utf8(archive.bytes("Metadata/plate_1.json",zip.Options.default())?)?)?
+    let bed=match opt(config,"bed_type","") {
+        "supertack_plate"=>"supertack", "textured_plate"=>"textured-pei", _=>""
+    }
+    let bounds=std.json.decode<Vec<f64>>(opt(config,"bbox_all","[]"))?
+    if bed.is_empty() || opt(config,"nozzle_diameter","")!="0.4" || opt(config,"first_extruder","")!="0" ||
+       opt(config,"filament_ids","")!="[0]" || opt(config,"is_seq_print","")!="false" ||
+       bounds.len()!=4 || !(bounds[0]>=4.0 && bounds[1]>=22.0 && bounds[2]<=250.0 && bounds[3]<=249.0 &&
+       bounds[2]>bounds[0] && bounds[3]>bounds[1]) {reject("Expected X1C single-spool, 0.4 mm plate metadata")?}
+    let box=[bounds[0],bounds[1],bounds[2]-bounds[0],bounds[3]-bounds[1]]
+    let src=std.text.from_utf8_slice(code)?
+    let report=plate_report(src,0.0,true,"",audit,mut scene)?
+    let g=read_band(archive,report.layers)?
+    if g.blocks>0 && !config.data.contains("bbox_objects") {reject("Missing mixed plate object")?}
+    report.x1c_audit=replay_saved(code,scripts,box,bed,report.layers,report.extrusion_moves,g)?
+    check_object_grid(config,report.x1c_audit.layer_mm)?
+    if !dest.is_empty() {std.sys.Fs.write_atomic(dest,base_map(src)?)?}
+    (move report,move code)
+}

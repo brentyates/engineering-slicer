@@ -1,0 +1,95 @@
+namespace engineering_slicer
+
+test "local tuning excludes interrupted bands even when material reaches both sides" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack","--recipe","examples/interrupted.json"])?)?
+        slice_plate(mut d)?
+        let band=d.stats.effects[2]
+        assert band.layers==32 && band.direct_layers==0 && band.length_mm>5000.0
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            command(mut d,"prepare")?
+            tune_form(mut d,"target=2&max_grams=100&max_minutes=")?
+            assert d.tuning.rows.len()==5 && d.tuning.selected== -1
+            for row in d.tuning.rows {assert row.status=="interrupted band" && !row.feasible}
+            command(mut d,"tuned-4")?
+            assert d.job.intent.paths[0].width==3.0 && d.undo.is_empty()
+        }
+    }
+}
+
+test "local tuning evaluates later widths after a time miss and applies only a feasible row" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let path="examples/coupon.stl"
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack","--recipe","examples/linked.json"])?)?
+            tune_form(mut d,"target=2&max_grams=10.5&max_minutes=28.9")?
+            assert d.tuning.rows.len()==5 && d.tuning.selected==3
+            assert !d.tuning.rows[2].feasible && d.tuning.rows[3].feasible
+            let choice=d.tuning.rows[3].clone()
+            assert choice.value==4.5 && choice.direct_layers==32 && choice.layers==32
+            assert choice.delta_target_mm3>250.0 && d.undo.is_empty()
+            command(mut d,"tuned-2")?
+            assert d.job.intent.paths[0].width==3.0 && d.undo.is_empty()
+            command(mut d,"tuned-3")?
+            assert d.job.intent.paths[0].width==4.5 && d.tuning.rows.is_empty()
+            command(mut d,"slice")?
+            assert d.stats.estimated_total_seconds==choice.seconds
+            assert d.stats.effects[2].direct_layers==32
+            command(mut d,"prepare")?
+            command(mut d,"part-undo")?
+            assert d.job.intent.paths[0].width==3.0 && d.tuning.rows.is_empty()
+            command(mut d,"tuned-3")?
+            assert d.job.intent.paths[0].width==3.0
+        }
+    }
+}
+
+test "local tuning preserves the drill size, cosmetic bore and base density across package and export" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let tmp=std.r#test.TempDir.with_prefix("tuned")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let model=std.path.join(tmp.path(),"choice.3mf")
+            let o=arguments(["export","examples/coupon.stl","--plate","supertack","--experimental","--recipe","examples/mount.json","--tune-bolt","H1","--max-grams","9.8","-o",model.clone()])?
+            let r=execute("export",o,"")?
+            assert r.tuning.selected==2 && r.tuning.rows.len()==5
+            assert r.tuning.rows[0].extra_loops==161 && r.tuning.rows[2].extra_loops==241
+            assert r.settings.intent.features[0].walls==6 && r.settings.intent.features[0].drill_mm==11.0
+            assert r.settings.intent.features[1].role=="cosmetic" && r.stats.effects[1].extra_loops==0
+            assert r.settings.density==0.15 && r.settings.walls==2
+            let bytes=Vec.new<u8>()
+            let reopened=Vec.new<u8>()
+            o.data.insert("output","tuned.gcode.3mf")
+            let p=execute_job("package",o,"",true,mut bytes)?
+            let saved=execute_job("package",arguments(["package",model.clone(),"--experimental","--plate","supertack"])?, "",true,mut reopened)?
+            assert p.stats.estimated_grams_pla==saved.stats.estimated_grams_pla && p.stats.estimated_grams_pla==r.stats.estimated_grams_pla
+            assert verify_programs(parse_programs("tuned.3mf",move bytes)?,parse_programs("saved.3mf",move reopened)?).exact
+            o.data.insert("max_grams","1")
+            o.data.insert("output",model.clone())
+            o.data.insert("force","true")
+            let failed:Option<Report>=try execute("export",o,"")
+            assert failed.is_none()
+            let check=execute("estimate",arguments(["estimate",model.clone(),"--experimental"])?, "")?
+            assert check.settings.intent.features[0].walls==6
+        }
+    }
+}
+
+test "local tuning refuses mixed selectors, cosmetic targets, invalid indexes and unsupported operations" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for args in [["--tune-bolt","H2"],["--tune-bolt","unknown"],["--tune-path","1"],["--tune-path","0"]] {
+            let o=arguments(["estimate","examples/coupon.stl","--experimental","--recipe","examples/mount.json",args[0].clone(),args[1].clone()])?
+            let rejected:Option<Report>=try execute("estimate",o,"")
+            assert rejected.is_none()
+        }
+        let opts=arguments(["estimate","examples/coupon.stl","--experimental","--recipe","examples/linked.json","--tune-path","1","--tune-bolt","H1"])?
+        let mixed:Option<Report>=try execute("estimate",opts,"")
+        assert mixed.is_none()
+        let _removed=opts.data.remove("tune_path")
+        for mode in ["plan","export","slice","optimize"] {
+            let refused:Option<Report>=try execute(mode,opts,"")
+            assert refused.is_none()
+        }
+    }
+}

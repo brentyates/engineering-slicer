@@ -1,0 +1,265 @@
+namespace engineering_slicer
+
+// The report is safe to compare across machines. Keep names, paths, model
+// data, local settings and the actual machine instructions out of it.
+@derive(std.Json)
+struct ProjectCheck {
+    positive_shells:u64=0, narrow_tip_sections:u64=0, scheduled_layers:u64=0
+    recovered_sections:u64=0, solid_core_layers:Vec<u64> = [], wall_checks:WallChecks=WallChecks{}
+    bores:BoreReview=BoreReview{}
+    viewer_saved:bool=false, viewer_sha256:str=""
+    outline:OutlineCheck=OutlineCheck{}
+    wall_reference:Option<WallComparison> = .None
+    walls:PlateWalls=PlateWalls{},download:FileMatch=FileMatch{}
+    checked_export_available:bool=false, cycle_checked:bool=false, retractions_checked:bool=false
+    flow_excess:u64=0,wipe_excess:u64=0,export_note:str="",saved:bool=false,archive_sha256:str=""
+    clearance:ClearanceCheck=ClearanceCheck{}
+    version:str="0.127.0", macos:bool=false, source:str="", plate:str=""
+    passed:bool=false, stage:str="", message:str=""
+    layers:u64=0, moves:u64=0, arcs:u64=0, top_mm:f64=0.0, elapsed_ms:f64=0.0
+    program_bytes:u64=0, program_sha256:str="", reopened_sha256:str="", expect_sha256:str=""
+    exact:bool=false, replay_checked:bool=false, passages_match:bool=false
+    first_byte:u64=0, first_line:u64=0, first_instruction:u64=0, first_extrusion_layer:u64=0
+    holes:u64=0, bridge_ends:u64=0, under_target:u64=0, uncovered:u64=0
+    note:str="Checks one single-spool X1C program offline. Matching instructions do not establish physical fit, print quality or Studio parity."
+}
+
+fn digest_option(s:str) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    if s.len()!=64 {reject_input("Expected a SHA-256 digest of 64 hexadecimal digits.")?}
+    let out=std.bytes.Bytes.new()
+    for i in 0..64u64 {
+        let b=s.byte(i)
+        if b>=97 && b<=102 {b-=32}
+        if !(b>=65 && b<=70 || b>=48 && b<=57) {reject_input("Expected a hexadecimal SHA-256 digest.")?}
+        out.push_byte(b)
+    }
+    out.to_str()?
+}
+
+// Use the same project process restoration as the editor's Open action.
+fn editor_project_job(mut opts:Options,path:str,experiment:bool) -> Job needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if experiment {opts.data.insert("experimental","true")}
+    opts.data.insert("model",path.clone())
+    to_job(opts,"slice",preset_for(opts))?
+}
+
+fn saved_job(raw:Vec<u8>,experiment:bool) -> Job needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error} {
+    let archive=zip.Archive.from_bytes(raw)?
+    if archive.find(project_metadata()).is_none() || archive.find("Metadata/plate_1.gcode").is_some() {
+        reject_input("Choose an editable Engineering Slicer 3MF, without a printer program.")?
+    }
+    let p=project_info(archive)?
+    if p.settings.experimental && !experiment {reject_input("Confirm --experimental to check this saved experiment.")?}
+    if p.settings.machine!="x1c" || p.settings.sample_layers!=0 {reject_input("Choose a full X1C project.")?}
+    for item in p.items {
+        if item.filament>1 {reject_input("Check project supports single-spool X1C jobs only. Use the colour preview for AMS.")?}
+    }
+    let o=Options{data:Map.new<str,str>()}
+    project_settings(mut o,p.settings)?
+    editor_project_job(mut o,"plate.3mf",experiment)?
+}
+
+fn compare_reopened(mut r:ProjectCheck,before:[u8],after:[u8]) {
+    r.program_bytes=before.len()
+    r.program_sha256=hex_digest(std.crypto.sha256(before))
+    r.exact=std.bytes.eq(before,after)
+    if !r.exact {
+        let diff=check_plate("plate",before,after)
+        r.first_byte=diff.first_byte
+        r.first_line=diff.line
+        r.first_instruction=diff.first_instruction
+        r.first_extrusion_layer=diff.first_extrusion_difference.layer
+        r.stage="comparison"
+        r.message="Reopening changed the program at line ${diff.line}. Check settings and geometry."
+    } else if !r.passages_match {
+        r.stage="passages"
+        r.message="The counterbore checks changed after reopening."
+    } else if r.positive_shells>0 && r.narrow_tip_sections>0 {
+        r.stage="narrow_tip"
+        r.message="Programs match. ${r.layers} of ${r.scheduled_layers} layers deposited. Inspect ${r.narrow_tip_sections} narrow top sections before changing orientation."
+    } else if !r.replay_checked {
+        r.stage="replay"
+        r.message="The reopened plate failed the X1C motion check."
+    } else if !r.expect_sha256.is_empty() && r.expect_sha256!=r.program_sha256 {
+        r.stage="baseline"
+        r.message="The local programs agree but differ from the supplied digest. Check the project, version and profiles."
+    } else {
+        r.stage="complete"
+        r.passed=true
+        r.message=if r.under_target>0 {"Exact replay. Review ${r.under_target} bridge ends below target."} else {"Every G-code byte matched after reopening."}
+    }
+}
+
+fn check_reopened(mut r:ProjectCheck,raw:Vec<u8>,move job:Job,scripts:MachineScripts,original:[u8],checks:Vec<PassageCheck>) needs {std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let scene=SupportScene{}
+    replay_project(mut r,raw,move job,scripts,original,checks,mut scene)?
+}
+
+fn replay_project(mut r:ProjectCheck,raw:Vec<u8>,move job:Job,scripts:MachineScripts,original:[u8],checks:Vec<PassageCheck>,mut scene:SupportScene) needs {std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    r.stage="open"
+    r.message="Could not restore the editable project."
+    let board=checked_board("plate.3mf",raw,false)?
+    for m in board.assets {validate(m)?}
+    let plan=arrange(board.assets,board.items,job)?
+    if plan.tools.preview_only || job.build_plate!=r.plate {return}
+    let d=Desk{board:move board,plan:move plan,job:move job,camera:Camera{},model:"plate.3mf",machine:"x1c",layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    r.stage="reslice"
+    r.message="The restored project could not be sliced. Check the saved process and placement."
+    scene.bores=BoreScan{requested:scene.wall_contact}
+    slice_with_bores(mut d,mut scene.bores)?
+    for p in d.plan.parts {
+        r.positive_shells+=d.board.assets[p.item.source].shell_ends.len()
+        r.narrow_tip_sections+=p.empty_top
+    }
+    r.recovered_sections=d.plan.recovered_sections
+    r.wall_checks=d.stats.wall_checks.clone()
+    r.solid_core_layers=d.stats.solid_core_layers.clone()
+    r.outline=d.stats.outline.clone()
+    r.passages_match=std.json.encode(checks)==std.json.encode(d.stats.passage_checks)
+    r.holes=d.stats.passage_checks.len()
+    for h in d.stats.passage_checks {
+        r.bridge_ends+=h.landing.ends
+        r.under_target+=h.landing.under_target
+        r.uncovered+=h.landing.uncovered
+    }
+    r.stage="replay"
+    r.message="The reopened X1C archive failed packaging or motion checks."
+    let audit=scene.wall_contact
+    let (e,code)=read_x1c_program(preview_archive(d,scripts)?,scripts,audit,"",mut scene)?
+    if audit {
+        r.walls=summarize_walls(e.support_audit.walls)
+        r.bores=finish_bores(scene.bores)
+    }
+    r.reopened_sha256=e.x1c_audit.program_sha256.clone()
+    r.flow_excess=e.x1c_audit.motion.flow.above_nominal
+    r.wipe_excess=e.x1c_audit.motion.wipes.above_limit
+    r.cycle_checked=e.x1c_audit.cycle.checked
+    r.retractions_checked=e.x1c_audit.retractions.checked
+    r.scheduled_layers=e.x1c_audit.scheduled_layers
+    r.layers=e.layers
+    r.moves=e.extrusion_moves
+    r.arcs=e.arc_moves
+    r.top_mm=e.top_z
+    r.replay_checked=e.checksum_verified && e.x1c_audit.checked && e.x1c_audit.plate==r.plate &&
+        e.layers==d.plan.layers && e.x1c_audit.scheduled_layers==e.layers && e.layer_notifications==e.layers
+    r.stage="clearance"
+    r.message="Pin reservations could not be verified against the reopened program."
+    r.clearance=project_clearance(code,d.plan.layers,d.plan.step,d.plan.pin_axes,d.job.pin_routes,r.clearance.edge_mm)?
+    if r.clearance.nominal_conflicts>0 {return}
+    compare_reopened(mut r,original,code)
+    export_verdict(mut r)
+    if r.passed && r.clearance.wider_conflicts>0 {
+        r.message.push(" Review ${r.clearance.wider_conflicts} pin paths with wider beads.")
+    }
+}
+
+fn project_command(o:Options,root:str) -> ProjectCheck needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    if !o.data.contains("download") {return run_project_check(o,root,"")?}
+    let timer=std.time.Timer.start()
+    let file=scoped(root,opt(o,"download",""))?
+    if !file.ends_with(".3mf") && !file.ends_with(".3MF") {reject_input("Select a sliced X1C 3MF to compare.")?}
+    let expected=if o.data.contains("expect_archive_sha256") {digest_option(opt(o,"expect_archive_sha256",""))?} else {""}
+    let settings=o.clone()
+    let _=settings.data.remove("download")
+    let _=settings.data.remove("expect_archive_sha256")
+    let r=run_project_check(settings,root,"")?
+    if r.passed {verify_saved(mut r,file,expected,x1c_scripts()?)}
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move r
+}
+
+fn run_project_check(o:Options,root:str,destination:str) -> ProjectCheck needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let timer=std.time.Timer.start()
+    for k in o.data.keys_view() {
+        if !among(["model","experimental","plate","expect_sha256","pin_edge_mm"],k) {reject_input("Unexpected project option. Use download only with check-project and provide it when checking an archive digest.")?}
+    }
+    let r=ProjectCheck{source:"package",macos:std.os.target()==.MacOs,plate:opt(o,"plate","")}
+    if o.data.contains("expect_sha256") {r.expect_sha256=digest_option(opt(o,"expect_sha256",""))?}
+    let path=scoped(root,opt(o,"model",""))?
+    if !path.ends_with(".3mf") && !path.ends_with(".3MF") {reject_input("Choose an editable Engineering Slicer 3MF.")?}
+    let raw=std.sys.Fs.read(path)?
+    let job=saved_job(raw,flag(o,"experimental",false)?)?
+    if job.build_plate!=r.plate || !among(["supertack","textured-pei"],r.plate) {reject_input("Confirm the saved surface with --plate supertack or --plate textured-pei.")?}
+    if o.data.contains("pin_edge_mm") && job.pin_routes.is_empty() {reject_input("Reserve pin paths before testing a wider bead.")?}
+    r.clearance.edge_mm=real(o,"pin_edge_mm",0.03,0.0,0.20)?
+    let settings=o.clone()
+    let _=settings.data.remove("pin_edge_mm")
+    let _=settings.data.remove("expect_sha256")
+    let data=Vec.new<u8>()
+    let source=execute_job("package",settings,root,true,mut data)?
+    let outgoing=if destination.is_empty() {Vec.new<u8>()} else {data.clone()}
+    let before=checked_plate(move data)?
+    let scripts=x1c_scripts()?
+    let scene=SupportScene{wall_contact:true,wall_audit:true,gap:0.0}
+    replay_project(mut r,raw,move job,scripts,before,source.stats.passage_checks,mut scene)?
+    if !destination.is_empty() && r.passed {
+        if !r.checked_export_available {
+            r.passed=false
+            r.stage="export"
+            r.message=r.export_note.clone()
+        } else {
+            verify_reviewed_archive(outgoing,scripts,r,r.expect_sha256)?
+            if std.sys.Fs.exists(destination)? {reject_input("Choose a new .gcode.3mf path.")?}
+            write_checked_file(mut r,destination,outgoing,scripts)?
+        }
+    }
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move r
+}
+
+fn editor_replay(d:Desk,mut raw:Vec<u8>,mut r:ProjectCheck,mut scene:SupportScene) needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    r.stage="preview"
+    r.message="Slice an eligible single-spool X1C project and resolve any export blocks first."
+    if pull_blocked(d.job,d.stats.support_reach.pull) || !d.preview || d.job.machine!="x1c" || d.plan.tools.preview_only || d.job.sample_layers!=0 ||
+        finish_blocked(d.feed_check) || passage_blocked(d.stats.passage_checks) || reach_blocked(d.job,d.stats.support_reach) {return}
+    r.stage="profiles"
+    r.message="Check the local Bambu Studio 02.09.02.65 machine templates."
+    let scripts=x1c_scripts()?
+    r.stage="package"
+    r.message="The current Preview could not produce a verified plate."
+    let before=checked_plate(preview_archive(d,scripts)?)?
+    r.stage="save"
+    r.message="The current settings could not be saved and restored."
+    raw=model_archive(d.board,d.plan,d.job)?
+    let job=saved_job(raw,d.job.experimental)?
+    replay_project(mut r,raw,move job,scripts,before,d.stats.passage_checks,mut scene)?
+}
+
+fn editor_check(mut d:Desk,edge:f64) needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} {
+    let raw=Vec.new<u8>()
+    review_copy(mut d,edge,mut raw)
+}
+
+// Keep the exact editable archive used by replay when saving a prepared part.
+fn review_copy(mut d:Desk,edge:f64,mut raw:Vec<u8>) needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} {
+    let timer=std.time.Timer.start()
+    let r=ProjectCheck{source:"preview",macos:std.os.target()==.MacOs,plate:d.job.build_plate.clone()}
+    r.clearance.edge_mm=edge
+    let scene=SupportScene{wall_contact:true,wall_audit:true,enabled:true,gap:0.0}
+    editor_replay(d,mut raw,mut r,mut scene) catch {_=>{}}
+    d.bore_centers.clear()
+    if d.camera.bore>0 {d.camera=Camera{}}
+    if r.exact && r.replay_checked {
+        for p in scene.bores.probes {
+            if p.zone.last>p.zone.first {d.bore_centers.push(p.center)}
+        }
+    }
+    clear_wall_overlay(mut d)
+    d.wall_svg=if r.exact && r.replay_checked && r.walls.attention && scene.pair.layer==r.walls.layer {span_svg(scene)} else {""}
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    d.status=r.message.clone()
+    d.project_check=move r
+}
+
+fn edge_form(body:str) -> f64 fails {std.Malformed} {
+    let pair=body.split("=")
+    if body.len()>64 || pair.len()!=2 || pair[0]!="pin_edge_mm" {fail std.Malformed{at:0}}
+    let edge=std.num.parse_f64(pair[1])?
+    if !(edge>=0.0 && edge<=0.2) {fail std.Malformed{at:0}}
+    edge
+}
+
+fn check_clearance_form(mut d:Desk,body:str) needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed} {
+    if !d.preview || d.job.pin_routes.is_empty() {fail std.Malformed{at:0}}
+    editor_check(mut d,edge_form(body)?)
+}

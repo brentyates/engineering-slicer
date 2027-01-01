@@ -1,0 +1,417 @@
+namespace engineering_slicer
+
+// Compare adjacent support planes by physical height. Studio can interleave
+// several model planes, reset the layer height or use a different Z step.
+@derive(Copy,std.Json)
+struct Bearing {
+    runs:RunCounts=RunCounts{},longest:MissRun=MissRun{},open_mm:f64=0.0
+    layer:u64=0,z_mm:f64=0.0,below_z_mm:f64=0.0
+    length_mm:f64=0.0,near_mm:f64=0.0,miss_mm:f64=0.0
+    longest_mm:f64=0.0,start_x:f64=0.0,start_y:f64=0.0
+}
+
+// Outer-wall observations are a separate finish control. Weight by E so
+// that many short arc segments don't count more than long straight lines.
+@derive(std.Json)
+struct OuterFeed {
+    e_mm:f64=0.0,unknown_e_mm:f64=0.0,weighted_mm_s:f64=0.0
+    peak_mm_s:f64=0.0,at_peak_e_mm:f64=0.0
+}
+
+fn outer_feed(mut skin:OuterFeed,speed:f64,e:f64) {
+    if speed<=0.0 {skin.unknown_e_mm+=e;return}
+    skin.e_mm+=e
+    skin.weighted_mm_s+=(speed-skin.weighted_mm_s)*(e/skin.e_mm)
+    if speed>skin.peak_mm_s {skin.peak_mm_s=speed;skin.at_peak_e_mm=0.0}
+    if speed==skin.peak_mm_s {skin.at_peak_e_mm+=e}
+}
+
+@derive(std.Json)
+struct BearingAudit {
+    walls:WallAudit=WallAudit{}
+    landing:LandingAudit=LandingAudit{}
+    outer_wall:OuterFeed=OuterFeed{}
+    runs:RunCounts=RunCounts{},open_mm:f64=0.0,open_layer:u64=0
+    focus:Bearing=Bearing{}
+    checked:bool=false, planes:u64=0, bed_mm:f64=0.0
+    pairs:u64=0, mixed_planes:u64=0,separate_planes:u64=0,separate_mm:f64=0.0
+    worst_with_model:Bearing=Bearing{}, model_below_worst:bool=false
+    bed_join:Bearing=Bearing{},worst:Bearing=Bearing{}
+    length_mm:f64=0.0, near_mm:f64=0.0,miss_mm:f64=0.0
+    note:str=""
+}
+
+// Length-weighted midpoint probes at <= 0.10 mm. Fixed thresholds make
+// the comparison independent of feature comments about extrusion width.
+fn bearing_score(below:WallTrace,upper:WallTrace,layer:u64,z:f64,previous:f64) -> Bearing {
+    bearing_paths(below,upper,[],layer,z,previous)
+}
+
+fn bearing_paths(below:WallTrace,upper:WallTrace,breaks:[u64],layer:u64,z:f64,previous:f64) -> Bearing {
+    let open_run=MissRun{}
+    bearing_detail(below,upper,breaks,layer,z,previous,mut open_run)
+}
+
+fn bearing_detail(below:WallTrace,upper:WallTrace,breaks:[u64],layer:u64,z:f64,previous:f64,mut open_run:MissRun) -> Bearing {
+    let gaps=Vec.new<MissRun>()
+    bearing_scan(below,upper,breaks,layer,z,previous,mut open_run,false,mut gaps)
+}
+
+fn bearing_scan(below:WallTrace,upper:WallTrace,breaks:[u64],layer:u64,z:f64,previous:f64,mut open_run:MissRun,collect:bool,mut gaps:Vec<MissRun>) -> Bearing {
+    open_run=MissRun{}
+    let rows=Vec.new<Vec<u64>>()
+    for _ in 0..256u64 {rows.push([])}
+    for j in 0..below.marks.len() {
+        let e=below.marks[j]
+        for k in trace_row(e.a.y.min(e.b.y)-0.401)..=trace_row(e.a.y.max(e.b.y)+0.401) {rows[k].push(j)}
+    }
+    let score=Bearing{layer,z_mm:z,below_z_mm:previous}
+    let run=MissRun{}
+    let before=false
+    let cut=0u64
+    let last=XY{x:0.0,y:0.0}
+    for j in 0..upper.marks.len() {
+        let e=upper.marks[j]
+        let stop=cut<breaks.len() && j==breaks[cut]
+        if stop {cut+=1}
+        if stop || dist(last,e.a)>0.001 {
+            if collect && run.length_mm>0.0 {gaps.push(run)}
+            close_run(mut score,mut run,false,mut open_run)
+            before=false
+        }
+        last=e.b
+        let len=dist(e.a,e.b)
+        let n=(len/0.1).ceil().max(1.0).to_u64()
+        let step=len/n.to_f64()
+        score.length_mm+=len
+        for i in 0..n {
+            let p=tower_between(e.a,e.b,(i.to_f64()+0.5)/n.to_f64())
+            let closest=1.0f64
+            for id in rows[trace_row(p.y)] {
+                let t=below.marks[id]
+                if p.x<t.a.x.min(t.b.x)-0.401 || p.x>t.a.x.max(t.b.x)+0.401 {continue}
+                closest=closest.min(segment_distance_sq(p,t.a,t.b))
+                if closest<=0.04000001 {break}
+            }
+            if closest<=0.04000001 {score.near_mm+=step}
+            if closest<=0.16000001 {
+                if run.length_mm>0.0 {
+                    if collect {gaps.push(run)}
+                    close_run(mut score,mut run,true,mut open_run)
+                }
+                before=true
+                continue
+            }
+            if run.length_mm==0.0 {
+                run.before=before
+                run.first_mark=j
+                run.start=tower_between(e.a,e.b,i.to_f64()/n.to_f64())
+            }
+            score.miss_mm+=step
+            run.length_mm+=step
+            run.last_mark=j
+            run.end=tower_between(e.a,e.b,(i+1).to_f64()/n.to_f64())
+        }
+    }
+    if collect && run.length_mm>0.0 {gaps.push(run)}
+    close_run(mut score,mut run,false,mut open_run)
+    run_shape(mut score.longest,upper)
+    score
+}
+
+// Each plane can include support and interface at distinct heights.
+// Score each group only against a plane ending at its bottom Z.
+struct BearingPlane { top:f64, widths:Vec<f64> = [], model:WallTrace=WallTrace{}, all:WallTrace=WallTrace{}, heights:Vec<f64> = [], groups:Vec<WallTrace> = [], cuts:Vec<Vec<u64>> = [] }
+
+fn finish_bearing(mut report:BearingAudit,mut scene:SupportScene,history:Vec<BearingPlane>,mut current:BearingPlane,layer:u64) {
+    report.planes+=1
+    if current.groups.len()>1 {report.mixed_planes+=1}
+    for i in 0..current.groups.len() {
+        let h=current.heights[i]
+        let prev=current.top-h
+        let index=history.len()
+        let found=false
+        while index>0 {
+            index-=1
+            if !history[index].all.marks.is_empty() && (history[index].top-prev).abs()<=0.005 {found=true;break}
+            if history[index].top<prev-0.005 {break}
+        }
+        if found {
+            let first=report.pairs==0
+            let old=report.worst.longest_mm
+            let baseline=add_bearing(mut report,mut scene,current.cuts[i].view_of(),history[index].all,current.groups[i],layer,current.top,h,history[index].top)
+            landing_check(mut report.landing,mut scene,history,history[index].all,current.groups[i],current.cuts[i].view_of(),baseline,prev)
+            if first || report.worst.longest_mm>old {
+                // Recheck the worst support span with model traces across
+                // one 0.20 mm release gap, without relaxing the main score.
+                report.worst_with_model=report.worst
+                report.model_below_worst=false
+                let j=index
+                while j>0 {
+                    j-=1
+                    let gap=prev-history[j].top
+                    if gap>0.205 {break}
+                    if gap<0.195 || history[j].model.marks.is_empty() {continue}
+                    let combined=WallTrace{marks:history[index].all.marks.clone()}
+                    for e in history[j].model.marks {combined.marks.push(e)}
+                    report.worst_with_model=bearing_paths(combined,current.groups[i],current.cuts[i].view_of(),layer,current.top,history[index].top)
+                    report.model_below_worst=true
+                    break
+                }
+            }
+        } else {
+            let baseline=add_bearing(mut report,mut scene,current.cuts[i].view_of(),WallTrace{},current.groups[i],layer,current.top,h,0.0)
+            landing_check(mut report.landing,mut scene,history,WallTrace{},current.groups[i],current.cuts[i].view_of(),baseline,prev)
+        }
+        for e in current.groups[i].marks {current.all.marks.push(e)}
+    }
+    current.cuts.clear()
+    current.groups.clear()
+}
+
+fn add_bearing(mut report:BearingAudit,mut scene:SupportScene,breaks:[u64],below:WallTrace,upper:WallTrace,layer:u64,z:f64,h:f64,prev:f64) -> Bearing {
+    if below.marks.is_empty() || (z-h-prev).abs()>0.005 {
+        let len=0.0f64
+        for e in upper.marks {len+=dist(e.a,e.b)}
+        if (z-h).abs()<=0.005 {report.bed_mm+=len}
+        else {report.separate_planes+=1;report.separate_mm+=len}
+        return Bearing{layer,z_mm:z,length_mm:len}
+    }
+    let r=bearing_paths(below,upper,breaks,layer,z,prev)
+    choose_scene(mut scene,mut report,r,below,upper)
+    add_counts(mut report.runs,r.runs)
+    if r.open_mm>report.open_mm {report.open_mm=r.open_mm;report.open_layer=layer}
+    if report.planes==2 && report.bed_mm>0.0 {
+        let total=report.bed_join
+        if total.layer==0 || r.longest_mm>total.longest_mm {report.bed_join=r}
+        report.bed_join.runs=total.runs
+        add_counts(mut report.bed_join.runs,r.runs)
+        report.bed_join.open_mm=total.open_mm.max(r.open_mm)
+        report.bed_join.length_mm=total.length_mm+r.length_mm
+        report.bed_join.near_mm=total.near_mm+r.near_mm
+        report.bed_join.miss_mm=total.miss_mm+r.miss_mm
+    }
+    if report.pairs==0 || r.longest_mm>report.worst.longest_mm {report.worst=r}
+    report.pairs+=1
+    report.length_mm+=r.length_mm
+    report.near_mm+=r.near_mm
+    report.miss_mm+=r.miss_mm
+    r
+}
+
+fn support_bearing(src:[u8]) -> BearingAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let scene=SupportScene{}
+    scan_support(src,mut scene)?
+}
+
+fn scan_support(src:[u8],mut scene:SupportScene) -> BearingAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let window=BandWindow{}
+    scan_window(src,mut scene,mut window)?
+}
+
+fn scan_window(src:[u8],mut scene:SupportScene,mut window:BandWindow) -> BearingAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let search=BranchScan{}
+    scan_ranked(src,mut scene,mut window,mut search)?
+}
+
+fn scan_ranked(src:[u8],mut scene:SupportScene,mut window:BandWindow,mut search:BranchScan) -> BearingAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let deposits=std.bytes.Bytes.new()
+    let joined=std.u64.MAX
+    let width=0.0f64
+    if scene.wall_contact && scene.wall_open {reject("Select one wall focus, isolated gaps or missing flanks")?}
+    let walls=WallPlane{}
+    let wall_tag=0u8
+    let bore_role=""
+    let brim=false
+    let skip=false
+    if scene.wall_audit && scene.gap<0.0 {scene.gap=0.0}
+    let report=BearingAudit{checked:true,note:"Outer wall feed is commanded, weighted by positive relative filament, excluding overhang roles. Support only. Measured against the support plane below when Z minus height agrees within 0.005 mm. Near <=0.20 mm, miss >0.40 mm centerline distance, sampled at <=0.10 mm. Unmatched height groups are excluded. Worst_with_model rechecks the worst pair with model paths across a 0.20 mm release gap when available. Bridges and same-layer neighbors are excluded from support coverage. Before and after require adjacent samples within 0.40 mm on the same continuous extrusion. Open means one or both are missing. Neither the count nor the chord proves stability."}
+    if scene.gap>=0.0 {
+        report.landing=LandingAudit{checked:true,max_gap_mm:scene.gap,note:"Non-bed support groups including restarts. Support takes priority, then earlier model centerlines within the chosen vertical gap from the support bottom, with 0.005 mm Z tolerance. Samples up to 0.10 mm apart. Unexplained means neither within 0.40 mm in XY. Lengths in mm. The first 128 restarts are listed. Focus selects the longest unexplained run at the requested height or globally. Proximity cannot prove contact or safe bridging."}
+    }
+    if scene.wall_audit {
+        report.walls=WallAudit{checked:true,contact_checked:scene.wall_contact,open_map:scene.wall_open,include_bed_brim:scene.wall_brim,max_gap_mm:scene.gap,note:"Non-bed inner, outer and overhang walls. Model only uses preceding model at the wall bottom. With support also counts support within max_gap_mm below that bottom, Z tolerance 0.005 mm. XY threshold 0.40 mm, midpoint step up to 0.10 mm. Before and after refer to proximity on the same continuous wall path. Open is missing at least one flank. Open_run gives the longest such gap. Role labels refer to the first move in the corresponding gap. The distance test excludes same-layer neighbors. No physical anchoring or bridge quality guarantee."}
+    }
+    if scene.wall_contact {
+        report.walls.note.push(" Contact splits only the original misses. Lower means nominal model overlap of at least 0.005 mm. Side requires an earlier parallel wall path overlapping by that much and itself overlapping model below by 0.08 mm. Isolated covers the remainder. Original splits the longest distance flag on that plane. Focus maps the longest isolated portion. Line widths are declared values. No bond or sag prediction.")
+    }
+    let pos=0u64
+    let relative=false
+    let absolute=true
+    let active=false
+    let support=false
+    let model=false
+    let outer=false
+    let feed=0.0f64
+    let expired=0u64
+    let layer=0u64
+    let p=XY{x:0.0,y:0.0}
+    let have_x=false
+    let have_y=false
+    let h=0.0f64
+    let z=0.0f64
+    let prev=0.0f64
+    let actual=0.0f64
+    let history=Vec.new<BearingPlane>()
+    let current=BearingPlane{top:0.0}
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let stop=if end>pos && src[end-1]==13 {end-1} else {end}
+        let row=src[pos..stop]
+        pos=end+1
+        if std.bytes.eq(row,"; CHANGE_LAYER") || std.bytes.eq(row,"; MACHINE_END_GCODE_START") {
+            if !current.groups.is_empty() || !current.model.marks.is_empty() || (scene.wall_brim && layer==1 && !scene.wall_foot.marks.is_empty()) {
+                if scene.gap>=0.0 && !history.is_empty() && z<history[history.len()-1].top {
+                    reject("Landing analysis requires height-ordered layers")?
+                }
+                if window.first>0 {
+                    if layer>=window.first {
+                        capture_band(mut window,layer,z,move current,move walls)?
+                        walls=WallPlane{}
+                        if layer==window.last {return move report}
+                    }
+                    current=BearingPlane{top:0.0}
+                } else {
+                    if !current.groups.is_empty() {
+                        finish_bearing(mut report,mut scene,history,mut current,layer)
+                        prev=z
+                    }
+                    if scene.gap>=0.0 && (current.top-z).abs()>0.005 {reject("Changed height within a landing layer")?}
+                    current.top=z
+                    if scene.wall_audit {wall_ranked(mut report.walls,mut scene,history,walls,layer,z,mut search)}
+                    history.push(move current)
+                    current=BearingPlane{top:0.0}
+                    while expired<history.len() && history[expired].top<z-1.61 {
+                        history[expired]=BearingPlane{top:0.0}
+                        expired+=1
+                    }
+                }
+            }
+            if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {active=false;break}
+            joined=std.u64.MAX
+            if scene.wall_audit {walls=WallPlane{}}
+            active=true
+            h=0.0
+            z=0.0
+            layer+=1
+            continue
+        }
+        if row.len()<3 {continue}
+        if row.len()==3 || row[3]==32 {
+            if std.bytes.eq(row[..3],"M83") {relative=true}
+            if std.bytes.eq(row[..3],"M82") {relative=false}
+            if std.bytes.eq(row[..3],"G90") {absolute=true}
+            if std.bytes.eq(row[..3],"G91") {absolute=false}
+        }
+        if !active {continue}
+        if scene.wall_contact && row.len()>=13 && std.bytes.eq(row[..13],"; LINE_WIDTH:") {
+            width=std.num.parse_f64(std.text.from_utf8_slice(row[13..])?.trim())?
+            if !(width>0.0 && width<=1.0) {reject("Expected line widths in (0, 1] mm for wall contact")?}
+        }
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            let role=row[11..]
+            if !scene.bores.probes.is_empty() {bore_role=std.text.from_utf8_slice(role)?}
+            outer=std.bytes.eq(role,"Outer wall")
+            if scene.wall_audit {
+                wall_tag=if outer {1u8} else if std.bytes.eq(role,"Overhang wall") {2u8} else if std.bytes.eq(role,"Inner wall") {3u8} else {0u8}
+                brim=std.bytes.eq(role,"Brim")
+                skip=brim || std.bytes.eq(role,"Skirt")
+            }
+            model=among(["Outer wall","Inner wall","Overhang wall","Bridge","Bottom surface","Internal solid infill","Top surface","Sparse infill","Gap infill","Floating vertical shell","tie","collar","local"],std.text.from_utf8_slice(role)?)
+            support=std.bytes.eq(role,"support") || std.bytes.eq(role,"Support") || std.bytes.eq(role,"Support interface") || std.bytes.eq(role,"Support transition")
+        }
+        if row.len()>12 && std.bytes.eq(row[..12],"; Z_HEIGHT: ") {z=std.num.parse_f64(std.text.from_utf8_slice(row[12..])?.trim())?}
+        if row.len()>16 && std.bytes.eq(row[..16],"; LAYER_HEIGHT: ") {h=std.num.parse_f64(std.text.from_utf8_slice(row[16..])?.trim())?}
+        if row[0]!=71 || std.bytes.eq(row,"G17") || std.bytes.eq(row[..3],"G90") {continue}
+        if row[1]<48 || row[1]>51 || row[2]!=32 || !absolute {reject("Expected X1C absolute XY motion for support audit")?}
+        let w=motion_words(row[3..])
+        if w.malformed {reject("Malformed motion in support audit")?}
+        if w.has_f {feed=w.f.to_f64()/60.0}
+        if w.has_z {actual=w.z.to_f64()}
+        if !support || (w.has_e && w.e<=0.0) || w.has_z || ((w.has_x || w.has_y) && w.e<=0.0) {joined=std.u64.MAX}
+        if scene.wall_audit {
+            if w.has_z || (w.has_e && w.e<=0.0) || ((w.has_x || w.has_y) && (w.e<=0.0 || wall_tag==0)) {walls.joined=false}
+            if w.e>0.0 && (row[1]==50 || row[1]==51) && !w.has_x && !w.has_y {reject("Wall audit requires explicit arc endpoints")?}
+            if w.e>0.0 && (w.has_x || w.has_y) && !support && !model && !skip {reject("Unknown extrusion role in wall audit")?}
+        }
+        if !w.has_x && !w.has_y {continue}
+        let q=p
+        if w.has_x {q.x=micron(w.x.to_f64()).to_f64()*0.001}
+        if w.has_y {q.y=micron(w.y.to_f64()).to_f64()*0.001}
+        let tab=scene.wall_brim && brim && layer==1
+        if scene.gap>=0.0 && (model || support || tab) && w.e>0.0 {
+            if !relative || !have_x || !have_y || row[1]==48 || !(z>0.0 && z<=250.005) || (z-actual).abs()>0.005 ||
+               (current.top>0.0 && (current.top-z).abs()>0.005) || (!history.is_empty() && z<history[history.len()-1].top) ||
+               p.x.min(q.x)<0.0 || p.y.min(q.y)<0.0 || p.x.max(q.x)>256.0 || p.y.max(q.y)>256.0 ||
+               (support && h>z+0.005) {
+                reject("Landing analysis requires positioned, height-ordered, planar relative-E paths at layer $layer")?
+            }
+            current.top=z
+            if scene.wall_audit {wall_motion(p,q,w,row[1],h,z)?}
+        }
+        if w.e>0.0 && !scene.bores.probes.is_empty() {
+            if !have_x || !have_y || width<=0.0 {reject("Unpositioned extrusion in round opening review")?}
+            bore_deposit(mut scene.bores,layer,p,q,row[1],w,width,wall_tag>0,model,bore_role)
+        }
+        if tab && w.e>0.0 {
+            if (z-0.2).abs()>0.005 || (h-0.2).abs()>0.005 {reject("Expected a 0.20 mm bed brim")?}
+            trace_mark(mut scene.wall_foot,p,q,row[1],w)
+        }
+        if model && w.e>0.0 && row[1]!=48 && have_x && have_y {
+            if search.bind_model {
+                deposits.push_u64(layer)
+                deposits.push_byte(32)
+                deposits.push_u64(micron(p.x).to_u64())
+                deposits.push_byte(32)
+                deposits.push_u64(micron(p.y).to_u64())
+                deposits.push_byte(32)
+                deposits.push_u64(micron(width).to_u64())
+                deposits.push_byte(32)
+                deposits.push_bytes(row)
+                deposits.push_byte(10)
+            }
+            if outer && relative {outer_feed(mut report.outer_wall,feed,w.e.to_f64())}
+            let start=current.model.marks.len()
+            trace_mark(mut current.model,p,q,row[1],w)
+            if scene.wall_contact {
+                if width<=0.0 {reject("Missing LINE_WIDTH before model extrusion")?}
+                for _ in start..current.model.marks.len() {
+                    current.widths.push(width)
+                    if wall_tag>0 {walls.widths.push(width)}
+                }
+            }
+            if scene.wall_audit && wall_tag>0 {wall_add(mut walls,current.model,start,h,wall_tag)?}
+        }
+        if support && w.e>0.0 {
+            if !relative || !have_x || !have_y || row[1]==48 || z<=prev || h<=0.0 || h>1.0 ||
+                (z-actual).abs()>0.005 ||
+                p.x.min(q.x)<0.0 || p.y.min(q.y)<0.0 || p.x.max(q.x)>256.0 || p.y.max(q.y)>256.0 {
+                reject("Expected positioned relative-E support on one X1C plane per change at layer $layer")?
+            }
+            if row[1]!=49 && (w.i==0.0 && w.j==0.0 || w.i.abs()>10000.0 || w.j.abs()>10000.0) {reject("Expected I/J support arcs")?}
+            current.top=z
+            let k=0u64
+            while k<current.heights.len() && (current.heights[k]-h).abs()>0.001 {k+=1}
+            if k==current.groups.len() {
+                current.cuts.push([])
+                current.groups.push(WallTrace{})
+                current.heights.push(h)
+            }
+            if k!=joined {current.cuts[k].push(current.groups[k].marks.len())}
+            joined=k
+            trace_mark(mut current.groups[k],p,q,row[1],w)
+        }
+        have_x=have_x || w.has_x
+        have_y=have_y || w.has_y
+        p=q
+    }
+    if search.bind_model && deposits.len()>0 {search.model_digest=hex_digest(std.crypto.sha256(deposits.view_of()))}
+    if window.first>0 {reject("Missing requested wall planes")?}
+    if active && !current.groups.is_empty() {finish_bearing(mut report,mut scene,history,mut current,layer)}
+    if scene.wall_audit {
+        if active {wall_ranked(mut report.walls,mut scene,history,walls,layer,z,mut search)}
+        if report.walls.focus.with_support.layer==0 {reject("No non-bed wall at the requested height or in the program")?}
+    } else if scene.gap>=0.0 && scene.focus>0.0 && report.landing.focus.layer==0 {reject("No non-bed support at the requested Z within 0.005 mm")?}
+    if scene.gap<0.0 && scene.focus>0.0 && report.focus.layer==0 {reject("No paired support group at the requested Z within 0.005 mm")?}
+    move report
+}

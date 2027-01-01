@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+// Offline only. The program never leaves this module. Assembly has no
+// reference parameter and never uses the editor's printable spool.
+struct Transfer {index:u64=0,text:str=""}
+
+@derive(std.Json)
+struct Rehearsal {
+    leveling:LevelingAudit=LevelingAudit{}
+    comparison:DualComparison=DualComparison{}
+    object_audit:ObjectAudit=ObjectAudit{}
+    tower_audit:TowerAudit=TowerAudit{}
+    assembled:bool=false, executable_sha256:str="", executable_bytes:u64=0
+    estimated_seconds:f64=0.0, first_slot:u64=0, final_slot:u64=0
+    layers:u64=0, visits:u64=0, model_moves:u64=0, tower_moves:u64=0
+    changes:u64=0, flush_sections:u64=0, progress_updates:u64=0
+    tower_shells:u64=0, tower_wipes:u64=0
+    reference_checked:bool=false, reference_executable_sha256:str=""
+    reference_changes:u64=0, timed_intervals_equal:u64=0, motion_intervals_equal:u64=0
+    first_timed_difference:u64=0
+}
+
+fn transfer_sequence(change:str,restore:str,wipe:str) -> str {
+    "${change}${restore}${wipe}M220 R\nG1 F30000\nG4 S0\nG92 E0\n; CP TOOLCHANGE END\n;------------------\n"
+}
+
+fn shell_entry(mut b:std.bytes.Bytes,t:PrimeTower,i:u64) {
+    let p=tower_start(t,i)
+    b.push_str("G1")
+    xy(mut b,XY{x:tower_coordinate(p.x,t.origin.x,t.width),y:tower_coordinate(p.y,t.origin.y,t.depth)},2.0)
+}
+
+// The layer header leaves a 0.8 mm retract in effect. Interior changes
+// begin on a primed nozzle. The unload and return use a 2 mm retract.
+fn assemble_transfer(job:Job,plan:Plan,script:str,k:u64,index:u64,course:TowerCourse) -> Transfer needs {std.sys.Stdio} fails {std.Malformed} {
+    let swap=plan.tools.changes[k]
+    let t=plan.tools.tower
+    let i=swap.layer-1
+    let z=layer_z(plan,i)
+    let shell=tower_shell_text(t,job,course,i)
+    let wipe=tower_wipe_text(t,job,course,i)
+    let change=change_text(script,plan,k)?
+    let restore=return_text(t,i,z,job.retraction_minimum_travel)
+    if restore.is_empty() || course.fill.is_empty() || course.shell.lines.is_empty() {reject("Missing AMS tower motion")?}
+    if plate_heat(job.build_plate)<=45 {restore=restore.replace("M106 P3 S150\n","")}
+    let b=std.bytes.Bytes.new()
+    let wall_first=course.wall_slot==swap.previous
+    let motion=tower_motion_at(job,i)
+    let tag="; LAYER_HEIGHT: 0.200000\n; FEATURE: Prime tower\n; LINE_WIDTH: 0.500000\n"
+    let up=mm3dp(z+0.4)
+    if wall_first {
+        if index>0 {b.push_str("G1 E-.8 F1800\n")}
+        tower_accel(mut b,motion.travel)
+        b.push_str("G1 Z$up F30000\n")
+        shell_entry(mut b,t,i)
+        b.push_str(" F30000\nG1 Z${mm3dp(z)}\nG1 E.8 F1800\n$tag$shell")
+    }
+    b.push_str("${tag};--------------------\n; CP TOOLCHANGE START\n; toolchange #${k+1}\n; material : PLA -> PLA\n;--------------------\nM220 B\nM220 S100\n; WIPE_TOWER_START\n")
+    if index==0 && !wall_first {b.push_str("G1 E-1.2 F1800\n")}
+    else {b.push_str("G1 E-2 F1800\n")}
+    b.push_str("G1 Z$up F30000\n; filament end gcode \n\n\n")
+    b.push_str(transfer_sequence(change,restore,wipe))
+    b.push_str("\n\n")
+    if !wall_first {
+        shell_entry(mut b,t,i)
+        b.push_str(" F${(course.speed*60.0).round().to_u64()}\n$tag$shell")
+    }
+    b.push_str("G1 E-.8 F1800\n")
+    tower_accel(mut b,motion.travel)
+    b.push_str("G1 Z$up F30000\n")
+    Transfer {index,text:b.to_str()?}
+}
+
+fn rehearsal_bounds(plan:Plan,job:Job) -> Vec<f64> needs {std.sys.Stdio} fails {std.Malformed} {
+    let box=profile_bounds(plan,job)?
+    check_ams_brims(plan,job)?
+    let t=plan.tools.tower
+    let coarse=tower_estimate(job,t)
+    let measured=if tower_inside(coarse) {coarse} else {planned_tower_box(job,t,plan.tools.changes)}
+    if !tower_inside(measured) {reject("Prime tower including bead reaches bed X${measured.xmin} to ${measured.xmax}, Y${measured.ymin} to ${measured.ymax}. Reposition or try --ams-fit-tower true without a reference.")?}
+    // The collision guard above uses the bead envelope of the whole
+    // tower. Leveling follows the first layer in bed coordinates.
+    let first=t.first_layer_box
+    if !tower_inside(first) {reject("Missing or out-of-bounds first-layer tower contour")?}
+    let x=box[0].min(first.xmin)
+    let y=box[1].min(first.ymin)
+    let end_x=(box[0]+box[2]).max(first.xmax)
+    let end_y=(box[1]+box[3]).max(first.ymax)
+    if x<4.0 || y<22.0 || end_x>250.0 || end_y>249.0 {reject("Tower or models exceed rehearsal area")?}
+    [x,y,end_x-x,end_y-y]
+}
+
+fn build_rehearsal(plan:Plan,job:Job,layers:Vec<PlateLayer>,script:str,scripts:MachineScripts) -> std.bytes.Bytes needs {std.sys.Stdio} fails {std.Malformed} {
+    let tools=plan.tools
+    if !tools.preview_only || !tools.priced || tools.changes.is_empty() || !tools.order.available ||
+       tools.tower.status!="preview" || tools.tower.layers!=tools.changes.len() ||
+       layers.len()!=plan.layers || plan.layers==0 || job.layer!=0.2 || !job.classic_walls ||
+       job.support || job.experimental || job.sample_layers!=0 || !job.stock_pla ||
+       script.is_empty() || scripts.change.is_empty() {
+        reject("Rehearsal requires two Generic PLA slots, a resolved X1C profile, a clear prime tower and a full 0.20 mm Classic plate without support")?
+    }
+    let box=rehearsal_bounds(plan,job)?
+    let body=std.bytes.Bytes.new()
+    body.push_str("M204 S10000\nG1 Z.6 F30000\n")
+    let stats=Stats {}
+    let pos=XY{x:0.0,y:0.0}
+    let loaded=tools.order.selected_slot
+    let patterns=tower_patterns(job,tools.tower,tools.changes)
+    let cursor=0u64
+    for i in 0..layers.len() {
+        let plate=layers[i]
+        let transfer=Transfer{}
+        if plate.objects.is_empty() {reject("Empty layer in rehearsal")?}
+        for j in 0..plate.objects.len() {
+            let obj=plate.objects[j]
+            if obj.lines.is_empty() {reject("Empty object in rehearsal")?}
+            let next=plan.parts[obj.part].item.filament
+            if next==loaded {continue}
+            if cursor>=tools.changes.len() || !transfer.text.is_empty() {reject("Unscheduled tool change")?}
+            let change=tools.changes[cursor]
+            if change.layer!=i+1 || change.previous!=loaded || change.next!=next || change.pulse_mm<=1.0 {
+                reject("Tool order or requested flush cannot be rehearsed")?
+            }
+            let key=tower_pattern(patterns,cursor)
+            transfer=assemble_transfer(job,plan,script,cursor,j,patterns.courses[key])?
+            cursor+=1
+            loaded=next
+        }
+        emit_transfer(mut body,mut stats,mut pos,plate,i,job,plan,scripts,transfer)
+    }
+    if cursor!=tools.changes.len() {reject("Missing AMS change")?}
+    let program=machine_for_slot(box,layer_z(plan,plan.layers-1),job.build_plate,scripts,body,stats,tools.order.selected_slot,remaining_ids(plan,0))?
+    move program
+}

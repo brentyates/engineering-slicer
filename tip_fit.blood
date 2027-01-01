@@ -1,0 +1,171 @@
+namespace engineering_slicer
+
+// For a compact pin, solve terminal positions separately from the 0.50 mm
+// lattice on the bed. Each bit represents one actual protected sample.
+@derive(Copy)
+struct TipTarget { p:XY, radius:f64, weight:i64=1 }
+
+@derive(Copy)
+struct TipRow { normal:i64, end:i64, mask:u64 }
+
+struct TipFit {
+    layer:u64=0, advance:i64=200, phase:i64=0, cross:bool=false
+    rows:Vec<TipRow> = []
+    sites:TipSites=TipSites{}
+}
+
+fn tip_samples(pin:RoofPin,targets:Vec<RoofStrip>) -> Vec<TipTarget> {
+    tip_targets(pin,targets,64)
+}
+
+fn tip_targets(pin:RoofPin,targets:Vec<RoofStrip>,limit:u64) -> Vec<TipTarget> {
+    let pts=Vec.new<TipTarget>()
+    let n=0u64
+    for t in targets {
+        let count=roof_count(t)
+        let step=(t.right-t.left)/count.to_f64()
+        for j in 0..count {
+            if n>=pin.bands.len() {return []}
+            let band=pin.bands.byte(n)
+            if band>48 {
+                if pts.len()==limit {return []}
+                let p=XY{x:t.left+(j.to_f64()+0.5)*step,y:t.row.to_f64()*0.25+0.125}
+                pts.push(TipTarget{p:roof_turn(p,pin.rotation),weight:std.num.max(1i64,micron(step)),radius:if band==50 {0.42} else {1.68}})
+            }
+            n+=1
+        }
+    }
+    if n!=pin.bands.len() {return []}
+    move pts
+}
+
+fn tip_mask(points:Vec<TipTarget>,g:LaneGrid,k:u64,open:Vec<StrandSpan>) -> u64 {
+    let bits=0u64
+    for r in open {
+        let m=canopy_mark(g,k,r)
+        for j in 0..points.len() {
+            let target=points[j]
+            if segment_distance_sq(target.p,m.a,m.b)<=target.radius*target.radius+1e-10 {bits|=1u64 << j}
+        }
+    }
+    bits
+}
+
+// A suffix mask bounds the best possible remaining coverage. The
+// visit limit makes adversarial or impossible combinations inexpensive.
+fn tip_cover(options:Vec<Vec<TipRow>>,suffix:Vec<u64>,mut chosen:Vec<TipRow>,remaining:u64,spacing:i64,mut budget:u64) -> bool {
+    let i=chosen.len()
+    if remaining==0 {return true}
+    if budget==0 || i>=options.len() || (remaining & suffix[i])!=remaining {return false}
+    budget-=1
+    for row in options[i] {
+        if i>0 && row.end-chosen[i-1].end<spacing {continue}
+        if (row.mask & remaining)==0 && row.normal!=row.end {continue}
+        chosen.push(row)
+        if tip_cover(options,suffix,mut chosen,remaining ^ (remaining & row.mask),spacing,mut budget) {return true}
+        chosen.truncate(i)
+    }
+    false
+}
+
+fn tip_layout(points:Vec<TipTarget>,grid:LaneGrid,reachable:StrandSlice,barriers:StrandSlice,advance:i64,layer:u64) -> TipFit {
+    let origin=canopy_grid(grid.cross,0,250).origin
+    let full=0u64
+    for j in 0..points.len() {full|=1u64 << j}
+    let radius=if advance<=200 {15u64} else if advance<=320 {10u64} else {0u64}
+    let choices=Vec.new<Vec<TipRow>>()
+    let all=0u64
+    for k in 0..grid.count {
+        let rows=Vec.new<TipRow>()
+        let normal=lane_x(grid,k)
+        let start=lane_low(grid,k)
+        for index in 0..=2*radius {
+            let gap=(index+1)/2
+            let other=if index%2==0 {k+gap} else {std.num.max(k,gap)-gap}
+            if other>=grid.count {continue}
+            let end=lane_x(grid,other)
+            let open=lane_grow(reachable.rows[k],barriers.rows[other],std.num.max(start,lane_low(grid,other)),advance)
+            let mask=tip_mask(points,grid,other,open)
+            if mask==0 && index!=0 {continue}
+            rows.push(TipRow{normal,end,mask})
+            all|=mask
+        }
+        choices.push(move rows)
+    }
+    if all!=full {return TipFit{}}
+    for spacing in [420i64,380,350,340] {
+        for phase in 0..50u64 {
+            let options=Vec.new<Vec<TipRow>>()
+            let suffix=Vec.new<u64>()
+            let k=phase
+            while k<grid.count {
+                options.push(choices[k].clone())
+                suffix.push(0)
+                k+=50
+            }
+            let mask=0u64
+            let i=options.len()
+            while i>0 {
+                i-=1
+                for row in options[i] {mask|=row.mask}
+                suffix[i]=mask
+            }
+            if mask!=full {continue}
+            let chosen=Vec.new<TipRow>()
+            let budget=4096u64
+            if tip_cover(options,suffix,mut chosen,full,spacing,mut budget) {
+                let fit=TipFit{layer,advance,cross:grid.cross,phase:(lane_x(grid,phase)+256000-origin)%500}
+                for row in chosen {if row.mask!=0 {fit.rows.push(row)}}
+                return move fit
+            }
+        }
+    }
+    TipFit{}
+}
+
+fn lane_low(g:LaneGrid,k:u64) -> i64 {
+    let x=lane_x(g,k)
+    if g.cross {if x<30500 {18500i64} else {4500i64}} else if x<18500 {30500i64} else {22500i64}
+}
+
+fn tip_search(sections:[Section],job:Job,pin:RoofPin,targets:Vec<RoofStrip>,cross:bool) -> TipFit needs {std.tasks.Tasks} {
+    let pts=tip_samples(pin,targets)
+    let i=pin.layer-3
+    if pts.is_empty() || i==0 || i>=sections.len() {return TipFit{}}
+    let lo=256000i64
+    let hi=0i64
+    for t in pts {
+        let x=micron(if cross {t.p.y} else {t.p.x})
+        let r=micron(t.radius)+200
+        lo=std.num.min(lo,x-r)
+        hi=std.num.max(hi,x+r)
+    }
+    if hi-lo>8000 {return TipFit{}}
+    let g=LaneGrid{origin:lo,pitch:10,cross,round:true,count:((hi-lo)/10).to_u64()+1}
+    let fs=std.tasks.par_map_dynamic(sections[..i+1],3) { s => lane_field(g,sections,s.index,0) }
+    if job.brim_type=="tabs" && job.tab_overlap_mm2==0.0 {
+        let res=lane_barriers(g,sections[0].paths,micron(job.brim_width)+772,0)
+        for k in 0..g.count {
+            for r in res.rows[k] {fs[0].rows[k].push(r)}
+            strand_sort(mut fs[0].rows[k])
+        }
+    }
+    for step in [200i64,320,340] {
+        let reachable=lane_slice(g)
+        for k in 0..g.count {
+            let low=lane_low(g,k)
+            if !fold_clear(if cross {low.to_f64()*0.001} else {lane_x(g,k).to_f64()*0.001},
+                if cross {lane_x(g,k).to_f64()*0.001} else {low.to_f64()*0.001}) {continue}
+            let prev:Vec<StrandSpan> = [StrandSpan{lo:low,hi:248250}]
+            for z in 0..i {
+                let next=lane_grow(prev,fs[z].rows[k],low,step)
+                prev=move next
+                if prev.is_empty() {break}
+            }
+            reachable.rows[k]=move prev
+        }
+        let fit=tip_layout(pts,g,reachable,fs[i],step,pin.layer)
+        if fit.layer!=0 {return move fit}
+    }
+    TipFit{}
+}

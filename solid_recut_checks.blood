@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+test "closed solids verify the area of each cut before union and reject an interrupted walk" {
+    provide {std.sys.Host} {
+        let d=member_desk(adjoining_boxes("")?,StudioMember{object_id:7,instance_id:0})?
+        let count=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut count)?
+        let bin=idx.bins[0].clone()
+        assert solid_area_matches(idx.faces,bin,160.0)
+        assert !solid_area_matches(idx.faces,bin,80.0)
+        let r=combine_solids(idx.faces,bin,idx.solids,false,true)
+        assert r.valid && r.recovered && (skin_area_mm2(r.paths)-160.0).abs()<0.00001
+        assert !indexed_section(idx,bin).recovered
+        bin.faces.truncate(bin.faces.len()-1)
+        assert !combine_solids(idx.faces,bin,idx.solids,false,true).valid
+        assert !indexed_section(idx,bin).valid
+    }
+}
+
+test "closed solids keep narrow gaps and overlaps distinct on the directed retry" {
+    provide {std.sys.Host} {
+        let d=member_desk(adjoining_boxes("")?,StudioMember{object_id:7,instance_id:0})?
+        let count=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut count)?
+        for dx in [0.025f64,-2.0] {
+            let faces=idx.faces.clone()
+            for i in 0..faces.len() {
+                if idx.solids[i]==0 {continue}
+                faces[i].a.x+=dx
+                faces[i].b.x+=dx
+                faces[i].c.x+=dx
+            }
+            let s=combine_solids(faces,idx.bins[1],idx.solids,false,true)
+            assert s.valid && s.recovered
+            let want=if dx>0.0 {160.0f64} else {144.0f64}
+            assert (skin_area_mm2(s.paths)-want).abs()<0.00001
+            let p=d.plan.parts[0]
+            let v=locate(V{x:10.012,y:2.0,z:0.0},p)
+            assert (winding(edges(s.paths),v.x*1000.0,v.y*1000.0)==0)==(dx>0.0)
+        }
+    }
+}
+
+// Independent +X ray/triangle intersections in YZ. Sum oriented crossings
+// across all positive solids, including overlapping ones. Skip ambiguous rays
+// at a shared edge or within 2 microns of a surface.
+fn source_ray(idx:Index,bin:Bin,x:f64,y:f64) -> i64 {
+    let hits=0i64
+    for id in bin.faces {
+        let t=idx.faces[id.to_u64()]
+        let e=sub(t.b,t.a)
+        let f=sub(t.c,t.a)
+        let det=e.y*f.z-e.z*f.y
+        if det.abs()<1e-14 {continue}
+        let dy=y-t.a.y
+        let dz=bin.z-t.a.z
+        let u=(dy*f.z-dz*f.y)/det
+        let v=(dz*e.y-dy*e.z)/det
+        if u< -1e-10 || v< -1e-10 || u+v>1.0000000001 {continue}
+        let dist=t.a.x+u*e.x+v*f.x-x
+        if dist< -0.002 {continue}
+        if dist<0.002 || u<1e-10 || v<1e-10 || u+v>0.9999999999 {return -1}
+        hits+=if det>0.0 {1i64} else {-1i64}
+    }
+    if hits>0 {1} else {0}
+}
+
+test "closed solids compare rebuilt contours with independent mesh rays on every failed knot plane" {
+    provide {std.sys.Host} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_UPRIGHT_KNOT") else {return}
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack"])?)?
+        assert d.board.assets[0].shell_ends.len()==9
+        let tested=0u64
+        let changed=0u64
+        let failed=0u64
+        for axis in 0..6i64 {
+            let items=d.board.items.clone()
+            items[0].axis=axis
+            let job=d.job.clone()
+            job.orientation=axis
+            let plan=arrange(d.board.assets,items,job)?
+            let refs=0u64
+            let p=plan.parts[0]
+            let idx=schedule(d.board,plan,p,mut refs)?
+            for bin in idx.bins {
+                let s=indexed_section(idx,bin)
+                assert s.valid
+                if !s.recovered {continue}
+                changed+=1
+                let es=edges(s.paths)
+                let checked=0u64
+                for i in 0..40u64 {
+                    let y=p.center_y-9.8631+0.5*i.to_f64()
+                    for j in 0..40u64 {
+                        let x=p.center_x-9.7943+0.5*j.to_f64()
+                        let expected=source_ray(idx,bin,x,y)
+                        if expected<0 {continue}
+                        let at=XY{x,y}
+                        let near=false
+                        for e in es {
+                            let a=XY{x:e.a.x.to_f64()/1000.0,y:e.a.y.to_f64()/1000.0}
+                            let b=XY{x:e.b.x.to_f64()/1000.0,y:e.b.y.to_f64()/1000.0}
+                            if segment_distance_sq(at,a,b)<0.000004 {near=true;break}
+                        }
+                        if near {continue}
+                        checked+=1
+                        if winding(es,x*1000.0,y*1000.0)!=expected {failed+=1}
+                    }
+                }
+                assert checked>=1400
+                tested+=checked
+            }
+        }
+        std.sys.Stdio.eprintln("Knot rebuilt sections $changed, mesh ray comparisons $tested, disagreements $failed")
+        assert changed>=25 && failed==0
+    }
+}

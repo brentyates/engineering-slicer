@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+test "oblique disk certificate is strict at tangency and conservative on exhaustion" {
+    let t=TipTarget{p:XY{x:100.0,y:110.0},radius:0.42}
+    let wall=TipObstacle{line:strand_test_line(100.211,102.0,118.0),pad:0.632}
+    assert tip_blocked_by_edges([wall],t)
+    wall.line=strand_test_line(100.212,102.0,118.0)
+    assert !tip_blocked_by_edges([wall],t)
+    wall.line=strand_test_line(100.45,102.0,118.0)
+    let other=TipObstacle{line:strand_test_line(99.55,102.0,118.0),pad:0.632}
+    assert !tip_blocked_by_edges([wall],t) && !tip_blocked_by_edges([other],t)
+    assert tip_blocked_by_edges([wall,other],t)
+    let budget=1u64
+    assert !tip_box_closed([wall,other],t,t.p,t.radius,mut budget)
+}
+
+test "oblique parallel faces produce a bisector only on the open side" {
+    let a=WallMark{a:XY{x:120.0,y:121.0},b:XY{x:128.0,y:129.0}}
+    let b=WallMark{a:XY{x:129.0,y:128.0},b:XY{x:121.0,y:120.0}}
+    let middle=slot_bisector(a,b)
+    assert middle.is_some()
+    if middle is .Some(line) {assert line.a.x==line.a.y && line.b.x==line.b.y}
+    assert slot_bisector(a,WallMark{a:b.b,b:b.a}).is_none()
+    assert slot_bisector(WallMark{a:b.b,b:b.a},WallMark{a:a.b,b:a.a}).is_none()
+    assert slot_bisector(a,strand_test_line(126.0,130.0,120.0)).is_none()
+}
+
+test "oblique rejects a missing root shifted middle and same plane crossing" {
+    let a=WallMark{a:XY{x:80.0,y:80.0},b:XY{x:90.0,y:90.0}}
+    let b=WallMark{a:XY{x:80.0,y:80.001},b:a.b}
+    let c=strand_test_line(85.0,80.0,90.0)
+    let slots=ObliqueReport{layer:5,strokes:[a]}
+    let g=LaneGrid{}
+    assert verify_with_slots([[a],[a],[a],[]],g,slots).unsupported_layer==0
+    assert verify_with_slots([[],[a],[a]],g,slots).unsupported_layer==1
+    assert verify_with_slots([[a],[b],[a]],g,slots).unsupported_layer==2
+    assert verify_with_slots([[c,a],[a],[a]],g,slots).unsupported_layer==1
+    assert verify_lanes([[a]],g).unsupported_layer==1
+    assert verify_with_slots([[a],[a],[a],[a]],g,slots).unsupported_layer==4
+}
+
+test "oblique every intervening slice and the release gap exclude solid obstacles" {
+    provide {std.sys.Host} {
+        let p="examples/oblique.obj"
+        let job=workspace_for(p,arguments(["studio",p.clone(),"--experimental","--brim-type","no_brim"])?)?.job
+        let a=WallMark{a:XY{x:80.0,y:80.0},b:XY{x:90.0,y:90.0}}
+        let blank=Section{index:0,valid:true,paths:[]}
+        let sections:Vec<Section>=[blank.clone(),blank.clone(),blank.clone(),blank.clone()]
+        let layers:Vec<Vec<WallMark>>=[[],[],[]]
+        assert slot_clear(a,sections.view_of(),layers,2,job)
+        sections[1].paths=chamber_box(84990,82000,20,6000)
+        assert !slot_clear(a,sections.view_of(),layers,2,job)
+        let pieces=slot_spans(a,sections.view_of(),layers,2,job)
+        assert pieces.len()==2
+        for r in pieces {assert slot_clear(r,sections.view_of(),layers,2,job)}
+        sections[1].paths=[]
+        sections[3].paths=chamber_box(84800,84800,400,400)
+        assert !slot_clear(a,sections.view_of(),layers,2,job)
+        sections[3].paths=chamber_box(79000,79000,12000,12000)
+        assert !slot_clear(a,sections.view_of(),layers,2,job)
+    }
+}
+
+test "oblique follows a real channel and checks the exported diagonal on every plane" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/oblique.obj"
+        let args=arguments(["studio",p.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--support-route","short","--support-base","canopy","--brim-type","no_brim"])?
+        let d=workspace_for(p,args)?
+        slice_plate(mut d)?
+        let pin=d.stats.support_reach.roofs[0].pin.clone()
+        assert pin.layer==31 && pin.bands.len()==170
+        let bands=""
+        for i in 0..pin.bands.len() {bands.push(if pin.bands.byte(i)==50 {"2"} else {"1"})}
+        pin.bands=move bands
+        d.job.roof_pins=[pin]
+        slice_plate(mut d)?
+        let o=d.stats.canopy.oblique
+        assert d.stats.canopy.trials.len()==3 && d.stats.canopy.selected==2
+        assert o.strokes.len()==1 && o.recovered==132 && o.clearance_conflicts.is_empty()
+        assert d.stats.support_reach.far_mm2==0.0 && d.stats.support_reach.near_mm2>11.57
+        assert d.stats.strand.verified_planes==29 && d.stats.strand.verified_deposits==d.stats.strand.lines
+        let code=std.bytes.Bytes.new()
+        code.push_str("M83\n")
+        code.push_bytes(d.spool.view_of())
+        let audit=support_bearing(code)?
+        assert audit.pairs==28 && audit.miss_mm==0.0 && audit.separate_planes==0
+        for n in 1..=29u64 {
+            let plane=replay_tips(code,n.to_i64()*200)?
+            let exact=0u64
+            for l in plane.lines {
+                let m=o.strokes[0]
+                if (dist(l.a,m.a)<0.0001 && dist(l.b,m.b)<0.0001) ||
+                   (dist(l.b,m.a)<0.0001 && dist(l.a,m.b)<0.0001) {exact+=1}
+            }
+            assert exact==1
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_SLOT_STUDIO") is .Some(file) {
+            args.data.insert("reference",file)
+            args.data.insert("roof_layer","31")
+            let review=inspect_roofs(args,"")?
+            let ref=review.reference[0]
+            assert !review.passed && review.stale_layer==0 && review.reach.roofs[0].lost_samples==48
+            assert review.canopy.oblique.clearance_conflicts.len()==48
+            assert ref.clearance.checked && ref.clearance.center_to_model_mm<0.54
+            assert review.canopy.oblique.clearance.center_to_model_mm>=0.632
+            assert review.canopy.trials.len()==13 && review.canopy.selected==12
+            assert review.canopy.oblique.strokes.len()==1 && review.canopy.oblique.recovered==106
+        }
+    }
+}

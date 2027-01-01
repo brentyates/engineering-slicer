@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+test "AMS order minimizes changes and asymmetric purge against every short layer order" {
+    // Enumerate both possible visit orders on every shared layer, including
+    // schedules that choose to switch again at a layer boundary.
+    for forward in [10.0f64,90.0,170.0] {
+        let palette=Palette {colours:["#440000","#005500"],matrix:[0.0,forward,90.0,0.0],multiplier:0.5}
+        for a in 1..8u64 {
+            for b in 1..8u64 {
+                let order=choose_start(palette,a,b,true)
+                let winner=if order.selected_slot==1 {order.studio} else {order.alternate}
+                let hit=false
+                for bits in 0..(1u64 << std.num.min(a,b)) {
+                    let previous=0u64
+                    let count=0u64
+                    let purge=0.0
+                    for i in 0..std.num.max(a,b) {
+                        let first=if ((bits>>i)&1)==0 {1u64} else {2u64}
+                        for slot in [first,3-first] {
+                            if (slot==1 && i>=a) || (slot==2 && i>=b) {continue}
+                            if previous!=0 && previous!=slot {
+                                count+=1
+                                purge+=if previous==1 {forward*0.5} else {45.0}
+                            }
+                            previous=slot
+                        }
+                    }
+                    assert count>=winner.switches && purge>=winner.requested_mm3
+                    if count==winner.switches && purge==winner.requested_mm3 {hit=true}
+                }
+                assert hit && winner.switches==std.num.min(a,b)
+                assert winner.switching_seconds==57*winner.switches
+            }
+        }
+    }
+}
+
+test "AMS order keeps tied and unpriced starts stable and ignores single slots" {
+    let unknown=choose_start(Palette {},3,3,true)
+    assert unknown.selected_slot==1 && !unknown.priced && unknown.reason=="flush_unknown"
+    assert !choose_start(Palette {},0,5,true).available
+    assert !choose_start(Palette {},5,0,true).available
+    let p=Palette {colours:["#111111","#CCCCCC"],matrix:[0.0,400.0,110.0,0.0],multiplier:0.5}
+    let odd=choose_start(p,3,3,true)
+    assert odd.selected_slot==2 && odd.possible_flush_saved_mm3==145.0 && odd.reason=="less_flush"
+    assert odd.alternate.one_to_two==1 && odd.alternate.two_to_one==2
+    let even=choose_start(p,4,4,true)
+    assert even.selected_slot==1 && even.reason=="tie"
+    let base=choose_start(p,3,7,false)
+    assert base.selected_slot==1 && base.recommended_slot==1
+    let reverse=choose_start(p,4,7,false)
+    assert reverse.selected_slot==1 && reverse.recommended_slot==2
+    assert reverse.possible_seconds_saved==57 && reverse.possible_flush_saved_mm3==200.0
+}
+
+test "AMS order changes visits and tower material while preserving colors and history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let args:Vec<str> = ["studio","examples/coupon.stl","--copies","2","--filament-ids","[1,2]"]
+        let d=workspace_for(args[1],arguments(args)?)?
+        let state=snapshot(d)
+        state.items[0].scale=0.5
+        apply_change(mut d,move state,"Half height",false)?
+        assert d.plan.tools.changes.len()==21 && d.plan.tools.order.recommended_slot==2
+        command(mut d,"ams-order")?
+        assert d.job.ams_order=="auto" && d.plan.tools.changes.len()==20
+        assert d.plan.tools.first_slot[0]==2 && d.plan.tools.first_slot[1]==1
+        assert d.plan.tools.tower.layers==20 && d.plan.tools.tower.shell_slot==2
+        assert d.plan.tools.tower.material_by_slot[1]>d.plan.tools.tower.material_by_slot[0]
+        assert d.board.items[0].filament==1 && d.board.items[1].filament==2
+        edit_plate(mut d,"undo")?
+        assert d.job.ams_order=="studio" && d.plan.tools.changes.len()==21
+        edit_plate(mut d,"redo")?
+        assert d.plan.tools.changes.len()==20
+        let archive=zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?
+        let saved=Options {data:Map.new<str,str>()}
+        assert restore_process(mut saved,archive)?
+        assert ams_order_option(saved)?=="auto"
+        slice_plate(mut d)?
+        assert d.layers[0].objects[0].part==1 && d.layers[1].objects[0].part==0
+        assert d.layers[20].objects.len()==1 && d.layers[20].objects[0].part==1
+    }
+}
+
+test "AMS order is opt in and separated from reference checks on CLI and MCP" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let req=r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/coupon.stl","copies":2,"filament_ids":[1,2],"ams_order":"auto"}}}"#
+        let answer=rpc(req,root)
+        assert answer.contains(r#""parity":"experimental""#) && answer.contains(r#""selected_slot":1"#)
+        let denied=rpc(req.replace(r#""auto""#,r#""auto","reference":"invalid.gcode""#),root)
+        assert denied.contains(r#""isError":true"#)
+        let args:Vec<str> = ["plan","examples/coupon.stl","--ams-order","auto"]
+        let single:Option<Report> = try execute("plan",arguments(args)?,"")
+        assert single.is_none()
+        let invalid:Option<str> = try ams_order_option(arguments(["plan","examples/coupon.stl","--ams-order","guess"])?)
+        assert invalid.is_none()
+    }
+}

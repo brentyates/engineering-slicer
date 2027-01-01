@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct RoofBlock {
+    id:str="", label:str="", reason:str="", layer:u64=0
+}
+
+@derive(std.Json)
+struct HoleReview {
+    catalog:SideCatalog=SideCatalog{}
+    ready:Vec<HoleRoof> = [], blocked:Vec<RoofBlock> = []
+    checked_layers:u64=0
+    note:str="Each roof was checked independently on the original geometry. Pass selected ready IDs in roundness_holes to plan for combined clearance, paths and support. Printed fit and strength are unverified."
+}
+
+fn roof_block(h:HoleRoof,reason:str,layer:u64) -> RoofBlock {
+    RoofBlock{id:h.id.clone(),label:h.label.clone(),reason:reason.clone(),layer}
+}
+
+fn block_text(issue:RoofBlock) -> str {
+    let where_at=if issue.layer==0 {""} else {" at layer ${issue.layer}"}
+    "${issue.label} ${issue.reason}$where_at"
+}
+
+// Preserve layer numbers. Only section planes read by the roof guard.
+// Clipping is advisory here. Actual slicing always takes the full path.
+fn review_sections(board:Board,plan:Plan,roofs:Vec<HoleRoof>) -> Vec<Section> needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let refs=0u64
+    let idx=schedule(board,plan,plan.parts[0],mut refs)?
+    let wanted=Vec.new<bool>()
+    for bin in idx.bins {
+        let needed=false
+        for h in roofs {
+            if bin.z>=h.center_z_mm && bin.z<=h.peak_z_mm+h.cover_guard_mm {needed=true;break}
+        }
+        wanted.push(needed)
+    }
+    std.tasks.par_map_dynamic(idx.bins,4) { bin =>
+        if !wanted[bin.index] {Section{valid:false,index:bin.index,paths:[]}}
+        else {
+            indexed_section(idx,bin)
+        }
+    }
+}
+
+fn review_roofs(board:Board,job:Job) -> HoleReview needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if job.counterbore_hole_bridging!="none" || job.support_base!="standard" {
+        reject("Review roofs with standard support settings and counterbore bridging off")?
+    }
+    let probe=job.clone()
+    probe.roundness_holes.clear()
+    let plan=arrange(board.assets,board.items,probe)?
+    let result=HoleReview{catalog:measure_sides(board,probe,plan)?}
+    let possible=Vec.new<HoleRoof>()
+    for r in result.catalog.openings {
+        let limit=roof_limit(r,plan.parts[0],probe)
+        if !limit.is_empty() {
+            result.blocked.push(RoofBlock{id:r.id.clone(),label:r.label.clone(),reason:move limit})
+        } else {possible.push(roof_geometry(r,plan.parts[0],probe))}
+    }
+    if possible.is_empty() {order_blocks(mut result);return move result}
+    let sections=review_sections(board,plan,possible)?
+    for s in sections {if s.valid {result.checked_layers+=1}}
+    for h in move possible {
+        let issue=cut_round_roof(mut sections,mut h,plan,false)
+        if issue.reason.is_empty() {result.ready.push(move h)}
+        else {result.blocked.push(move issue)}
+    }
+    order_blocks(mut result)
+    move result
+}
+
+fn order_blocks(mut review:HoleReview) {
+    review.blocked.sort_by { a,b =>
+        if a.layer>0 && b.layer==0 {0u64.cmp(1u64)}
+        else if a.layer==0 && b.layer>0 {1u64.cmp(0u64)}
+        else {a.reason.cmp(b.reason)}
+    }
+}
+
+fn review_holes_command(o:Options,root:str) -> HoleReview needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks,std.sys.Env} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let d=detail_desk(o,root,true)?
+    review_roofs(d.board,d.job)?
+}
+
+// Combining individually plausible roofs can expose a neighboring opening.
+// Rebuild just the affected bands and apply cuts in the final selection order.
+fn check_roof_set(board:Board,job:Job,review:HoleReview) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if job.roundness_holes.len()<2 {return}
+    let plan=arrange(board.assets,board.items,job)?
+    let selected=Vec.new<HoleRoof>()
+    for h in review.ready {
+        if roof_selected(job.roundness_holes,h.id) {selected.push(h.clone())}
+    }
+    if selected.len()!=job.roundness_holes.len() {reject("Rescan the openings for this selection")?}
+    let sections=review_sections(board,plan,selected)?
+    selected_roofs(mut sections,review.catalog,job,mut plan)?
+}

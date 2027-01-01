@@ -1,0 +1,84 @@
+namespace engineering_slicer
+
+test "AMS purge rejects changed feed, extra axes and wrong rounded lengths" {
+    provide {std.sys.Host} {
+        assert purge_stroke(["G1 E11.5995 F299"],0,11.599472,299)?==11.5995
+        for line in ["G1 E11.5994 F299","G1 E11.5995 F300","G1 X1 E11.5995 F299","G1 E-11.5995 F299","G1 E11.5995","G1 E11.5995 F299 E1"] {
+            let amount:Option<f64>=try purge_stroke([line.clone()],0,11.599472,299)
+            assert amount.is_none()
+        }
+    }
+}
+
+test "AMS purge validates one to four pulses and the short first pulse branch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let opts=arguments(["studio",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),
+            "--filament-ids","[1,2]","--load-settings",std.path.join(dir,"two-1/settings.json")])?
+        let d=workspace_for(model,opts)?
+        let plan=d.plan
+        let reached=Set.new<u64>()
+        for volume in [3.0f64,50.0,56.99,57.01,60.0,155.0,202.4,202.5,310.0,400.0,540.0,795.0] {
+            let palette=Palette{colours:["red","blue"],matrix:[0.0,volume,volume,0.0]}
+            for slot in [1u64,2u64] {
+                let swap=swap_for(palette,slot,slot,3-slot)
+                let _seen=reached.insert(swap.pulses)
+                plan.tools.changes[slot-1]=swap.clone()
+                let script=change_text(d.change_script,plan,slot-1)?
+                let rows=Vec.new<str>()
+                for raw in script.lines() {collect_purge(mut rows,raw.trim())}
+                let remaining=plan.tools.changes.len()-slot
+                let amount=verify_purge(rows,swap,remaining)?
+                assert (amount*(std.f64.PI*0.875*0.875)-volume).abs()<0.005
+                let bad=swap
+                bad.volume_mm3+=1.0
+                let wrong:Option<f64>=try verify_purge(rows,bad,remaining)
+                assert wrong.is_none()
+            }
+        }
+        assert reached.len()==4
+    }
+}
+
+test "AMS purge checks heating, priming and progress on the final cab commands" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_AMS_CAB") else {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let model=std.path.join(root,"Roof-2-Studio-order.3mf")
+        let opts=arguments(["studio",model.clone(),"--load-settings",std.path.join(pack,"pinned05/two-1/settings.json"),
+            "--plate","supertack","--ams-order","auto"])?
+        let d=workspace_for(model,opts)?
+        slice_plate(mut d)?
+        let program=build_rehearsal(d.plan,d.job,d.layers,d.change_script,x1c_scripts()?)?
+        let out=std.bytes.Bytes.new()
+        insert_progress(mut out,program,predict_tools(program,true))
+        let source=out.to_str()?
+        let scratch=std.bytes.Bytes.new()
+        let r=verify_dual(d.plan,d.job,d.layers,source)?
+        assert r.assembled && r.first_slot==2 && r.changes==2 && r.flush_sections==7
+        assert check_progress(out,0,out.len(),program,mut scratch)?==r.progress_updates
+        for bad in [source.replace("G1 E23.7 F299","G1 E22.7 F299"),
+            source.replace("G1 E23.7 F299","G1 E23.7 F300"),
+            source.replace("M109 S240","M109 S235"),source.replace("M109 S220","M104 S220"),
+            source.replace("G1 E2 F299 ;Compensate","G1 E4 F299 ;Compensate"),
+            source.replace("G1 E2 F300\n","G1 E3 F300\n"),
+            source.replace("; FLUSH_START\n","; FLUSH_START\nG1 E5 F299\n"),
+            source.replace("M620.1 E F299 T240","M620.1 E F300 T240"),
+            source.replace("; FilamentChangeGCodeEnd","; missing purge boundary")] {
+            assert source!=bad
+            let report:Option<Rehearsal>=try verify_dual(d.plan,d.job,d.layers,bad)
+            assert report.is_none()
+        }
+        for bad in [source.replace("M190 S45","M190 S55"),source.replace("M104 S0","M104 S220"),
+            source.replace("M73 P100 R0","M73 P100 R1"),source.replace("M73 P0 R","M73 P101 R")] {
+            assert source!=bad
+            let count:Option<u64>=try check_progress(bad,0,bad.len(),program,mut scratch)
+            assert count.is_none()
+        }
+        assert scratch.len()==0
+    }
+}

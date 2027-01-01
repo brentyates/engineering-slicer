@@ -1,0 +1,112 @@
+namespace engineering_slicer
+
+// The source report uses print coordinates before placement. The editable
+// project uses the rotated sample's own scan and has a different opening ID.
+@derive(std.Json)
+struct SampleProof {
+    checked:bool=false, layers:u64=0, program_sha256:str="", project_sha256:str=""
+    source_axis:ClearanceCheck=ClearanceCheck{}, sample_axis:ClearanceCheck=ClearanceCheck{}
+    note:str="Editable fit sample. Balanced X1C SuperTack 0.20 mm, Strand supports, limited wipes and tapered edges. Only the selected through reservation is carried over. The original project and its full-height supports, tabs and other settings are separate. Clearance is simulated. Inspect adhesion, support removal and actual fit."
+}
+@derive(std.Json)
+struct SampleProjectReport {geometry:PinSampleReport,project:SampleProof}
+
+fn sample_result(s:PinSample) -> str {
+    if !s.proof.checked {return std.json.encode(s.report)}
+    std.json.encode(SampleProjectReport{geometry:s.report.clone(),project:s.proof.clone()})
+}
+
+// Interpolate both infinite lines at the extremities of the sample. Their
+// XY separation is convex in Z, so the largest error occurs at one end.
+fn same_sample_axis(a:V,b:V,x:V,y:V,height:f64) -> bool {
+    let v=sub(b,a)
+    let u=sub(y,x)
+    if !(height>0.0 && v.z.abs()>0.001 && u.z.abs()>0.001 && u.z.abs()>=0.9*length(u)) {return false}
+    for z in [0.0f64,height] {
+        let p=joint_step(a,v,(z-a.z)/v.z)
+        let q=joint_step(x,u,(z-x.z)/u.z)
+        if !(length(sub(p,q))<=0.025) {return false}
+    }
+    true
+}
+
+fn sample_match(c:SideCatalog,p:Placement,a:V,b:V) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let found=""
+    for run in c.openings {
+        let x=gauge_position(p,c.height_mm,run.start)
+        let y=gauge_position(p,c.height_mm,run.end)
+        if !same_sample_axis(a,b,x,y,p.size.z) {continue}
+        if !found.is_empty() {reject_input("Multiple opening runs match the original pin. Choose a different sample span.")?}
+        found=run.id.clone()
+    }
+    if found.is_empty() {reject_input("The sample scan could not recover the original through axis within 0.025 mm. Try a different span.")?}
+    move found
+}
+
+fn sample_job(name:str,orientation:str) -> Job needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    let o=Options{data:Map.new<str,str>()}
+    o.data.insert("plate","supertack")
+    o.data.insert("support","true")
+    o.data.insert("support_base","strand")
+    o.data.insert("limit_wipes","true")
+    o.data.insert("tapered_edges","true")
+    o.data.insert("orientation",orientation.clone())
+    editor_project_job(mut o,name,true)?
+}
+
+fn require_sample_clearance(check:ClearanceCheck) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !check.checked || check.routes.len()!=1 || check.nominal_conflicts>0 || check.wider_conflicts>0 {
+        reject_input("Sample clearance failed at nominal width or with 0.030 mm extra per edge. Review the support allowance or sample span.")?
+    }
+}
+
+fn route_pin_sample(mut sample:PinSample,source:Job,axis:i64) needs {std.sys.Stdio,std.sys.Env,std.tasks.Tasks,std.sys.Fs,std.sys.Clock} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let r=sample.report
+    if !r.checked || !source.experimental || source.pin_routes.is_empty() {fail std.Malformed{at:0}}
+    let spec=source.pin_routes[0].clone()
+    for known in source.pin_routes {if known.opening==r.opening {spec=known.clone()}}
+    if spec.opening!=r.opening || spec.entry!="through" || spec.pin_mm!=r.pin_mm || spec.radial_mm!=r.radial_mm {fail std.Malformed{at:0}}
+    // Undo a quarter turn to expose the bore to the side scanner, then
+    // restore it on the plate. In-plane turns are already baked into the STL.
+    let reverse=if axis==2 {3i64} else {2i64}
+    let m=coupon_rotation(read_mesh(sample.stl)?,reverse,0)?
+    let name="Pin-sample.stl"
+    let board=single_board(name,move m)
+    let upright=sample_job(name,"z")?
+    let scan=measure_sides(board,upright,arrange(board.assets,board.items,upright)?)?
+    let job=sample_job(name,if reverse==3 {"x"} else {"-x"})?
+    let plan=arrange(board.assets,board.items,job)?
+    let p=plan.parts[0].clone()
+    if p.axis+reverse!=5 || p.item.turns!=0 || length(sub(p.size,r.size))>0.00001 {fail std.Malformed{at:0}}
+    let shift=p.translation
+    shift.y-=2.0
+    let a=joint_step(r.axis_start,shift,1.0)
+    let b=joint_step(r.axis_end,shift,1.0)
+    let local=spec.clone()
+    local.opening=sample_match(scan,p,a,b)?
+    job.pin_routes.push(move local)
+    let d=Desk{board:move board,plan:move plan,job:move job,camera:Camera{},model:name.clone(),machine:"x1c",layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    slice_plate(mut d)?
+    if !d.preview || d.plan.pin_axes.len()!=1 || finish_blocked(d.feed_check) || passage_blocked(d.stats.passage_checks) ||
+        d.stats.support_access.unresolved || d.stats.support_access.enclosed_moves>0 {reject_input("Sample preview or support access requires review.")?}
+    let actual=d.plan.parts[0]
+    let pin=d.plan.pin_axes[0]
+    if actual.axis!=p.axis || actual.item.turns!=0 || length(sub(actual.translation,p.translation))>0.000001 ||
+        !same_sample_axis(a,b,pin.start,pin.end,p.size.z) {reject_input("Sample placement or fitted axis changed during slicing.")?}
+    let scripts=x1c_scripts()?
+    let code=checked_plate(preview_archive(d,scripts)?)?
+    let original=PinAudit{opening:r.opening.clone(),label:r.label.clone(),required_mm:spec.pin_mm+2.0*spec.radial_mm,
+        start:a,end:b,model:PinLimit{diameter_mm:r.diameter_mm},removable:PinLimit{diameter_mm:r.diameter_mm}}
+    let source_axis=project_clearance(code,d.plan.layers,d.plan.step,[move original],[move spec],0.030)?
+    require_sample_clearance(source_axis)?
+    let raw=model_archive(d.board,d.plan,d.job)?
+    let restored=saved_job(raw,true)?
+    let check=ProjectCheck{plate:"supertack"}
+    check.clearance.edge_mm=0.030
+    check_reopened(mut check,raw,move restored,scripts,code,d.stats.passage_checks)?
+    if !check.passed || !check.exact {reject_input("Could not reproduce the routed sample program after reopening.")?}
+    require_sample_clearance(check.clearance)?
+    sample.proof=SampleProof{checked:true,layers:check.layers,program_sha256:check.program_sha256.clone(),
+        project_sha256:hex_digest(std.crypto.sha256(raw)),source_axis:move source_axis,sample_axis:check.clearance.clone()}
+    sample.project=move raw
+}

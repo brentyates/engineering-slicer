@@ -1,0 +1,65 @@
+namespace engineering_slicer
+
+test "MCP recovery identifies repeated targets and accepts an explicit correction" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let intent=opt(corner_options()?,"intent","")
+        let request="{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"plan\",\"arguments\":{\"model\":\"examples/mount-16.obj\",\"plate\":\"supertack\",\"experimental\":true,\"orientation\":\"z\",\"support\":true,\"intent\":$intent,\"copy_bridge\":\"H32,H2,H8,H2\"}}}"
+        let reply=rpc(request,root)
+        let result=std.json.Value.parse(reply)?.get("result") ?? .Null
+        let content=result.get("structuredContent") ?? .Null
+        let patch=content.get("suggestion") ?? .Null
+        let target=(patch.get("copy_bridge") ?? .Null).as_str() ?? ""
+        assert target=="H32,H2,H8" && reply.contains("H2 repeats a selected fastener.")
+        assert reply.contains(r#""code":"duplicate_passage""#) && reply.contains(r#""isError":true"#)
+        let ok=rpc(request.replace("H32,H2,H8,H2",target),root)
+        assert ok.contains(r#""isError":false"#) && !ok.contains("duplicate_passage")
+        let missing=rpc(request.replace("H32,H2,H8,H2","H32,H66"),root)
+        assert missing.contains("Unknown passage 'H66'") && missing.contains(r#""suggestion":{}"#)
+        let wrong=rpc(request.replace("H32,H2,H8,H2","H32,H1"),root)
+        assert wrong.contains("H1 needs two unassigned sections") && !wrong.contains("duplicate_passage")
+        assert duplicate_patch("a,b,c")=="{}" && duplicate_patch("A,B,B,B")=="{}"
+    }
+}
+
+test "MCP recovery keeps paths and untrusted text out of error replies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let req=r#"{"id":"a","method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/coupon.stl","walls":17}}}"#
+        let bounds=rpc(req,root)
+        assert bounds.contains(r#""field":"walls""#) && bounds.contains("integer between 1 and 16")
+        let denied=rpc(req.replace("examples/coupon.stl","../private-data.stl"),root)
+        assert denied.contains("path_scope") && !denied.contains("private-data") && !denied.contains(root)
+        let bad=rpc(req.replace("walls",r#"x\nprivate-data"#),root)
+        assert !bad.contains("private-data") && bad.contains(r#""isError":true"#)
+        assert std.json.Value.parse(bad)?.is_object() && !bad.contains("\n")
+        let o=Options{data:Map.new<str,str>()}
+        assert !input_issue(0,"Earlier warning",o,"plan").contains("Earlier")
+        assert !input_issue(std.u64.MAX,"First\nSecond",o,"plan").contains("First")
+        let ok=rpc(req.replace("17","2"),root)
+        assert ok.contains(r#""isError":false"#) && !ok.contains("integer between")
+        assert rpc(r#"{"id":3,"method":"tools/call","params":{"name":"plan","arguments":[]}}"#,root).contains(r#""code":"arguments""#)
+        assert rpc(r#"{"id":3,"method":"tools/call","params":{"name":"bad"}}"#,root).contains("-32602")
+        assert rpc(r#"{"id":4,"method":"ping"}"#,root).contains(r#""result":{}"#)
+    }
+}
+
+test "MCP recovery never proposes changing a reference or a non-wipe move" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=Options{data:Map.new<str,str>()}
+        let msg="Invalid X1C feed F35098.19 near layer 10. Expected 0 < F ≤ 30000 mm/min."
+        assert input_issue(std.u64.MAX,msg,o,"estimate").contains(r#""suggestion":{}"#)
+        assert input_issue(std.u64.MAX,"$msg During wipe.",o,"package").contains(r#""suggestion":{}"#)
+        o.data.insert("reference","control.3mf")
+        assert input_issue(std.u64.MAX,"$msg During wipe.",o,"estimate").contains(r#""suggestion":{}"#)
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let root=std.path.resolve(".")?
+            let request=r#"{"id":21,"method":"tools/call","params":{"name":"estimate","arguments":{"model":"examples/thin-rib.obj","orientation":"z","plate":"supertack","gap_speed":0}}}"#
+            let problem=rpc(request,root)
+            assert problem.contains("near layer 10") && problem.contains(r#""code":"wipe_feed""#)
+            assert problem.contains(r#""suggestion":{"limit_wipes":true}"#)
+            let ok=rpc(request.replace(r#""gap_speed":0"#,r#""gap_speed":0,"limit_wipes":true"#),root)
+            assert ok.contains(r#""isError":false"#) && ok.contains(r#""above_limit":0"#)
+        }
+    }
+}

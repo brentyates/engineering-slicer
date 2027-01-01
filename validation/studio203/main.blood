@@ -1,0 +1,81 @@
+namespace studio_pair
+
+// A separate CLI fixture. Never feed Studio's G-code into the generator.
+fn fields(src:str) -> Map<str,str> fails {std.json.Bad,std.Malformed} {
+    let c=std.json.Cursor.new(src)
+    let result=Map.new<str,str>()
+    loop {
+        let .Some(f)=c.next_field()? else {break}
+        result.insert(f.key_str()?,std.text.from_utf8_slice(f.value.raw()?)?)
+    }
+    move result
+}
+
+fn serialize(settings:Map<str,str>) -> str {
+    let parts=Vec.new<str>()
+    let keys=Vec.new<str>()
+    for key in settings.keys_view() {keys.push(key.clone())}
+    keys.sort()
+    for key in keys {
+        let value=settings.get(key) ?? "null"
+        parts.push("${std.json.encode(key)}:$value")
+    }
+    "{${std.text.join(parts,",")}}"
+}
+
+fn silent(code:str) -> str {
+    let lines=Vec.new<str>()
+    for row in code.split("\n") {
+        if !row.contains("M1006") {lines.push(row.clone())}
+    }
+    std.text.join(lines,"\n")
+}
+
+fn resolve(mut settings:Map<str,str>,folder:str,name:str,depth:u64) needs {std.sys.Fs} fails {std.json.Bad,std.Malformed,std.sys.IoError} {
+    if depth>14 || name.is_empty() || name.contains("/") || name.contains("\\") {fail std.Malformed{at:0}}
+    let data=fields(std.sys.Fs.read_text(std.path.join(folder,"$name.json"))?)?
+    if data.lookup("inherits") is .Some(base) {
+        resolve(mut settings,folder,std.json.decode<str>(base)?,depth+1)?
+    }
+    // Same variant as the historical single-spool procedure. Keep the
+    // common change-filament and timelapse scripts from the parent machine.
+    if data.lookup("include") is .Some(raw) {
+        for item in std.json.decode<Vec<str>>(raw)? {
+            if item.ends_with(" machine_start_gcode") || item.ends_with(" machine_end_gcode") || item.ends_with(" layer_change_gcode") {
+                resolve(mut settings,folder,item,depth+1)?
+            }
+        }
+    }
+    for key in data.keys_view() {
+        if key=="inherits" || key=="include" {continue}
+        let val=data.get(key) ?? "null"
+        if key.ends_with("_gcode") && val.starts_with("\"") {
+            settings.insert(key.clone(),std.json.encode(silent(std.json.decode<str>(val)?)))
+        } else {settings.insert(key.clone(),val.clone())}
+    }
+}
+
+pub fn main() -> u8 fails {std.Malformed,std.json.Bad,std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        if args.len()<2 || args.len()>3 {return 2}
+        let support=if args.len()==3 {args[2].clone()} else {""}
+        if !support.is_empty() && support!="--support" && support!="--normal-support" {return 2}
+        let root=args[0]
+        let out=args[1]
+        for kind in ["machine","process","filament"] {
+            let name=if kind=="machine" {"Bambu Lab X1 Carbon 0.4 nozzle"} else if kind=="process" {"0.20mm Standard @BBL X1C"} else {"Generic PLA"}
+            let settings=Map.new<str,str>()
+            resolve(mut settings,std.path.join(root,kind),name,0)?
+            if kind=="process" {
+                settings.insert("curr_bed_type",std.json.encode("Supertack Plate"))
+                if !support.is_empty() {settings.insert("enable_support",std.json.encode("1"))}
+                if support=="--normal-support" {settings.insert("support_type",std.json.encode("normal(auto)"))}
+            }
+            let path=std.path.join(out,"$kind.json")
+            if std.sys.Fs.exists(path)? {return 2}
+            std.sys.Fs.write_atomic(path,std.bytes.of_str(serialize(settings)))?
+        }
+        0
+    }
+}

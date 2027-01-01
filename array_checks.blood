@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+test "bolt array compares all sixteen indexed seats to exhaustive geometry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/mount-16.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental"])?
+        let d=workspace_for(path,o)?
+        let scan=features(o,"")?
+        assert scan.intent.features.len()==32 && scan.counterbore_options.len()==16
+        let stack=sections_for(d.board,d.job,mut d.plan)?
+        let p=d.plan.parts[0]
+        let mesh=d.board.assets[0]
+        let index=seat_lookup(mesh,p,stack[0],16)
+        assert !index.cells.is_empty() && index.rings.len()==40
+        for j in 0..16u64 {
+            let k=2*j+1
+            let .Some(full)=named_seat(mesh,stack[0],scan.intent,p,k,2,SeatLookup{},d.plan) else {assert false;return}
+            let .Some(fast)=named_seat(mesh,stack[0],scan.intent,p,k,2,index,d.plan) else {assert false;return}
+            assert std.json.encode(full)==std.json.encode(fast)
+            assert fast.pocket.measured && fast.pocket.mesh_depth_mm==4.0 && fast.mesh_passage_mm>4.39
+        }
+        // A large horizontal triangle between sampled planes must remain
+        // visible to all queries, including the shared broad-face list.
+        let blocked=mesh.clone()
+        blocked.fine.push(Tri{a:V{x: -110.0,y: -90.0,z:1.01},b:V{x:110.0,y: -90.0,z:1.01},c:V{x:0.0,y:110.0,z:1.01}})
+        let obstruction=seat_lookup(blocked,p,stack[0],16)
+        assert !obstruction.broad.is_empty()
+        assert named_seat(blocked,stack[0],scan.intent,p,1,2,obstruction,d.plan).is_none()
+        assert named_seat(blocked,stack[0],scan.intent,p,31,2,obstruction,d.plan).is_none()
+    }
+}
+
+test "bolt array reserves only contours contained by a single window" {
+    let seats=Vec.new<Counterbore>()
+    let paths=Vec.new<i64>()
+    for j in 0..4u64 {
+        let b=Bore{x:32.0+18.0*j.to_f64(),y:32.0,radius:2.2}
+        let s=seat_geometry(1,21,2,b,Bore{x:b.x,y:b.y,radius:4.2})
+        seats.push(s)
+        for value in seat_window(s,0.0) {paths.push(value)}
+    }
+    assert windows_cover(paths,seats)
+    subtract_windows(mut paths,seats)
+    assert paths.is_empty()
+    // Vertices in separate windows do not imply coverage of the span.
+    let band:Vec<i64>=[4i64,32000,31000,50000,31000,50000,33000,32000,33000]
+    assert !windows_cover(band,seats)
+    let original=band.clone()
+    for s in seats {original=diff(original,seat_window(s,0.0))}
+    subtract_windows(mut band,seats)
+    assert !band.is_empty() && band==original
+    let over=seat_window(seats[0],0.0)
+    over[1]-=1
+    assert !windows_cover(over,seats)
+}
+
+test "bolt array mixed intent protects twelve selected holes and retains cosmetic supports" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/mount-16.obj"
+        let o=arguments(["plan",path.clone(),"--recipe","examples/mount-16.json","--orientation","z","--experimental","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        assert d.stats.support_layers==19 && d.stats.passage_checks.len()==12
+        let films=0u64
+        for g in d.stats.passage_checks {
+            if g.after_film {films+=1;assert g.bridge_moves==26} else {assert g.bridge_moves==42}
+            assert g.layers_checked==40 && g.clear_mm>=4.2 && g.head.clear_mm>=8.0 && g.head.depth_mm==4.0
+        }
+        assert films==4 && !passage_blocked(d.stats.passage_checks)
+        command(mut d,"head-seat-12")?
+        assert d.camera.seat==12 && d.current+1==d.stats.passage_checks[11].head.tight_layer
+        let s=d.plan.counterbores[11]
+        let layer=d.layers[8].objects[0].clone()
+        // The arc passes 3.6 mm from the center. Both endpoints lie
+        // beyond the head. Endpoint-only pruning would miss this.
+        layer.arcs.push(Bend{offset:XY{x: -4.0,y:0.0},radius:4.0,sweep: -std.f64.PI,segments:20,error_mm:0.0})
+        layer.lines.push(Stroke{kind:.Inner,arc:layer.arcs.len().to_u32(),a:XY{x:s.x+4.0,y:s.y+7.6},b:XY{x:s.x-4.0,y:s.y+7.6}})
+        d.layers[8].objects[0]=move layer
+        let stats=Stats{}
+        let bad:Option<std.bytes.Bytes> = try preview_body(d,MachineScripts{},mut stats)
+        assert bad.is_none() && stats.passage_checks[11].head.tight_layer==9
+        assert stats.passage_checks[11].head.clear_mm<7.2 && stats.passage_checks[11].clear_mm>4.35
+    }
+}
+
+test "bolt array automatic open and film modes verify every shoulder" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=arguments(["plan","examples/mount-16.obj","--orientation","z","--experimental","--plate","supertack","--support"])?
+        for mode in ["partiallybridge","sacrificiallayer"] {
+            o.data.insert("counterbore_hole_bridging",mode.clone())
+            let run=execute("plan",o,"")?
+            assert run.stats.support_mm3==0.0 && run.stats.passage_checks.len()==16
+            for g in run.stats.passage_checks {
+                assert g.passage==0 && g.layers_checked==40 && g.after_film==(mode=="sacrificiallayer")
+                assert g.head.depth_mm==4.0 && g.clear_mm>4.38
+            }
+        }
+    }
+}

@@ -1,0 +1,186 @@
+namespace engineering_slicer
+
+// First-layer single-bead tabs. The inner end deliberately touches a
+// suspended wall. Reserve 2.30 mm of exposed handle beyond the contact.
+// Keep the tab separate from *all* existing first-plane extrusions.
+@derive(Copy,std.Json)
+struct LandingTab {
+    handle:XY,tip:XY,bed_clearance_mm:f64,upper_clearance_mm:f64
+}
+
+@derive(std.Json)
+struct LandingTabs {
+    checked:bool=false,slotted:u64=0,verified:u64=0,tried:u64=0,tabs:Vec<LandingTab> = []
+    slot_width_mm:f64=0.0,slot_gap_mm:f64=0.0,verified_slots:u64=0
+    contact_bound_mm2:f64=0.0
+    open_before_mm:f64=0.0,open_after_mm:f64=0.0
+    longest_before_mm:f64=0.0,longest_after_mm:f64=0.0
+    miss_before_mm:f64=0.0,miss_after_mm:f64=0.0
+}
+
+fn landing_offset(p:XY,u:XY,t:f64) -> XY {
+    reach_point(XY{x:p.x+t*u.x,y:p.y+t*u.y})
+}
+
+// Only accept directions leaving the section, with room under the
+// entire handle. Test against both raw boundaries and fitted strokes.
+fn landing_direction(p:XY,bed:Vec<WallMark>,upper:Vec<WallMark>,support:Vec<WallMark>,
+    outline:Vec<Edge>,rim:Vec<WallMark>) -> Option<LandingTab> {
+    let best=0.0f64
+    let result:Option<LandingTab>=.None
+    if tab_clearance(p,p,bed)<0.43 {return .None}
+    // Prefer crossing the wall. Where an existing foot or a concave
+    // corner blocks the handle, let only the end cap meet the wall.
+    for tip in [-0.12f64,0.16] {
+      for i in 0..32u64 {
+        let (s,c)=std.f64.sin_cos(i.to_f64()*std.f64.PI/16.0)
+        let u=XY{x:c,y:s}
+        let a=landing_offset(p,u,3.2+tip)
+        let b=landing_offset(p,u,tip)
+        let q=landing_offset(p,u,0.9+tip)
+        if a.x<5.0 || a.x>249.0 || a.y<23.0 || a.y>248.0 ||
+           (a.x.min(b.x)<19.0 && a.y.min(b.y)<31.0) {continue}
+        if winding(outline,q.x*1000.0,q.y*1000.0)!=0 || tab_clearance(q,a,rim)<0.28 {continue}
+        let handle=tab_clearance(q,a,upper)
+        if handle<0.54 {continue}
+        let root=tab_clearance(a,b,bed)
+        if root<0.60 {continue}
+        let above=tab_clearance(a,b,support)
+        if above<0.60 {continue}
+        let rank=handle.min(1.0)+root.min(1.0)+above.min(1.0)
+        if rank<=best {continue}
+        best=rank
+        result=.Some(LandingTab{handle:a,tip:b,bed_clearance_mm:root,upper_clearance_mm:above.min(handle)})
+      }
+      if result.is_some() {break}
+    }
+    result
+}
+
+fn landing_walls(upper:Layer) -> WallPlane {
+    let w=WallPlane{}
+    for line in upper.lines {
+        if line.dry || (line.kind!=.Wall && line.kind!=.Inner && line.kind!=.Overhang) {w.joined=false;continue}
+        if line.seam || !w.joined {w.cuts.push(w.trace.marks.len())}
+        w.joined=true
+        let n=1u64
+        if line.arc!=0 {
+            let bend=upper.arcs[line.arc.to_u64()-1]
+            n=(bend.sweep.abs()*(bend.radius/0.016).sqrt()).ceil().max(1.0).to_u64()
+        }
+        let a=reach_point(line.a)
+        for i in 1..=n {
+            let b=if i==n {reach_point(line.b)} else {reach_point(arc_point(line.a,upper.arcs[line.arc.to_u64()-1],i.to_f64()/n.to_f64()))}
+            w.trace.marks.push(WallMark{a,b})
+            a=b
+        }
+    }
+    move w
+}
+
+fn landing_measure(base:WallTrace,w:WallPlane,mut open:MissRun) -> Bearing {
+    bearing_detail(base,w.trace,w.cuts.view_of(),2,0.40,0.20,mut open)
+}
+
+fn landing_at(r:MissRun,w:WallPlane,fraction:f64) -> XY {
+    let left=r.length_mm*fraction
+    for i in r.first_mark..=r.last_mark {
+        let a=if i==r.first_mark {r.start} else {w.trace.marks[i].a}
+        let b=if i==r.last_mark {r.end} else {w.trace.marks[i].b}
+        let d=dist(a,b)
+        if d>=left && d>0.0 {return tower_between(a,b,left/d)}
+        left-=d
+    }
+    r.end
+}
+
+fn plan_landings(base:Layer,upper:Layer,paths:Vec<i64>) -> LandingTabs needs {std.sys.Stdio} fails {std.Malformed} {
+    plan_contact(base,upper,paths,false)?
+}
+
+fn plan_contact(base:Layer,upper:Layer,paths:Vec<i64>,slots:bool) -> LandingTabs needs {std.sys.Stdio} fails {std.Malformed} {
+    let report=LandingTabs{checked:true}
+    let bed=WallTrace{marks:tab_marks(base,false)}
+    for mark in tab_marks(base,true) {bed.marks.push(mark)}
+    let top=tab_marks(upper,false)
+    let support=tab_marks(upper,true)
+    let walls=landing_walls(upper)
+    let rim=Vec.new<WallMark>()
+    let outline=edges(paths)
+    for e in outline {
+        rim.push(WallMark{a:XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001},
+                          b:XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}})
+    }
+    if bed.marks.is_empty() || rim.is_empty() || walls.trace.marks.is_empty() ||
+        bed.marks.len()+top.len()+support.len()+rim.len()>50000 {reject("Landing tabs need a bounded two-layer model and wall paths")?}
+    let open=MissRun{}
+    let score=landing_measure(bed,walls,mut open)
+    report.open_before_mm=score.open_mm
+    report.longest_before_mm=score.longest_mm
+    report.miss_before_mm=score.miss_mm
+    // Prioritize missing starts and ends. Also try the middle of the
+    // longest gap, even if that gap already has two flanks.
+    for _ in 0..4u64 {
+        let tried=Vec.new<XY>()
+        if open.length_mm>=0.60 {
+            if !open.before {tried.push(open.start)}
+            if !open.after {tried.push(open.end)}
+        }
+        if score.longest_mm>=2.0 {tried.push(landing_at(score.longest,walls,0.5))}
+        if open.length_mm>=2.0 {tried.push(landing_at(open,walls,0.5))}
+        if score.longest_mm>=4.0 {
+            tried.push(landing_at(score.longest,walls,0.33))
+            tried.push(landing_at(score.longest,walls,0.67))
+        }
+        let found=false
+        for p in tried {
+            report.tried+=1
+            let .Some(tab)=landing_direction(p,bed.marks,top,support,outline,rim) else {continue}
+            let old=bed.marks.len()
+            bed.marks.push(WallMark{a:tab.handle,b:tab.tip})
+            let next_open=MissRun{}
+            let next=landing_measure(bed,walls,mut next_open)
+            if next.open_mm>score.open_mm+0.001 || next.longest_mm>score.longest_mm+0.001 ||
+                next.miss_mm>score.miss_mm-0.20 {
+                bed.marks.truncate(old)
+                continue
+            }
+            open=next_open
+            score=next
+            report.tabs.push(tab)
+            report.contact_bound_mm2+=tab_capsule(0.904)
+            found=true
+            break
+        }
+        if !found {break}
+    }
+    report.open_after_mm=score.open_mm
+    report.longest_after_mm=score.longest_mm
+    report.miss_after_mm=score.miss_mm
+    if slots {slot_landings(mut report,mut bed,walls,base,top,support,outline,rim)}
+    move report
+}
+
+fn place_landings(mut layer:Layer,report:LandingTabs) {
+    if report.tabs.is_empty() {return}
+    let lines=Vec.new<Stroke>()
+    for i in 0..report.tabs.len() {
+        let t=report.tabs[i]
+        let width=if i+report.slotted>=report.tabs.len() && report.slot_width_mm<0.50 {report.slot_width_mm.to_f32()} else {0.0f32}
+        lines.push(Stroke{a:t.handle,b:t.tip,kind:.Brim,width})
+    }
+    for line in layer.lines {lines.push(line)}
+    layer.lines=move lines
+}
+
+fn check_landings(src:[u8],layer:Layer,report:LandingTabs) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let count=check_linear_grid(src,layer.lines,1,false,0.20,.Brim,"Brim")?
+    if !report.checked || count!=report.tabs.len() {reject("Landing tab count changed during export")?}
+    for i in 0..count {
+        let t=report.tabs[i]
+        if layer.lines[i].kind!=.Brim || dist(layer.lines[i].a,t.handle)>0.0001 || dist(layer.lines[i].b,t.tip)>0.0001 {
+            reject("Landing geometry differs from the reviewed strokes")?
+        }
+    }
+    count
+}

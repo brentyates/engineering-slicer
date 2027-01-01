@@ -1,0 +1,165 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct CrownPass {layer:u64,z_mm:f64,from:XY,to:XY}
+
+@derive(std.Json)
+struct MixedCase {
+    layers:u64,top_mm:f64,seconds:f64,grams:f64,elapsed_ms:f64
+    motion:MotionAudit,strand:StrandReport,reach:SupportReach
+    band:BandCase,bridges:Vec<CrownPass>
+    access:SupportAccess,anchor:WallAnchor=WallAnchor{}
+}
+@derive(std.Json)
+struct MixedReport {
+    start_z:f64,end_z:f64,center:XY,radius_mm:f64
+    standard:MixedCase,trial:MixedCase,delta_seconds:f64,delta_grams:f64
+    note:str="Offline reslice only. Single upright STL, X1C 0.4 mm PLA, SuperTack, 5 top and bottom layers, Strand support. Times and grams are full program estimates. Wall scores use the model alone including the return layer. Bridge rows are straight passes intersecting the disk. No printable file or physical verification."
+}
+
+fn crown_passes(code:[u8],spans:Vec<LayerSpan>,window:BandWindow,center:XY,radius:f64) -> Vec<CrownPass> {
+    let rows=Vec.new<CrownPass>()
+    let p=XY{x:0.0,y:0.0}
+    let bridge=false
+    for i in window.first-1..window.last {
+        let pos=spans[i].begin
+        while pos<spans[i].end {
+            let end=std.num.min(spans[i].end,std.bytes.find(code,pos,spans[i].end,"\n"))
+            let row=code[pos..end]
+            pos=end+1
+            if at_bytes(row,0,"; FEATURE: ") {bridge=std.bytes.eq(row,"; FEATURE: Bridge")}
+            if row.len()<4 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+            let w=motion_words(row[3..])
+            let q=p
+            if w.has_x {q.x=w.x.to_f64()}
+            if w.has_y {q.y=w.y.to_f64()}
+            if bridge && i>=window.first && row[1]==49 && w.e>0.0 && (w.has_x || w.has_y) &&
+               segment_distance_sq(center,p,q)<=radius*radius {
+                rows.push(CrownPass{layer:i+1,z_mm:replay_z(window.band,i+1,0.2),from:reach_point(p),to:reach_point(q)})
+            }
+            p=q
+        }
+    }
+    move rows
+}
+
+fn mixed_case(d:Desk,scripts:MachineScripts,g:MixedGrid,center:XY,radius:f64,trial:bool,save:bool,target:WallTarget,mut payload:Vec<u8>) -> MixedCase needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    let clock=std.time.Timer.start()
+    let job=d.job.clone()
+    job.mode="measure"
+    job.output=""
+    let plan=d.plan.clone()
+    if trial {apply_band(mut plan,g)?}
+    let sections=sections_for(d.board,job,mut plan)?
+    let last=g.after+g.blocks*(if trial {5u64} else {3u64})+1
+    if last>plan.layers || plan.empty_top!=0 {reject("Missing model on return from fine layers")?}
+    let support=if trial {mixed_support(sections[0],plan,job)} else {support_plan(job,plan,sections)}
+    let prior=Vec.new<Vec<WallMark>>()
+    let anchor=WallAnchor{}
+    if trial && target.z>0.0 {anchor=plan_wall_anchor(target,plan,sections[0].view_of(),mut support.masks[0],mut prior)?}
+    let scan=BranchScan{}
+    let result=mixed_program(d.board,job,plan,sections,support,scripts,g,center,radius,trial,last,move anchor,prior,save,mut payload,mut scan)?
+    result.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+    move result
+}
+
+// An automatic trial shares immutable section geometry and the same
+// support plan across both emissions, changing only the selected strokes.
+fn mixed_program(board:Board,job:Job,plan:Plan,sections:Vec<Vec<Section>>,support:SupportPlan,scripts:MachineScripts,
+    g:MixedGrid,center:XY,radius:f64,trial:bool,last:u64,move anchor:WallAnchor,prior:Vec<Vec<WallMark>>,
+    save:bool,mut payload:Vec<u8>,mut scan:BranchScan) -> MixedCase needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    let clock=std.time.Timer.start()
+    let box=profile_bounds(plan,job)?
+    let issue=WallIssue{}
+    let timings=Timing{}
+    let layers=Vec.new<PlateLayer>()
+    let body=std.bytes.Bytes.new()
+    let stats=run_supported(job,plan,sections,support,mut issue,mut timings,mut layers,mut body,true,scripts,false)?
+    if trial {
+        let strand=stats.strand
+        if !strand.checked || strand.unsupported_layer>0 || strand.lines!=strand.clearance_lines ||
+           strand.lines!=strand.verified_deposits || strand.layers!=strand.verified_planes {
+            reject("Mixed support stroke count disagrees with clearance or emitted paths")?
+        }
+        let empty=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+        for j in 1..std.num.min(plan.layers,3) {
+            if j<gap_steps(g,j) {
+                let before=stats.support_reach.requested_mm2
+                measure_target(mut stats.support_reach,support.mixed_roofs[j-1],empty,j+1,[],false,0)
+                stats.support_reach.below_gap_mm2+=stats.support_reach.requested_mm2-before
+            }
+        }
+    }
+    let footprint=FirstFootprint{}
+    let state=FilamentState{}
+    let motion=replay_schedule(body.view_of(),plan.layers,scheduled_layers(plan),stats.strokes,scripts,job.finish,
+        job.layer,plan.finish_axis,mut footprint,mut state,plan.band)?
+    verify_support_feed(if support.cap_supports {30} else {job.support_cap},stats.support_deposits,motion.support_feed)?
+    cover_experimental(mut box,footprint)?
+    check_footprint(mut footprint,planned_leveling(box)?)?
+    let top=layer_z(plan,plan.layers-1)
+    let code=machine_program(box,top,job.build_plate,scripts,body,stats)?
+    let schedule=predict_x1c(code)
+    let spans=layer_spans(code.view_of())
+    if spans.len()!=plan.layers {reject("Program differs from mixed schedule")?}
+    let band=BandCase{source_sha256:hex_digest(std.crypto.sha256(code.view_of()))}
+    let bridges=Vec.new<CrownPass>()
+    if g.blocks>0 {
+        let window=BandWindow{first:g.after,last,step:0.20,band:plan.band}
+        let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.0}
+        let _scan=scan_window(code.view_of(),mut scene,mut window)?
+        window.program=band.source_sha256.clone()
+        window.seconds=band_seconds(code.view_of(),spans[g.after].begin,spans[last-1].begin)
+        band=band_compare(window,window,center,radius)?
+        bridges=crown_passes(code.view_of(),spans,window,center,radius)
+    }
+    if scan.enabled {scan_branches(code.view_of(),mut scan)?}
+    if anchor.layer>0 {measure_wall_anchor(code.view_of(),plan.band,prior,support.masks[0],mut anchor)?}
+    if save {
+        apply_prediction(mut stats,schedule)
+        stats.x1c_motion=motion.clone()
+        payload=priced_archive(board,plan,job,code,schedule,stats,"",box)?
+    }
+    MixedCase{anchor:move anchor,layers:plan.layers,top_mm:top,seconds:schedule.total,grams:schedule.volume_mm3*0.00124,
+        elapsed_ms:clock.elapsed_ns().to_f64()/1e6,motion:move motion,strand:move stats.strand,
+        reach:move stats.support_reach,access:move stats.support_access,band:move band,bridges:move bridges}
+}
+
+fn mixed_input(o:Options,root:str) -> (Desk,MixedGrid,XY,f64) needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    for key in o.data.keys_view() {
+        if !among(["model","start_z","blocks","x","y","radius","experimental","anchor_x","anchor_y","anchor_z"],key) {reject("Unexpected mixed-band option")?}
+    }
+    let z=real(o,"start_z",0.0,0.2,245.0)?
+    let k=band_start(z)?
+    let blocks=integer(o,"blocks",1,1,5)?
+    let center=XY{x:real(o,"x",-1.0,0.0,256.0)?,y:real(o,"y",-1.0,0.0,256.0)?}
+    let radius=real(o,"radius",0.0,0.5,128.0)?
+    let path=opt(o,"model","")
+    if radius<=0.0 || center.x<0.0 || center.y<0.0 || !(path.ends_with(".stl") || path.ends_with(".STL")) ||
+       !flag(o,"experimental",false)? {reject("Use --experimental with one upright STL, a center and radius")?}
+    let opts=arguments(["studio",path.clone(),"--experimental","--plate","supertack","--bottom","5","--orientation","z",
+        "--support","--support-base","strand","--support-route","short"])?
+    let desk=scoped_desk(path,opts,root)?
+    let g=MixedGrid{after:1+3*k,blocks}
+    let probe=desk.plan.clone()
+    apply_band(mut probe,g)?
+    (move desk,g,center,radius)
+}
+
+fn mixed_band(o:Options,root:str) -> MixedReport needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let (desk,g,center,radius)=mixed_input(o,root)?
+    let z=g.after.to_f64()*0.20
+    let blocks=g.blocks
+    let unused=Vec.new<u8>()
+    let scripts=x1c_scripts()?
+    let target=wall_target(o)?
+    let trial=mixed_case(desk,scripts,g,center,radius,true,false,target,mut unused)?
+    let standard=mixed_case(desk,scripts,g,center,radius,false,false,WallTarget{},mut unused)?
+    if micron(standard.top_mm)!=micron(trial.top_mm) || standard.layers+2*blocks!=trial.layers {
+        reject("Mixed reslice changed the top or removed layers")?
+    }
+    let seconds=trial.seconds-standard.seconds
+    let grams=trial.grams-standard.grams
+    MixedReport{start_z:z,end_z:z+0.6*blocks.to_f64(),center,radius_mm:radius,standard:move standard,trial:move trial,
+        delta_seconds:seconds,delta_grams:grams}
+}

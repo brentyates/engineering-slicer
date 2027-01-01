@@ -1,0 +1,153 @@
+namespace engineering_slicer
+
+// This is a geometric diagnostic only. The raw G-code checks have no tolerance.
+fn within_projection(a:Vec<XY>,b:Vec<XY>,limit:f64) -> bool {
+    if a.len()<3 || b.len()<3 {return false}
+    for q in a {
+        let near=false
+        for j in 0..b.len() {
+            if segment_distance_sq(q,b[j],b[(j+1)%b.len()])<=limit*limit {near=true;break}
+        }
+        if !near {return false}
+    }
+    true
+}
+
+test "projected shell bridges the idler grid from the unsliced OBJ" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+            let settings=std.path.join(pack,"pinned05/complex-1/settings.json")
+            let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",settings])?)?
+            let refs=0u64
+            let part=d.plan.parts[0]
+            let idx=schedule(d.board,d.plan,part,mut refs)?
+            let sections=cut_instance(idx,d.job,0)?
+            prepare_slopes(mut sections,idx,d.job,part)
+            let lower=projected_interior(sections[10].slope,[],d.job,37707.0,0.2)
+            let inside=shell_clip(lower,brim_miter(sections[9].slope,10.0),.Intersection)
+            let band=shell_band(inside,sections,10,d.job,37707.0,0.2)
+            let rest=shell_clip(band.sparse,foot_wall(band.solid,-10.0),.Difference)
+            let grid=band_grid(foot_wall(rest,20353.0),40707.96,0.15,false)
+            let found=upper_bridge(sections,10,d.job,0.2,37707.0,lower,band.sparse,grid)
+            let a=projected_interior(sections[11].slope,[],d.job,37707.0,0.2)
+            let top=projected_interior(sections[15].projection,sections[16].projection,d.job,37707.0,0.2)
+            // Studio fill_expolygons at layers 12 and 16, in cache order.
+            assert integer_ring(a)==[8,951401,-550407,951400,204760,796335,188635,530263,152075,
+                291291,109647,82422,61095,82422,-294002,896742,-603541]
+            assert integer_ring(top)==[15,966791,-555492,966791,-388554,821209,-330229,766222,-298282,
+                625738,-159768,765709,-20527,820832,11545,966792,70254,966791,240953,669419,218680,
+                380513,188636,97813,148684,97813,-457920,526083,-620714,895220,-625067]
+            // Cached fill_expolygons in the recess and the two future
+            // sections that define the shell around its tapered channel.
+            assert projected_sections(sections[14].projection,sections[15].projection,d.job,37707.0,0.2)==
+                [16,962944,-554218,962943,-345361,925162,-330225,870182,-298282,729697,-159766,869670,
+                -20523,924768,11534,962943,26890,962944,232879,773379,218680,484453,188634,218387,
+                152075,93965,129985,93965,-416941,630042,-620714,891369,-623796]
+            assert projected_sections(sections[17].projection,sections[18].projection,d.job,37707.0,0.2)==
+                [17,974487,-558032,974487,-474960,613291,-330228,558303,-298280,417820,-159767,557794,
+                -20522,612900,11537,942590,144167,974487,156999,974487,251684,768383,241665,461501,
+                218680,172572,188634,105508,179420,105508,-539879,318165,-620714,902912,-627610]
+            assert projected_sections(sections[18].projection,sections[19].projection,d.job,37707.0,0.2)==
+                [21,978334,-559304,978334,-369457,910876,-360207,821100,-343045,864312,-472464,509328,
+                -330227,454345,-298282,313847,-159754,453836,-20523,508951,11542,863139,154001,820311,
+                24396,910197,41616,978334,50978,978334,256925,664424,241665,357541,218680,109356,
+                192871,109356,-580858,214206,-620714,906760,-628881]
+            // The second opening retains the shallow turn between the anchor lines.
+            let upper=single_ring([11,951400,76000,869204,158196,837379,126370,758328,141786,704289,132191,
+                650244,122595,576918,158486,530263,152075,490679,145047,317377,105422,951401,-528604])
+            assert found.len()==upper.len()
+            assert within_projection(found,upper,4.0) && within_projection(upper,found,4.0)
+            let band2=reinforce_band(lower,band,found,37707.0)
+            let expected=single_ring([23,909856,-433733,913694,-437571,913693,60381,909856,64218,909856,117544,
+                947553,79847,947553,160908,945233,158247,878344,149056,879652,147748,855428,144419,857153,146145,
+                843547,144275,843240,144227,604922,101915,604542,101838,397868,54584,397372,54454,312193,29074,306619,23663,
+                228401,-213069,233864,-224547,909856,-481508])
+            let actual=canonical_contour(band2.sparse)
+            let target=canonical_contour(expected)
+            assert actual.len()==target.len()
+            for i in 0..actual.len() {assert (actual[i]-target[i]).abs()<=2}
+            assert !reinforced_grid(band2,40707.96,0.15,false).is_empty()
+            assert upper_bridge(sections,10,d.job,0.2,37707.0,lower,band.sparse,[]).is_empty()
+            d.job.project_top=false
+            assert upper_bridge(sections,10,d.job,0.2,37707.0,lower,band.sparse,grid).is_empty()
+        }
+    }
+}
+
+test "bridge construction needs a connected set of anchor intervals" {
+    let box=single_ring([4,0,0,240000,0,240000,280000,0,280000])
+    let split=single_ring([8,0,0,240000,0,240000,80000,60000,80000,60000,130000,240000,130000,240000,280000,0,280000])
+    assert anchored_strip(split,box,box,[],45000.0,40000.0).is_empty()
+    assert anchor_heading(box,[])==0.0
+    assert anchor_hits(split,120000.0,false).len()==4
+}
+
+test "a thick bridge uses the adjusted round strand section and a continuous scan" {
+    let zone=single_ring([4,0,0,490000,0,490000,420000,0,420000])
+    let scan=internal_scans(GridBridge{zone:move zone,heading:std.f64.PI*0.5})
+    assert scan.len()==19
+    for i in 0..scan.len() {
+        assert scan[i].kind==.Bridge && scan[i].fixed_speed
+        assert (scan[i].width.to_f64()-0.43999).abs()<0.00001
+        if i>0 {assert dist(scan[i].a,scan[i-1].b)<1e-6}
+    }
+}
+
+test "two grid intervals join along one edge and anchor at both ends" {
+    let field=single_ring([5,347957,46044,298825,34808,220041,11331,147141,-209302,883031,-489032])
+    let grid=band_grid(field,40707.96,0.15,true)
+    assert grid.len()==6
+    assert dist(grid[0],XY{x:2.13664,y: -0.07968})<1e-6
+    assert dist(grid[5],XY{x:6.95937,y: -3.01937})<1e-6
+    let island=single_ring([5,931047,182181,917299,180751,921172,148664,909182,147016,931047,125151])
+    let hook=split_grid(island,40707.96,0.15)
+    assert hook.len()==8 && dist(hook[0],hook[7])<1e-6
+    assert dist(hook[0],XY{x:9.26289,y:1.29908})<1e-6
+    assert split_grid(island,40707.96,0.0).is_empty()
+}
+
+test "a surface opening can leave two separate bottom projections" {
+    let current=single_ring([10,1022232,-580688,1022232,276398,891358,262788,622613,225860,380374,182852,
+        168681,134450,4907,85651,3894,82581,3894,-304528,940197,-660435])
+    let lower=single_ring([10,1018384,-579416,1018384,265187,995318,262788,726572,225860,484333,182852,
+        272640,134450,108868,85651,47,-243699,47,-263548,965712,-630620])
+    let both=exposed_strips(current,lower,0.42,37707.0)
+    assert both.len()==2
+    let strip=if both[0].len()==4 {0u64} else {1u64}
+    assert both[1-strip].len()==15
+    assert canonical_contour(both[strip])==canonical_contour(single_ring([4,972846,-631326,2009,-262287,2009,-305828,940651,-662625]))
+}
+
+test "four grid passes connect around the recess with two independent anchors" {
+    let field=single_ring([22,934895,-543077,934895,-447896,706212,-356273,703519,-354958,647213,-322246,
+        643083,-319093,498952,-176952,498879,-142630,642510,227,646689,3432,703113,36260,705779,37565,934895,129724,
+        934895,193391,813297,180746,817168,148667,638632,124133,400853,81916,194866,34819,106623,8525,106623,-233430,931053,-546812])
+    let points=contour_grid(field,40707.96,0.15)
+    assert points.len()==18
+    assert dist(points[0],XY{x:6.64543,y: -3.32314})<1e-8
+    assert dist(points[17],XY{x:8.15032,y:1.66363})<1e-8
+    assert dist(points[7],XY{x:1.06623,y:0.08525})<1e-8
+    assert contour_grid(field,40707.96,0.0).is_empty()
+    assert contour_grid([],40707.96,0.15).is_empty()
+}
+
+test "overhangs below the cooling floor still consume their full time" {
+    let bands:Vec<SpeedBand>=[SpeedBand{nominal:10.0,length:10.0},SpeedBand{nominal:100.0,length:88.0}]
+    assert cooling_limit(bands,0.0,5.0,20.0)==1318
+}
+
+test "grid connector clearance skips the clipped ends of sparse strokes" {
+    let ends:Vec<XY>=[XY{x:0.0,y:0.0},XY{x:1000.0,y:0.0}]
+    assert blocked_walk(XY{x:500.0,y:-200.0},XY{x:500.0,y:200.0},ends,100.0)
+    assert blocked_walk(XY{x:400.0,y:79.0},XY{x:600.0,y:79.0},ends,100.0)
+    assert !blocked_walk(XY{x:400.0,y:81.0},XY{x:600.0,y:81.0},ends,100.0)
+    assert !blocked_walk(XY{x:50.0,y:-200.0},XY{x:50.0,y:200.0},ends,100.0)
+    assert !blocked_walk(XY{x:500.0,y:-200.0},XY{x:500.0,y:200.0},ends,300.0)
+}
+
+test "projection bounds preserve crossings and trim remote intermediate points" {
+    let wall=single_ring([4,0,0,100,0,100,100,0,100])
+    let upper=single_ring([6,10,10,150,10,170,40,150,80,10,80,5,45])
+    assert integer_ring(projection_clip(upper,wall))==[5,10,10,150,10,150,80,10,80,5,45]
+}

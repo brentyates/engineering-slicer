@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+fn replay_axis(id:str,y:f64) -> PinAudit {
+    PinAudit{opening:id.clone(),label:id.clone(),required_mm:1.6,
+        start:V{x:10.0,y,z:0.1},end:V{x:12.0,y,z:0.1},
+        model:PinLimit{diameter_mm:2.0},removable:PinLimit{diameter_mm:2.0}}
+}
+
+fn replay_spec(id:str) -> GaugeSpec {
+    GaugeSpec{opening:id.clone(),pin_mm:1.4,radial_mm:0.1}
+}
+
+fn replay_lines() -> str {
+    "; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.4\nG1 Z0.2\nG1 X10 Y11.1\nG1 X12 Y11.1 E0.1\n; FEATURE: support\nG1 X10 Y8.98\nG1 X12 Y8.98 E0.1\n"
+}
+
+test "reopened projects distinguish a support near miss from permanent material" {
+    provide {std.sys.Host} {
+        let code=replay_lines()
+        let axes:Vec<PinAudit> = [replay_axis("A",10.0),replay_axis("B",12.12)]
+        let specs:Vec<GaugeSpec> = [replay_spec("B"),replay_spec("A")]
+        let check=project_clearance(code,1,0.2,axes,specs,0.03)?
+        assert check.checked && check.nominal_conflicts==0 && check.wider_conflicts==2
+        let p=check.routes[0]
+        assert p.label=="A" && p.nominal.fits && !p.wider.fits
+        assert (p.nominal.margin_mm-0.020).abs()<0.001 && (p.wider.margin_mm+0.010).abs()<0.001
+        assert p.wider.removable_role=="support" && p.wider.removable_layer==1 && p.wider.model_margin_mm>0.06
+        assert check.routes[1].wider.model_margin_mm<0.0 && check.routes[1].wider.removable_margin_mm>0.0
+        assert !axes[0].checked
+        let zero=project_clearance(code,1,0.2,axes,specs,0.0)?
+        for x in zero.routes {assert std.json.encode(x.nominal)==std.json.encode(x.wider)}
+        let little=project_clearance(code,1,0.2,axes,specs,0.01)?
+        assert little.wider_conflicts==0 && little.routes[0].wider.margin_mm>0.0
+    }
+}
+
+test "width trials clip newly overlapping end disks and keep bridge depth fixed" {
+    provide {std.sys.Host} {
+        let axis=replay_axis("A",10.0)
+        let spec=replay_spec("A")
+        let code="; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.4\nG1 Z0.2\nG1 X12.22 Y9\nG1 X12.22 Y11 E0.1\n"
+        let c=project_clearance(code,1,0.2,[axis.clone()],[spec.clone()],0.03)?
+        assert c.routes[0].nominal.model_layer==0 && c.routes[0].wider.model_layer==1 && c.wider_conflicts==1
+        let bridge=code.replace("Outer wall","Bridge").replace("12.22","11")
+        let pins:Vec<PinAudit> = [axis.clone(),axis.clone()]
+        audit_pin_cases(bridge,layer_spans(bridge),0.2,mut pins,1,0.03)?
+        assert pins[0].model.height_mm==pins[1].model.height_mm && pins[1].model.height_mm==0.4
+        assert (pins[1].model.width_mm-0.46).abs()<1e-8
+    }
+}
+
+test "project clearance rejects inconsistent requests and leaves undeclared fit unknown" {
+    provide {std.sys.Host} {
+        let code=replay_lines()
+        let a=replay_axis("A",10.0)
+        let req=replay_spec("A")
+        let empty=project_clearance(code,1,0.2,[],[],0.03)?
+        assert !empty.checked
+        let stale:Option<ClearanceCheck>=try project_clearance(code,1,0.2,[a.clone()],[replay_spec("B")],0.03)
+        let absent:Option<ClearanceCheck>=try project_clearance(code,1,0.2,[a.clone()],[],0.03)
+        let mismatch:Option<ClearanceCheck>=try project_clearance(code,2,0.2,[a.clone()],[req.clone()],0.03)
+        let duplicate:Option<ClearanceCheck>=try project_clearance(code,1,0.2,[a.clone(),a.clone()],[req.clone(),req.clone()],0.03)
+        assert stale.is_none() && absent.is_none() && mismatch.is_none() && duplicate.is_none()
+        assert edge_form("pin_edge_mm=0.03")? == 0.03
+        for text in ["pin_edge_mm=-0.1","pin_edge_mm=0.201","pin_edge_mm=NaN","pin_edge_mm=0.03&extra=1","bad=0.03"] {
+            let bad:Option<f64>=try edge_form(text)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "support allowance is per opening and does not inflate the mechanical gauge" {
+    provide {std.sys.Host} {
+        let a=replay_axis("A",10.0)
+        let b=replay_axis("B",12.0)
+        let axes:Vec<PinAudit> = [a.clone(),b.clone()]
+        let raw=r#"[{"opening":"B","pin_mm":1.4,"radial_mm":0.1,"support_extra_mm":0.03},{"opening":"A","pin_mm":1.4,"radial_mm":0.1}]"#
+        let requests=parse_gauges(raw)?
+        let lanes=support_reservations(axes,requests)
+        assert lanes[0].required_mm==1.6 && (lanes[1].required_mm-1.66).abs()<1e-9
+        assert axes[1].required_mm==1.6 && requests[1].support_extra_mm==0.0
+        for value in ["-0.01","0.201"] {
+            let invalid:Option<Vec<GaugeSpec>>=try parse_gauges(raw.replace("0.03",value))
+            assert invalid.is_none()
+        }
+        let code=replay_lines()
+        let report=project_clearance(code,1,0.2,axes,requests,0.03)?
+        assert report.routes[0].support_extra_mm==0.0 && report.routes[1].support_extra_mm==0.03
+        assert report.nominal_conflicts==1
+        assert tools_list().contains("support_extra_mm") && tools_list().contains("pin_edge_mm")
+    }
+}

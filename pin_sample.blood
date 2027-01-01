@@ -1,0 +1,215 @@
+namespace engineering_slicer
+
+// Geometry only. A short sample cannot inherit full-height support, cooling
+// or motion. Keep the original pin in the rotated mesh's local coordinates.
+@derive(std.Json)
+struct PinSampleReport {
+    checked:bool=false, opening:str="", label:str="", pin_mm:f64=0.0, radial_mm:f64=0.0
+    span_mm:f64=0.0, base_layers:u64=0, drop_mm:f64=0.0, contact_mm2:f64=0.0
+    size:V=origin3(), volume_mm3:f64=0.0, source_mm3:f64=0.0
+    diameter_mm:f64=0.0, protected_radius_mm:f64=0.0, protected_faces:u64=0, triangles:u64=0
+    axis_start:V=origin3(), axis_end:V=origin3(), stl_sha256:str=""
+    note:str="Geometry only. Keep this orientation. The cut base replaces part of the model. Generate new supports and inspect the first layer. Matching local facets cannot establish matching toolpaths, strength or physical fit."
+}
+struct PinSample { report:PinSampleReport=PinSampleReport{}, stl:Vec<u8>=[], failed:bool=false, proof:SampleProof=SampleProof{}, project:Vec<u8>=[] }
+
+namespace engineering_slicer
+
+fn coupon_rotation(m:Mesh,axis:i64,turns:u64) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    let bytes=header()
+    let item=Piece{source:0,name:"",turns}
+    for i in 0..m.faces.len()+m.fine.len() {
+        let t=joint_face(m,i)
+        write_face(mut bytes,Tri{a:linear_part(t.a,item,axis),b:linear_part(t.b,item,axis),c:linear_part(t.c,item,axis)})
+    }
+    finish_mesh(mut bytes)?
+}
+
+fn coupon_edge(m:Mesh,axis:i64,edge:f64) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    let side=coupon_rotation(m,axis,0)?
+    if edge>=side.hi.z {return m.clone()}
+    let h=edge-side.lo.z
+    let back=if axis==1 {1i64} else if axis%2==0 {axis+1} else {axis-1}
+    let s=cut_specimen(side,h,true)?
+    coupon_rotation(read_mesh(s.stl)?,back,0)?
+}
+
+// The sample must retain the complete set of directed facets inside the protected cylinder,
+// including submicron faces and the original binary32 coordinates.
+@derive(Copy,Eq,Hash)
+struct CouponFace { a:Key,b:Key,c:Key }
+fn coupon_faces(mesh:Mesh,a:V,b:V,r:f64,mut clearance:f64) -> Set<CouponFace> {
+    let faces=Set.new<CouponFace>()
+    let frame=entry_frame(a,b)
+    clearance=256.0
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let f=joint_face(mesh,i)
+        clearance=entry_radius(frame,f,clearance)
+        let inside=true
+        for p in [f.a,f.b,f.c] {
+            let q=entry_project(frame,p)
+            if q.x*q.x+q.y*q.y>r*r || q.z<0.0 || q.z>frame.limit {inside=false;break}
+        }
+        if inside {let _=faces.insert(CouponFace{a:source_key(f.a),b:source_key(f.b),c:source_key(f.c)})}
+    }
+    clearance=(clearance*2000.0+1e-8).floor()/1000.0
+    move faces
+}
+
+fn coupon_contact(mesh:Mesh) -> f64 {
+    let area=0.0f64
+    for t in mesh.faces {
+        if t.a.z==mesh.lo.z && t.b.z==mesh.lo.z && t.c.z==mesh.lo.z {
+            area+=lid_turn(t.a,t.b,t.c).abs()*0.5
+        }
+    }
+    area
+}
+
+// Choose the lowest cut with a usable planar footprint on the original
+// 0.20 mm schedule. Stop rather than consuming the whole part.
+fn coupon_base(mesh:Mesh,lo:f64,mut r:PinSampleReport) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    let first=((mesh.lo.z-lo)*5.0).max(0.0).floor().to_u64()
+    for i in first..first+18 {
+        let level=lo+i.to_f64()*0.2
+        if level>mesh.hi.z-1.4 {break}
+        if level<mesh.lo.z-1e-6 {continue}
+        let candidate:Option<Mesh>=provide {std.sys.Stdio.Capture} {
+            let trial:Option<Mesh>=try coupon_edge(mesh,1,-level)
+            move trial
+        }
+        let .Some(g)=move candidate else {continue}
+        let area=coupon_contact(g)
+        if area<40.0 || (g.lo.z-level).abs()>0.0005 {continue}
+        r.contact_mm2=area
+        r.base_layers=i
+        r.drop_mm=g.lo.z-lo
+        return move g
+    }
+    reject("No closed sample with 40 mm² of planar base. Try a larger span.")?
+    fail std.Malformed{at:0}
+}
+
+fn make_pin_sample(mesh:Mesh,p:Placement,pin:PinAudit,spec:GaugeSpec,span:f64) -> PinSample needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(span>=12.0 && span<=60.0) || p.item.scale!=1.0 || p.item.filament!=1 || p.axis<0 || p.axis>5 ||
+        spec.opening!=pin.opening || spec.entry!="through" || !paired_source(mesh) || mesh.skipped!=mesh.fine.len() {
+        reject("Choose a through pin on a closed unscaled first-spool mesh and a span of 12 to 60 mm.")?
+    }
+    let t=p.translation
+    t.y-=2.0
+    let a=sub(pin.start,t)
+    let b=sub(pin.end,t)
+    let v=sub(b,a)
+    let full=coupon_rotation(mesh,p.axis,p.item.turns)?
+    if v.z.abs()<0.90*length(v) || v.z.abs()<0.001 || a.z.min(b.z)>full.lo.z || a.z.max(b.z)<full.hi.z {
+        reject("Rotate the part so the through-pin axis is close to vertical and spans the part height.")?
+    }
+    let c=joint_step(a,v,((full.lo.z+full.hi.z)*0.5-a.z)/v.z)
+    let radius=pin.model.diameter_mm*0.5+0.20
+    let gauge=0.0f64
+    let keep=coupon_faces(full,a,b,radius,mut gauge)
+    if gauge<spec.pin_mm+2.0*spec.radial_mm-1e-9 {reject("Insufficient source diameter on this axis.")?}
+    if keep.is_empty() {reject("No nearby opening faces to preserve.")?}
+    let half=span*0.5
+    let low=coupon_edge(full,3,half-c.x)?
+    let high=coupon_edge(low,2,half+c.x)?
+    let far=coupon_edge(high,4,half+c.y)?
+    let patch=coupon_edge(far,5,half-c.y)?
+    let r=PinSampleReport{opening:pin.opening.clone(),label:pin.label.clone(),pin_mm:spec.pin_mm,radial_mm:spec.radial_mm,
+        span_mm:span,protected_radius_mm:radius,protected_faces:keep.len(),axis_start:a,axis_end:b}
+    let small=coupon_base(patch,full.lo.z,mut r)?
+    validate(small)?
+    if !coupon_connected(small) {reject("Sample has detached shells. Change the span.")?}
+    if !paired_source(small) || small.skipped!=small.fine.len() {reject("Sample is not a closed surface")?}
+    let measured=0.0f64
+    let after=coupon_faces(small,a,b,radius,mut measured)
+    if measured!=gauge {reject("Sample cut changed the available mesh diameter.")?}
+    r.diameter_mm=measured
+    if keep.len()!=after.len() {reject("Cut changes the pin wall. Try a larger sample.")?}
+    for face in keep.items_view() {
+        if !after.contains(face) {reject("A protected pin facet changed. Try a larger sample.")?}
+    }
+    let bytes=header()
+    r.triangles=small.faces.len()+small.fine.len()
+    r.size=sub(small.hi,small.lo)
+    for i in 0..r.triangles {
+        let f=joint_face(small,i)
+        r.volume_mm3+=facet_volume(f)
+        write_face(mut bytes,f)
+    }
+    for i in 0..full.faces.len()+full.fine.len() {r.source_mm3+=facet_volume(joint_face(full,i))}
+    if !(r.volume_mm3>0.0 && r.volume_mm3<r.source_mm3) {reject("Sample did not reduce the model volume")?}
+    let _=finish_mesh(mut bytes)?
+    r.stl_sha256=hex_digest(std.crypto.sha256(bytes))
+    r.checked=true
+    PinSample{report:move r,stl:std.bytes.Bytes.into_vec(move bytes)}
+}
+
+@derive(Copy,Eq,Hash)
+struct CouponLink {a:Key,b:Key}
+
+// Require one shell connected across full edges. A lone shared vertex
+// cannot be relied on to keep a fragment attached during handling.
+fn coupon_connected(mesh:Mesh) -> bool {
+    let parent=Vec.new<u64>()
+    let active=Map.new<CouponLink,u64>()
+    let count=mesh.faces.len()+mesh.fine.len()
+    if count==0 {return false}
+    let groups=count
+    for i in 0..count {
+        let f=joint_face(mesh,i)
+        parent.push(i)
+        let a=source_key(f.c)
+        for p in [f.a,f.b,f.c] {
+            let b=source_key(p)
+            if active.remove(CouponLink{a:b,b:a}) is .Some(k) {
+                let m=grid_root(mut parent,i)
+                let n=grid_root(mut parent,k)
+                if m!=n {parent[m]=n;groups-=1}
+            } else {active.insert(CouponLink{a,b},i)}
+            a=b
+        }
+    }
+    groups==1 && active.len()==0
+}
+
+fn through_sample(board:Board,plan:Plan,job:Job,opening:str,span:f64) -> PinSample needs {std.sys.Stdio} fails {std.Malformed} {
+    if !job.experimental || job.machine!="x1c" || job.build_plate!="supertack" || job.layer!=0.20 ||
+        job.initial_height!=0.2 || !job.fixed_layers || job.sample_layers!=0 || board.items.len()!=1 || plan.parts.len()!=1 ||
+        plan.pin_axes.len()!=job.pin_routes.len() || opening.is_empty() {
+        reject("Use one sliced experimental X1C SuperTack 0.20 mm part with a reserved through pin.")?
+    }
+    let p=plan.parts[0]
+    for spec in job.pin_routes {
+        if spec.opening!=opening || spec.entry!="through" {continue}
+        for pin in plan.pin_axes {
+            if pin.opening==opening {return make_pin_sample(board.assets[p.item.source],p,pin,spec,span)?}
+        }
+    }
+    reject("Choose the full opening ID of a through pin reserved in this project.")?
+    fail std.Malformed{at:0}
+}
+
+fn pin_sample_command(o:Options,root:str) -> str needs {std.sys.Fs,std.sys.Stdio,std.tasks.Tasks,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    for key in o.data.keys_view() {
+        if !among(["model","opening","experimental","output","span_mm"],key) {reject("Unknown pin sample option $key")?}
+    }
+    let file=scoped(root,opt(o,"model",""))?
+    let out=scoped(root,opt(o,"output",""))?
+    let routed=out.ends_with(".3mf") && !out.ends_with(".gcode.3mf")
+    if !file.ends_with(".3mf") || (!out.ends_with(".stl") && !routed) || std.sys.Fs.exists(out)? {reject_input("Choose an editable .3mf input and a new .stl or editable .3mf output.")?}
+    let span=real(o,"span_mm",26.5,12.0,60.0)?
+    let raw=std.sys.Fs.read(file)?
+    let job=saved_job(raw,flag(o,"experimental",false)?)?
+    if job.pin_routes.is_empty() {reject("Reserve a through pin in the project first.")?}
+    let board=checked_board("plate.3mf",raw,false)?
+    for m in board.assets {validate(m)?}
+    let plan=arrange(board.assets,board.items,job)?
+    reserve_axes(board,job,mut plan)?
+    let sample=through_sample(board,plan,job,opt(o,"opening",""),span)?
+    if routed {
+        route_pin_sample(mut sample,job,plan.parts[0].axis)?
+        std.sys.Fs.write_atomic(out,sample.project)?
+    } else {std.sys.Fs.write_atomic(out,sample.stl)?}
+    sample_result(sample)
+}

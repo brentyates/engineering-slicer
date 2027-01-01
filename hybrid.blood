@@ -1,0 +1,186 @@
+namespace engineering_slicer
+
+// Keep the Standard perimeter and roof. A side rail may share a
+// straight stem in the interior of a tall, uninterrupted support volume.
+@derive(std.Json)
+struct HybridReport {
+    checked:bool=false, branches:u64=0, layers_changed:u64=0
+    omitted:u64=0, saved_mm:f64=0.0, aligned_bed:bool=false, extra_bed_mm:f64=0.0
+}
+
+struct HybridLayer {
+    inset:Vec<i64> = [], rails:Vec<Stroke> = []
+    links:Vec<HybridLink> = []
+}
+
+@derive(Copy)
+struct HybridLink {
+    side:i64=0, below:u64=0, height:u64=1
+    shift:f64=0.0, omit:bool=false
+}
+
+// A conservative box test also rejects holes entirely between the rails.
+// Keep both the disappearing rail and the swept fork outside the full
+// reach radius of every requested contact, including the rounding margin.
+fn hybrid_clear(boundary:Vec<Edge>,targets:Vec<RoofStrip>,left:f64,right:f64,low:f64,high:f64) -> bool {
+    for t in targets {
+        let y=t.row.to_f64()*0.25+0.125
+        if y>=low-1.70 && y<=high+1.70 && t.left<=right+1.70 && t.right>=left-1.70 {return false}
+    }
+    let x0=micron(left)-390
+    let x1=micron(right)+390
+    let y0=micron(low)-390
+    let y1=micron(high)+390
+    for e in boundary {
+        if (e.a.x<x0 && e.b.x<x0) || (e.a.x>x1 && e.b.x>x1) ||
+           (e.a.y<y0 && e.b.y<y0) || (e.a.y>y1 && e.b.y>y1) {continue}
+        return false
+    }
+    true
+}
+
+fn hybrid_column(x:f64) -> u64 {(x/1.68).round().clamp(0.0,159.0).to_u64()}
+
+fn hybrid_index(lines:Vec<Stroke>) -> Vec<Vec<u64>> {
+    let bins=Vec.new<Vec<u64>>()
+    for _ in 0..160u64 {bins.push([])}
+    for i in 0..lines.len() {bins[hybrid_column(lines[i].a.x)].push(i)}
+    move bins
+}
+
+fn hybrid_layer(mask:Vec<i64>,targets:Vec<RoofStrip>) -> HybridLayer {
+    if mask.is_empty() {return HybridLayer{}}
+    let inset=offset(mask,-0.21)
+    let rails=Vec.new<Stroke>()
+    hatch_rows(mut rails,offset(inset,-0.42),90.0,1.68,.Support,0.0,false,false,true)
+    let boundary=edges(inset)
+    let bins=hybrid_index(rails)
+    let links=Vec.new<HybridLink>()
+    for s in rails {
+        let low=s.a.y.min(s.b.y)
+        let high=s.a.y.max(s.b.y)
+        let lane=hybrid_column(s.a.x)
+        let link=HybridLink{}
+        if high-low>=3.0 && lane%3!=1 && lane<159 {
+            let side=if lane%3==0 {-1i64} else {1i64}
+            let center=if side<0 {lane+1} else {lane-1}
+            for j in bins[center] {
+                let m=rails[j]
+                if (s.a.x-m.a.x-side.to_f64()*1.68).abs()>0.00001 {continue}
+                if m.a.y.min(m.b.y)>low || m.a.y.max(m.b.y)<high {continue}
+                if hybrid_clear(boundary,targets,s.a.x.min(m.a.x),s.a.x.max(m.a.x),low,high) {
+                    link=HybridLink{side}
+                }
+                break
+            }
+        }
+        links.push(link)
+    }
+    HybridLayer{inset:move inset,rails:move rails,links:move links}
+}
+
+fn hybrid_join(lower:HybridLayer,upper:HybridLayer) -> Vec<HybridLink> {
+    let bins=hybrid_index(lower.rails)
+    let links=upper.links.clone()
+    for j in 0..links.len() {
+        if links[j].side==0 {continue}
+        let s=upper.rails[j]
+        for k in bins[hybrid_column(s.a.x)] {
+            let m=lower.rails[k]
+            if lower.links[k].side!=links[j].side || (m.a.x-s.a.x).abs()>0.04 {continue}
+            if (m.a.y.min(m.b.y)-s.a.y.min(s.b.y)).abs()>0.04 ||
+               (m.a.y.max(m.b.y)-s.a.y.max(s.b.y)).abs()>0.04 {continue}
+            links[j].height=lower.links[k].height+1
+            links[j].below=k
+            break
+        }
+    }
+    move links
+}
+
+fn hybrid_branch(mut stack:Vec<HybridLayer>) -> HybridReport {
+    let report=HybridReport{checked:true}
+    for i in 1..stack.len() {
+        if stack[i].rails.is_empty() || stack[i-1].rails.is_empty() {continue}
+        let joined=hybrid_join(stack[i-1],stack[i])
+        stack[i].links=move joined
+    }
+    // Each rail has a unique predecessor. Leave the first two and last
+    // two levels intact at every discontinuity. Eight intermediate levels
+    // divide the last 1.68 mm, with at most 0.32 mm including grid drift.
+    let end=stack.len()
+    while end>0 {
+        end-=1
+        for j in 0..stack[end].links.len() {
+            let tip=stack[end].links[j]
+            if tip.height<24 || tip.shift!=0.0 || tip.omit {continue}
+            report.branches+=1
+            let k=j
+            for depth in 0..(tip.height-2) {
+                let i=end-depth
+                let link=stack[i].links[k]
+                stack[i].links[k].height=0
+                if depth>=2 && depth<=9 {
+                    stack[i].links[k].shift=-link.side.to_f64()*(depth-1).to_f64()*0.175
+                } else if depth>9 {
+                    stack[i].links[k].omit=true
+                }
+                k=link.below
+            }
+        }
+    }
+    for layer in mut stack {
+        let kept=Vec.new<Stroke>()
+        let changed=false
+        for j in 0..layer.rails.len() {
+            let link=layer.links[j]
+            let s=layer.rails[j]
+            if link.omit {
+                report.omitted+=1
+                report.saved_mm+=dist(s.a,s.b)
+                changed=true
+                continue
+            }
+            if link.shift!=0.0 {
+                s.a.x+=link.shift
+                s.b.x+=link.shift
+                changed=true
+            }
+            kept.push(s)
+        }
+        if changed {report.layers_changed+=1}
+        layer.rails=move kept
+        layer.links=[]
+    }
+    move report
+}
+
+// A 0.50 mm first line on Standard's 2 mm grid can leave the next
+// layer's 1.68 mm grid unsupported. Align only for equal masks, without
+// a contact request, when every new rail pairs with a layer-two rail.
+fn hybrid_foot(mask:Vec<i64>,upper:Vec<Stroke>,mut report:HybridReport) -> HybridLayer {
+    if upper.is_empty() || report.branches==0 {return HybridLayer{}}
+    let inset=offset(mask,-0.25)
+    let interior=offset(inset,-0.5)
+    let bed=Vec.new<Stroke>()
+    hatch_rows(mut bed,interior,90.0,1.68,.Support,-upper[0].a.x,false,true,true)
+    if bed.len()!=upper.len() {return HybridLayer{}}
+    let extra=0.0f64
+    for i in 0..bed.len() {
+        let a=upper[i]
+        let b=bed[i]
+        if (a.a.x-b.a.x).abs()>0.001 ||
+            (a.a.y.min(a.b.y)-b.a.y.min(b.b.y)).abs()>0.20 ||
+            (a.a.y.max(a.b.y)-b.a.y.max(b.b.y)).abs()>0.20 {return HybridLayer{}}
+        extra+=dist(b.a,b.b)
+    }
+    let original=Vec.new<Stroke>()
+    hatch_rows(mut original,interior,90.0,2.0,.Support,0.0,false,false,true)
+    for s in original {extra-=dist(s.a,s.b)}
+    if extra*1.25>=report.saved_mm {return HybridLayer{}}
+    report.aligned_bed=true
+    report.extra_bed_mm=extra
+    report.layers_changed+=1
+    report.saved_mm-=extra
+    HybridLayer{inset:move inset,rails:move bed}
+}

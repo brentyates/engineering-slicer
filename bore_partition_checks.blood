@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+// A junction is the common endpoint of two consecutive arc deposits.
+// Preserve layer and wall order and require correct winding. A travel,
+// retraction or linear extrusion breaks the pair.
+fn coupon_junctions(program:str) -> Vec<XY> fails {std.Malformed} {
+    let rows=Vec.new<XY>()
+    let layer=0u64
+    let visit=0u64
+    let wall=false
+    let previous=false
+    let last=XY{x:0.0,y:0.0}
+    for line in program.lines() {
+        if line=="; CHANGE_LAYER" {layer+=1;visit=0;wall=false;previous=false;continue}
+        if layer==0 || layer>=40 {continue}
+        if line.starts_with("; FEATURE: ") {
+            wall=line=="; FEATURE: Inner wall" || line=="; FEATURE: Outer wall"
+            if wall {
+                visit+=1
+                if visit<=4 {rows.push(XY{x:0.0,y:0.0})}
+            }
+            previous=false
+            continue
+        }
+        if !wall || visit>4 || !line.starts_with("G") {continue}
+        if !line.starts_with("G3 X") || !line.contains(" E") || line.contains(" E-") {previous=false;continue}
+        if previous {rows[rows.len()-1]=last}
+        let words=line.split(" ")
+        last=XY{x:std.num.parse_f64(words[1][1..])?,y:std.num.parse_f64(words[2][1..])?}
+        previous=true
+    }
+    move rows
+}
+
+test "bore partition matches the clockwise split before seam clipping" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone()])?)?
+        let p=d.plan.parts[0]
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,p,mut refs)?
+        let origin=motion_origin(p,true)
+        let actual=Vec.new<XY>()
+        let pairs=0u64
+        for i in 0..39u64 {
+            let obs=bore_observations(idx,p,d.job,i)
+            assert obs.len()==2
+            for side in 0..2u64 {
+                let j=if obs[0].axis.x>obs[1].axis.x {side} else {1-side}
+                let b=obs[j]
+                let inner=brim_miter(brim_miter(b.profile,-b.opening-b.spacing),b.opening)
+                for ring in [move inner,b.profile.clone()] {
+                    let split=bore_partition(ring,d.job.arc_tolerance)
+                    let pos=XY{x:0.0,y:0.0}
+                    if split is .Some(pair) {
+                        let v=brim_point(origin,ring[pair.junction])
+                        pos=XY{x:arc_component(v.x),y:arc_component(v.y-2.0)}
+                        pairs+=1
+                    }
+                    actual.push(pos)
+                }
+            }
+        }
+        assert pairs==150
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let code=std.sys.Fs.read_text(std.path.join(pack,"pinned05/coupon-1/plate_1.gcode"))?
+            let expected=coupon_junctions(code)?
+            assert expected.len()==156 && actual.len()==156
+            let same=0u64
+            let count=0u64
+            for j in 0..expected.len() {
+                if expected[j].x!=0.0 {count+=1}
+                assert (expected[j].x==0.0)==(actual[j].x==0.0)
+                if expected[j].x!=0.0 && dist(expected[j],actual[j])<0.00001 {same+=1}
+            }
+            assert count==150 && same>=148
+        }
+    }
+}
+
+test "two arc kernel keeps the junction when the scan starts on another facet" {
+    let ring=Vec.new<XY>()
+    for i in 0..64u64 {
+        let (s,c)=std.f64.sin_cos(std.f64.PI*i.to_f64()/32.0)
+        ring.push(XY{x:(-521000.0*s).round(),y:(-521000.0*c).round()})
+        if i==0 {
+            let (u,v)=std.f64.sin_cos(std.f64.PI/32.0)
+            ring.push(XY{x:(-521000.0*u*0.4).round(),y:(-521000.0*(0.6+0.4*v)).round()})
+        }
+    }
+    let .Some(pair)=bore_partition(ring,0.012) else {assert false;return}
+    assert pair.anchor==1 && pair.junction>ring.len()/2
+    let rotated=Vec.new<XY>()
+    let reversed=Vec.new<XY>()
+    for i in 0..ring.len() {
+        rotated.push(ring[(i+7)%ring.len()])
+        reversed.push(ring[ring.len()-1-i])
+    }
+    let .Some(other)=bore_partition(rotated,0.012) else {assert false;return}
+    assert dist(rotated[other.junction],ring[pair.junction])==0.0
+    assert dist(other.major.center,pair.major.center)==0.0
+    assert dist(other.minor.center,pair.minor.center)==0.0
+    assert bore_partition(reversed,0.012).is_none()
+    assert bore_partition(ring,0.0).is_none()
+    assert bore_partition(ring,0.001).is_none()
+    ring[3]=ring[2]
+    assert bore_partition(ring,0.012).is_none()
+}

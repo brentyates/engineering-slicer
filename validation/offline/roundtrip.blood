@@ -1,0 +1,149 @@
+namespace offline_check
+
+// Exercise real filesystem saves only when explicitly requested. All outputs
+// go into a private temporary directory, never the source or application tree.
+@derive(std.Json)
+struct DiskStep {
+    action:str,via:str,passed:bool=false,problem:str="process",ms:f64=0.0
+    file_sha256:str="",program_sha256:str=""
+}
+@derive(std.Json)
+struct DiskReport {
+    macos:bool,passed:bool=false,setup:str="preflight",steps:Vec<DiskStep>=[]
+    note:str="Offline bolt rail file exchange. The installed app writes temporary files only. No printer connection or hardware qualification."
+}
+
+fn checksum(bytes:Vec<u8>) -> str {
+    let digits="0123456789ABCDEF"
+    let s=std.bytes.Bytes.new()
+    for b in std.crypto.sha256(bytes) {
+        s.push_byte(digits.byte((b/16).to_u64()))
+        s.push_byte(digits.byte((b%16).to_u64()))
+    }
+    s.to_str() ?? ""
+}
+
+fn disk_request(slicer:str,root:str,action:str,mcp:bool) -> std.json.Value needs {std.sys.Process} fails {std.sys.IoError} {
+    let rail=kit_case("kit_rail")
+    let hash=rail.digest.clone()
+    let expected=if action=="wrong archive" {kit_case("kit_starter").archive} else {rail.archive.clone()}
+    let reject=action=="wrong archive" || action=="truncated"
+    let caller=if mcp {"MCP"} else {"CLI"}
+    let other=if mcp {"CLI"} else {"MCP"}
+    let edit=if action=="export" {"$other plate.3mf"} else {"$caller plate.3mf"}
+    let sliced=if action=="truncated" {"partial.gcode.3mf"} else if action=="export" {"$caller saved.gcode.3mf"} else {"$other saved.gcode.3mf"}
+    if mcp {
+        let params=if action=="prepare" {
+            "{\"name\":\"prepare_project\",\"arguments\":{\"model\":\"bolt-rail.obj\",\"plate\":\"supertack\",\"output\":\"$edit\"}}"
+        } else if action=="export" {
+            "{\"name\":\"package_checked\",\"arguments\":{\"model\":\"$edit\",\"plate\":\"supertack\",\"expect_sha256\":\"$hash\",\"output\":\"$sliced\"}}"
+        } else if action=="viewer" {
+            "{\"name\":\"viewer_copy\",\"arguments\":{\"model\":\"$edit\",\"plate\":\"supertack\",\"expect_sha256\":\"$hash\",\"download\":\"$sliced\",\"expect_archive_sha256\":\"$expected\",\"output\":\"$caller review.gcode\"}}"
+        } else {
+            "{\"name\":\"check_project\",\"arguments\":{\"model\":\"$edit\",\"plate\":\"supertack\",\"expect_sha256\":\"$hash\",\"download\":\"$sliced\",\"expect_archive_sha256\":\"$expected\"}}"
+        }
+        return exchange_mcp(slicer,root,params,reject)?
+    }
+    let cmd=std.sys.command(slicer)
+    cmd.timeout_ns=300000000000
+    cmd.stdout=.Capture
+    cmd.stderr=.Null
+    let project=std.path.join(root,edit)
+    let file=std.path.join(root,sliced)
+    if action=="prepare" {
+        cmd.args=["prepare-project",std.path.join(root,"bolt-rail.obj"),"--plate","supertack","-o",project]
+    } else if action=="export" {
+        cmd.args=["package-checked",project,"--plate","supertack","--expect-sha256",hash,"-o",file]
+    } else if action=="viewer" {
+        cmd.args=["viewer-copy",project,"--plate","supertack","--expect-sha256",hash,"--download",file,"--expect-archive-sha256",expected,"-o",std.path.join(root,"$caller review.gcode")]
+    } else {
+        cmd.args=["check-project",project,"--plate","supertack","--expect-sha256",hash,"--download",file,"--expect-archive-sha256",expected]
+    }
+    let out=std.sys.Process.run_status(cmd)?
+    let code:u8=if reject {1} else {0}
+    if out.timed_out || out.status!=(std.sys.Exit.Code{code:code}) {return .Null}
+    std.json.Value.parse(out.stdout) ?? .Null
+}
+
+fn disk_verdict(mut step:DiskStep,v:std.json.Value,mac:bool) -> str {
+    let rail=kit_case("kit_rail")
+    let prep=step.action=="prepare"
+    let save=step.action=="export"
+    let c=if prep {field(v,"check")} else {v.clone()}
+    let hash=text(c,"program_sha256")
+    if !is_digest(hash) || hash!=rail.digest || text(c,"reopened_sha256")!=hash ||
+        field(c,"macos").as_bool()!=.Some(mac) || !yes(c,"exact") || !yes(c,"replay_checked") {return "program replay"}
+    step.program_sha256=hash.clone()
+    let o=field(c,"outline")
+    if !yes(o,"checked") || field(o,"attention").as_bool()!=.Some(false) || count(o,"part_layers")!=rail.layers {return "outline"}
+    if prep {
+        let row=KitRow{model:"bolt-rail.obj",method:"prepare-save-test"}
+        if step.file_sha256!="CF6B6C78675EAD86BD87449D41A032476C89B282B789DC5574443B702F5D032B" ||
+            text(v,"project_sha256")!=step.file_sha256 || text(v,"saved_sha256")!=step.file_sha256 {return "editable readback"}
+        return verify_preparation(mut row,v,mac)
+    }
+    let d=field(c,"download")
+    let broken=step.action=="truncated"
+    if !yes(d,"attempted") || field(d,"matched").as_bool()!=.Some(!broken) {return "saved program"}
+    let viewer=step.action=="viewer"
+    if viewer && (!yes(c,"viewer_saved") || text(c,"viewer_sha256")!=hash || step.file_sha256!=hash) {return "viewer readback"}
+    if !broken && (text(d,"program_sha256")!=hash || text(d,"archive_sha256")!=rail.archive || (!viewer && step.file_sha256!=rail.archive)) {return "file digest"}
+    if broken && (field(d,"program_sha256").as_str()!=.Some("") || field(d,"archive_sha256").as_str()!=.Some("")) {return "invalid file evidence"}
+    if broken || step.action=="wrong archive" {
+        if text(c,"stage")!="download" || field(c,"passed").as_bool()!=.Some(false) ||
+            field(c,"saved").as_bool()!=.Some(false) || field(c,"checked_export_available").as_bool()!=.Some(false) {return "expected refusal"}
+        return ""
+    }
+    if save && text(c,"archive_sha256")!=rail.archive {return "archive"}
+    let row=KitRow{model:"Bolt-Rail",method:if save {"save-test"} else if viewer {"viewer"} else {"cli"}}
+    verify_kit_row(mut row,rail,c,mac)
+}
+
+fn disk_steps(mut report:DiskReport,slicer:str,root:str) needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    let setup=Result{name:"preflight"}
+    let preflight=call_cli(slicer,root,"preflight") ?? .Null
+    if !preflight.is_object() {return}
+    report.setup=inspect(mut setup,preflight,report.macos)
+    if !report.setup.is_empty() {return}
+    report.setup="bolt-rail.obj"
+    let src=std.sys.Fs.read(std.path.join(root,"bolt-rail.obj"))?
+    if checksum(src)!="65F115AB7EF718C796DD53F6E4959110338722CD1EDD3644CC9B2E268B5605D2" {return}
+    report.setup="temporary folder"
+    let tmp=std.r#test.TempDir.with_prefix("slicer-exchange")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir=std.path.resolve(tmp.path())?
+    std.sys.Fs.write_atomic(std.path.join(dir,"bolt-rail.obj"),src)?
+    std.sys.Fs.write_atomic(std.path.join(dir,"partial.gcode.3mf"),std.bytes.of_str("PK"))?
+    report.setup="complete"
+    for action in ["prepare","export","verify","viewer","wrong archive","truncated"] {
+        for via in ["CLI","MCP"] {
+            let timer=std.time.Timer.start()
+            let step=DiskStep{via:via.clone(),action:action.clone()}
+            let result=disk_request(slicer,dir,action,via=="MCP") ?? .Null
+            if result.is_object() {
+                let other=if via=="CLI" {"MCP"} else {"CLI"}
+                let name=if action=="prepare" {"$via plate.3mf"} else if action=="export" {"$via saved.gcode.3mf"}
+                    else if action=="viewer" {"$via review.gcode"} else if action=="truncated" {"partial.gcode.3mf"} else {"$other saved.gcode.3mf"}
+                let bytes:Option<Vec<u8>>=try std.sys.Fs.read(std.path.join(dir,name))
+                if bytes is .Some(data) {
+                    step.file_sha256=checksum(data)
+                    step.problem=disk_verdict(mut step,result,report.macos)
+                } else {step.problem="missing file"}
+            }
+            step.ms=timer.elapsed_ns().to_f64()/1e6
+            step.passed=step.problem.is_empty()
+            let ok=step.passed
+            report.steps.push(move step)
+            if !ok {return}
+        }
+    }
+    report.passed=true
+}
+
+fn run_roundtrip(slicer:str,root:str) -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    let report=DiskReport{macos:std.os.target()==.MacOs}
+    disk_steps(mut report,slicer,root) catch {_=>{report.passed=false}}
+    std.sys.Stdio.write_out(std.json.encode(report))?
+    std.sys.Stdio.write_out("\n")?
+    if report.passed {0} else {1}
+}

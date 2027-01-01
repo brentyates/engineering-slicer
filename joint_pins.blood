@@ -1,0 +1,76 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct PinSpec { opening:str, pin_mm:f64, radial_mm:f64 }
+
+fn choose_pins(mut goal:DetailGoal,catalog:SideCatalog,specs:Vec<PinSpec>) needs {std.sys.Stdio} fails {std.Malformed} {
+    if specs.len()<2 || specs.len()>8 {reject("Choose two to eight openings or use the individual pin check")?}
+    for spec in specs {
+        if !(spec.pin_mm>=0.001 && spec.pin_mm<=245.0) {reject("Enter each pin diameter in millimeters")?}
+        for known in goal.pins {
+            if known.opening.id==spec.opening {reject("Choose each opening once")?}
+        }
+        let target=select_side(catalog,spec.opening,"pin",spec.pin_mm,spec.radial_mm)?
+        goal.through_mm=goal.through_mm.max(target.opening.through_mm)
+        goal.pins.push(move target)
+    }
+    // Independent of form, recipe or client field ordering.
+    goal.pins.sort_by {a,b => a.opening.id.cmp(b.opening.id)}
+}
+
+fn parse_pin_specs(raw:str) -> Vec<PinSpec> needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if raw.len()>4096 {reject("Pin request exceeds 4096 bytes")?}
+    let specs=std.json.decode<Vec<PinSpec>>(raw)?
+    let root=std.json.Cursor.new(raw)
+    for i in 0..specs.len() {
+        let entry=root.index(i)?
+        let fields=Set.new<str>()
+        loop {
+            let .Some(f)=entry.next_field()? else {break}
+            let key=f.key_str()?
+            if !among(["opening","pin_mm","radial_mm"],key) || !fields.insert(key.clone()) {reject("Unknown or repeated pin field")?}
+        }
+        if fields.len()!=3 {reject("Each pin needs opening, pin_mm and radial_mm")?}
+    }
+    move specs
+}
+
+fn joint_program(code:[u8],index:Vec<LayerSpan>,plan:Plan,targets:Vec<SideTarget>) -> Vec<PinAudit> needs {std.sys.Stdio} fails {std.Malformed} {
+    let p=plan.parts[0]
+    let pins=Vec.new<PinAudit>()
+    for t in targets {
+        pins.push(start_pin(t,pin_machine_point(p,t.opening.start),pin_machine_point(p,t.opening.end))?)
+    }
+    audit_pin_group(code,index,plan.step,mut pins)?
+    move pins
+}
+
+fn limiting_pin(pins:Vec<PinAudit>) -> PinAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    if pins.is_empty() {reject("Expected at least one pin")?}
+    let k=0u64
+    for i in 0..pins.len() {
+        if !pins[i].checked {reject("Incomplete joint clearance check")?}
+        if pins[i].margin_mm<pins[k].margin_mm {k=i}
+    }
+    pins[k].clone()
+}
+
+fn request_pins(goal:DetailGoal) -> Vec<SideTarget> {
+    if !goal.pins.is_empty() {return row_targets(goal)}
+    if goal.target.purpose=="pin" {return [goal.target.clone()]}
+    []
+}
+
+// One reduced-flow stroke cannot resolve conflicts on distinct strokes.
+// A common limiting stroke may receive one proposal and must pass again
+// against every requested axis in the final program.
+fn independent_conflicts(pins:Vec<PinAudit>,limit:PinAudit) -> bool {
+    let m=limit.model
+    for pin in pins {
+        if pin.fits {continue}
+        let other=pin.model
+        if other.layer!=m.layer || other.role!=m.role || !bridge_xy(other.from_xy,m.from_xy) ||
+            !bridge_xy(other.to_xy,m.to_xy) || pin.removable.diameter_mm<pin.required_mm-1e-9 {return true}
+    }
+    false
+}

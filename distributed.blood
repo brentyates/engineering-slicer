@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+// Experimental seam placement for round negative contours. Only rotate
+// existing loops. Do not alter the offset, wall count, width or seam gap.
+// The projected model load supplies zero degrees in this part's frame.
+@derive(Copy)
+struct DistributedStart { vertex:u64, angle_code:u16 }
+
+fn distributed_start(run:[Stroke],layer:u64,depth:u64,load_angle:f64) -> Option<DistributedStart> {
+    if run.len()<24 || run.len()>4096 {return .None}
+    let lo=run[0].a
+    let hi=lo
+    for s in run {
+        lo.x=lo.x.min(s.a.x)
+        lo.y=lo.y.min(s.a.y)
+        hi.x=hi.x.max(s.a.x)
+        hi.y=hi.y.max(s.a.y)
+    }
+    let center=tower_between(lo,hi,0.5)
+    let radius=(hi.x-lo.x+hi.y-lo.y)*0.25
+    if radius<1.0 {return .None}
+    let tolerance=(radius*0.01).min(0.05)
+    let rad=std.f64.PI/180.0
+    // Adjacent layers and adjacent walls use different quadrants.
+    // Precess within each quadrant so the repeat interval exceeds four
+    // layers. Keep the seam away from both cardinal axes of the load.
+    let quadrant=(layer+depth)%4
+    let slot=(layer/4*2+depth/4+2)%5
+    let target=load_angle+45.0+90.0*quadrant.to_f64()+6.0*(slot.to_f64()-2.0)
+    let (sn,cs)=std.f64.sin_cos(target*rad)
+    let best=0u64
+    let score= -2.0f64
+    let prior=run[run.len()-1].a
+    let last=run[run.len()-1].b
+    for i in 0..run.len() {
+        let p=run[i].a
+        let x=p.x-center.x
+        let y=p.y-center.y
+        let r=(x*x+y*y).sqrt()
+        // Reject interrupted, oval, slotted and coarse polygonal walls.
+        // Material is to the left, hence the original hole is clockwise.
+        if dist(last,p)>0.00001 || (r-radius).abs()>tolerance ||
+           dist(prior,p)>0.30*radius || (prior.x-center.x)*y-(prior.y-center.y)*x>=0.0 {return .None}
+        let dot=(x*cs+y*sn)/r
+        if dot>score {best=i;score=dot}
+        prior=p
+        last=run[i].b
+    }
+    if score<std.f64.cos(8.0*rad) {return .None}
+    let p=run[best].a
+    let angle=std.f64.rem_euclid(std.f64.atan2(p.y-center.y,p.x-center.x)/rad-load_angle,360.0)
+    // Zero is reserved for ordinary starts. Store hundredths of a degree.
+    .Some(DistributedStart{vertex:best,angle_code:((angle*100.0).round().to_u64()%36000+1).to_u16()})
+}
+
+@derive(std.Json)
+struct Distribution {
+    starts:u64=0, min_axis_clearance_deg:f64=0.0
+    by_quadrant:Vec<u64> = [], bins_5deg:Vec<u64> = []
+}
+
+fn record_start(mut d:Distribution,code:u16) {
+    if code==0 {return}
+    if d.starts==0 {
+        d.by_quadrant=[0,0,0,0]
+        for _ in 0..72u64 {d.bins_5deg.push(0)}
+        d.min_axis_clearance_deg=45.0
+    }
+    let a=code.to_u64()-1
+    d.starts+=1
+    d.by_quadrant[a/9000]+=1
+    d.bins_5deg[a/500]+=1
+    let v=(a%9000).to_f64()*0.01
+    d.min_axis_clearance_deg=d.min_axis_clearance_deg.min(v.min(90.0-v))
+}
+
+// Aggregate every part in its own load frame. Each bin is five degrees,
+// measured counterclockwise from the projected positive load direction.
+@derive(std.Json)
+struct SeamComparison {
+    available:bool=false
+    aligned_grams:f64=0.0, aligned_seconds:f64=0.0, aligned_travel_mm:f64=0.0
+    grams_delta:f64=0.0, seconds_delta:f64=0.0, travel_delta_mm:f64=0.0
+}
+
+// Keep the exact winning recipe, including density and per-part overrides.
+// This is a fresh X1C estimate, with no second budget search or file output.
+fn compare_seams(board:Board,job:Job,selected:Stats) -> SeamComparison needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    if job.seam_position!="distributed" || !job.experimental || selected.estimated_total_seconds<=0.0 {
+        reject("Compare distributed seams after an X1C estimate")?
+    }
+    let control=job.clone()
+    control.seam_position="aligned"
+    control.mode="estimate"
+    control.body_only=true
+    control.output=""
+    let plan=arrange(board.assets,board.items,control)?
+    let scripts=x1c_scripts()?
+    let metrics=Timing{}
+    let spool=std.bytes.Bytes.new()
+    let (stats,_sections)=build_spool(board,control,mut plan,mut metrics,mut spool,scripts)?
+    let schedule=estimate_program(plan,control,scripts,spool,mut stats)?
+    apply_prediction(mut stats,schedule)
+    SeamComparison {
+        available:true,aligned_grams:stats.estimated_grams_pla,aligned_seconds:stats.estimated_total_seconds,
+        aligned_travel_mm:stats.travel_mm,grams_delta:selected.estimated_grams_pla-stats.estimated_grams_pla,
+        seconds_delta:selected.estimated_total_seconds-stats.estimated_total_seconds,
+        travel_delta_mm:selected.travel_mm-stats.travel_mm
+    }
+}
+
+fn signed_measure(n:f64) -> str {
+    if n.abs()<0.005 {return "0.00"}
+    if n>0.0 {"+${fixed2(n)}"} else {"−${fixed2(-n)}"}
+}

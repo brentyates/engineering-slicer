@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+test "rounded filament and actual rounded length determine one deposit's feed" {
+    let p=printed_point(XY{x:147.4512,y:75.0002},2.0)
+    let q=printed_point(XY{x:147.4534,y:75.0003},2.0)
+    assert p.y==73.0 && q.y==73.0
+    let length=dist(p,q)
+    assert limited_feed(length,0.000094,6000.0)==0
+    let cap=limited_feed(length,0.000096,6000.0)
+    assert cap>0 && cap<6000
+    let volume=std.f64.PI*0.875*0.875*0.0001
+    assert volume*cap.to_f64()/(length*60.0)<=12.0
+    assert volume*(cap+1).to_f64()/(length*60.0)>12.0
+    assert limited_feed(0.002,0.000004,30000.0)==0
+}
+
+test "flow limiter uses minor major and full arc lengths and strict readback" {
+    provide {std.sys.Host} {
+        let a=XY{x:88.0,y:113.0}
+        let b=XY{x:89.0,y:114.0}
+        let curve=Bend{offset:XY{x:0.0,y:1.0},sweep:1.0,radius:1.0,error_mm:0.0,segments:8}
+        let quarter=printed_arc_length(a,b,curve)
+        assert (quarter-std.f64.HALF_PI).abs()<1e-8
+        assert limited_feed(quarter,0.15,3000.0)==0
+        let cap=limited_feed(quarter,0.18,3000.0)
+        assert cap>0 && cap<3000
+        curve.sweep= -1.0
+        assert (printed_arc_length(a,b,curve)-3.0*quarter).abs()<1e-8
+        assert (printed_arc_length(a,a,curve)-4.0*quarter).abs()<1e-8
+        let src=replay_sample()?
+        let changed=src.replace("G1 X89 Y113 E.035","G1 F$cap\nG3 X89 Y114 I0 J1 E.18\nG1 F3000")
+        let a1=replay_final(changed,replay_fixture(),[88.0f64,113.0,80.0,30.0],"supertack",1,1)?
+        require_limited_flow(a1.motion.flow)?
+        let short=src.replace("G1 X89 Y113 E.035","G1 X88.001 Y113 E.00011")
+        let a2=replay_final(short,replay_fixture(),[88.0f64,113.0,80.0,30.0],"supertack",1,1)?
+        let high:Option<()>=try require_limited_flow(a2.motion.flow)
+        let empty:Option<()>=try require_limited_flow(FlowAudit{})
+        assert high.is_none() && empty.is_none()
+    }
+}
+
+test "printed flow limit is explicit and separate from Studio reference jobs" {
+    provide {std.sys.Host} {
+        let o=arguments(["package","examples/coupon.stl","--plate","supertack","--limit-flow","true"])?
+        let ordinary=to_job(o,"package","balanced")?
+        assert ordinary.limit_flow && !ordinary.experimental && !studio_motion(ordinary)
+        let refused:Option<Job>=try to_job(o,"compare","balanced")
+        assert refused.is_none()
+        o.data.insert("reference","other.3mf")
+        let paired:Option<Job>=try to_job(o,"package","balanced")
+        assert paired.is_none()
+        let _=o.data.remove("reference")
+        o.data.insert("experimental","true")
+        assert to_job(o,"package","balanced")?.limit_flow
+        let wrong:Option<Job>=try to_job(o,"compare","balanced")
+        assert wrong.is_none()
+        o.data.insert("reference","other.3mf")
+        let mix:Option<Job>=try to_job(o,"package","balanced")
+        assert mix.is_none()
+        let _=o.data.remove("reference")
+        o.data.insert("machine","a1")
+        let other:Option<Job>=try to_job(o,"package","balanced")
+        assert other.is_none()
+    }
+}
+
+test "flow control survives Prepare undo and editable project and agrees across CLI and Preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        assert tools_list().contains("limit_flow")
+        command(mut d,"toggle-flow")?
+        assert !d.job.experimental && d.job.limit_flow
+        command(mut d,"toggle-flow")?
+        assert !d.job.limit_flow
+        history(mut d,true)?
+        assert d.job.limit_flow
+        let raw=model_archive(d.board,d.plan,d.job)?
+        let restored=saved_job(raw,false)?
+        assert restored.limit_flow && !restored.experimental
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            command(mut d,"slice")?
+            let code=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+            let o=arguments(["package",path.clone(),"--plate","supertack","--limit-flow","true"])?
+            let bytes=Vec.new<u8>()
+            let run=execute_job("package",o,"",true,mut bytes)?
+            assert checked_plate(move bytes)?==code
+            assert run.stats.flow_limited_moves==2 && d.stats.flow_limited_moves==2
+            assert run.stats.x1c_motion.wipes.above_limit==747
+            let old=arguments(["package",path.clone(),"--plate","supertack","--experimental","--limit-flow","true"])?
+            let experiment=Vec.new<u8>()
+            let limited=execute_job("package",old,"",true,mut experiment)?
+            assert limited.stats.flow_limited_moves==0
+            let control=arguments(["package",path.clone(),"--plate","supertack","--experimental"])?
+            let plain=Vec.new<u8>()
+            let _report=execute_job("package",control,"",true,mut plain)?
+            assert checked_plate(move plain)?==checked_plate(move experiment)?
+            assert run.stats.x1c_motion.flow.above_nominal==0
+        }
+    }
+}
+
+test "optional full left door slows three deposits in Preview and reproduces the verified program" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("ENGINEERING_SLICER_PIN_KIT") else {return}
+        let path=std.path.join(dir,"Left-extra.3mf")
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack"])?)?
+        command(mut d,"toggle-flow")?
+        assert d.job.limit_flow && d.job.limit_wipes
+        command(mut d,"slice")?
+        assert d.stats.flow_limited_moves==3
+        assert d.stats.x1c_motion.flow.checked==80058 && d.stats.x1c_motion.flow.above_nominal==0
+        let code=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        assert hex_digest(std.crypto.sha256(code))=="383599746D0AF646F89BED6108DE73F37FA04A8303E6CC0FE0189454108DA347"
+    }
+}

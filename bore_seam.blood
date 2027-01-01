@@ -1,0 +1,292 @@
+namespace engineering_slicer
+
+fn bore_rings(paths:Vec<i64>) -> Vec<Vec<XY>> {
+    let out=Vec.new<Vec<XY>>()
+    let i=0u64
+    while i<paths.len() {
+        let n=paths[i].to_u64()
+        i+=1
+        if n<12 || n>1024 {i+=2*n;continue}
+        let pts=Vec.with_capacity<XY>(n)
+        for j in 0..n {pts.push(XY{x:paths[i+2*j].to_f64(),y:paths[i+2*j+1].to_f64()})}
+        i+=2*n
+        if shell_area(pts)<0.0 {out.push(move pts)}
+    }
+    move out
+}
+
+fn bore_tip(p:Vec<XY>) -> u64 {
+    let best=0u64
+    for k in 1..p.len() {
+        if p[k].y<p[best].y || (p[k].y==p[best].y && p[k].x>p[best].x) {best=k}
+    }
+    best
+}
+
+fn bore_raw(path:Vec<XY>) -> Vec<XY> {
+    // Clockwise holes start just after the bottom scanline extremum.
+    // Preserve that triangle intersection through both offset passes.
+    let base=(bore_tip(path)+1)%path.len()
+    let cut=simplify_ring_from(path,0.0,base)
+    let shrunk=brim_miter(cut,4900.0)
+    let restored=brim_miter(shrunk,-4900.0)
+    simplify_ring_from(restored,250.0,0)
+}
+
+// Precompute the seam string before the parallel layer pass. Only
+// continuous, round, vertical through-bores qualify. The micron polygons
+// remain authoritative for topology and infill. A finer wall must fit
+// both the original contour and the X1C arc tolerance.
+struct BoreAim { center:XY, radius:f64, target:XY, inner:XY, pitch:f64, profile:Vec<XY> = [], spacing:f64=0.0, opening:f64=0.0 }
+
+// Project the fitted point onto the simplified lip of the second wall.
+// Keep only the two segments on each side of the scanline anchor.
+// This accounts for a short facet being dropped at an inner corner.
+// The emitted seam will still be constrained to the actual toolpath.
+@derive(Copy)
+struct BoreLip { left:XY, a:XY, tip:XY, b:XY, right:XY }
+
+fn lip_foot(lip:BoreLip,target:XY) -> XY {
+    let pts=[lip.left,lip.a,lip.tip,lip.b,lip.right]
+    let best=1e30
+    let foot=target
+    for k in 0..4u64 {
+        let a=pts[k]
+        let b=pts[k+1]
+        let dx=b.x-a.x
+        let dy=b.y-a.y
+        let denom=dx*dx+dy*dy
+        if denom==0.0 {continue}
+        let t=(((target.x-a.x)*dx+(target.y-a.y)*dy)/denom).clamp(0.0,1.0)
+        let q=tower_between(a,b,t)
+        let d=bead_dist2(target,q)
+        if d<best {foot=q;best=d}
+    }
+    foot
+}
+
+fn bore_axis(ring:Vec<XY>) -> Option<Bore> {
+    let lo=ring[0]
+    let hi=lo
+    for a in ring {
+        lo.x=lo.x.min(a.x)
+        lo.y=lo.y.min(a.y)
+        hi.x=hi.x.max(a.x)
+        hi.y=hi.y.max(a.y)
+    }
+    let center=tower_between(lo,hi,0.5)
+    let radius=(hi.x-lo.x+hi.y-lo.y)*0.25
+    if radius<100000.0 {return .None}
+    for p in ring {
+        if (dist(p,center)-radius).abs()>radius*0.02 {return .None}
+    }
+    .Some(Bore{x:center.x,y:center.y,radius})
+}
+
+// ArcFitter keeps the first segment straight if the first three points
+// already exceed the arc tolerance. The following vertex is then an
+// arc boundary and survives Douglas-Peucker even on a shallow turn.
+fn bore_inner_lip(wall:Vec<XY>,spacing:f64,tol:f64) -> Vec<XY> {
+    reduced_lip(brim_miter(wall,-spacing),tol)
+}
+
+fn reduced_lip(expanded:Vec<XY>,tol:f64) -> Vec<XY> {
+    if expanded.len()<3 {return []}
+    let first=Vec.new<XY>()
+    for i in 0..3u64 {
+        first.push(XY{x:expanded[i].x*0.00001,y:expanded[i].y*0.00001})
+    }
+    let length=dist(first[0],first[1])+dist(first[1],first[2])
+    let reduced=simplify_ring_from(expanded,tol,0)
+    if reduced.len()<3 || dist(reduced[1],expanded[1])<1.0 ||
+       sample_bend(first,length,tol*0.00001).is_some() {return move reduced}
+    let kept=Vec.with_capacity<XY>(reduced.len()+1)
+    kept.push(reduced[0])
+    kept.push(expanded[1])
+    for i in 1..reduced.len() {kept.push(reduced[i])}
+    move kept
+}
+
+struct BoreObservation { axis:Bore, point:SeamSample, lip:BoreLip, profile:Vec<XY>, spacing:f64, opening:f64 }
+
+fn bore_observations(idx:Index,p:Placement,job:Job,i:u64) -> Vec<BoreObservation> {
+    let cut=model_section(idx,i,p)
+    if !cut.valid {return []}
+    let out=Vec.new<BoreObservation>()
+    let tolerance=job.arc_tolerance*100000.0
+    let remaining=1048576u64/std.num.max(1u64,idx.bins.len())
+    for ring in bore_rings(cut.paths) {
+        let .Some(axis)=bore_axis(ring) else {continue}
+        let shape=bore_raw(ring)
+        if shape.len()<12 {continue}
+        let inset=if i==0 { job.first_width*0.5+job.foot_compensation } else { job.outer_width*0.5 }
+        let wall=brim_miter(shape,-inset*100000.0)
+        let w=if i==0 {job.first_width} else {0.5*(job.outer_width+job.inner_width)}
+        let h=if i==0 {job.initial_height} else {job.layer}
+        let spacing=(w-h*(1.0-std.f64.PI/4.0))*100000.0
+        let inner=bore_inner_lip(wall,spacing,tolerance)
+        let n=inner.len()
+        if n<12 {continue}
+        let lip=BoreLip{left:inner[n-2],a:inner[n-1],tip:inner[0],b:inner[1],right:inner[2]}
+        let theta=candidate_angle(wall,0)
+        if theta.abs()>0.45 {continue}
+        let point=SeamSample{at:wall[0],angle:theta,layer:i}
+        // Retain a bounded local ring for both arc and chord output.
+        if job.print_in_clockwise || wall.len()>128 || wall.len()>remaining {wall=[]}
+        let outer=if i==0 {job.first_width} else {job.outer_width}
+        let width=if i==0 {job.first_width} else {job.inner_width}
+        let (pitch,step)=wall_pitches(outer,width,h)
+        if !wall.is_empty() {
+            let half=(outer.to_f32().to_f64()/0.00001).floor()*0.5
+            if i==0 && job.foot_compensation>0.0 {shape=brim_miter(shape,-job.foot_compensation*100000.0)}
+            wall=brim_miter(shape,-half)
+        }
+        if wall.len()>remaining || wall.len()>128 {wall=[]}
+        remaining-=wall.len()
+        out.push(BoreObservation{axis,point,lip,profile:move wall,spacing:pitch,opening:(step*0.6).floor()*0.5-1.0})
+        if out.len()>64 {return []}
+    }
+    move out
+}
+
+fn prepare_bore_seams(mut sections:Vec<Section>,idx:Index,p:Placement,job:Job) needs {std.tasks.Tasks} {
+    if job.machine!="x1c" || job.experimental || !job.classic_walls ||
+       job.seam_position!="aligned" || job.seam_gap<=0.0 || sections.len()<6 || p.repaired_bottom!=0 {return}
+    let first=sections[0].paths.view_of()
+    if first.is_empty() || 1+2*first[0].to_u64()==first.len() {return}
+    let origin=solid_origin(p)
+    let ids=Vec.with_capacity<u64>(sections.len())
+    for i in 0..sections.len() {
+        if idx.bins[i].faces.len()>16384 {return}
+        ids.push(i)
+    }
+    // Workers own the recut and offsets. Assemble the observations in
+    // layer order on the calling task.
+    let layers=std.tasks.par_map_dynamic(ids,2) { i => bore_observations(idx,p,job,i) }
+    for base in layers[0] {
+        let a=base.axis
+        let samples=Vec.with_capacity<SeamSample>(sections.len())
+        let matches=Vec.with_capacity<u64>(sections.len())
+        for layer in layers {
+            let count=0u64
+            for j in 0..layer.len() {
+                let item=layer[j]
+                let axis=item.axis
+                if (axis.x-a.x).abs()<2000.0 && (axis.y-a.y).abs()<2000.0 &&
+                   (axis.radius-a.radius).abs()<2000.0 {
+                    count+=1
+                    samples.push(item.point)
+                    matches.push(j)
+                }
+            }
+            if count!=1 {samples.clear();break}
+        }
+        if samples.len()!=sections.len() {continue}
+        let segments=seam_segments(samples,job.layer)
+        if segments>64 {continue}
+        let .Some(fit)=seam_fit(samples,segments) else {continue}
+        let center=brim_point(origin,XY{x:a.x,y:a.y})
+        for i in 0..sections.len() {
+            let target=brim_point(origin,fit[i].aligned)
+            let observed=layers[i][matches[i]]
+            let lip=observed.lip
+            let inner=brim_point(origin,lip_foot(lip,fit[i].aligned))
+            let pitch=dist(center,brim_point(origin,lip.tip))
+            sections[i].bores.push(BoreAim{center,radius:a.radius*0.00001,target,inner,pitch,profile:observed.profile.clone(),spacing:observed.spacing,opening:observed.opening})
+        }
+    }
+}
+
+// Project the smoothed seam onto the actual wall. Splitting an edge
+// must preserve both pieces until the seam gap is applied.
+fn projected_bore(run:[Stroke],aims:Vec<BoreAim>,gap:f64,tol:f64,origin:XY,emit_arc:bool,mut lines_out:Vec<Stroke>,mut bends:Vec<Bend>,mut wipes:Vec<WallWipe>) -> bool {
+    if run.len()<12 || run.len()>512 || aims.is_empty() {return false}
+    let lo=run[0].a
+    let hi=lo
+    for edge in run {
+        lo.x=lo.x.min(edge.a.x)
+        lo.y=lo.y.min(edge.a.y)
+        hi.x=hi.x.max(edge.a.x)
+        hi.y=hi.y.max(edge.a.y)
+    }
+    let mid=tower_between(lo,hi,0.5)
+    let radius=(hi.x-lo.x+hi.y-lo.y)*0.25
+    let target=mid
+    let selected=aims.len()
+    for j in 0..aims.len() {
+        let aim=aims[j]
+        if dist(mid,aim.center)>0.05 || radius<aim.radius || radius>aim.radius+1.5 {continue}
+        if selected!=aims.len() {return false}
+        target=if run[0].kind==.Inner && (aim.pitch-radius).abs()<0.05 {aim.inner} else {aim.target}
+        selected=j
+    }
+    if selected==aims.len() {return false}
+    let refined=precise_loop(run,aims[selected],tol,origin)
+    if !refined.is_empty() && project_ring(refined,target,gap,tol,origin,emit_arc,run,mut lines_out,mut bends,mut wipes) {return true}
+    project_ring(run,target,gap,tol,origin,emit_arc,run[0..0],mut lines_out,mut bends,mut wipes)
+}
+
+fn project_ring(run:[Stroke],target:XY,gap:f64,tol:f64,origin:XY,emit_arc:bool,planned:[Stroke],mut lines_out:Vec<Stroke>,mut bends:Vec<Bend>,mut wipes:Vec<WallWipe>) -> bool {
+    let fine=!planned.is_empty()
+    let best=1e12
+    let index=0u64
+    for i in 0..run.len() {
+        let d=segment_distance_sq(target,run[i].a,run[i].b)
+        if d<best {best=d;index=i}
+    }
+    if best>2.25 {return false}
+    let edge=run[index]
+    let dx=edge.b.x-edge.a.x
+    let dy=edge.b.y-edge.a.y
+    let t=(((target.x-edge.a.x)*dx+(target.y-edge.a.y)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0)
+    let entry=tower_between(edge.a,edge.b,t)
+    if fine {entry=tower_grid(entry)}
+    if dist(entry,edge.a)<0.0015 {entry=edge.a}
+    if dist(entry,edge.b)<0.0015 {entry=edge.b;index=(index+1)%run.len()}
+    let ring=Vec.with_capacity<Stroke>(run.len()+1)
+    let split=dist(entry,run[index].a)>0.00001
+    for k in 0..run.len() {
+        let line=run[(index+k)%run.len()]
+        line.seam=k==0
+        if k==0 {line.a=entry}
+        ring.push(line)
+    }
+    if split {
+        let close=run[index]
+        close.b=entry
+        close.seam=false
+        ring.push(close)
+    }
+    let stop=clip_wall(mut ring,0,ring.len(),gap,.Some(origin))
+    if stop<10 {return false}
+    // Keep the lead and seam closure linear. A failed long-arc check
+    // leaves the original ring and all three output vectors untouched.
+    let start=if split {1u64} else {0u64}
+    let span=ring.view_of()[start..stop-1]
+    let fitted:Option<Bend>=if fine {precise_bend(span,tol,origin)} else {.None}
+    if fine && fitted is .Some(sample) {fitted=verified_bore(sample,span,planned,tol)}
+    if fitted.is_none() {
+        fitted=fit_sweep(span,tol,true)
+        if fine && fitted is .Some(sweep) {fitted=verified_bore(sweep,span,planned,tol)}
+    }
+    let .Some(arc)=fitted else {return false}
+    let trace=wipe_points(ring.view_of()[0..stop],origin)
+    if trace.is_empty() {return false}
+    // The fit also tests roundness. Turning off arc output must leave
+    // the same seam cut and the exact pre-compaction segment count.
+    if !emit_arc {
+        for i in 0..stop {lines_out.push(ring[i])}
+        return true
+    }
+    let last=ring[stop-1]
+    wipes.push(WallWipe{end:last.b,points:move trace})
+    ring[0].wipe=wipes.len().to_u32()
+    if split {lines_out.push(ring[0])}
+    bends.push(arc)
+    let curve=ring[start]
+    curve.b=last.a
+    curve.arc=bends.len().to_u32()
+    lines_out.push(curve)
+    lines_out.push(last)
+    true
+}

@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+// Keep the Strand plan independent of the requested tab width. On the
+// final two path sets, check nominal capsules, including rounding and
+// arc chord error. No spreading, shrinkage or material bond is assumed.
+@derive(std.Json)
+struct TabAudit {
+    required_mm:f64=0.0,margin_mm:f64=0.0,chain_mm:f64=0.0
+    contacts:u64=0, connected:u64=0, support_moves:u64=0
+    support_seen:bool=false, support_gap_mm:f64=0.0
+    upper_seen:bool=false, outer_gap_mm:f64=0.0
+}
+
+// Edge overlap remaining after rounding. Positive means that a
+// contact survives a smaller combined displacement of the two edges.
+fn tab_overlap(a:TaperBead,b:TaperBead) -> f64 {
+    let limit=a.r+b.r-a.err-b.err
+    if a.a.x.max(a.b.x)+limit<=b.a.x.min(b.b.x) || a.a.x.min(a.b.x)-limit>=b.a.x.max(b.b.x) ||
+       a.a.y.max(a.b.y)+limit<=b.a.y.min(b.b.y) || a.a.y.min(a.b.y)-limit>=b.a.y.max(b.b.y) {return 0.0}
+    (limit-gap_between(a.a,a.b,b.a,b.b)).max(0.0)
+}
+
+fn tab_contacts(base:Vec<TaperBead>,upper:Vec<TaperBead>,n:u64,neck:u64) -> TabAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    if n==0 || neck>=n || n>=base.len() || n>4096 || n*(base.len()+upper.len())>40000000 {
+        reject("Cannot check fixed tabs on this plate. Reduce brim width or change the orientation.")?
+    }
+    let result=TabAudit{}
+    let seen=Vec.new<bool>()
+    let reach=Vec.new<f64>()
+    for i in 0..n {
+        let a=base[i]
+        let root=0.0f64
+        for k in n..base.len() {
+            let b=base[k]
+            if b.model {
+                root=root.max(tab_overlap(a,b))
+            } else {
+                let gap=gap_between(a.a,a.b,b.a,b.b)-a.r-b.r-a.err-b.err
+                if !result.support_seen || gap<result.support_gap_mm {result.support_gap_mm=gap}
+                result.support_seen=true
+            }
+        }
+        for b in upper {
+            // Only the budgeted inner run may project under the model.
+            if b.model && i>=n-neck {continue}
+            let gap=gap_between(a.a,a.b,b.a,b.b)-a.r-b.r-a.err-b.err
+            if b.model {
+                if !result.upper_seen || gap<result.outer_gap_mm {result.outer_gap_mm=gap}
+                result.upper_seen=true
+            } else {
+                if !result.support_seen || gap<result.support_gap_mm {result.support_gap_mm=gap}
+                result.support_seen=true
+            }
+        }
+        seen.push(false)
+        reach.push(root)
+        if root>0.0 {result.contacts+=1}
+    }
+    if result.support_seen && result.support_gap_mm<0.010 {reject("Fixed tab too close to Strand supports on layers 1 or 2. Try a narrower tab or another pose.")?}
+    if !result.upper_seen || result.outer_gap_mm<=0.0 {reject("Fixed tab exceeds the permitted connection below layer 2.")?}
+    // Widest paths from a virtual model vertex. Finalize the best
+    // reachable stroke and relax its neighbors with the lesser of the
+    // incoming path strength and their own overlap. This measures the
+    // weakest necessary contact without charging redundant weak edges.
+    while result.connected<n {
+        let best=0.0f64
+        let pick=0u64
+        for j in 0..n {
+            if !seen[j] && reach[j]>best {best=reach[j];pick=j}
+        }
+        if best<=0.0 {reject("A fixed tab has no path to the first layer of the model.")?}
+        seen[pick]=true
+        result.connected+=1
+        result.chain_mm=best
+        let a=base[pick]
+        for j in 0..n {
+            if !seen[j] && reach[j]<best {
+                reach[j]=reach[j].max(best.min(tab_overlap(a,base[j])))
+            }
+        }
+    }
+    result.margin_mm=result.chain_mm.min(result.outer_gap_mm)
+    if result.support_seen {result.margin_mm=result.margin_mm.min(result.support_gap_mm)}
+    result
+}
+
+fn require_tab_margin(mut audit:TabAudit,margin:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    audit.required_mm=margin
+    if !(audit.margin_mm>margin) {
+        reject("The requested tab margin is too large. Contact chain ${audit.chain_mm} mm, outer clearance ${audit.outer_gap_mm} mm, combined margin ${audit.margin_mm} mm. Inspect the pose or change tab width.")?
+    }
+}
+
+fn check_fixed_tabs(base:Layer,upper:Layer,job:Job,layers:u64,n:u64,neck:u64) -> TabAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    for i in 0..base.lines.len() {
+        let s=base.lines[i]
+        if (i<n && (s.dry || s.arc!=0 || s.kind!=.Brim)) || (i>=n && s.kind==.Brim) {
+            reject("Unexpected fixed tab order")?
+        }
+    }
+    let audit=tab_contacts(taper_beads(base,job,0,layers),taper_beads(upper,job,1,layers),n,neck)?
+    require_tab_margin(mut audit,job.tab_margin_mm)?
+    audit
+}

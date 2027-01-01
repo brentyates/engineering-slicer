@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+fn guard_example() -> str {
+    "; Engineering Slicer test experimental X1C export. Hardware untested.\nM83 ; use relative distances for extrusion\n; CHANGE_LAYER\nG1 X90 Y100 Z.2 F18000\n; FEATURE: Outer wall\nG1 X100 Y100 E.1 F6000\n; CHANGE_LAYER\nG1 Z.4\nG1 F3960\nG1 X110 Y100 E.1\n; FEATURE: Overhang wall\nG2 X100 Y100 I-5 J0 E.2\nG1 F1800\nG1 X90 Y100 E.1\n; FEATURE: support\nG1 X80 Y100 E.1 F4800\n; MACHINE_END_GCODE_START\n"
+}
+
+test "finish guard matches ordered moves with inherited speeds and an arc" {
+    provide {std.sys.Host} {
+        let a=guard_example()
+        let b=a.replace("F3960","F2400")
+        let r=compare_wall_feeds(a,b,WallLimit{speed:40,start:2,end:2})?
+        assert r.checked && r.passed && !finish_blocked(r)
+        assert r.compared==5 && r.selected==3 && r.slower==2 && r.same==1 && r.faster==0
+        assert r.changed_layers==1 && r.peak_before_mm_s==66.0 && r.peak_after_mm_s==40.0
+        assert r.first.layer==0 && r.wrong_target==0 && r.outside_changed==0 && r.other_role_changed==0
+        let whole=compare_wall_feeds(a,b,WallLimit{speed:40})?
+        assert !whole.passed && whole.first.layer==1 && whole.first.role=="Outer wall"
+        assert whole.first.expected_mm_s==40.0 && whole.first.candidate_mm_s==100.0
+    }
+}
+
+test "finish guard refuses off-target feeds even beneath the peak or outside the band" {
+    provide {std.sys.Host} {
+        let limit=WallLimit{speed:40,start:2,end:2}
+        let a=guard_example()
+        let b=a.replace("F3960","F2400")
+        let r=compare_wall_feeds(a,b.replace("F1800\nG1 X90","F1920\nG1 X90"),limit)?
+        assert finish_blocked(r) && r.faster==1 && r.wrong_target==1 && r.peak_after_mm_s==40.0
+        assert r.first.layer==2 && r.first.deposit==3 && r.first.reference_mm_s==30.0
+        assert r.first.candidate_mm_s==32.0 && r.first.expected_mm_s==30.0
+        let slow=compare_wall_feeds(a,b.replace("F2400","F2399"),limit)?
+        assert slow.wrong_target==2 && slow.first.reason=="wall_target" && !slow.passed
+        let drift=compare_wall_feeds(a,b.replace("F4800","F4780").replace("F6000","F5000"),limit)?
+        assert !drift.passed && drift.outside_changed==1 && drift.other_role_changed==1
+        assert drift.first.reason=="outside_range" && drift.first.layer==1
+    }
+}
+
+test "finish guard rejects path, role and arc changes even with identical speeds" {
+    provide {std.sys.Host} {
+        let a=guard_example()
+        let b=a.replace("F3960","F2400")
+        for altered in [b.replace("I-5","I-4.999"),b.replace("G2 X100","G3 X100"),
+            b.replace("E.2\n","E.20001\n"),b.replace("X80 Y100","X80 Y100.001"),
+            b.replace("Overhang wall","Outer wall"),b.replace("G1 X80 Y100 E.1 F4800\n","")] {
+            let r=compare_wall_feeds(a,altered,WallLimit{speed:40,start:2,end:2})?
+            assert !r.passed && r.first.reason=="ordered_path" && r.first.layer==2
+        }
+    }
+}
+
+test "finish guard refuses unsupported and incomplete streams" {
+    provide {std.sys.Host} {
+        let a=guard_example()
+        for b in [a.replace("F6000","F6000 F2400"),a.replace("F3960","F0"),a.replace("G1 Z.4","G91\nG1 Z.4"),
+            a.replace("G1 Z.4","M82\nG1 Z.4"),a.replace("Outer wall","Unidentified"),
+            a.replace("M83 ;","M82 ;"),a.replace("MACHINE_END_GCODE_START","truncated")] {
+            let rejected:Option<FinishGuard>=try compare_wall_feeds(a,b,WallLimit{speed:40})
+            assert rejected.is_none()
+        }
+        let missing:Option<FinishGuard>=try compare_wall_feeds(a,a,WallLimit{speed:40,start:2,end:3})
+        assert missing.is_none()
+        let empty=a.replace("Outer wall","Inner wall").replace("Overhang wall","Inner wall")
+        let check=compare_wall_feeds(empty,empty,WallLimit{speed:40})?
+        assert !check.passed && check.first.reason=="no_walls"
+    }
+}
+
+test "finish guard coupon checks auto, saved controls, UI reset and withholding" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack","--orientation","z","--finish-speed","40"])?)?
+        assert tools_list().contains("check_finish") && tools_list().contains("finish_control")
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let dir=std.r#test.TempDir.with_prefix("guard")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let dst=std.path.join(dir.path(),"test.gcode.3mf")
+            let a=execute("package",arguments(["package",path.clone(),"--experimental","--orientation","z","--plate","supertack","--finish-speed","40","--finish-control","auto","-o",dst.clone()])?,"")?
+            assert a.parity=="experimental" && a.finish_guard.passed && a.finish_guard.automatic
+            assert a.finish_guard.compared==a.stats.strokes && a.finish_guard.slower>0
+            command(mut d,"slice")?
+            d.feed_check=preview_finish_check(d,Upload{name:"",bytes:[]})?
+            assert std.json.encode(d.feed_check)==std.json.encode(a.finish_guard)
+            let mismatch=std.path.join(dir.path(),"bad.gcode.3mf")
+            let b=execute("package",arguments(["package",path.clone(),"--experimental","--orientation","z","--plate","supertack","--finish-speed","60","--finish-control",dst.clone(),"-o",mismatch.clone()])?,"")?
+            assert !b.finish_guard.passed && !b.finish_guard.automatic && b.settings.output.is_empty()
+            assert !std.sys.Fs.exists(mismatch)?
+            d.feed_check=move b.finish_guard
+            command(mut d,"prepare")?
+            wall_limit_form(mut d,"finish_speed=42")?
+            assert !d.feed_check.checked
+        }
+    }
+}
+
+test "finish guard optional Cab rejects the original cooling result and accepts the corrected band" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("ENGINEERING_SLICER_FEED_STUDY") is .Some(folder) {
+            let control=std.sys.Fs.read(std.path.join(folder,"control.gcode"))?
+            let limit=WallLimit{speed:40,start:585,end:635}
+            let r=compare_wall_feeds(control,std.sys.Fs.read(std.path.join(folder,"corrected.gcode"))?,limit)?
+            assert r.passed && r.slower==207 && r.selected==1887 && r.same==1680 && r.changed_layers==5
+            let b=compare_wall_feeds(control,std.sys.Fs.read(std.path.join(folder,"rejected.gcode"))?,limit)?
+            assert !b.passed && b.faster==1110 && b.other_role_changed==2275 && b.peak_after_mm_s==40.0
+        }
+    }
+}

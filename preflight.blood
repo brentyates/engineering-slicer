@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+// A fixed, read-only release fixture. Run both independent packaging entry
+// points and compare the plate programs, not timestamps or ZIP compression.
+@derive(std.Json)
+struct Preflight {
+    version:str="0.127.0", macos:bool=false, bundled:bool=false, passed:bool=false
+    fixture_flow_excess:u64=0,fixture_wipe_excess:u64=0
+    setup:str="X1 Carbon · 0.4 mm · Cool Plate SuperTack · Generic PLA"
+    stage:str="", message:str="", profiles:str=""
+    preview_png_bytes:u64=0, workers:u64=0, package_ms:f64=0.0, elapsed_ms:f64=0.0
+    layers:u64=0, moves:u64=0, arcs:u64=0, top_mm:f64=0.0
+    gcode_bytes:u64=0, gcode_sha256:str="", preview_matches:bool=false
+    expected_sha256:str="17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24"
+    note:str="Offline release regression only. No printer connection, physical test or claim of Studio parity."
+}
+
+fn starter_model() -> str needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        let folder=std.path.parent(raw.to_str()?) ?? "."
+        let bundled=std.path.join(folder,"../Resources/coupon.stl")
+        if std.sys.Fs.exists(bundled)? {return move bundled}
+    }
+    "examples/coupon.stl"
+}
+
+fn checked_plate(move data:Vec<u8>) -> Vec<u8> needs {std.sys.Stdio} fails {zip.Error,std.Malformed} {
+    let archive=zip.Archive.from_bytes_with(data,plate_zip_options())?
+    archive_plate(archive)?
+}
+
+fn archive_plate(archive:zip.Archive) -> Vec<u8> needs {std.sys.Stdio} fails {zip.Error,std.Malformed} {
+    let code=archive.bytes("Metadata/plate_1.gcode",plate_zip_options())?
+    let checksum=archive.bytes("Metadata/plate_1.gcode.md5",zip.Options.default())?
+    if std.text.from_utf8_slice(checksum)?.trim()!=hex_digest(std.crypto.md5(code)) {
+        reject("Sliced 3MF G-code checksum mismatch")?
+    }
+    move code
+}
+
+fn preflight_run(mut r:Preflight) needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,std.sys.IoError,zip.Error} {
+    r.stage="coupon"
+    r.message="Restore the original coupon.stl in the app bundle or run from the source directory."
+    let path=starter_model()?
+    r.bundled=path!="examples/coupon.stl"
+    if !std.sys.Fs.exists(path)? {return}
+    let coupon=std.sys.Fs.read(path)?
+    if hex_digest(std.crypto.sha256(coupon))!="186A94F98B244DBBB8BC03BD9E3810C84395EFB30A62C39EF547DE74D02ABFA7" {return}
+    r.stage="preview"
+    r.message="The release coupon could not be sliced or rendered."
+    let opts=arguments(["package",path.clone(),"--plate","supertack"])?
+    let d=workspace_for(path,opts)?
+    slice_plate(mut d)?
+    let image_bytes=render_frame(d)
+    r.preview_png_bytes=image_bytes.len()
+    if image_bytes.len()<100 || image_bytes[0]!=137 || !std.bytes.eq(image_bytes.view_of()[1..4],"PNG") {return}
+    r.stage="profiles"
+    r.message="Install Bambu Studio 02.09.02.65 in Applications or set ENGINEERING_SLICER_X1C_PROFILES to its profiles/BBL/machine directory."
+    let folder=x1c_folder()?
+    if folder.is_empty() || !std.path.is_abs(folder) {return}
+    r.profiles=if (std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES") ?? "").is_empty() {"Applications"} else {"environment"}
+    r.message="Studio profile files are missing, unreadable or different from 02.09.02.65. Check the installed X1C templates."
+    let scripts=x1c_scripts()?
+    r.stage="preview archive"
+    r.message="Preview could not produce a checksum-verified X1C plate."
+    let preview=checked_plate(preview_archive(d,scripts)?)?
+    r.stage="package"
+    r.message="The in-memory X1C package failed its motion or archive checks."
+    let data=Vec.new<u8>()
+    let run=execute_job("package",opts,"",true,mut data)?
+    let code=checked_plate(move data)?
+    r.fixture_flow_excess=run.stats.x1c_motion.flow.above_nominal
+    r.fixture_wipe_excess=run.stats.x1c_motion.wipes.above_limit
+    r.workers=run.workers
+    r.package_ms=run.elapsed_ms
+    r.gcode_bytes=code.len()
+    r.gcode_sha256=hex_digest(std.crypto.sha256(code))
+    r.stage="replay"
+    r.message="The inspected plate disagrees with the planned motion or layer sequence."
+    let e=inspect_program(std.text.from_utf8_slice(code)?,0.0,true)?
+    r.layers=e.layers
+    r.moves=e.extrusion_moves
+    r.arcs=e.arc_moves
+    r.top_mm=e.top_z
+    if !e.start_marker || !e.end_marker || e.layer_notifications!=e.layers ||
+       r.layers!=40 || r.top_mm!=8.0 || r.moves!=7096 || r.arcs!=419 ||
+       run.stats.x1c_motion.checked_layers!=r.layers || run.stats.x1c_motion.deposited_moves!=r.moves ||
+       run.stats.x1c_motion.arc_moves!=r.arcs {return}
+    r.stage="preview comparison"
+    r.message="Preview and CLI generated different coupon instructions."
+    r.preview_matches=std.bytes.eq(code,preview)
+    if !r.preview_matches {return}
+    r.stage="release comparison"
+    r.message="The coupon differs from the release baseline. Save this report for investigation."
+    if r.gcode_sha256!=r.expected_sha256 {return}
+    r.passed=true
+    r.stage="complete"
+    r.message="Installation verified with a fixed coupon. Check the current plate separately."
+}
+
+fn preflight() -> Preflight needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} {
+    let t=std.time.Timer.start()
+    let r=Preflight{macos:std.os.target()==.MacOs}
+    preflight_run(mut r) catch {_=>{}}
+    r.elapsed_ms=t.elapsed_ns().to_f64()/1e6
+    move r
+}

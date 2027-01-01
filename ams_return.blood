@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+// Machine Y is plate Y minus 2 mm for this X1C preset. The reader keeps
+// all distances in plate space, including the last chute position at Y258.
+struct ReturnTrace {
+    at:XY=XY{x:165.0,y:258.0}, z:f64, index:u64=0, legs:u64=0, distance_mm:f64=0.0
+    lifted:bool=false
+}
+
+// Clip the entire 3D segment against a vertical prism, including vertical
+// descents and grazing contact. The top is the last potentially occupied Z.
+fn return_hits(a:XY,za:f64,b:XY,zb:f64,box:TowerBox,top:f64) -> bool {
+    let enter=0.0f64
+    let leave=1.0f64
+    let p=[a.x,a.y,za]
+    let q=[b.x,b.y,zb]
+    let lo=[box.xmin,box.ymin,0.0f64]
+    let hi=[box.xmax,box.ymax,top]
+    for j in 0..3u64 {
+        let delta=q[j]-p[j]
+        if delta.abs()<1e-10 {
+            if p[j]<lo[j] || p[j]>hi[j] {return false}
+        } else {
+            let left=(lo[j]-p[j])/delta
+            let right=(hi[j]-p[j])/delta
+            enter=enter.max(left.min(right))
+            leave=leave.min(left.max(right))
+            if enter>leave {return false}
+        }
+    }
+    true
+}
+
+fn return_segment(mut trace:ReturnTrace,plan:Plan,i:u64,to:XY,z:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(to.x>=0.0 && to.x<=256.0 && to.y>=2.0 && to.y<=258.0 && z>=0.19999 && z<=256.0) {
+        reject("AMS tower return leaves the X1C travel envelope")?
+    }
+    // A conservative nozzle-tip screen, not the shape of the toolhead.
+    // Assume all parts have already been printed through the current
+    // layer. Check any brim separately because it only occupies layer 1.
+    for p in plan.parts {
+        if p.layers==0 {reject("Missing part height for AMS tower return")?}
+        let top=layer_z(plan,std.num.min(i,p.layers-1))+0.00051
+        if trace.z>top && z>top {continue}
+        let dx=p.size.x*0.5+0.20051
+        let dy=p.size.y*0.5+0.20051
+        let box=TowerBox{xmin:p.center_x-dx,xmax:p.center_x+dx,ymin:p.center_y-dy,ymax:p.center_y+dy}
+        if return_hits(trace.at,trace.z,to,z,box,top) {
+            reject("AMS tower return reaches the model envelope on layer ${i+1}. Move the tower or the parts.")?
+        }
+        if p.brim_extent>0.0 {
+            let w=p.brim_extent
+            let brim=TowerBox{xmin:box.xmin-w,xmax:box.xmax+w,ymin:box.ymin-w,ymax:box.ymax+w}
+            if return_hits(trace.at,trace.z,to,z,brim,plan.first+0.00051) {
+                reject("AMS tower return reaches the first-layer brim. Increase part spacing.")?
+            }
+        }
+    }
+    trace.distance_mm+=dist(trace.at,to)
+    trace.at=to
+    trace.z=z
+    trace.legs+=1
+}
+
+fn return_command(rows:[str],mut trace:ReturnTrace,want:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    if trace.index>=rows.len() || rows[trace.index]!=want {reject("Expected $want on the AMS tower return")?}
+    trace.index+=1
+}
+
+// Accept only the planned XY words, optional ramp, first travel feed and
+// isolated Z descent. Parsing the actual commands also catches modal
+// changes, duplicate coordinates and E mixed into otherwise dry travel.
+fn return_leg(rows:[str],mut trace:ReturnTrace,plan:Plan,i:u64,point:XY,height:f64,xy_move:bool,z_move:bool) needs {std.sys.Stdio} fails {std.Malformed} {
+    if trace.index>=rows.len() || !rows[trace.index].starts_with("G1 ") {reject("Missing AMS tower return move")?}
+    let w=motion_words(rows[trace.index][2..])
+    if w.malformed || w.extra || w.has_e || w.has_i || w.has_j || w.has_p ||
+       w.has_x!=xy_move || w.has_y!=xy_move || w.has_z!=z_move ||
+       w.has_f!=(trace.legs==0) || (w.has_f && w.f!=30000.0f32) {
+        reject("Unexpected feed, axis or extrusion on the AMS tower return")?
+    }
+    let to=if xy_move {XY{x:w.x.to_f64(),y:w.y.to_f64()+2.0}} else {trace.at}
+    let z=if z_move {w.z.to_f64()} else {trace.z}
+    if !((point.x-to.x).abs()<=0.00051 && (point.y-to.y).abs()<=0.00051 && (z-height).abs()<=0.00004) {
+        reject("AMS tower return disagrees with the planned waypoint or Z on layer ${i+1}")?
+    }
+    return_segment(mut trace,plan,i,to,z)?
+    trace.index+=1
+}
+
+fn verify_return(rows:[str],plan:Plan,job:Job,i:u64) -> ReturnTrace needs {std.sys.Stdio} fails {std.Malformed} {
+    if i>=plan.layers || i%4>=plan.tools.tower.return_paths.len() {reject("Missing AMS tower return plan")?}
+    let route=plan.tools.tower.return_paths[i%4].view_of()
+    let z=layer_z(plan,i)
+    let trace=ReturnTrace{z:z+3.0}
+    if route.len()<2 || dist(trace.at,route[0])>0.00001 {reject("Missing X1C chute exit")?}
+    return_command(rows,mut trace,if i==0 {"M106 S0"} else {"M106 S255"})?
+    return_command(rows,mut trace,if i==0 {"M106 P2 S0"} else {"M106 P2 S178"})?
+    for k in 1..route.len() {
+        let final_leg=k+1==route.len()
+        if final_leg {
+            return_command(rows,mut trace,"; filament start gcode")?
+            if plate_heat(job.build_plate)>45 {return_command(rows,mut trace,"M106 P3 S150")?}
+        }
+        let a=route[k-1]
+        let b=route[k]
+        let length=dist(a,b)
+        let ramp=k>1 && !trace.lifted && length>=job.retraction_minimum_travel
+        if ramp {
+            trace.lifted=true
+            // Horizontal run for a 0.4 mm lift at 3 degrees.
+            let run=7.632454675
+            if length>run {
+                let split=XY{x:a.x+run*(b.x-a.x)/length,y:a.y+run*(b.y-a.y)/length}
+                return_leg(rows,mut trace,plan,i,split,z+0.4,true,true)?
+            }
+        }
+        let height=if trace.lifted {z+0.4} else if k==1 {z+3.0} else {z}
+        return_leg(rows,mut trace,plan,i,b,height,true,ramp)?
+        if k==1 || final_leg {return_leg(rows,mut trace,plan,i,b,z,false,true)?}
+    }
+    return_command(rows,mut trace,"G1 E2 F1800")?
+    return_command(rows,mut trace,"G4 S0")?
+    if trace.index!=rows.len() {reject("Unexpected command before the tower wipe")?}
+    move trace
+}

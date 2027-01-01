@@ -1,0 +1,177 @@
+namespace engineering_slicer
+
+// A pin holds the minimum coverage class for each midpoint, in scan order.
+// The target signature binds the map to this layer and ordered strip geometry.
+// 2 = within one line width, 1 = within four, 0 = no constraint.
+@derive(std.Json)
+struct RoofPin {
+    layer:u64, target_sha256:str, bands:str, surface:str="standard", pull_mm:f64= -1.0, rotation:u64=0
+}
+
+@derive(std.Json)
+struct RoofCoverage {
+    pin:RoofPin, requested_mm2:f64=0.0, near_mm2:f64=0.0, far_mm2:f64=0.0
+    protected:bool=false, target_changed:bool=false, lost_samples:u64=0
+    lost_mm2:f64=0.0, lost_near_mm2:f64=0.0, new_far_mm2:f64=0.0
+    losses:Vec<XY> = [], focus:Vec<XY> = []
+    first_x_mm:f64=0.0, first_y_mm:f64=0.0
+}
+
+fn roof_pins_valid(pins:Vec<RoofPin>) -> bool {
+    if pins.len()>16 {return false}
+    let size=0u64
+    for i in 0..pins.len() {
+        let p=pins[i]
+        if p.pull_mm!= -1.0 && !(p.surface=="ring" && p.pull_mm>=0.0 && p.pull_mm<=1.0) {return false}
+        if p.surface=="ring" {
+            if pins.len()!=1 || p.layer<5 || p.bands.len()>64 || !p.bands.contains("2") {return false}
+        } else if p.surface!="standard" && (p.surface!="concealed" || pins.len()!=1 || p.layer<4 || p.layer>258) {return false}
+        if p.rotation>270 || p.rotation%90!=0 {return false}
+        size+=p.bands.len()
+        if p.layer<3 || p.layer>1250 || p.target_sha256.len()!=64 || p.bands.is_empty() || size>600000 {return false}
+        for j in 0..i {if pins[j].layer==p.layer {return false}}
+        for j in 0..64u64 {
+            let v=p.target_sha256.byte(j)
+            if !(v>=48 && v<=57) && !(v>=65 && v<=70) {return false}
+        }
+        for j in 0..p.bands.len() {
+            let v=p.bands.byte(j)
+            if v<48 || v>50 {return false}
+        }
+    }
+    true
+}
+
+fn roof_signature(layer:u64,targets:Vec<RoofStrip>) -> str {
+    let key=Vec.new<i64>()
+    key.push(layer.to_i64())
+    for strip in targets {
+        key.push(strip.row.to_i64())
+        key.push(micron(strip.left))
+        key.push(micron(strip.right))
+        key.push(roof_count(strip).to_i64())
+    }
+    hex_digest(std.crypto.sha256(std.json.encode(key)))
+}
+
+fn roof_count(strip:RoofStrip) -> u64 {
+    ((strip.right-strip.left)*2.0).ceil().max(1.0).to_u64()
+}
+
+fn roof_index(pins:Vec<RoofPin>,layer:u64) -> u64 {
+    for i in 0..pins.len() {if pins[i].layer==layer {return i}}
+    pins.len()
+}
+
+fn roof_find(r:SupportReach,layer:u64) -> u64 {
+    for i in 0..r.roofs.len() {if r.roofs[i].pin.layer==layer {return i}}
+    r.roofs.len()
+}
+
+fn roof_stale(pins:Vec<RoofPin>,r:SupportReach) -> u64 {
+    for p in pins {
+        let i=roof_find(r,p.layer)
+        if i==r.roofs.len() || !r.roofs[i].protected || r.roofs[i].target_changed {return p.layer}
+    }
+    0
+}
+
+fn roof_loss(r:SupportReach) -> f64 {
+    let loss=0.0f64
+    for row in r.roofs {loss+=row.lost_mm2}
+    loss
+}
+
+fn roof_edit(mut d:Desk,op:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    let state=snapshot(d)
+    if op.starts_with("loss-") && d.preview {
+        let layer=std.num.parse_u64(op[5..]) ?? 0
+        let i=roof_find(d.stats.support_reach,layer)
+        if i<d.stats.support_reach.roofs.len() &&
+           (!d.stats.support_reach.roofs[i].losses.is_empty() || !d.stats.support_reach.roofs[i].focus.is_empty()) && layer<=d.layers.len() {
+            d.camera=Camera{roof:layer}
+            d.current=layer-1
+        }
+        return
+    }
+    if op.starts_with("pull-") && ring_requested(state.job) {
+        let limit=match op {"pull-10"=>0.1f64,"pull-20"=>0.2,"pull-30"=>0.3,"pull-report"=> -1.0,_=>return}
+        state.job.roof_pins[0].pull_mm=limit
+        apply_change(mut d,move state,"Ring exit requirement changed. Slice to check.",false)?
+        d.advanced=true
+        return
+    }
+    if op=="ring-tips" || op=="concealed-tips" || op=="standard-tips" {
+        if state.job.roof_pins.len()!=1 || state.job.support_base!="canopy" {return}
+        let hidden=op=="concealed-tips"
+        let ring=op=="ring-tips"
+        if !ring {state.job.roof_pins[0].pull_mm= -1.0}
+        state.job.roof_pins[0].surface=if ring {"ring"} else if hidden {"concealed"} else {"standard"}
+        if !roof_pins_valid(state.job.roof_pins) {reject("This roof cannot use that tip style.")?}
+        apply_change(mut d,move state,if ring {"Ring tips allowed. Check access for removal."} else if hidden {"Concealed underside · Inspect tip clearance and removal after slicing."} else {"Standard channel clearance restored."},false)?
+    } else if op=="protect-roof" && d.preview {
+        let i=roof_find(d.stats.support_reach,d.current+1)
+        if i==d.stats.support_reach.roofs.len() {return}
+        let row=d.stats.support_reach.roofs[i]
+        if row.protected {return}
+        state.job.roof_pins.push(row.pin.clone())
+        if !roof_pins_valid(state.job.roof_pins) {reject("Protect at most 16 layers and 600000 total roof samples.")?}
+        apply_change(mut d,move state,"Protected roof ${d.current+1}. Slice to check coverage.",false)?
+    } else if op.starts_with("unpin-") {
+        let n=std.num.parse_u64(op[6..]) ?? 0
+        let keep=Vec.new<RoofPin>()
+        for p in state.job.roof_pins {if p.layer!=n {keep.push(p.clone())}}
+        if keep.len()==state.job.roof_pins.len() {return}
+        state.job.roof_pins=move keep
+        apply_change(mut d,move state,"Removed roof protection on layer $n",false)?
+    }
+    d.advanced=true
+}
+
+@derive(std.Json)
+struct RoofReview {
+    reference:Vec<RoofSource> = [], requirements:Vec<RoofPin> = []
+    passed:bool, stale_layer:u64, lost_mm2:f64, reach:SupportReach, canopy:CanopyReport
+    min_near_mm2:f64, reach_limit_mm2:f64
+    note:str="Coverage comparison only. Values are sampled. This does not check stiffness, finish or physical print safety."
+}
+
+// Use Preview so failed constraints remain inspectable. No file or motion
+// stream is exposed. Return only the requested and protected layers by default.
+fn inspect_roofs(opts:Options,root:str) -> RoofReview needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    for key in ["output","force","preview","preview_layer","add"] {
+        if opts.data.contains(key) {reject("roofs does not accept $key")?}
+    }
+    let layer=integer(opts,"roof_layer",0,3,1250)?
+    let request=opts.clone()
+    let _removed=request.data.remove("roof_layer")
+    let _ref=request.data.remove("reference")
+    let input=scoped(root,opt(request,"model",""))?
+    let d=scoped_desk(input,request,root)?
+    if !d.job.experimental || !d.job.support || d.machine!="x1c" || d.job.layer!=0.2 || d.job.initial_height!=0.2 ||
+       d.board.items.len()!=1 || d.board.items[0].filament!=1 {
+        reject("Use roofs with a single experimental X1C part, support enabled, 0.20 mm layers and spool 1.")?
+    }
+    let source=Vec.new<RoofSource>()
+    if opts.data.contains("reference") {
+        source.push(roof_reference(mut d,scoped(root,opt(opts,"reference",""))?,layer)?)
+    }
+    slice_plate(mut d)?
+    let r=d.stats.support_reach
+    let stale=roof_stale(d.job.roof_pins,r)
+    let lost=roof_loss(r)
+    let passed= !reach_blocked(d.job,r)
+    if layer!=0 && roof_find(r,layer)==r.roofs.len() && roof_index(d.job.roof_pins,layer)==d.job.roof_pins.len() {
+        reject("No sampled support target on model layer $layer.")?
+    }
+    if !d.job.record_roofs {
+        let selected=Vec.new<RoofCoverage>()
+        let focus=if layer!=0 {layer} else if r.model_layer!=0 {r.model_layer} else if !r.roofs.is_empty() {r.roofs[0].pin.layer} else {0u64}
+        for row in r.roofs {
+            if row.protected || row.pin.layer==focus {selected.push(row.clone())}
+        }
+        r.roofs=move selected
+    }
+    RoofReview{reference:move source,requirements:d.job.roof_pins.clone(),passed,stale_layer:stale,lost_mm2:lost,reach:move r,canopy:d.stats.canopy.clone(),
+        min_near_mm2:d.job.min_near_mm2,reach_limit_mm2:d.job.reach_limit_mm2}
+}

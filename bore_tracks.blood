@@ -1,0 +1,156 @@
+namespace engineering_slicer
+
+// A track is an observation in the sampled sections. It makes no claim
+// about tool access, bolt fit or the material beyond its two ends.
+struct BoreTrack {
+    first:u64, last:u64, a:Bore, b:Bore
+}
+
+fn active_feature(f:Feature,i:u64) -> bool {
+    f.first_layer==0 || (i+1>=f.first_layer && i+1<=f.last_layer)
+}
+
+fn track_center(f:Feature,p:Placement,i:u64) -> XY {
+    let start=placed_feature(f,p)
+    if f.first_layer==0 || i+1<=f.first_layer {return start}
+    let fraction=(i+1-f.first_layer).to_f64()/(f.last_layer-f.first_layer).to_f64()
+    let x=f.shift_x*p.item.scale*fraction
+    let y=f.shift_y*p.item.scale*fraction
+    for _ in 0..p.item.turns {let t=x;x= -y;y=t}
+    XY{x:start.x+x,y:start.y+y}
+}
+
+fn model_point(b:Bore,p:Placement) -> XY {
+    let x=(b.x-p.center_x)/p.item.scale
+    let y=(b.y-p.center_y)/p.item.scale
+    for _ in 0..p.item.turns {let t=x;x=y;y= -t}
+    XY{x:micron(x).to_f64()*0.001,y:micron(y).to_f64()*0.001}
+}
+
+fn finish_track(mut design:Intent,t:BoreTrack,sections:Vec<Section>,p:Placement) needs {std.sys.Stdio} fails {std.Malformed} {
+    let a=model_point(t.a,p)
+    let b=model_point(t.b,p)
+    let f=Feature{name:"",role:"unassigned",x:a.x,y:a.y,diameter:micron(2.0*t.a.radius/p.item.scale).to_f64()*0.001}
+    let full=t.first==0 && t.last+1==p.layers && dist(a,b)*p.item.scale<0.01
+    if !full {
+        if t.last-t.first<4 {return}
+        f.first_layer=t.first+1
+        f.last_layer=t.last+1
+        f.shift_x=micron(b.x-a.x).to_f64()*0.001
+        f.shift_y=micron(b.y-a.y).to_f64()*0.001
+    }
+    // Verify the complete line, including the round-trip to model space.
+    for i in t.first..t.last+1 {
+        if bore_at(sections[i].paths,track_center(f,p,i),f.diameter*p.item.scale*0.5,0.025).is_none() {return}
+    }
+    design.features.push(move f)
+    if design.features.len()>32 {reject("Feature review supports up to 32 round bore sections")?}
+}
+
+fn scan_tracks(sections:Vec<Section>,p:Placement,step:f64) -> Intent needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=Intent{up:up_axis(p.axis.to_u64())}
+    let active=Vec.new<BoreTrack>()
+    for i in 0..sections.len() {
+        let paths=sections[i].paths
+        let at=0u64
+        let next=Vec.new<BoreTrack>()
+        while at<paths.len() {
+            if ring_bore(paths,at) is .Some(b) {
+                let matched=false
+                for t in mut active {
+                    if t.last==i || (b.radius-t.a.radius).abs()>0.025 {continue}
+                    let dx=b.x-t.b.x
+                    let dy=b.y-t.b.y
+                    if dx*dx+dy*dy>0.16*step*step {continue}
+                    if t.last>t.first {
+                        let span=(t.last-t.first).to_f64()
+                        if (dx-(t.b.x-t.a.x)/span).abs()>0.025 || (dy-(t.b.y-t.a.y)/span).abs()>0.025 {continue}
+                    }
+                    t.b=b
+                    t.last=i
+                    matched=true
+                    break
+                }
+                if !matched {next.push(BoreTrack{first:i,last:i,a:b,b})}
+                if next.len()>128 {reject("Too many round contours in one section")?}
+            }
+            at+=1+2*paths[at].to_u64()
+        }
+        for t in move active {
+            if t.last==i {next.push(move t)}
+            else {finish_track(mut result,t,sections,p)?}
+        }
+        if next.len()>128 {reject("Too many simultaneous tracks")?}
+        active=move next
+    }
+    for t in active {finish_track(mut result,t,sections,p)?}
+    result.features.sort_by { a,b =>
+        if a.x!=b.x {a.x.cmp(b.x)}
+        else if a.y!=b.y {a.y.cmp(b.y)}
+        else {a.first_layer.cmp(b.first_layer)}
+    }
+    for i in 0..result.features.len() {result.features[i].name="H${i+1}"}
+    move result
+}
+
+@derive(std.Json)
+struct WallOption { feature:Feature, layers:u64 }
+
+fn narrow_track(f:Feature,start:u64,end:u64) -> Feature {
+    let length=(f.last_layer-f.first_layer).to_f64()
+    let advance=(start-f.first_layer).to_f64()/length
+    let fraction=(end-start).to_f64()/length
+    let result=f.clone()
+    result.x+=f.shift_x*advance
+    result.y+=f.shift_y*advance
+    result.shift_x*=fraction
+    result.shift_y*=fraction
+    result.first_layer=start
+    result.last_layer=end
+    move result
+}
+
+// Each proposal is isolated. The final slice still checks the combination.
+// Parallelize over layers so that every feature and depth on one layer
+// sees the same immutable base shell. Preserve feature and depth order.
+fn wall_options(design:Intent,job:Job,plan:Plan,sections:Vec<Section>) -> Vec<WallOption> needs {std.tasks.Tasks} {
+    let options=Vec.new<WallOption>()
+    if job.machine!="x1c" || !job.classic_walls {return move options}
+    let probe=process_for(job,plan.parts[0].item)
+    probe.experimental=true
+    probe.collar=0.0
+    probe.ties=0.0
+    probe.intent=Intent{up:design.up.clone()}
+    let initial=std.num.max(3u64,probe.walls+1)
+    if initial>16 {return move options}
+    let ids=Vec.new<u64>()
+    for i in 0..sections.len() {
+        for f in design.features {
+            if f.first_layer!=0 && active_feature(f,i) {ids.push(i);break}
+        }
+    }
+    if ids.is_empty() {return move options}
+    let scores=std.tasks.par_map_dynamic(ids.view_of(),2) { i =>
+        wall_trials(design,probe,plan,sections,i,initial)
+    }
+    for j in 0..design.features.len() {
+        let f=design.features[j]
+        if f.first_layer==0 {continue}
+        for count in initial..std.num.min(initial+3,17u64) {
+            let last=0u64
+            let best=0u64
+            let run=0u64
+            let column=j*3+(count-initial)
+            for k in 0..ids.len() {
+                if scores[k][column] {run+=1} else {run=0}
+                if run>best {last=ids[k]+1;best=run}
+            }
+            if best<5 {break}
+            let narrowed=narrow_track(f,last+1-best,last)
+            narrowed.walls=count
+            narrowed.role="bolt"
+            options.push(WallOption{feature:move narrowed,layers:best})
+        }
+    }
+    move options
+}

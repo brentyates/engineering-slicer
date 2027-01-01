@@ -1,0 +1,463 @@
+namespace engineering_slicer
+
+// Rotate to the least (x,y) for comparison. Preserve winding and every
+// vertex, including any collinear vertex at the start of a closed path.
+fn canonical_contour(path:Vec<XY>) -> Vec<i64> {
+    let start=0u64
+    for i in 0..path.len() {
+        let p=path[i]
+        let q=path[start]
+        if p.x<q.x || (p.x==q.x && p.y<q.y) { start=i }
+    }
+    let flat=Vec.new<i64>()
+    for i in 0..path.len() {
+        let p=path[(i+start)%path.len()]
+        flat.push(p.x.to_i64())
+        flat.push(p.y.to_i64())
+    }
+    move flat
+}
+
+test "idler contour closing preserves all 97 Studio vertices on layers two through fourteen" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+            let settings=std.path.join(pack,"pinned05/complex-1/settings.json")
+            let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",settings])?)?
+            let refs=0u64
+            let part=d.plan.parts[0]
+            let idx=schedule(d.board,d.plan,part,mut refs)?
+            let layers=Vec.new<Vec<i64>>()
+            for i in 1..14u64 { layers.push(canonical_contour(closed_contour(idx,i,part))) }
+            // Compact JSON of wall-traces/complex layers[1:14] sliced_polygons[0].contour.
+            assert hex_digest(std.crypto.sha256(std.json.encode(layers)))=="2219A0E816D45009E10469B93A1F7C675F1BA413EFEAA319F93EEA1DCDDCBA77"
+        }
+    }
+}
+
+test "solid shell and separate bridge offsets match the idler layer three fill surface" {
+    let lower=single_ring([4,987603,99674,940542,85651,825893,-261334,987603,-322804])
+    let area=single_ring([4,916772,-136437,845635,-124990,815260,-216917,916772,-255504])
+    let zone=bridge_zone(area,lower,37707.0,99413.5)
+    let expected=single_ring([9,916772,-253243,916772,-136436,886059,-131494,845636,-124990,815260,-216917,
+                              825078,-220650,843906,-227807,851564,-230718,914658,-254701])
+    assert canonical_contour(zone)==canonical_contour(expected)
+    let lines=pocket_bridge(area,lower,XY{x:0.0,y:0.0},37707.0,0.2,99413.5)
+    assert lines.len()==4
+    let path:Vec<XY> = [lines[0].a]
+    for line in lines {
+        assert line.kind==.Bridge && line.fixed_speed && line.width==0.49540037f32
+        path.push(line.b)
+    }
+    let flat=Vec.new<i64>()
+    for p in path { flat.push((p.x*100000.0).round().to_i64());flat.push((p.y*100000.0).round().to_i64()) }
+    let reference:Vec<i64> = [837025,-223175,862273,-146762,897919,-152497,897919,-183103,879361,-239268]
+    assert flat==reference
+}
+
+test "isolated narrow infill follows Studio chords with and without arc fitting" {
+    let remnant=single_ring([4,914739,-287958,914739,-125897,867196,-269785,867163,-269873])
+    let .Some(peak)=bead_peak(remnant,37707.0) else { assert false;return }
+    assert peak.width==42292.0 && peak.point.x==893593.0 && peak.point.y== -257297.0
+    let path=bead_chords(peak.point,peak.width)
+    let flat=Vec.new<i64>()
+    for p in path { flat.push((p.x*100000.0).round().to_i64());flat.push((p.y*100000.0).round().to_i64()) }
+    let expected:Vec<i64> = [896236,-261875,890950,-261875,888307,-257297,890950,-252719,895522,-252719]
+    assert flat==expected
+    let .Some(arc)=bead_arc(path,0.012) else { assert false;return }
+    assert (arc.sweep+4.067831894991888).abs()<1e-9
+    assert (arc.radius*arc.sweep.abs()-0.2087836576368987).abs()<1e-9
+    assert dist(arc_point(path[0],arc,1.0),path[4])<0.00001
+    assert bead_arc(path,0.006).is_none()
+    assert bead_peak([],37707.0).is_none()
+    assert bead_peak(single_ring([4,0,0,200000,0,200000,43000,0,43000]),37707.0).is_none()
+}
+
+test "solid line width follows imported process, CLI, Prepare, undo and editable project" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let o=arguments(["studio","examples/coupon.stl"])?
+        set_profile(mut o,r#"{"internal_solid_infill_line_width":"0.43","line_width":"0.42"}"#)?
+        let j=to_job(o,"plan","balanced")?
+        assert j.solid_line_width==0.43 && j.width==0.42
+        assert stroke_width(j,.Skin,3,10,0.0)==0.43
+        assert stroke_width(j,.Skin,9,10,0.0)==0.42
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--solid-line-width","0.46"])?)?
+        assert d.job.solid_line_width==0.46
+        command(mut d,"dn26")?
+        assert d.job.solid_line_width==0.45
+        assert tools_list().contains("solid_line_width")
+        let saved=arguments(["plan","examples/coupon.stl"])?
+        project_settings(mut saved,d.job)?
+        assert to_job(saved,"plan","balanced")?.solid_line_width==0.45
+        command(mut d,"part-undo")?
+        assert d.job.solid_line_width==0.46
+    }
+}
+
+test "idler fourth and fifth layers match the independent no-arc, tighter resolution and wider infill slices" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+                let settings=std.path.join(pack,"pinned05/complex-1/settings.json")
+                for option in ["--arc-fitting=false","--arc-tolerance=0.006","--solid-line-width=0.43"] {
+                    let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",settings.clone(),option.clone()])?)?
+                    slice_plate(mut d)?
+                    let archive=zip.Archive.from_bytes(preview_archive(d,x1c_scripts()?)?)?
+                    let actual=std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?)?
+                    let name=if option=="--arc-fitting=false" {"straight"} else if option=="--solid-line-width=0.43" {"wider"} else {"tight"}
+                    let expected=std.sys.Fs.read_text(std.path.join(pack,"solid-pockets/$name/plate_1.gcode"))?
+                    assert idler_recess_lines(expected,16)==idler_recess_lines(actual,16)
+                    if name!="tight" {assert idler_recess_lines(expected,15)==idler_recess_lines(actual,15)}
+                    if name=="tight" {assert idler_block(expected,11,11)==idler_block(actual,11,11)}
+                    if name=="straight" {assert idler_block(expected,12,12)==idler_block(actual,12,12)}
+                    let rows=if name=="straight" {192u64} else {145u64}
+                    assert idler_prefix_at(expected,11,rows)==idler_prefix_at(actual,11,rows)
+                    assert d.stats.floating_mm>0.0 && !d.stats.has_roof_variant
+                    assert idler_motion(expected,6,10)==idler_motion(actual,6,10)
+                    if name=="wider" {
+                        assert idler_block(expected,9,9)==idler_block(actual,9,9)
+                        assert idler_prefix_at(expected,14,141)==idler_prefix_at(actual,14,141)
+                        assert idler_motion(expected,13,13)==idler_motion(actual,13,13)
+                    }
+                    let index=0u64
+                    let fourth=""
+                    let fifth=""
+                    for row in actual.lines() {
+                        if row=="; CHANGE_LAYER" { index+=1 }
+                        if index==4 { fourth.push(row);fourth.push("\n") }
+                        if index==5 { fifth.push(row);fifth.push("\n") }
+                        if index>5 { break }
+                    }
+                    let digest=hex_digest(std.crypto.sha256(fourth))
+                    let next=hex_digest(std.crypto.sha256(fifth))
+                    if option=="--arc-fitting=false" {
+                        assert next=="4C0CC47243DB7A0DBE7C9C27ED4A410A78B61A227B69AA35249D35184ABBEDA5"
+                        assert digest=="B17FCB4CC5850A7CBC2402AF0350DEA225A87F8482CF79BE8CC0E60E47D9A0AF"
+                    } else if option=="--solid-line-width=0.43" {
+                        assert next=="36F30E189ABEE354169C267A3CB11EC5D126925CD898C2CCB609FB39E173FE65"
+                        assert digest=="EE543AE2710E64DC03451B846A835B87339748929EB92255D075603399490BDF"
+                    } else {
+                        assert next=="1546CBAAC3BB0AB3BC8E298041463ABE7619D6FEB81A4BE7C918977DC509558E"
+                        assert digest=="727A62A4F4EBA67D6363095484539A5744177D05ED0B42F8C958A64B3E2CDFD1"
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "tapered solid spine splits the wide end into paired concentric loops" {
+    let ring=single_ring([6,918587,80655,849313,64815,854547,28683,849859,-7628,763207,-269876,918587,-328937])
+    let nodes=bead_spine(ring,37707.0,0.2)
+    assert nodes.len()==7
+    let peak=nodes[6]
+    assert peak.paired && peak.radius==69067.0
+    assert peak.center.x==849520.0 && peak.center.y== -228796.0
+    let paths=bead_paths(ring,nodes)
+    assert paths.len()==2
+    assert paths[0][0].at.x==786768.0 && paths[0][0].at.y== -258662.0
+    assert paths[1][0].at.x==829925.0 && paths[1][0].at.y== -238122.0
+    let spans=bead_segments(paths[1])
+    assert !spans.is_empty()
+    let last=spans[spans.len()-1].b
+    assert last.x==835533.0 && last.y== -240253.0
+    assert bead_spine([],37707.0,0.2).is_empty()
+    ring[0].x+=1.0
+    assert bead_spine(ring,37707.0,0.2).is_empty()
+}
+
+test "solid infill retraction follows the process, filament and perimeter proximity" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let o=arguments(["studio","examples/coupon.stl"])?
+        set_profile(mut o,r#"{"reduce_infill_retraction_mode":"Disabled"}"#)?
+        assert !to_job(o,"plan","balanced")?.reduce_infill_retraction
+        set_profile(mut o,r#"{"reduce_infill_retraction_mode":"Auto","filament_metal_stickiness":["Low"]}"#)?
+        assert to_job(o,"plan","balanced")?.reduce_infill_retraction
+        set_profile(mut o,r#"{"filament_metal_stickiness":["High"]}"#)?
+        assert !to_job(o,"plan","balanced")?.reduce_infill_retraction
+    }
+    let rect=single_ring([4,0,0,500000,0,500000,500000,0,500000])
+    assert pocket_travel(XY{x:1.0,y:2.0},XY{x:4.0,y:2.0},rect,0.45,1.0)
+    assert !pocket_travel(XY{x:1.0,y:0.1},XY{x:4.0,y:0.1},rect,0.45,1.0)
+    assert !pocket_travel(XY{x:1.0,y:2.0},XY{x:6.0,y:2.0},rect,0.45,1.0)
+    let points=bead_chords(XY{x:849521.0,y: -228797.0},60718.0)
+    assert (points[5].x*100000.0).round()==854109.0 && (points[5].y*100000.0).round()== -223601.0
+}
+
+test "a rounded tie at the upper end of an inset keeps the original endpoint" {
+    let a=XY{x:798897.0,y:299834.0}
+    let b=XY{x:798227.0,y:301535.0}
+    let c=XY{x:798250.0,y:301477.0}
+    let d=XY{x:795317.0,y:308244.0}
+    let raw:Vec<XY>=[a,b,XY{x:799934.0,y:302207.0},c,d]
+    let clipped:Vec<XY>=[a,XY{x:798248.0,y:301481.0},d]
+    close_scan_corners(mut clipped,raw)
+    assert clipped[1].x==c.x && clipped[1].y==c.y
+}
+
+// Compare raw G-code including acceleration, progress, widths and feed.
+fn idler_prefix_at(text:str,layer:u64,rows:u64) -> str {
+    let block=""
+    let i=0u64
+    for row in idler_block(text,layer,layer).lines() {
+        block.push(row)
+        block.push("\n")
+        i+=1
+        if i==rows {break}
+    }
+    assert i==rows
+    move block
+}
+
+// Extrusion diagnostic for the two perimeters and exposed patch.
+// All other roles and all feeds remain in the raw layer comparison.
+fn idler_recess_lines(text:str,layer:u64) -> str {
+    let out=""
+    let active=false
+    for row in idler_block(text,layer,layer).lines() {
+        if row.starts_with("; FEATURE: ") {
+            active=row=="; FEATURE: Inner wall" || row=="; FEATURE: Outer wall" || row=="; FEATURE: Top surface" || row=="; FEATURE: Gap infill"
+        }
+        if active && (row.starts_with("G1 X") || row.starts_with("G2 X") || row.starts_with("G3 X")) && row.contains(" E.") {
+            out.push(row)
+            out.push("\n")
+        }
+    }
+    move out
+}
+
+fn idler_block(text:str,first:u64,last:u64) -> str {
+    let layer=0u64
+    let rows=""
+    for row in text.lines() {
+        if row=="; CHANGE_LAYER" {layer+=1}
+        if layer>last {break}
+        if layer>=first {rows.push(row);rows.push("\n")}
+    }
+    move rows
+}
+
+test "additional process captures retain matching idler loops, lifts and bridges" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let model=std.path.join(pack,"pinned05/extruder_idler.obj")
+                for name in ["narrow","middle","linear","retract","405","415","435","440","445"] {
+                    let dir=std.path.join(pack,"solid-pockets/$name")
+                    let settings=std.path.join(dir,"settings.json")
+                    let expected=std.sys.Fs.read_text(std.path.join(dir,"plate_1.gcode"))?
+                    let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--load-settings",settings])?)?
+                    slice_plate(mut d)?
+                    let archive=zip.Archive.from_bytes(preview_archive(d,x1c_scripts()?)?)?
+                    let actual=std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?)?
+                    assert idler_recess_lines(expected,16)==idler_recess_lines(actual,16)
+                    assert idler_recess_lines(expected,15)==idler_recess_lines(actual,15)
+                    if name=="linear" {assert idler_motion(expected,15,15)==idler_motion(actual,15,15)}
+                    let rows=if name=="middle" {156u64} else if name=="linear" {192u64}
+                        else if name=="405" || name=="415" || name=="435" {145u64}
+                        else if name=="retract" {139u64} else {114u64}
+                    assert idler_prefix_at(expected,11,rows)==idler_prefix_at(actual,11,rows)
+                    assert d.stats.floating_mm>0.0 && !d.stats.has_roof_variant
+                    assert idler_motion(expected,7,8)==idler_motion(actual,7,8)
+                    if name!="405" && name!="415" {
+                        assert idler_motion(expected,6,6)==idler_motion(actual,6,6)
+                    }
+                    if name=="narrow" || name=="405" {assert idler_motion(expected,9,9)==idler_motion(actual,9,9)}
+                    if name=="narrow" || name=="middle" || name=="linear" || name=="retract" || name=="405" || name=="435" {
+                        assert idler_motion(expected,10,10)==idler_motion(actual,10,10)
+                    }
+                    if name=="linear" || name=="retract" || name=="440" || name=="445" {
+                        assert idler_block(expected,9,9)==idler_block(actual,9,9)
+                    }
+                    if name=="linear" {
+                        assert idler_motion(expected,13,14)==idler_motion(actual,13,14)
+                        let final=idler_block(expected,14,14)
+                        assert hex_digest(std.crypto.sha256(final))=="6E42353943870DDFCE2D5A942608A8CF37A532E933832748635B40E47D674C1B"
+                        assert final==idler_block(actual,14,14)
+                    }
+                    // Every capture matches raw layer five. Layer four
+                    // still differs in the
+                    // isolated bead at 0.445. Keep these diagnostics
+                    // separate from the whole-file byte verdict.
+                    let block=idler_block(expected,5,5)
+                    assert block.contains("; Z_HEIGHT: 1") && block==idler_block(actual,5,5)
+                    if name!="445" {
+                        assert idler_motion(expected,4,4)==idler_motion(actual,4,4)
+                        if name!="405" {assert idler_block(expected,4,4)==idler_block(actual,4,4)}
+                    }
+                    if name=="405" || name=="415" || name=="middle" || name=="narrow" {
+                        assert idler_block(expected,8,8)==idler_block(actual,8,8)
+                    }
+                    if name=="445" || name=="retract" {assert idler_block(expected,7,7)==idler_block(actual,7,7)}
+                }
+            }
+        }
+    }
+}
+
+fn idler_motion(text:str,start:u64,last:u64) -> str {
+    let rows=""
+    let layer=0u64
+    for row in text.lines() {
+        if row=="; CHANGE_LAYER" {layer+=1}
+        if layer>last {break}
+        if layer>=start && !row.starts_with("M73 P") {rows.push(row);rows.push("\n")}
+    }
+    move rows
+}
+
+test "three concentric paths change traversal with the spacing of the innermost seam" {
+    let p=single_ring([6,922435,105306,745353,64816,750587,28682,745899,-7629,659249,-269876,922435,-369919])
+    let ribs=fan_ribs(p)
+    assert ribs.len()==6 && ribs[0].radius==116987.0 && ribs[3].radius==87717.0
+    let loops=fan_paths(p,ribs,37707.0,bead_minimum(37707.0,0.2))
+    assert loops.len()==3 && loops[0][0].width==41573.0 && loops[2][0].width==37707.0
+    let inner=bead_segments(loops[0])
+    assert inner[0].a.x==779471.0 && inner[0].a.y== -212658.0
+    let wider=fan_paths(p,ribs,39707.0,bead_minimum(39707.0,0.2))
+    assert wider.len()==3 && wider[0][0].width==39707.0 && wider[2][0].width==37573.0
+    p[0].x+=1.0
+    assert fan_ribs(p).is_empty()
+}
+
+test "a beveled roof forks the skeleton before clipping the central loop" {
+    let p=single_ring([7,926282,124128,812234,103879,641394,64816,646628,28682,641940,-7629,555288,-269876,926282,-410899])
+    let ribs=capped_ribs(p)
+    assert ribs.len()==7 && ribs[0].radius==164908.0
+    assert ribs[2].roof && ribs[4].bevel && ribs[4].radius==95121.0
+    let loops=cap_paths(p,ribs,37707.0,bead_minimum(37707.0,0.2))
+    assert loops.len()==4
+    let inner=bead_segments(loops[0])
+    assert inner[0].a.x==729015.0 && inner[0].a.y== -187194.0
+    let spans=bead_segments(loops[1])
+    assert spans[3].a.x==831012.0 && spans[3].a.y==11471.0
+    let small=bead_chords(XY{x:717301.0,y: -143291.0},38588.0)
+    assert small.len()==3
+    assert (small[1].x*100000.0).round()==712478.0
+    assert (small[2].x*100000.0).round()==718693.0
+    assert capped_ribs([]).is_empty()
+}
+
+test "stock auto lift distinguishes a supported move from a crossing and keeps the spiral on the bed" {
+    let current=single_ring([4,0,0,600000,0,600000,600000,0,600000])
+    let lower=single_ring([4,0,0,400000,0,400000,600000,0,600000])
+    let a=XY{x:300000.0,y:300000.0}
+    assert crosses_overhang(a,XY{x:550000.0,y:200000.0},current,lower,42000.0)
+    assert !crosses_overhang(a,XY{x:410000.0,y:200000.0},current,lower,42000.0)
+    let b=std.bytes.Bytes.new()
+    spiral_travel(mut b,XY{x:0.5,y:5.0},XY{x:0.5,y:9.0},1.0,256.0)
+    let text=b.to_str()?
+    assert text.contains("G3 Z1.4 I1.217 J0 P1") && text.contains("G1 X.5 Y7 Z1.4")
+}
+
+test "opening a projected wall band preserves the complete sparse boundary" {
+    let interior=single_ring([7,939858,-501383,939857,165502,842140,152075,603142,109641,395612,62192,299570,33575,213981,-225460])
+    let hole=single_ring([6,932162,-419425,932162,131143,811057,109642,603531,62192,509690,34230,423664,-226131])
+    let band=open_band(interior,hole,37707.0)
+    // Studio's stInternal polygon in the ninth cached layer.
+    let expected=single_ring([11,939857,126287,938064,124148,812837,101916,812456,101839,605787,54584,605290,54454,520111,29072,514537,23661,436320,-213069,441783,-224547,939858,-413879])
+    assert canonical_contour(band.sparse)==canonical_contour(expected)
+    assert band.solid.len()==19
+    assert open_band(interior,[],37707.0).sparse.is_empty()
+    assert sparse_island([4,0,0,300000,0,300000,500000,0,500000]).is_empty()
+    assert sparse_island([4,0,0,300000,0,300000,500001,0,500001]).len()==4
+}
+
+test "diagonal grid joins two sweeps around a sloped rim with separate anchors" {
+    let field=single_ring([6,919504,100171,816686,81917,610700,34818,531911,11340,459007,-209309,919505,-384357])
+    let path=band_grid(field,40707.96,0.15,false)
+    assert path.len()==7
+    let wall=TowerWall{}
+    fit_sampled_wall(mut wall,path,true,0.04)
+    assert wall.lines.len()==5 && wall.arcs.len()==1
+    let expected:Vec<i64>=[683148,-294511,530942,-236654,856598,89003,710059,57537,919505,-151909,919505,-314740]
+    let actual=Vec.new<i64>()
+    for i in 0..6u64 {
+        let q=if i==0 {wall.lines[0].a} else {wall.lines[i-1].b}
+        actual.push((q.x*100000.0).round().to_i64())
+        actual.push((q.y*100000.0).round().to_i64())
+    }
+    assert expected==actual
+    let backwards=band_grid(field,40707.96,0.15,true)
+    for i in 0..7u64 {assert dist(backwards[i],path[6-i])==0.0}
+    assert band_grid(field,40707.96,0.6,false).is_empty()
+}
+
+test "a split width range restarts at the initial width of its last subdivision" {
+    let line:Vec<BeadPoint>=[BeadPoint{at:XY{x:0.0,y:0.0},width:39000.0},
+        BeadPoint{at:XY{x:100000.0,y:0.0},width:54000.0},
+        BeadPoint{at:XY{x:130000.0,y:20000.0},width:45500.0}]
+    let spans=band_spans(line)
+    assert spans.len()==4
+    assert spans[2].split && !spans[3].split
+    assert spans[3].from==54000.0 && spans[3].to==45500.0
+    assert dist(spans[3].b,line[2].at)>5999.0
+    assert band_paths([],37707.0,0.2).is_empty()
+}
+
+test "a short unsupported corner crossing the closing edge keeps the full bridge front" {
+    let area=single_ring([9,947553,-549135,947553,193549,900294,188635,634222,152075,395224,109641,
+        187694,62192,78573,29677,78573,-253023,922258,-573724])
+    let lower=single_ring([10,1018384,-579416,1018384,265187,995318,262788,726572,225860,484333,182852,
+        272640,134450,108868,85651,47,-243699,47,-263548,965712,-630620])
+    let zone=expanded_bridge(area,lower,37707.0,99413.5,.Connected)
+    // Studio object cache, layer 11, first fill surface. Preserve all
+    // 45 vertices and winding. Only rotate the first vertex for hashing.
+    assert zone.len()==45
+    assert hex_digest(std.crypto.sha256(std.json.encode(canonical_contour(zone))))=="A886B08DF40C7F921A8F2DB76AC1105DD575F4BA0E8530BCCC766D42D8820A61"
+    let trail=bridge_trail(area,lower,zone,XY{x:0.0,y:0.0},37707.0,0.2,false)
+    assert trail.len()==22
+    assert trail[0].width==0.42351037f32 && trail[0].fixed_speed
+    assert dist(trail[0].a,XY{x:0.97607,y: -1.36709})<1e-8
+    assert dist(trail[21].b,XY{x:2.11784,y: -0.44955})<1e-8
+    assert bridge_trail(area,area,zone,XY{x:0.0,y:0.0},37707.0,0.2,false).is_empty()
+}
+
+test "the rim of an upper internal bridge splits the lower sparse field at the perimeter" {
+    // Isolate the support calculation with Studio's layer 12 internal
+    // bridge as input. The expected lower field is a separate cache entry.
+    let upper=single_ring([11,951400,76000,869204,158196,837379,126370,758328,141786,704289,132191,
+        650244,122595,576918,158486,530263,152075,490679,145047,317377,105422,951401,-528604])
+    let area=single_ring([9,947553,-549135,947553,193549,900294,188635,634222,152075,395224,109641,
+        187694,62192,78573,29677,78573,-253023,922258,-573724])
+    let sparse=single_ring([13,947553,-495838,947553,160908,945233,158247,843547,144275,843240,144227,
+        604922,101915,604542,101838,397868,54584,397372,54454,312193,29074,306619,23663,228401,-213069,233864,-224547])
+    let expected=single_ring([23,909856,-433733,913694,-437571,913693,60381,909856,64218,909856,117544,
+        947553,79847,947553,160908,945233,158247,878344,149056,879652,147748,855428,144419,857153,146145,
+        843547,144275,843240,144227,604922,101915,604542,101838,397868,54584,397372,54454,312193,29074,306619,23663,
+        228401,-213069,233864,-224547,909856,-481508])
+    let band=ShellBand{sparse}
+    let field=reinforce_band(area,band,upper,37707.0).sparse
+    assert canonical_contour(field)==canonical_contour(expected)
+    assert reinforce_band(area,band,[],37707.0).sparse.is_empty()
+}
+
+test "a one-arm loop retains its fork after a change in contact count" {
+    let outline=single_ring([16,937825,-452612,337831,-224538,332371,-213067,410586,23658,
+        416156,29065,501841,54576,708854,101899,937825,142552,937825,173573,739122,146269,
+        500360,103878,329516,64816,334750,28682,330062,-7629,243410,-269874,937825,-533836])
+    for skip in [16u64,7u64] {
+        let p=Vec.new<XY>()
+        for i in 0..outline.len() {if i!=skip {p.push(outline[i])}}
+        let paths=band_paths(p,37707.0,0.2)
+        assert paths.len()==2 && paths[1].len()==26
+        assert paths[0].len()==(if skip==16 {7u64} else {6u64})
+        let fork=paths[0][0].a
+        assert fork.x==408420.0 && fork.y==55048.0
+        let looped=paths[1].view_of()
+        assert looped[0].a.x==345882.0 && looped[0].a.y== -12856.0
+        assert looped[25].b.x==343999.0 && looped[25].b.y== -18553.0
+        for j in 1..looped.len() {assert dist(looped[j-1].b,looped[j].a)==0.0}
+    }
+}
+
+test "a short final width group limits the wipe to the last extrusion path" {
+    let a=XY{x:0.0,y:0.0}
+    let b=XY{x:400000.0,y:0.0}
+    let c=XY{x:450000.0,y:0.0}
+    let spans:Vec<GapSpan>=[GapSpan{a,b,from:37000.0,to:37000.0,split:false},GapSpan{a:b,b:c,from:37000.0,to:44000.0,split:true}]
+    let wipe=band_wipe(spans,a,0.012)
+    assert wipe.len()==1 && wipe[0].x==4.0
+    assert band_wipe([],a,0.012).is_empty()
+}

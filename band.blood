@@ -1,0 +1,188 @@
+namespace engineering_slicer
+
+// A read-only transition experiment. No G-code is spliced. Layer numbers
+// refer to their original programs. Both grids start at Z 0.20 and meet
+// every 600 microns thereafter.
+struct BandSlice {
+    layer:u64,z:f64,model:WallTrace,widths:Vec<f64>,walls:WallPlane
+}
+struct BandWindow {
+    collect_support:bool=false,support:Vec<Vec<WallTrace>> = []
+    band:MixedGrid=MixedGrid{}
+    first:u64=0,last:u64=0,step:f64=0.0,planes:Vec<BandSlice> = []
+    mesh:str="",process:str="",seconds:f64=0.0,program:str=""
+}
+@derive(Copy,std.Json)
+struct BandScore {
+    length_mm:f64=0.0,isolated_mm:f64=0.0,longest_mm:f64=0.0
+}
+@derive(std.Json)
+struct BandRow {
+    source_layer:u64,z_mm:f64,step_mm:f64
+    focus:BandScore=BandScore{},outside:BandScore=BandScore{}
+}
+@derive(std.Json)
+struct BandCase {
+    source_sha256:str="",source_seconds:f64=0.0,rows:Vec<BandRow> = []
+    focus:BandScore=BandScore{},outside:BandScore=BandScore{}
+}
+@derive(std.Json)
+struct BandCheck {
+    start_mm:f64,end_mm:f64,extra_layers:u64,center:XY,radius_mm:f64
+    model_sha256:str,standard:BandCase,trial:BandCase,delta_seconds:f64
+    note:str="Offline screen only. Trial uses fine model paths between shared Z boundaries, then rechecks the first standard layer against the fine exit. Source times cover the band only. Scores include the return layer. Support, brim, adhesion, rerouting and cooling changes are excluded. No mixed-height program generated."
+}
+
+fn band_start(z:f64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(z>=0.2 && z<245.0) {reject("Choose a shared start Z of 0.20 + 0.60 times a nonnegative integer")?}
+    let k=((z-0.2)/0.6).round().to_u64()
+    if (z-0.2-0.6*k.to_f64()).abs()>0.000001 {reject("Start Z must coincide on both layer grids")?}
+    k
+}
+
+fn capture_band(mut window:BandWindow,layer:u64,z:f64,move current:BearingPlane,move walls:WallPlane) needs {std.sys.Stdio} fails {std.Malformed} {
+    let step=if layer==1 {0.20} else if fine_plane(window.band,layer-1) {0.12} else {window.step}
+    if layer!=window.first+window.planes.len() || micron(z)!=micron(replay_z(window.band,layer,window.step)) ||
+       micron(current.top)!=micron(z) || micron(walls.height)!=micron(step) || walls.cuts.is_empty() ||
+       current.model.marks.len()!=current.widths.len() || walls.trace.marks.len()!=walls.widths.len() ||
+       current.model.marks.len()>150000 {
+        reject("Expected a continuous window with model walls on the specified grid")?
+    }
+    if window.collect_support {window.support.push(move current.groups)}
+    window.planes.push(BandSlice{layer,z,model:move current.model,widths:move current.widths,walls:move walls})
+}
+
+// Keep the planner's real slot indices. The progress display's move
+// cursor excludes some machine moves and is not a layer clock.
+fn band_seconds(code:[u8],begin:u64,end:u64) -> f64 {
+    let p=Planner{}
+    let out=Schedule{}
+    out.elapsed.push(0.0)
+    let first=0u64
+    let last=0u64
+    let pos=0u64
+    while pos<code.len() {
+        if pos==begin {first=out.elapsed.len()}
+        if pos==end {last=out.elapsed.len()}
+        let stop=std.num.min(code.len(),std.bytes.find(code,pos,code.len(),"\n"))
+        schedule_line(mut p,mut out,code[pos..stop],pos)
+        pos=stop+1
+        if last>0 && p.blocks.len()>0 && p.blocks[0].slot>=last {break}
+    }
+    flush_moves(mut p,mut out,0,0.0)
+    if first==0 || last<=first {return 0.0}
+    while last>0 && out.elapsed[last-1]==0.0 {last-=1}
+    while first>0 && out.elapsed[first-1]==0.0 {first-=1}
+    if first==0 || first>=last {return 0.0}
+    (out.elapsed[last-1]-out.elapsed[first-1]).to_f64()
+}
+
+fn band_source(path:str,step:f64,k:u64,blocks:u64) -> BandWindow needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let raw=std.sys.Fs.read(path)?
+    let archive=zip.Archive.from_bytes_with(raw,plate_zip_options())?
+    let project=project_info(archive)?
+    let count=0u64
+    for e in archive.entries() {if e.path.ends_with(".gcode") || e.path.ends_with(".GCODE") {count+=1}}
+    if count!=1 || project.items.len()!=1 || project.items[0].filament>1 || project.settings.machine!="x1c" ||
+       !project.settings.experimental || project.settings.layer!=step || project.settings.initial_height!=0.2 ||
+       project.settings.sample_layers!=0 || project.settings.finish.speed!=0 {
+        reject("Use matching single-part experimental X1C packages without layer-specific finish limits, standard first")?
+    }
+    let code=archive.bytes("Metadata/plate_1.gcode",plate_zip_options())?
+    let md5=std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode.md5",zip.Options.default())?)?
+    if md5.trim()!=hex_digest(std.crypto.md5(code)) {reject("Plate checksum mismatch")?}
+    let spans=deposit_ranges(code.view_of())?
+    let n=if step==0.2 {3u64} else {5u64}
+    let first=1+k*n
+    let stop=first+blocks*n
+    if spans.len()<=stop || deposit_step(code.view_of(),spans[0].begin)?!=step {
+        reject("Source grid mismatch or no return layer above the band")?
+    }
+    let result=BandWindow{first,last:if n==3 {stop+1} else {stop},step}
+    result.mesh=hex_digest(std.crypto.sha256(archive.bytes("3D/3dmodel.model",zip.Options.default())?))
+    result.program=hex_digest(std.crypto.sha256(code.view_of()))
+    project.settings.layer=0.20
+    result.process=std.json.encode(project)
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.0}
+    let _scan=scan_window(code.view_of(),mut scene,mut result)?
+    result.seconds=band_seconds(code.view_of(),spans[first].begin,spans[stop].begin)
+    if !(result.seconds>0.0) {reject("Could not time the source layers")?}
+    move result
+}
+
+fn band_sum(mut total:BandScore,v:BandScore) {
+    total.length_mm+=v.length_mm
+    total.isolated_mm+=v.isolated_mm
+    total.longest_mm=total.longest_mm.max(v.longest_mm)
+}
+
+// Follow the wall contact audit, counting only model below. A run ends
+// at a travel, regained contact, or the boundary of the selected disk.
+fn band_row(base:BandSlice,upper:BandSlice,center:XY,radius:f64) -> BandRow needs {std.sys.Stdio} fails {std.Malformed} {
+    let plane=upper.walls
+    if micron(upper.z-base.z)!=micron(plane.height) {reject("Nonadjacent layer transition")?}
+    let row=BandRow{source_layer:upper.layer,z_mm:upper.z,step_mm:micron(plane.height).to_f64()/1000.0}
+    let lower=contact_rows(base.model)
+    let sides=contact_rows(plane.trace)
+    let fixed=Vec.new<f64>()
+    for _ in base.widths {fixed.push(0.40)}
+    let cut=0u64
+    let run=0.0f64
+    let inside=false
+    for j in 0..plane.trace.marks.len() {
+        while cut+1<plane.cuts.len() && plane.cuts[cut+1]<=j {cut+=1;run=0.0}
+        let m=plane.trace.marks[j]
+        let len=dist(m.a,m.b)
+        let n=(len/0.10).ceil().max(1.0).to_u64()
+        let step=len/n.to_f64()
+        for i in 0..n {
+            let p=tower_between(m.a,m.b,(i.to_f64()+0.5)/n.to_f64())
+            let hit=dist(p,center)<=radius
+            if hit!=inside {run=0.0;inside=hit}
+            let score=BandScore{length_mm:step}
+            if contact_lower(p,0.40,0.0,base.model,fixed,lower) ||
+               contact_lower(p,plane.widths[j],0.005,base.model,base.widths,lower) ||
+               contact_side(p,j,plane.cuts[cut],plane,sides,base.model,base.widths,lower) {run=0.0}
+            else {run+=step;score.isolated_mm=step;score.longest_mm=run}
+            if hit {band_sum(mut row.focus,score)} else {band_sum(mut row.outside,score)}
+        }
+    }
+    move row
+}
+
+fn band_compare(a:BandWindow,b:BandWindow,center:XY,radius:f64) -> BandCase needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=BandCase{source_seconds:b.seconds,source_sha256:b.program.clone()}
+    let last=b.planes.len()-(if b.step==0.20 {2u64} else {1u64})
+    for i in 1..=last {
+        let row=if i==1 {band_row(a.planes[0],b.planes[i],center,radius)?}
+            else {band_row(b.planes[i-1],b.planes[i],center,radius)?}
+        band_sum(mut result.focus,row.focus)
+        band_sum(mut result.outside,row.outside)
+        result.rows.push(move row)
+    }
+    if result.focus.length_mm<=0.0 {reject("No model wall inside the selected disk in the band")?}
+    let exit=band_row(b.planes[last],a.planes[a.planes.len()-1],center,radius)?
+    band_sum(mut result.focus,exit.focus)
+    band_sum(mut result.outside,exit.outside)
+    result.rows.push(move exit)
+    move result
+}
+
+fn layer_band(o:Options,root:str) -> BandCheck needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    for key in o.data.keys_view() {
+        if !among(["model","fine","start_z","blocks","x","y","radius"],key) {reject("Unknown layer band argument")?}
+    }
+    let z=real(o,"start_z",0.0,0.2,245.0)?
+    let k=band_start(z)?
+    let blocks=integer(o,"blocks",1,1,5)?
+    let center=XY{x:real(o,"x",-1.0,0.0,256.0)?,y:real(o,"y",-1.0,0.0,256.0)?}
+    let radius=real(o,"radius",0.0,0.5,128.0)?
+    if radius<=0.0 || center.x<0.0 || center.y<0.0 {reject("Choose a machine XY center and radius in mm")?}
+    let a=band_source(scoped(root,opt(o,"model",""))?,0.20,k,blocks)?
+    let b=band_source(scoped(root,opt(o,"fine",""))?,0.12,k,blocks)?
+    if a.mesh!=b.mesh || a.process!=b.process {reject("Use the same placed mesh and process except for layer height, including matching bottom counts")?}
+    let standard=band_compare(a,a,center,radius)?
+    let trial=band_compare(a,b,center,radius)?
+    BandCheck{start_mm:z,end_mm:z+blocks.to_f64()*0.6,extra_layers:blocks*2,center,radius_mm:radius,
+        model_sha256:a.mesh.clone(),standard:move standard,trial:move trial,delta_seconds:b.seconds-a.seconds}
+}

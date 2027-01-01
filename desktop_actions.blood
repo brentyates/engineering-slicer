@@ -1,0 +1,263 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct LiveAction { action:str, value:str="", revision:u64=0 }
+
+struct Workbench {
+    d:Desk
+    revision:u64=1
+    connected:bool=true
+    history:Vec<str> = []
+    notice:str="Ready"
+    busy:str=""
+    dirty:bool=false
+    page:u64=0
+    member:u64=0
+    confirm:str=""
+    image:ui.ImageId=ui.ImageId.none()
+    draft:ProcessDraft=ProcessDraft{}
+    editing_xy:bool=false
+    draft_x:str=""
+    draft_y:str=""
+    place_mode:bool=false
+    fine_move:bool=false
+    drag:PlateDrag=PlateDrag{}
+    button:i64=0
+    x:f64=0.0
+    y:f64=0.0
+    events:Vec<LiveAction> = []
+}
+
+fn desktop_settings() -> Vec<str> {
+    ["printer","height","walls","infill","pattern","supports","orientation","top-shell","bottom-shell","speed-limit","skirts","arcs","arc-tolerance","seam","seam-gap","foot","clockwise","brim","brim-width","brim-gap"]
+}
+
+fn part_actions() -> Vec<str> {
+    ["duplicate","remove","arrange","reset","orient","turn","larger","smaller","east","west","north","south","undo","redo"]
+}
+
+fn desktop_views() -> Vec<str> {["fit","top","front","left","right","bed","zin","zout"]}
+fn preview_actions() -> Vec<str> {["type","flow","speed","travel","seams","retract","next","prev","contact","check-project","wall-layer","wall-extent","wall-increase","reference-walls","difference-layer","outline-layer","apply-motion-limits"]}
+
+fn record(mut s:Workbench,ai:bool,detail:str) {
+    s.editing_xy=false
+    s.draft=ProcessDraft{}
+    if s.d.preview || !s.d.camera.whole || s.d.camera.tilt<1.56 {s.place_mode=false}
+    s.revision+=1
+    let who=if ai {"AI"} else {"You"}
+    if s.history.len()>=6 {let _=s.history.remove(0) ?? ""}
+    s.history.push("$who   /   $detail")
+}
+
+fn can_review_axes(d:Desk) -> bool {
+    can_compare_contact(d.job) && d.board.items.len()==1 && d.board.items[0].filament==1 && !d.plan.tools.preview_only
+}
+
+fn axis_review(d:Desk) -> bool {
+    d.orientations.wall_contact && d.orientations.poses.len()==6 && !d.orientations.bed_rotations
+}
+
+fn axis_warning(d:Desk) -> str {
+    if !d.preview {return ""}
+    let r=d.project_check
+    if r.outline.attention {return outline_reason(r.outline)}
+    if r.walls.attention {return "Isolated walls   /   layer ${r.walls.layer}"}
+    if r.bores.attention {return bore_issue(r.bores)}
+    if r.flow_excess>0 || r.wipe_excess>0 {return "Motion limits exceeded"}
+    ""
+}
+
+fn desktop_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let op=a.action
+    if ai && !s.connected {return false}
+    if op=="status" {return true}
+    if ai && (s.draft.pending || s.editing_xy || s.drag.number>0 || ((op=="place" || op=="object-process") && a.revision==0)) {return false}
+    if a.revision!=0 && a.revision!=s.revision {return false}
+    if !s.confirm.is_empty() || !s.d.choice.bytes.is_empty() {return false}
+    let key=op.clone()
+    let n=std.num.parse_u64(a.value) ?? 0
+    if op=="object-process" {
+        if !set_object_process(mut s.d,a.value)? {return false}
+        s.page=2
+        key=""
+    } else if op=="fit-object" || op=="show-infill" {
+        if !frame_object(mut s.d,op=="show-infill") {return false}
+        key=""
+    } else if op=="place" || (op=="drop" && !ai) {
+        let i=s.d.active
+        let value=a.value.clone()
+        if op=="drop" {
+            let fields=value.split(",")
+            if fields.len()!=3 {return false}
+            let part=std.num.parse_u64(fields[0]) ?? 0
+            if part==0 {return false}
+            i=part-1
+            value="${fields[1]},${fields[2]}"
+        }
+        let at=parse_center(value)?
+        if !move_center(mut s.d,i,at)? {return false}
+        if !s.place_mode {s.d.camera=plate_camera()}
+        s.page=2
+        key=""
+    } else if op=="compare-file" || op=="compare-walls" {
+        if !s.d.preview || s.d.machine!="x1c" || s.d.plan.tools.preview_only || !std.path.is_abs(a.value) {return false}
+        if op=="compare-walls" {
+            if !s.d.project_check.passed {return false}
+            let digest=s.d.project_check.program_sha256.clone()
+            let file=Upload{name:std.path.file_name(a.value) ?? "",bytes:std.sys.Fs.read(a.value)?}
+            wall_reference_upload(mut s.d,digest,move file)
+        } else {compare_local(mut s.d,a.value)?}
+        key=""
+    } else if op=="outline-point" {
+        if !focus_location(mut s.d,n) {return false}
+        key=""
+    } else if op=="difference-layer" {
+        let r=reference_review(s.d)
+        if !r.can_focus {return false}
+        s.d.current=r.layer-1
+        s.d.camera=Camera{yaw:0.0,tilt:std.f64.HALF_PI,orbit:true}
+        s.d.shading="type"
+        s.d.status="First differing deposit · layer ${r.layer}, move ${r.deposit}"
+        key=""
+    } else if op=="compare-axes" {
+        if !can_review_axes(s.d) {return false}
+        // Preserve the checked slice and camera while inspecting the six alternatives.
+        let report=compare_axes(s.d.board,s.d.job,1e9,1e9,[],true,s.d.studio_config)?
+        s.d.orientations=move report
+        s.page=3
+        key=""
+    } else if op=="apply-axis" {
+        if !axis_review(s.d) || !can_review_axes(s.d) {return false}
+        let poses=s.d.orientations.poses
+        let i=0u64
+        while i<poses.len() && poses[i].orientation!=a.value {i+=1}
+        if i==poses.len() || poses[i].status!="estimated" {return false}
+        key="pose-$i"
+    } else if op=="set" {
+        let fields=a.value.split("=")
+        if fields.len()!=2 {return false}
+        let state=snapshot(s.d)
+        let opts=Options{data:Map.new<str,str>()}
+        opts.data.insert(fields[0].clone(),fields[1].clone())
+        match fields[0] {
+            "walls"=>state.job.walls=integer(opts,"walls",2,1,12)?
+            "infill"=>state.job.density=real(opts,"infill",15.0,0.0,100.0)?/100.0
+            "height"=>{
+                state.job.layer=real(opts,"height",0.2,0.08,0.30)?
+                if s.d.machine!="x1c" {state.job.initial_height=state.job.layer}
+            }
+            "speed-limit"=>state.job.speed=real(opts,"speed-limit",50.0,5.0,600.0)?
+            "top-shell"=>state.job.top=integer(opts,"top-shell",5,0,30)?
+            "bottom-shell"=>state.job.bottom=integer(opts,"bottom-shell",3,0,30)?
+            _=>return false
+        }
+        apply_change(mut s.d,move state,"Process updated",false)?
+        key=""
+    } else if op=="bore" {
+        if n==0 || !s.d.preview || n>s.d.project_check.bores.zones.len() || !s.d.project_check.bores.zones[n-1].measured {return false}
+        key="bore-zone-$n"
+    } else if among(["increase","decrease"],op) {
+        let settings=desktop_settings()
+        let row=0u64
+        while row<settings.len() && settings[row]!=a.value {row+=1}
+        if row>=settings.len() {return false}
+        key=if op=="increase" {"up$row"} else {"dn$row"}
+    } else if among(part_actions(),op) {
+        if (op=="undo" && s.d.undo.is_empty()) || (op=="redo" && s.d.redo.is_empty()) || (op=="remove" && s.d.board.items.len()==1) {return false}
+        key="part-$op"
+    } else if op=="select" {
+        if n==0 || n>s.d.board.items.len() {return false}
+        key="part-select${n-1}"
+    } else if op=="layer" {
+        if !s.d.preview || n==0 || n>s.d.layers.len() {return false}
+        key="layer$n"
+    } else if among(preview_actions(),op) {
+        if op=="apply-motion-limits" && !can_apply_limits(s.d) {return false}
+        if op=="reference-walls" && !overlay_available(s.d) {return false}
+        if op=="wall-layer" && !current_wall_map(s.d) {return false}
+        if op=="outline-layer" && primary_location(s.d.stats.outline)==0 {return false}
+        if (op=="wall-increase" || op=="wall-extent") && !has_wall_target(s.d,op) {return false}
+        if !s.d.preview || (op=="contact" && (s.d.plan.parts.len()!=1 || s.d.plan.tools.preview_only)) {return false}
+    } else if op=="add" || op=="open" {
+        if !std.path.is_abs(a.value) || (op=="open" && s.dirty) {return false}
+        load_file(mut s.d,a.value,op=="add",false)?
+        s.member=0
+        key=""
+    } else if op=="prepare-project" {
+        if !can_prepare(s.d) {return false}
+    } else if !among(desktop_views(),op) && !among(["prepare","slice","preflight"],op) {return false}
+    if !key.is_empty() {command(mut s.d,key)?}
+    if among(["top","front"],op) {s.d.camera=Camera{yaw:0.0,tilt:if op=="top" {std.f64.HALF_PI} else {0.15}}}
+    if among(desktop_views(),op) || op=="slice" || op=="prepare-project" {s.d.camera.orbit= !s.d.camera.contact}
+    let edit=among(["object-process","place","drop","apply-axis","apply-motion-limits","set","increase","decrease","add"],op) ||
+        (op=="prepare-project" && s.d.preview) || among(part_actions(),op)
+    if s.d.camera.focus_object && (op=="select" || edit || op=="slice") {
+        let _=frame_object(mut s.d,false)
+    }
+    if op=="prepare-project" && axis_review(s.d) {s.page=3}
+    if s.page==3 && !axis_review(s.d) {s.page=0}
+    if op=="apply-axis" {s.d.camera=Camera{orbit:true}}
+    if edit {
+        s.dirty=true
+        if s.d.camera.contact || s.d.camera.bore>0 {s.d.camera=Camera{orbit:true}}
+    }
+    let detail=if op=="object-process" {object_description(s.d)} else if op=="place" || op=="drop" {"#${s.d.active+1}  ${mm3dp(s.d.plan.parts[s.d.active].center_x)}, ${mm3dp(s.d.plan.parts[s.d.active].center_y)}"} else if op=="compare-walls" {"Compare walls"} else if op=="compare-file" {"Compare G-code"} else if op=="add" || op=="open" {"$op model"} else if a.value.is_empty() {op.clone()} else {"$op ${a.value}"}
+    s.notice=if edit || among(["show-infill","fit-object","compare-walls","wall-extent","wall-increase","outline-point","compare-file","difference-layer","bore","wall-layer","outline-layer","preflight","check-project","slice","open"],op) {s.d.status.clone()} else {detail.clone()}
+    if among(["apply-axis","check-project","apply-motion-limits","prepare-project"],op) {
+        let warning=axis_warning(s.d)
+        if !warning.is_empty() {s.notice="$warning. ${s.d.status}"}
+    }
+    if op=="compare-axes" {
+        let best=s.d.orientations.recommended_up
+        s.notice=if best.is_empty() {"No axis passed all checks. Inspect the warnings."}
+            else {"Suggested orientation   /   ${std.text.upper(best)} up. Select an axis to apply and recheck."}
+    }
+    record(mut s,ai,detail)
+    true
+}
+
+fn load_file(mut d:Desk,path:str,append:bool,experiment:bool) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let name=std.path.file_name(path) ?? ""
+    load_document(mut d,Upload{name:move name,bytes:std.sys.Fs.read(path)?},append,false,experiment)?
+    d.camera.orbit=true
+}
+
+@derive(std.Json)
+struct LiveState {
+    ok:bool=true,revision:u64,model:str,mode:str,parts:u64,selected:u64,part:str
+    turns:u64,scale:f64,dx:f64,dy:f64,printer:str,plate:str
+    height:f64,walls:u64,infill:f64,pattern:str,supports:bool
+    top_shell:u64,bottom_shell:u64,speed_limit:f64
+    layer:u64,layers:u64,shading:str,seams:bool,travel:bool,retract:bool
+    yaw:f64,tilt:f64,zoom:f64,pan_x:f64,pan_y:f64
+    undo:u64,redo:u64,dirty:bool,check_passed:bool,program_sha256:str
+    bores:u64,wall_layer:u64,checked_export_available:bool,status:str
+    up:str,recommended_up:str,axes_compared:bool,focus_bore:u64,review_warning:str
+}
+
+fn live_summary(s:Workbench) -> LiveState {
+    let d=s.d
+    let p=d.board.items[d.active]
+    let c=d.camera
+    let j=d.job
+    let r=d.project_check
+    LiveState{
+        revision:s.revision,model:std.path.file_name(d.model) ?? "Plate",
+        mode:if d.preview {"preview"} else {"prepare"},
+        parts:d.board.items.len(),selected:d.active+1,part:leaf_name(p.name),
+        turns:p.turns,scale:p.scale,dx:p.dx,dy:p.dy,
+        printer:d.machine.clone(),plate:j.build_plate.clone(),height:j.layer,
+        walls:j.walls,infill:j.density*100.0,pattern:j.pattern.clone(),supports:j.support,
+        top_shell:j.top,bottom_shell:j.bottom,speed_limit:j.speed,
+        layer:if d.preview {d.current+1} else {0u64},layers:d.layers.len(),
+        shading:d.shading.clone(),seams:d.show_seams,travel:d.show_travel,retract:d.show_retract,
+        yaw:c.yaw,tilt:c.tilt,zoom:c.zoom,pan_x:c.pan_x,pan_y:c.pan_y,
+        undo:d.undo.len(),redo:d.redo.len(),dirty:s.dirty,check_passed:r.passed,
+        program_sha256:r.program_sha256.clone(),bores:r.bores.zones.len(),wall_layer:r.walls.layer,
+        checked_export_available:r.checked_export_available,status:s.notice.clone(),
+        up:up_axis(d.plan.parts[d.active].axis.to_u64()),recommended_up:d.orientations.recommended_up.clone(),
+        axes_compared:axis_review(d),focus_bore:c.bore,review_warning:axis_warning(d)
+    }
+}
+
+fn live_state(s:Workbench) -> str {std.json.encode(live_summary(s))}

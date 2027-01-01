@@ -1,0 +1,208 @@
+namespace engineering_slicer
+
+// Site counts are diagnostic bounds on this directional lattice. A
+// single-site opportunity need not be compatible with its neighbors.
+@derive(Copy,std.Json)
+struct TipSites {
+    required:u64=0, at_height:u64=0, from_bed:u64=0, selected:u64=0
+}
+
+struct TipOption {
+    end:i64, ids:Vec<u64> = []
+}
+
+fn tip_end_advance(step:i64,offset:i64) -> i64 {
+    std.num.min(step,(115600-offset*offset).to_f64().sqrt().floor().to_i64())
+}
+
+fn tip_hits(pts:Vec<TipTarget>,near:Vec<u64>,g:LaneGrid,k:u64,runs:Vec<StrandSpan>) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    for j in near {
+        let t=pts[j]
+        for r in runs {
+            let m=canopy_mark(g,k,r)
+            if segment_distance_sq(t.p,m.a,m.b)<=t.radius*t.radius+1e-10 {
+                ids.push(j)
+                break
+            }
+        }
+    }
+    move ids
+}
+
+// Optimize one phase by reselecting one lane at a time, tracking how
+// many neighbors cover each site. Always leave a legal slot for every
+// untouched line, including lanes needed only by later roofs.
+fn tip_phase(pts:Vec<TipTarget>,g:LaneGrid,options:Vec<Vec<TipOption>>,phase:u64,reverse:bool,layer:u64,mut best:TipFit,mut best_score:i64) {
+    let ids=Vec.new<u64>()
+    let use_count=Vec.new<u64>()
+    for j in 0..pts.len() {use_count.push(0)}
+    let k=phase
+    while k<g.count {
+        ids.push(0)
+        for j in options[k][0].ids {use_count[j]+=1}
+        k+=50
+    }
+    for sweep in 0..4u64 {
+        let changed=false
+        for n in 0..ids.len() {
+            let i=if reverse==(sweep%2==0) {ids.len()-1-n} else {n}
+            let slot=phase+i*50
+            let row=options[slot]
+            if row.len()==1 {continue}
+            for j in row[ids[i]].ids {use_count[j]-=1}
+            let low=if i==0 {0i64} else {options[slot-50][ids[i-1]].end+340}
+            let high=if i+1==ids.len() {256000i64} else {options[slot+50][ids[i+1]].end-340}
+            let gain=-1i64
+            let choice=ids[i]
+            for h in 0..row.len() {
+                if row[h].end<low || row[h].end>high {continue}
+                let added=0i64
+                for j in row[h].ids {if use_count[j]==0 {added+=pts[j].weight}}
+                if added>gain {gain=added;choice=h}
+            }
+            if ids[i]!=choice {changed=true;ids[i]=choice}
+            for j in row[choice].ids {use_count[j]+=1}
+        }
+        if !changed {break}
+    }
+    let total=0i64
+    let count=0u64
+    for j in 0..pts.len() {
+        if use_count[j]>0 {total+=pts[j].weight;count+=1}
+    }
+    if total<=best_score {return}
+    best_score=total
+    best.sites.selected=count
+    best.layer=layer
+    best.phase=(lane_x(g,phase)+256000-canopy_grid(g.cross,0,250).origin)%500
+    best.rows=[]
+    for i in 0..ids.len() {
+        let slot=phase+i*50
+        let row=options[slot][ids[i]]
+        if !row.ids.is_empty() {best.rows.push(TipRow{normal:lane_x(g,slot),end:row.end,mask:0})}
+    }
+}
+
+// Before building 31 terminal variants per slot, test a straight line
+// on each slot once. No offset search is needed for a complete cover.
+fn tip_regular(pts:Vec<TipTarget>,near:Vec<Vec<u64>>,g:LaneGrid,below:StrandSlice,barriers:StrandSlice,layer:u64) -> TipFit {
+    let seen=Vec.new<u64>()
+    for _ in 0..pts.len() {seen.push(0)}
+    for phase in 0..std.num.min(g.count,50u64) {
+        let k=phase
+        let rows=Vec.new<TipRow>()
+        let count=0u64
+        while k<g.count {
+            if !near[k].is_empty() && !below.rows[k].is_empty() {
+                let open=lane_grow(below.rows[k],barriers.rows[k],lane_low(g,k),340)
+                let ids=tip_hits(pts,near[k],g,k,open)
+                if !ids.is_empty() {
+                    rows.push(TipRow{normal:lane_x(g,k),end:lane_x(g,k),mask:0})
+                    for j in ids {
+                        if seen[j]!=phase+1 {seen[j]=phase+1;count+=1}
+                    }
+                }
+            }
+            k+=50
+        }
+        if count==pts.len() {
+            let origin=canopy_grid(g.cross,0,250).origin
+            return TipFit{layer,cross:g.cross,phase:(lane_x(g,phase)+256000-origin)%500,advance:340,
+                rows:move rows,sites:TipSites{required:count,at_height:count,from_bed:count,selected:count}}
+        }
+    }
+    TipFit{}
+}
+
+fn tip_wide(sections:[Section],job:Job,pin:RoofPin,targets:Vec<RoofStrip>,cross:bool) -> TipFit needs {std.tasks.Tasks} {
+    let pts=tip_targets(pin,targets,512)
+    let i=pin.layer-3
+    if pts.is_empty() || i==0 || i>=sections.len() {return TipFit{}}
+    let lo=256000i64
+    let hi=0i64
+    for t in pts {
+        let x=micron(if cross {t.p.y} else {t.p.x})
+        let r=micron(t.radius)+160
+        lo=std.num.min(lo,x-r)
+        hi=std.num.max(hi,x+r)
+    }
+    let base=canopy_grid(cross,0,250)
+    lo=std.num.max(base.origin,lo)
+    hi=std.num.min(lane_x(base,base.count-2)+499,hi)
+    if lo>=hi || hi-lo>40000 {return TipFit{}}
+    let g=LaneGrid{origin:lo,pitch:10,cross,round:true,count:((hi-lo)/10).to_u64()+1}
+    if g.count*(i+1)>400000 {return TipFit{}}
+    let near=Vec.new<Vec<u64>>()
+    for _ in 0..g.count {near.push([])}
+    for j in 0..pts.len() {
+        let p=pts[j]
+        let at=micron(if cross {p.p.y} else {p.p.x})
+        let r=micron(p.radius)+1
+        for k in lane_start(g,at-r)..lane_start(g,at+r+1) {near[k].push(j)}
+    }
+    let fs=std.tasks.par_map_dynamic(sections[..i+1],3) { s => lane_field(g,sections,s.index,0) }
+    if job.brim_type=="tabs" && job.tab_overlap_mm2==0.0 {
+        let res=lane_barriers(g,sections[0].paths,micron(job.brim_width)+772,0)
+        for k in 0..g.count {
+            for r in res.rows[k] {fs[0].rows[k].push(r)}
+            strand_sort(mut fs[0].rows[k])
+        }
+    }
+    let below=lane_slice(g)
+    let clear=Vec.new<bool>()
+    let direct=Vec.new<bool>()
+    for _ in 0..pts.len() {clear.push(false);direct.push(false)}
+    for k in 0..g.count {
+        let low=lane_low(g,k)
+        let prev:Vec<StrandSpan>=[StrandSpan{lo:low,hi:248250}]
+        let local=lane_grow(prev,fs[i].rows[k],low,0)
+        for j in tip_hits(pts,near[k],g,k,local) {clear[j]=true}
+        for z in 0..i {
+            let open=lane_grow(prev,fs[z].rows[k],low,340)
+            prev=move open
+            if prev.is_empty() {break}
+        }
+        below.rows[k]=move prev
+    }
+    if !clear.contains(false) {
+        let straight=tip_regular(pts,near,g,below,fs[i],pin.layer)
+        if straight.layer!=0 {return move straight}
+    }
+    let options=Vec.new<Vec<TipOption>>()
+    for k in 0..g.count {
+        let low=lane_low(g,k)
+        let rows=Vec.new<TipOption>()
+        rows.push(TipOption{end:lane_x(g,k)})
+        if !below.rows[k].is_empty() {
+            for index in 0..31u64 {
+                let gap=(index+1)/2
+                if index%2==1 && gap>k {continue}
+                let other=if index%2==0 {k+gap} else {k-gap}
+                if other>=g.count || near[other].is_empty() {continue}
+                let end=lane_x(g,other)
+                let advance=tip_end_advance(340,end-lane_x(g,k))
+                let open=lane_grow(below.rows[k],fs[i].rows[other],std.num.max(low,lane_low(g,other)),advance)
+                let ids=tip_hits(pts,near[other],g,other,open)
+                if ids.is_empty() {continue}
+                for j in ids {direct[j]=true}
+                if index==0 {rows[0].ids=move ids}
+                else {rows.push(TipOption{end,ids:move ids})}
+            }
+        }
+        options.push(move rows)
+    }
+    let best=TipFit{cross,advance:340}
+    best.sites.required=pts.len()
+    for j in 0..pts.len() {
+        if clear[j] {best.sites.at_height+=1}
+        if direct[j] {best.sites.from_bed+=1}
+    }
+    let score=0i64
+    for phase in 0..std.num.min(g.count,50u64) {
+        for reverse in [false,true] {
+            tip_phase(pts,g,options,phase,reverse,pin.layer,mut best,mut score)
+        }
+    }
+    move best
+}

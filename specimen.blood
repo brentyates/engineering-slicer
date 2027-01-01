@@ -1,0 +1,202 @@
+namespace engineering_slicer
+
+// Keep the bottom of the original part without changing its up direction.
+// The new planar lid is a test artifact. Always re-slice the closed mesh.
+@derive(std.Json)
+struct SpecimenReport {
+    checked:bool=false,source_height_mm:f64=0.0,height_mm:f64=0.0,source_mm3:f64=0.0,volume_mm3:f64=0.0
+    triangles:u64=0,cut_edges:u64=0,caps:u64=0,cap_mm2:f64=0.0
+    note:str="Closed bottom sample in source coordinates. Slice upright. The lid, cooling, seam, brim, placement and support paths can differ. Compare early layers against the full part before drawing conclusions."
+}
+struct Specimen {report:SpecimenReport=SpecimenReport{},stl:Vec<u8> = [],failed:bool=false}
+
+fn specimen_cross(a:V,b:V,z:f64) -> V {
+    // Both incident faces must serialize precisely the same edge vertex.
+    let lo=if a.z<b.z {a} else {b}
+    let hi=if a.z<b.z {b} else {a}
+    let t=(z-lo.z)/(hi.z-lo.z)
+    V{x:(lo.x+(hi.x-lo.x)*t).to_f32().to_f64(),y:(lo.y+(hi.y-lo.y)*t).to_f32().to_f64(),z}
+}
+
+fn lid_turn(a:V,b:V,c:V) -> f64 {
+    (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+}
+
+fn lid_xy(p:V) -> XY {XY{x:p.x,y:p.y}}
+
+fn lid_inside(p:V,ring:Vec<V>) -> bool {
+    let hit=false
+    let a=ring[ring.len()-1]
+    for b in ring {
+        if (a.y>p.y)!=(b.y>p.y) && p.x<a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y) {hit= !hit}
+        a=b
+    }
+    hit
+}
+
+fn check_lids(rings:Vec<Vec<V>>) needs {std.sys.Stdio} fails {std.Malformed} {
+    for k in 0..rings.len() {
+        let ring=rings[k].view_of()
+        let n=ring.len()
+        if n<3 {reject("Open specimen cap")?}
+        for h in 0..=k {
+            if h!=k && (lid_inside(ring[0],rings[h]) || lid_inside(rings[h][0],rings[k])) {
+                reject("Cut crosses a hole or nested contour. Choose a different height.")?
+            }
+            let other=rings[h].view_of()
+            for i in 0..n {
+                let a=lid_xy(ring[i])
+                let b=lid_xy(ring[(i+1)%n])
+                for j in 0..other.len() {
+                    if h==k && (j<=i+1 || (i==0 && j+1==n)) {continue}
+                    let p=lid_xy(other[j])
+                    let q=lid_xy(other[(j+1)%other.len()])
+                    if a.x.max(b.x)<p.x.min(q.x) || a.x.min(b.x)>p.x.max(q.x) ||
+                       a.y.max(b.y)<p.y.min(q.y) || a.y.min(b.y)>p.y.max(q.y) {continue}
+                    if gap_between(a,b,p,q)<=1e-9 {reject("Specimen cap crosses itself or touches another contour")?}
+                }
+            }
+        }
+    }
+}
+
+fn close_lid(mut bytes:std.bytes.Bytes,points:Vec<V>,mut budget:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let ring=points.clone()
+    let area=0.0f64
+    for i in 1..ring.len()-1 {area+=lid_turn(ring[0],ring[i],ring[i+1])*0.5}
+    if area<=1e-6 {reject("Cut crosses a void or reversed shell")?}
+    let sum=0.0f64
+    let j=0u64
+    let misses=0u64
+    while ring.len()>=3 {
+        let n=ring.len()
+        let i=(j+n-1)%n
+        let k=(j+1)%n
+        let a=ring[i]
+        let b=ring[j]
+        let c=ring[k]
+        let turn=lid_turn(a,b,c)
+        let ear=turn>1e-12
+        if ear && n>3 {
+            if budget<n {reject("Specimen cap too complex. Choose another height.")?}
+            budget-=n
+            for m in 0..n {
+                if m==i || m==j || m==k {continue}
+                let p=ring[m]
+                if lid_turn(a,b,p)>=0.0 && lid_turn(b,c,p)>=0.0 && lid_turn(c,a,p)>=0.0 {ear=false;break}
+            }
+        }
+        if !ear {
+            misses+=1
+            if misses>=n {reject("Cannot close specimen cleanly. Try another height.")?}
+            j=k
+            continue
+        }
+        write_face(mut bytes,Tri{a,b,c})
+        sum+=turn*0.5
+        let _=ring.remove(j) ?? {fail std.Malformed{at:0}}
+        j=(j+ring.len()-1)%ring.len()
+        misses=0
+    }
+    if (sum-area).abs()>1e-7*area.max(1.0) {reject("Specimen cap area mismatch")?}
+    area
+}
+
+fn specimen(mesh:Mesh,height:f64) -> Specimen needs {std.sys.Stdio} fails {std.Malformed} {
+    cut_specimen(mesh,height,false)?
+}
+
+fn cut_specimen(mesh:Mesh,height:f64,side_cuts:bool) -> Specimen needs {std.sys.Stdio} fails {std.Malformed} {
+    let z=(mesh.lo.z+height).to_f32().to_f64()
+    if !(height>=0.6 && height<=250.0 && z<mesh.hi.z && ((z-mesh.lo.z)-height).abs()<=0.0005) {
+        reject("Choose a sample height of at least 0.6 mm below the full height")?
+    }
+    if mesh.skipped!=mesh.fine.len() || !paired_source(mesh) {reject("Specimen needs a closed source mesh")?}
+    let r=SpecimenReport{source_height_mm:mesh.hi.z-mesh.lo.z,height_mm:z-mesh.lo.z}
+    let bytes=header()
+    let links=Map.new<Key,V>()
+    let seeds=Vec.new<V>()
+    let entry=Set.with_capacity<Key>(256)
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=if i<mesh.faces.len() {mesh.faces[i]} else {mesh.fine[i-mesh.faces.len()]}
+        r.source_mm3+=facet_volume(t)
+        let lo=t.a.z.min(t.b.z.min(t.c.z))
+        let hi=t.a.z.max(t.b.z.max(t.c.z))
+        if lo>z {continue}
+        if hi<z {write_face(mut bytes,t);continue}
+        let poly=Vec.new<V>()
+        let enter=t.a
+        let leave=t.a
+        let a=t.c
+        for b in [t.a,t.b,t.c] {
+            if b.z==z {reject("Cut exactly on a mesh vertex. Shift the sample height slightly.")?}
+            if (a.z<z)!=(b.z<z) {
+                let p=specimen_cross(a,b,z)
+                poly.push(p)
+                if b.z<z {enter=p} else {leave=p}
+            }
+            if b.z<z {poly.push(b)}
+            a=b
+        }
+        let key=source_key(enter)
+        if side_cuts && key==source_key(leave) {
+            // Both ends of the intersection are the same binary32 point.
+            // Keep just the oriented triangle for the two inside vertices.
+            if poly.len()==4 {
+                for j in 0..4u64 {
+                    if poly[j].z<z && poly[(j+1)%4].z<z {
+                        write_face(mut bytes,Tri{a:poly[j],b:poly[(j+1)%4],c:enter})
+                    }
+                }
+            }
+            continue
+        }
+        if links.contains(key) || !entry.insert(source_key(leave)) || key==source_key(leave) {reject("Ambiguous specimen boundary")?}
+        links.insert(key,leave)
+        seeds.push(enter)
+        if seeds.len()>4096 {reject("Sample cut is limited to 4096 edges")?}
+        for m in 1..poly.len()-1 {write_face(mut bytes,Tri{a:poly[0],b:poly[m],c:poly[m+1]})}
+    }
+    if seeds.is_empty() {reject("No section at that specimen height")?}
+    let rings=Vec.new<Vec<V>>()
+    for start in seeds {
+        if !links.contains(source_key(start)) {continue}
+        let ring=Vec.new<V>()
+        let p=start
+        loop {
+            ring.push(p)
+            let .Some(next)=links.remove(source_key(p)) else {reject("Broken specimen contour")?;fail std.Malformed{at:0}}
+            p=next
+            if source_key(start)==source_key(p) {break}
+        }
+        rings.push(move ring)
+    }
+    check_lids(rings)?
+    let budget=24000000u64
+    for ring in rings {r.cap_mm2+=close_lid(mut bytes,ring,mut budget)?}
+    r.caps=rings.len()
+    r.cut_edges=seeds.len()
+    r.triangles=(bytes.len()-84)/50
+    let out=finish_mesh(mut bytes)?
+    if out.faces.len()+out.fine.len()!=r.triangles || !paired_source(out) || out.lo.z!=mesh.lo.z || out.hi.z!=z {
+        reject("Specimen failed its closed mesh and height checks")?
+    }
+    for face in out.faces {r.volume_mm3+=facet_volume(face)}
+    for face in out.fine {r.volume_mm3+=facet_volume(face)}
+    if !(r.volume_mm3>0.0 && r.volume_mm3<r.source_mm3) {reject("Specimen volume failed")?}
+    r.checked=true
+    Specimen{report:move r,stl:std.bytes.Bytes.into_vec(move bytes)}
+}
+
+fn specimen_command(o:Options,root:str) -> SpecimenReport needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    for key in o.data.keys_view() {
+        if !among(["model","output","height_mm"],key) {reject("Unknown specimen option $key")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    let dest=scoped(root,opt(o,"output",""))?
+    if !dest.ends_with(".stl") || std.sys.Fs.exists(dest)? {reject("Choose a new .stl output")?}
+    let h=real(o,"height_mm",2.60,0.60,250.0)?
+    let sample=specimen(read_mesh(std.sys.Fs.read(path)?)?,h)?
+    std.sys.Fs.write_atomic(dest,sample.stl)?
+    move sample.report
+}

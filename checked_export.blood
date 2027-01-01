@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+// Project reproducibility and limits on requested motion are independent.
+// A reference may match byte for byte and still exceed a process limit.
+fn export_verdict(mut r:ProjectCheck) {
+    r.checked_export_available=false
+    if r.stage=="narrow_tip" {
+        r.export_note="Checked export held. A wall cannot fit the narrow tips in this orientation."
+    } else if !r.passed || !r.exact || !r.replay_checked || !r.passages_match || r.program_sha256.is_empty() || r.program_sha256!=r.reopened_sha256 {
+        r.export_note="Checked export held. Resolve the project check first."
+    } else if !r.wall_checks.unresolved.is_empty() {
+        r.export_note="Checked export held. Could not verify outer wall clearance on layer ${r.wall_checks.unresolved[0]}."
+    } else if !r.cycle_checked || !r.retractions_checked {
+        r.export_note="Checked export held. Machine cycle or filament travel is unverified."
+    } else if r.flow_excess>0 || r.wipe_excess>0 {
+        r.export_note="Checked export held. ${r.flow_excess} flow and ${r.wipe_excess} wipe requests exceed limits."
+    } else if r.under_target>0 || r.uncovered>0 || r.clearance.nominal_conflicts>0 || r.clearance.wider_conflicts>0 {
+        r.export_note="Checked export held. Review bridge landings and pin clearances."
+    } else {
+        for zone in r.bores.zones {
+            if zone.measured && zone.opening_mm<=0.0 {
+                r.export_note="Checked export held. No clear diameter at part ${zone.part}, axis ${zone.axis}, layer ${zone.tight_layer} (${zone.role})."
+                return
+            }
+        }
+        r.checked_export_available=true
+        if (r.outline.attention && (r.walls.attention || r.bores.attention)) || (r.walls.attention && r.bores.attention) {
+            let note="Motion checks passed. "
+            if r.outline.attention {note.push("${outline_summary(r.outline)} ")}
+            if r.walls.attention {note.push("Inspect isolated walls on layer ${r.walls.layer}. ")}
+            if r.bores.attention {note.push("Review round openings. ")}
+            note.push("Hardware untested.")
+            r.export_note=move note
+            return
+        }
+        r.export_note=if r.bores.attention {"Motion checks passed. Review round openings and geometry before using this file. Hardware untested."}
+            else if r.outline.attention {"Motion checks passed. ${outline_summary(r.outline)} Inspect small details and wall contact. Hardware untested."}
+            else if r.walls.attention {"Motion checks passed. Review isolated walls before using this file. Hardware untested."} else {"Program, machine cycle and motion limits checked. Inspect geometry separately. Hardware untested."}
+    }
+}
+
+fn checked_command(o:Options,root:str) -> ProjectCheck needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let name=opt(o,"output","")
+    if !o.data.contains("expect_sha256") || !name.ends_with(".gcode.3mf") {
+        reject_input("Run check-project first. Supply its program_sha256 as expect_sha256 and a new .gcode.3mf output.")?
+    }
+    let dest=scoped(root,name)?
+    if std.sys.Fs.exists(dest)? {reject_input("Choose a new .gcode.3mf path.")?}
+    let settings=o.clone()
+    let _=settings.data.remove("output")
+    run_project_check(settings,root,dest)?
+}
+
+// Check the actual outgoing bytes. The review came from a second slice
+// of the reopened project and cannot stand in for the final archive.
+fn verify_reviewed_archive(bytes:Vec<u8>,scripts:MachineScripts,r:ProjectCheck,expected:str) needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    if !r.checked_export_available || !r.passed || expected.len()!=64 || r.program_sha256!=expected {
+        reject_input("The program has changed or has no current review. Check the project again.")?
+    }
+    let e=read_x1c(bytes.clone(),scripts,false,"")?
+    if !reviewed_evidence(e,r,expected) {
+        reject_input("The outgoing X1C program failed the reviewed digest or motion checks.")?
+    }
+}
+
+// Both callers verify the outgoing archive against the current review before
+// writing. Treat successful writes and verified on-disk bytes separately.
+fn write_checked_file(mut r:ProjectCheck,path:str,bytes:Vec<u8>,scripts:MachineScripts) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let expected=hex_digest(std.crypto.sha256(bytes))
+    std.sys.Fs.write_atomic(path,bytes)?
+    r.saved=true
+    r.archive_sha256=expected.clone()
+    r.viewer_saved=false
+    r.viewer_sha256=""
+    verify_saved(mut r,path,expected,scripts)
+}
+
+// Replay and download are independent. Keep the replay evidence on a bad
+// download and report whether the program still matched when metadata changed.
+fn verify_saved(mut r:ProjectCheck,path:str,expected:str,scripts:MachineScripts) needs {std.sys.Fs,std.sys.Stdio} {
+    if !r.checked_export_available {
+        r.passed=false
+        r.stage="export"
+        r.message=r.export_note.clone()
+        return
+    }
+    let result:Option<FileMatch>=try {compare_download(r,std.sys.Fs.read(path)?,scripts)?}
+    r.download=result ?? FileMatch{attempted:true,message:"Cannot read or verify the saved X1C 3MF. Check the file and its checksum."}
+    if !r.download.matched || (!expected.is_empty() && r.download.archive_sha256!=expected) {
+        r.passed=false
+        r.stage="download"
+        r.message=if !r.download.matched {r.download.message.clone()} else {"The G-code matches but the saved 3MF differs from the expected archive."}
+        r.checked_export_available=false
+        r.export_note="Saved file verification failed. Review the project and file again."
+    } else {
+        r.message=if expected.is_empty() {r.download.message.clone()} else {"Saved 3MF and reviewed G-code both matched. Machine checks passed offline."}
+    }
+}
+
+fn reviewed_evidence(e:Evidence,r:ProjectCheck,expected:str) -> bool {
+    let a=e.x1c_audit
+    e.checksum_verified && a.checked && a.cycle.checked && a.retractions.checked && a.plate==r.plate &&
+        a.program_sha256==expected && e.layers==r.layers && e.extrusion_moves==r.moves &&
+        a.motion.flow.above_nominal==0 && a.motion.wipes.above_limit==0
+}
+
+fn checked_download(d:Desk,digest:str,plate:str) -> Vec<u8> needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let r=d.project_check
+    if !d.preview || d.plan.tools.preview_only || d.job.machine!="x1c" || d.job.sample_layers!=0 ||
+       !r.checked_export_available || d.job.build_plate!=r.plate || finish_blocked(d.feed_check) ||
+       passage_blocked(d.stats.passage_checks) || pull_blocked(d.job,d.stats.support_reach.pull) ||
+       reach_blocked(d.job,d.stats.support_reach) || digest!=r.program_sha256 || plate!=r.plate {
+        reject("Review the current project and confirm the selected plate.")?
+    }
+    let scripts=x1c_scripts()?
+    let bytes=preview_archive(d,scripts)?
+    verify_reviewed_archive(bytes,scripts,r,r.program_sha256)?
+    move bytes
+}
+
+fn rate_note(a:MotionAudit) -> str {
+    if a.checked_layers==0 || a.flow.checked==0 {return "Motion unverified. Check the installed X1C profiles and slice again."}
+    if a.flow.above_nominal==0 && a.wipes.above_limit==0 {return "No flow or wipe requests above limits."}
+    "${a.flow.above_nominal} flow requests above 12 mm³/s · ${a.wipes.above_limit} wipes above 30 mm/s retraction."
+}
+
+fn rate_warning(a:MotionAudit) -> bool {
+    a.checked_layers==0 || a.flow.checked==0 || a.flow.above_nominal>0 || a.wipes.above_limit>0
+}
+
+fn can_apply_limits(d:Desk) -> bool {
+    d.preview && d.job.machine=="x1c" && !d.plan.tools.preview_only && d.job.flow==12.0 &&
+        (!d.job.limit_flow || !d.job.limit_wipes) && d.stats.x1c_motion.checked_layers>0 &&
+        (d.stats.x1c_motion.flow.above_nominal>0 || d.stats.x1c_motion.wipes.above_limit>0)
+}

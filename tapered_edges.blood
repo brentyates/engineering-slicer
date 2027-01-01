@@ -1,0 +1,205 @@
+namespace engineering_slicer
+
+// Optional narrow extensions at converging edges of a section. Work in
+// plate coordinates after the regular paths are known. The default keeps the full
+// bead inside the section. A positive user allowance can round edges.
+// Original walls are never removed, and empty layers remain empty.
+@derive(std.Json)
+struct EdgeExtension {layer:u64,root:XY,tip:XY,length_mm:f64}
+@derive(std.Json)
+struct TaperReport {
+    allowance_mm:f64=0.0
+    candidates:u64=0,attached:u64=0,unbacked:u64=0,too_short:u64=0
+    lines:u64=0,length_mm:f64=0.0,extensions:Vec<EdgeExtension> = []
+}
+
+@derive(Copy)
+struct TaperBead {a:XY,b:XY,r:f64,err:f64=0.003,wall:bool=false,model:bool=true}
+
+fn taper_beads(obj:Layer,job:Job,i:u64,n:u64) -> Vec<TaperBead> {
+    let set=Vec.with_capacity<TaperBead>(obj.lines.len())
+    for line in obj.lines {
+        if line.dry {continue}
+        let model=line.kind!=.Support && line.kind!=.Brim && line.kind!=.Skirt
+        let wall=line.kind==.Wall || line.kind==.Overhang
+        let r=stroke_width(job,line.kind,i,n,path_width(line,obj.solid_width))*0.5
+        if line.arc==0 {set.push(TaperBead{a:line.a,b:line.b,r,wall,model});continue}
+        let arc=obj.arcs[line.arc.to_u64()-1]
+        let count=(arc.sweep.abs()*(arc.radius/0.016).sqrt()).ceil().max(1.0).to_u64()
+        let a=line.a
+        let c=XY{x:a.x+arc.offset.x,y:a.y+arc.offset.y}
+        let err=0.006+(dist(line.b,c)-dist(a,c)).abs()
+        for j in 1..=count {
+            let b=if j==count {line.b} else {arc_point(line.a,arc,j.to_f64()/count.to_f64())}
+            set.push(TaperBead{a,b,r,wall,model,err})
+            a=b
+        }
+    }
+    move set
+}
+
+fn taper_local(set:Vec<TaperBead>,a:XY,b:XY) -> Vec<TaperBead> {
+    let result=Vec.new<TaperBead>()
+    for m in set {
+        let pad=m.r+m.err+0.90
+        if a.x.max(b.x)+pad<m.a.x.min(m.b.x) || a.x.min(b.x)-pad>m.a.x.max(m.b.x) ||
+           a.y.max(b.y)+pad<m.a.y.min(m.b.y) || a.y.min(b.y)-pad>m.a.y.max(m.b.y) {continue}
+        result.push(m)
+    }
+    move result
+}
+
+fn taper_at(p:XY,v:XY,t:f64) -> XY {
+    XY{x:arc_component(p.x+v.x*t),y:arc_component(p.y+v.y*t)}
+}
+
+fn taper_anchor(p:XY,set:Vec<TaperBead>) -> bool {
+    for m in set {
+        if m.wall && m.err<0.147 && segment_distance_sq(p,m.a,m.b)<=(0.147+m.r-m.err)*(0.147+m.r-m.err) {return true}
+    }
+    false
+}
+
+// A lower bead must cover the midpoint of every <=40 micron span
+// plus its half length. Distance is 1-Lipschitz, so the whole segment
+// has backing, even at a transition between two underlying strokes.
+fn taper_backed(a:XY,b:XY,below:Vec<TaperBead>) -> bool {
+    let n=(dist(a,b)/0.040).ceil().max(1.0).to_u64()
+    let pad=0.5*dist(a,b)/n.to_f64()
+    for k in 0..n {
+        let p=tower_between(a,b,(k.to_f64()+0.5)/n.to_f64())
+        let ok=false
+        for m in below {
+            let limit=m.r-pad-m.err
+            if m.model && limit>0.0 && segment_distance_sq(p,m.a,m.b)<=limit*limit {ok=true;break}
+        }
+        if !ok {return false}
+    }
+    true
+}
+
+fn taper_inside(a:XY,b:XY,border:Vec<Edge>,allowance:f64) -> bool {
+    if winding(border,a.x*1000.0,a.y*1000.0)==0 {return false}
+    for e in border {
+        let p=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+        let q=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+        if gap_between(a,b,p,q)<0.153-allowance {return false}
+    }
+    true
+}
+
+fn taper_clear(a:XY,b:XY,set:Vec<TaperBead>) -> bool {
+    for m in set {
+        // The root can fuse to a wall. No other bead may be touched.
+        let gap=gap_between(a,b,m.a,m.b)-m.r-m.err
+        if gap<(if m.wall {0.087f64} else {0.155f64}) {return false}
+        if gap<0.155 {
+            let q=tower_between(a,b,0.16/dist(a,b))
+            if gap_between(q,b,m.a,m.b)<m.r+m.err+0.155 {return false}
+        }
+    }
+    true
+}
+
+// Track the center of the connected cross section as the sides change
+// direction. Grid intersections are measured along the local normal.
+// Only the final straight, rounded bead is tested for printing.
+fn taper_track(p:XY,v:XY,border:Vec<Edge>,allowance:f64) -> Vec<XY> {
+    // Keep only boundaries that could intersect the short search strip.
+    let close=Vec.new<Edge>()
+    let q=taper_at(p,v,8.0)
+    for e in border {
+        if e.a.x.to_f64().min(e.b.x.to_f64())>(p.x.max(q.x)+1.5)*1000.0 ||
+           e.a.x.to_f64().max(e.b.x.to_f64())<(p.x.min(q.x)-1.5)*1000.0 ||
+           e.a.y.to_f64().min(e.b.y.to_f64())>(p.y.max(q.y)+1.5)*1000.0 ||
+           e.a.y.to_f64().max(e.b.y.to_f64())<(p.y.min(q.y)-1.5)*1000.0 {continue}
+        close.push(e)
+    }
+    let samples=Vec.new<XY>()
+    let u=XY{x: -v.y,y:v.x}
+    let shift=0.0f64
+    for j in 1..=320u64 {
+        let d=j.to_f64()*0.025
+        let lo= -10.0f64
+        let hi=10.0f64
+        for e in close {
+            let x=e.a.x.to_f64()*0.001-p.x
+            let y=e.a.y.to_f64()*0.001-p.y
+            let a=v.x*x+v.y*y
+            let dx=(e.b.x-e.a.x).to_f64()*0.001
+            let dy=(e.b.y-e.a.y).to_f64()*0.001
+            let b=a+v.x*dx+v.y*dy
+            if (a>d)==(b>d) {continue}
+            let t=(d-a)/(b-a)
+            let s=(x+t*dx)*u.x+(y+t*dy)*u.y
+            if s<shift {lo=lo.max(s)} else {hi=hi.min(s)}
+        }
+        if hi-lo>0.75 {break}
+        let mid=(hi+lo)*0.5
+        if (mid-shift).abs()>0.025 || mid.abs()>0.6 {break}
+        shift=mid
+        if hi-lo<0.305-2.0*allowance {continue}
+        samples.push(taper_at(XY{x:p.x+v.x*d,y:p.y+v.y*d},u,mid))
+    }
+    move samples
+}
+
+fn taper_try(p:XY,v:XY,border:Vec<Edge>,mut set:Vec<TaperBead>,below:Vec<TaperBead>,mut obj:Layer,mut report:TaperReport,i:u64,minimum:f64) {
+    report.candidates+=1
+    let samples=taper_track(p,v,border,report.allowance_mm)
+    if samples.len()<2 {return}
+    let local=taper_local(set,p,taper_at(p,v,8.0))
+    let k=0u64
+    while k<samples.len() && !taper_anchor(samples[k],local) {k+=1}
+    if k==samples.len() {return}
+    let root=samples[k]
+    if !taper_inside(root,root,border,report.allowance_mm) {return}
+    report.attached+=1
+    let lower=taper_local(below,root,p)
+    let tip=root
+    let failed=false
+    for j in 0..k {
+        let end=samples[j]
+        if dist(root,end)<minimum {break}
+        if !taper_inside(root,end,border,report.allowance_mm) || !taper_clear(root,end,local) {continue}
+        if !taper_backed(root,end,lower) {failed=true;continue}
+        tip=end
+        break
+    }
+    let length=dist(root,tip)
+    if length<minimum {
+        if failed {report.unbacked+=1} else {report.too_short+=1}
+        return
+    }
+    obj.lines.push(Stroke{a:root,b:tip,kind:.Gap,width:0.30f32,speed:15.0,fixed_speed:true})
+    set.push(TaperBead{a:root,b:tip,r:0.15})
+    report.lines+=1
+    report.length_mm+=length
+    report.extensions.push(EdgeExtension{layer:i+1,root,tip,length_mm:length})
+}
+
+fn extend_edges(mut obj:Layer,paths:Vec<i64>,job:Job,i:u64,n:u64,mut below:Vec<TaperBead>,mut report:TaperReport) {
+    report.allowance_mm=job.edge_allowance_mm
+    let set=taper_beads(obj,job,i,n)
+    if i>0 && !obj.lost && !below.is_empty() {
+        let border=edges(paths)
+        let at=0u64
+        while at<paths.len() {
+            let count=paths[at].to_u64()
+            at+=1
+            for j in 0..count {
+                let p=point(paths,at+2*j)
+                let a=point(paths,at+2*((j+count-1)%count))
+                let b=point(paths,at+2*((j+1)%count))
+                let left=normal(p,a)
+                let right=normal(p,b)
+                if left.x*right.y-left.y*right.x>= -0.005 || left.x*right.x+left.y*right.y<0.86 {continue}
+                let u=XY{x: -left.y-right.y,y:left.x+right.x}
+                let d=(u.x*u.x+u.y*u.y).sqrt()
+                taper_try(p,XY{x:u.x/d,y:u.y/d},border,mut set,below,mut obj,mut report,i,job.filter_out_gap_fill.max(0.35))
+            }
+            at+=count*2
+        }
+    }
+    below=move set
+}

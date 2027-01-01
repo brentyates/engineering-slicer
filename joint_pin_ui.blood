@@ -1,0 +1,64 @@
+namespace engineering_slicer
+
+// Fields include the catalog token so a stale form cannot silently target
+// another part. Blank pairs are ignored, half-filled rows are errors.
+fn joint_options(body:str,c:SideCatalog) -> Options needs {std.sys.Stdio} fails {std.Malformed} {
+    pin_options(body,c,false)?
+}
+
+fn pin_options(body:str,c:SideCatalog,orientation:bool) -> Options needs {std.sys.Stdio} fails {std.Malformed} {
+    if !c.checked || body.len()>8192 {reject("Scan the part before selecting joints")?}
+    let o=Options{data:Map.new<str,str>()}
+    for field in body.split("&") {
+        let pair=field.split("=")
+        if pair.len()!=2 || o.data.contains(pair[0]) {reject("Invalid joint selection")?}
+        let name=pair[0]
+        let valid=among(["group","pitch_mm","layer_choice","bridge_fit","full_part"],name)
+        if orientation {valid=name=="group" || name=="reserve"}
+        for r in c.openings {
+            if name=="d-${r.id}" || name=="g-${r.id}" || (orientation && (name=="entry-${r.id}" || name=="depth-${r.id}" || name=="extra-${r.id}")) {valid=true;break}
+        }
+        if !valid {reject("Unknown or stale opening in joint selection")?}
+        o.data.insert(name.clone(),pair[1].clone())
+    }
+    if opt(o,"group","")!="pins" {reject("Expected a joint selection")?}
+    let specs=Vec.new<PinSpec>()
+    let checks=Vec.new<GaugeSpec>()
+    for r in c.openings {
+        let diameter=opt(o,"d-${r.id}","")
+        let gap=opt(o,"g-${r.id}","")
+        let entry=opt(o,"entry-${r.id}","sampled")
+        let depth=opt(o,"depth-${r.id}","")
+        let extra=opt(o,"extra-${r.id}","")
+        if diameter.is_empty() && gap.is_empty() && entry=="sampled" && depth.is_empty() && extra.is_empty() {continue}
+        if diameter.is_empty() || gap.is_empty() {reject("Enter diameter and radial gap together")?}
+        if orientation {
+            let mm=if depth.is_empty() {0.0f64} else {std.num.parse_f64(depth)?}
+            let pad=if extra.is_empty() {0.0f64} else {std.num.parse_f64(extra)?}
+            checks.push(GaugeSpec{support_extra_mm:pad,opening:r.id.clone(),pin_mm:std.num.parse_f64(diameter)?,radial_mm:std.num.parse_f64(gap)?,entry:entry.clone(),depth_mm:mm})
+            continue
+        }
+        specs.push(PinSpec{opening:r.id.clone(),pin_mm:std.num.parse_f64(diameter)?,radial_mm:std.num.parse_f64(gap)?})
+    }
+    let result=Options{data:Map.new<str,str>()}
+    result.data.insert("pins",if orientation {std.json.encode(checks)} else {std.json.encode(specs)})
+    if orientation && o.data.contains("reserve") {result.data.insert("reserve",opt(o,"reserve",""))}
+    if !opt(o,"pitch_mm","").is_empty() {result.data.insert("pitch_mm",opt(o,"pitch_mm",""))}
+    for k in ["layer_choice","bridge_fit","full_part"] {
+        if o.data.contains(k) {result.data.insert(k.clone(),opt(o,k,""))}
+    }
+    move result
+}
+
+fn gauge_request(mut d:Desk,body:str) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    let o=pin_options(body,d.sides,true)?
+    let specs=parse_gauges(opt(o,"pins",""))?
+    if specs.is_empty() {reject("Choose at least one pin")?}
+    if !d.job.pin_routes.is_empty() {reject("Clear saved pin routes before selecting different pins")?}
+    let job=d.job.clone()
+    if flag(o,"reserve",false)? {job.support_base="strand";job.pin_routes=move specs;specs=[]}
+    let report=compare_with_pins(d.board,job,1e9,1e9,specs)?
+    d.status=if report.recommended_up.is_empty() {"No suggested orientation for the selected pins."} else {"Review pin clearance and support before applying."}
+    d.orientations=move report
+    true
+}

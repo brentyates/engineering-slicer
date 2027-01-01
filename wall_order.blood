@@ -1,0 +1,132 @@
+namespace engineering_slicer
+
+// PerimeterGenerator::process nests offsets before it schedules extrusion.
+// Contour children run before their parent. A hole runs before its children.
+// Keep ranges into the original strokes so reordering never changes geometry.
+@derive(Copy)
+struct WallLoop {
+    begin:u64,end:u64,depth:u64,hole:bool
+    lo:XY,hi:XY,entry:XY
+}
+
+fn wall_loop(lines:Vec<Stroke>,begin:u64,end:u64,depth:u64) -> WallLoop {
+    let lo = lines[begin].a
+    let hi = lo
+    let front = lo
+    let back = lo
+    let area = 0.0f64
+    for i in begin..end {
+        let a = lines[i].a
+        let b = lines[i].b
+        lo.x = lo.x.min(a.x)
+        lo.y = lo.y.min(a.y)
+        hi.x = hi.x.max(a.x)
+        hi.y = hi.y.max(a.y)
+        area += a.x*b.y-b.x*a.y
+        if a.y<front.y || (a.y==front.y && a.x<front.x) { front=a }
+        if a.y>back.y || (a.y==back.y && a.x>back.x) { back=a }
+    }
+    WallLoop {begin,end,depth,hole:area<0.0,lo,hi,entry:if area<0.0 { front } else { back }}
+}
+
+fn wall_contains(lines:Vec<Stroke>,outer:WallLoop,inner:WallLoop) -> bool {
+    if inner.lo.x<outer.lo.x || inner.lo.y<outer.lo.y || inner.hi.x>outer.hi.x || inner.hi.y>outer.hi.y { return false }
+    let p = lines[inner.begin].a
+    let inside = false
+    for i in outer.begin..outer.end {
+        let a = lines[i].a
+        let b = lines[i].b
+        if (a.y>p.y)!=(b.y>p.y) && a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y)>p.x { inside = !inside }
+    }
+    inside
+}
+
+fn wall_parent(lines:Vec<Stroke>,loops:Vec<WallLoop>,idx:u64) -> u64 {
+    let item = loops[idx]
+    let best = loops.len()
+    for k in 0..loops.len() {
+        let other = loops[k]
+        if item.hole {
+            if other.hole {
+                if other.depth<=item.depth { continue }
+                if best<loops.len() && loops[best].hole && other.depth>=loops[best].depth { continue }
+            } else if best<loops.len() && (loops[best].hole || other.depth<=loops[best].depth) { continue }
+        } else {
+            if other.hole || other.depth>=item.depth { continue }
+            if best<loops.len() && other.depth<=loops[best].depth { continue }
+        }
+        if wall_contains(lines,other,item) { best=k }
+    }
+    best
+}
+
+// Start each sibling chain in local object coordinates. The chain uses
+// pre-seam endpoints. The final seam is chosen after ordering.
+fn visit_walls(loops:Vec<WallLoop>,children:Vec<Vec<u64>>,parent:u64,origin:XY,mut result:Vec<u64>) {
+    let pending = children[parent].clone()
+    let pos = origin
+    while !pending.is_empty() {
+        let best = 0u64
+        let near = dist(pos,loops[pending[0]].entry)
+        for j in 1..pending.len() {
+            let p = loops[pending[j]].entry
+            let d = dist(pos,p)
+            if d<near || (d==near && p.x>loops[pending[best]].entry.x) {
+                best=j
+                near=d
+            }
+        }
+        let id = pending[best]
+        pending[best] = pending[pending.len()-1]
+        pending.truncate(pending.len()-1)
+        if loops[id].hole { result.push(id) }
+        if !children[id].is_empty() { visit_walls(loops,children,id,origin,mut result) }
+        if !loops[id].hole { result.push(id) }
+        pos = loops[id].entry
+    }
+}
+
+fn nest_walls(mut lines:Vec<Stroke>,starts:Vec<u64>,origin:XY,inner_first:bool) {
+    if starts.is_empty() { return }
+    let loops = Vec.new<WallLoop>()
+    for k in 0..starts.len() {
+        let depth = if inner_first { starts.len()-1-k } else { k }
+        let stop = if k+1<starts.len() { starts[k+1] } else { lines.len() }
+        let begin = starts[k]
+        while begin<stop {
+            let end = begin+1
+            while end<stop && !lines[end].seam { end+=1 }
+            lines[begin].wall_depth=depth.to_u8()
+            loops.push(wall_loop(lines,begin,end,depth))
+            begin=end
+        }
+    }
+    // Bound work on dense arrays of disconnected islands. Fall back to
+    // the existing depth order without discarding any loops.
+    if loops.len()<=starts.len() || loops.len()>1024 { return }
+    let children = Vec.new<Vec<u64>>()
+    for i in 0..=loops.len() { children.push([]) }
+    for i in 0..loops.len() {
+        let parent = wall_parent(lines,loops,i)
+        children[parent].push(i)
+    }
+    let order = Vec.with_capacity<u64>(loops.len())
+    visit_walls(loops,children,loops.len(),origin,mut order)
+    let sorted = Vec.with_capacity<Stroke>(lines.len()-starts[0])
+    for j in 0..order.len() {
+        let r = loops[order[if inner_first { j } else { order.len()-1-j }]]
+        for i in r.begin..r.end { sorted.push(lines[i]) }
+    }
+    for i in 0..sorted.len() { lines[starts[0]+i] = sorted[i] }
+}
+
+fn turn_loop(mut lines:Vec<Stroke>,begin:u64,end:u64) {
+    lines[begin].seam=false
+    reverse_edges(mut lines,begin,end)
+    for i in begin..end {
+        let a = lines[i].a
+        lines[i].a = lines[i].b
+        lines[i].b = a
+    }
+    lines[begin].seam=true
+}

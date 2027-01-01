@@ -1,0 +1,101 @@
+namespace engineering_slicer
+
+test "desktop manual and live edits share revision guard, undo, preview and layer state" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl","--plate","supertack"])?)?
+        let s=Workbench{d:move d}
+        assert desktop_action(mut s,LiveAction{action:"slice",revision:1},true)?
+        assert s.d.preview && s.d.layers.len()==40
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"37",revision:2},true)?
+        assert s.d.current==36
+        assert !desktop_action(mut s,LiveAction{action:"layer",value:"41"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"undo",revision:1},true)?
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        assert !s.d.preview && s.d.layers.is_empty() && s.d.job.walls==3
+        assert !desktop_action(mut s,LiveAction{action:"set",value:"walls=5",revision:3},true)?
+        assert s.d.job.walls==3 && s.revision==4
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:4},true)?
+        assert s.d.job.walls==2 && s.history[2].starts_with("You") && s.history[3].starts_with("AI")
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=25",revision:5},true)?
+        assert s.d.job.density==0.25 && s.dirty
+        assert !desktop_action(mut s,LiveAction{action:"open",value:"/unused.stl"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"export"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"quit"},true)?
+        assert std.json.Value.parse(live_state(s))?.is_object()
+        s.connected=false
+        assert !desktop_action(mut s,LiveAction{action:"status"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"undo"},true)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+    }
+}
+
+test "desktop live MCP requires a revision and never supplies file commands" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let list=live_rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        assert std.json.Value.parse(list)?.is_object() && list.contains("slicer_live")
+        for action in ["open","add","slice"] {
+            let raw="{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"slicer_live\",\"arguments\":{\"action\":\"$action\"}}}"
+            assert live_rpc(raw).contains("-32602")
+        }
+        assert !tools_list().contains("slicer_live")
+    }
+}
+
+test "desktop orbit pan and zoom leave the cursor anchor stable" {
+    let cam=Camera{}
+    gesture(mut cam,LiveAction{action:"pan",value:"28,9,0"})
+    gesture(mut cam,LiveAction{action:"orbit",value:"90,14,0"})
+    assert cam.orbit && cam.pan_x==28.0 && cam.pan_y==9.0 && cam.yaw< -0.48
+    gesture(mut cam,LiveAction{action:"zoom",value:"200,100,-90"})
+    assert cam.zoom>1.0 && ((200.0-cam.pan_x)/cam.zoom-172.0).abs()<0.0001
+    assert ((100.0-cam.pan_y)/cam.zoom-91.0).abs()<0.0001
+}
+
+
+test "desktop axis inspection preserves the checked plate, then applies and replays the selected estimate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if (x1c_folder() ?? "").is_empty() {return}
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--limit-flow","true","--limit-wipes","true","--plate","supertack"])?)?
+        let s=Workbench{d:move d}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},true)?
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"14"},true)?
+        let before=s.d.project_check.program_sha256.clone()
+        assert before=="103D9CFB00B8C8E700DEF57017929AB05F86589781BF78122A41E86CDB63D9B5"
+        assert desktop_action(mut s,LiveAction{action:"compare-axes",revision:4},true)?
+        assert s.d.preview && s.d.current==13 && s.d.project_check.program_sha256==before
+        assert !s.dirty && s.d.undo.is_empty() && s.page==3 && axis_review(s.d)
+        let info=std.json.Value.parse(inspect_live(s,1))?
+        assert info.get("openings")?.len()==2 && info.get("objects")?.len()==1
+        assert info.get("axes")?.len()==6 && info.get("state")?.get("recommended_up")?.as_str().is_some() && s.d.orientations.recommended_up=="z"
+        let other=s.d.orientations.poses[2].program_sha256.clone()
+        assert !desktop_action(mut s,LiveAction{action:"apply-axis",value:"x",revision:4},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-axis",value:"x",revision:5},false)?
+        assert s.dirty && s.d.preview && s.d.project_check.program_sha256==other
+        assert s.d.project_check.walls.attention && s.d.project_check.walls.layer==126
+        assert live_summary(s).review_warning.contains("126") && s.notice.contains("Isolated walls")
+        assert !axis_review(s.d) && !desktop_action(mut s,LiveAction{action:"apply-axis",value:"z"},true)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},true)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},true)?
+        assert s.d.project_check.program_sha256==before
+    }
+}
+
+test "desktop live discovery and batch schema validate before dispatch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let list=std.json.Value.parse(live_tools())?
+        assert list.get("tools")?.len()==4
+        let results=run_live_tool("slicer_find_commands",std.json.Value.parse(r#"{"query":"orientation"}"#)?)?
+        assert results.contains("compare-axes") && results.contains("apply-axis")
+        assert !results.contains("\"action\":\"open\"")
+        for value in [r#"{"revision":1,"steps":[]}"#,r#"{"steps":[{"action":"slice"}]}"#,
+                r#"{"revision":1,"steps":[{"action":"slice"},{"action":"open"}]}"#,
+                r#"{"revision":1,"steps":[{"action":"layer","value":2}]}"#,
+                r#"{"revision":1,"steps":[{"action":"set","value":"walls=3","revision":4}]}"#] {
+            let invalid:Option<str> = try run_live_tool("slicer_batch",std.json.Value.parse(value)?)
+            assert invalid.is_none()
+        }
+    }
+}

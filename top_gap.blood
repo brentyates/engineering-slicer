@@ -1,0 +1,252 @@
+namespace engineering_slicer
+
+fn top_local(p:XY,origin:XY) -> XY {
+    XY{x:((p.x-origin.x)*100000.0).round(),y:((p.y-origin.y)*100000.0).round()}
+}
+
+// FillRectilinear measures coverage by spacing, including wipe
+// connectors, with 10 lattice units of overlap on both sides.
+fn top_coverage(scans:Vec<Stroke>,origin:XY,pitch:f64) -> Vec<i64> {
+    let mask=Vec.new<i64>()
+    let r=pitch*0.5+10.0
+    for line in scans {
+        let a=top_local(line.a,origin)
+        let b=top_local(line.b,origin)
+        if dist(a,b)<1.0 {continue}
+        let dir=normal(a,b)
+        let x=r*dir.x
+        let y=r*dir.y
+        let rect:Vec<XY>=[XY{x:(a.x+x).round(),y:(a.y+y).round()},XY{x:(b.x+x).round(),y:(b.y+y).round()},
+                           XY{x:(b.x-x).round(),y:(b.y-y).round()},XY{x:(a.x-x).round(),y:(a.y-y).round()}]
+        for v in integer_ring(rect) {mask.push(v)}
+    }
+    combine_grid(mask,[],.Positive,true)
+}
+
+fn top_residual(patch:Vec<XY>,scans:Vec<Stroke>,origin:XY,pitch:f64) -> Vec<Vec<XY>> {
+    let coverage=top_coverage(scans,origin,pitch)
+    if coverage.is_empty() {return []}
+    let remaining=combine_grid(integer_ring(patch),coverage,.Difference,true)
+    let paths=Vec.new<Vec<XY>>()
+    let half=(pitch*0.06).to_f32().to_f64()
+    for island in fill_islands(remaining) {
+        if island.len()>128 {continue}
+        let inset=shell_offset(island,half)
+        if inset.len()<3 {continue}
+        let opened=shell_offset(inset,-half)
+        if opened.len()<3 {continue}
+        let wide=shell_offset(island,pitch)
+        if wide.len()<3 {
+            let p=reduce_ring(opened,125.0,false,true)
+            if p.len()>=3 {paths.push(move p)}
+        } else {
+            let mask=shell_offset(wide,-pitch-10.0)
+            if mask.len()<3 {continue}
+            for piece in fill_islands(combine_grid(integer_ring(opened),integer_ring(mask),.Difference,true)) {
+                let p=reduce_ring(piece,125.0,false,true)
+                if p.len()>=3 {paths.push(move p)}
+            }
+        }
+    }
+    move paths
+}
+// MedialAxis::validate_edge measures opposite sites at the two
+// rounded Voronoi vertices, before extending the open ends.
+fn gap_diameter(s:RibSite,v:XY) -> f64 {
+    if s.point {2.0*dist(s.a,v)} else {2.0*segment_distance_sq(v,s.a,s.b).sqrt()}
+}
+
+fn top_edge(p:Vec<XY>,u:RibVertex,v:RibVertex,pitch:f64) -> Option<GapSpan> {
+    if !rib_link(u,v) {return .None}
+    let s=rib_site(p,if rib_has(v,u.a) {u.a} else {u.b})
+    let t=rib_site(p,if rib_has(v,u.c) {u.c} else {u.b})
+    let a=u.center
+    let b=v.center
+    let min=pitch*0.12
+    let len=dist(a,b)
+    if len<1.0 {return .None}
+    if !s.point && !t.point && len>=min && s.unit.x*t.unit.x+s.unit.y*t.unit.y> -0.9238795325112867 {return .None}
+    let q=rib_foot(s,a)
+    let right=(b.x-a.x)*(q.y-a.y)<(b.y-a.y)*(q.x-a.x)
+    let from=gap_diameter(if right {s} else {t},a)
+    let to=gap_diameter(if right {t} else {s},b)
+    if from.min(to)<10.0 || from.max(to)<min || from.min(to)>pitch*2.0 {return .None}
+    .Some(GapSpan{a,b,from,to,split:false})
+}
+
+fn top_tip(p:Vec<XY>,a:XY,b:XY,reach:f64,short:bool) -> Option<XY> {
+    let best=reach+1.0
+    let tip:Option<XY> = .None
+    for i in 0..p.len() {
+        if gap_extend(a,b,p[i],p[(i+1)%p.len()],reach,short) is .Some(q) {
+            let d=dist(q,a)
+            if d<best && (q.x-a.x)*(a.x-b.x)+(q.y-a.y)*(a.y-b.y)>0.0 {tip=.Some(q);best=d}
+        }
+    }
+    tip
+}
+
+// Only a single open chain has an unambiguous pair of extensions.
+fn top_chain(p:Vec<XY>,pitch:f64) -> Vec<GapSpan> {
+    let nodes=medial_vertices(p)
+    let edges=Vec.new<GapSpan>()
+    for i in 0..nodes.len() {
+        for j in i+1..nodes.len() {
+            if top_edge(p,nodes[i],nodes[j],pitch) is .Some(e) {edges.push(e)}
+        }
+    }
+    if edges.is_empty() || edges.len()>=nodes.len() {return []}
+    let start:Option<XY> = .None
+    for e in edges {
+        for v in [e.a,e.b] {
+            let degree=0u64
+            for q in edges {
+                if dist(v,q.a)==0.0 || dist(v,q.b)==0.0 {degree+=1}
+            }
+            if degree>2 {return []}
+            if degree==1 && start.is_none() {start=.Some(v)}
+        }
+    }
+    let .Some(first)=start else {return []}
+    let at=first
+    let chain=Vec.new<GapSpan>()
+    while !edges.is_empty() {
+        let index=edges.len()
+        for i in 0..edges.len() {
+            if dist(edges[i].a,at)==0.0 || dist(edges[i].b,at)==0.0 {index=i;break}
+        }
+        if index==edges.len() {return []}
+        let e=edges[index]
+        let _=edges.remove(index) ?? {return []}
+        if dist(at,e.a)==0.0 {chain.push(e);at=e.b}
+        else {chain.push(GapSpan{a:e.b,b:e.a,from:e.to,to:e.from,split:false});at=e.a}
+    }
+    let end=chain.len()-1
+    let .Some(a)=top_tip(p,first,chain[0].b,pitch*2.0,end==0) else {return []}
+    let .Some(b)=top_tip(p,at,chain[end].a,pitch*2.0,end==0) else {return []}
+    chain[0].a=a
+    chain[end].b=b
+    move chain
+}
+
+// Attach each open gap to its nearest endpoint in the rotated scan
+// frame. On the outside boundary, preserve the link to the next row.
+fn top_slot(scans:Vec<Stroke>,a:XY,b:XY,frame:SolidFrame) -> u64 {
+    let first=rotate_solid(frame,a.x,a.y)
+    let last=rotate_solid(frame,b.x,b.y)
+    let low=1e30f64
+    let high= -1e30f64
+    let best=1e30f64
+    let column=0.0f64
+    let row=0u64
+    let before=false
+    for i in 0..scans.len() {
+        if scans[i].dry {continue}
+        for start in [true,false] {
+            let p=top_local(if start {scans[i].a} else {scans[i].b},frame.center)
+            let q=rotate_solid(frame,p.x,p.y)
+            low=low.min(q.x)
+            high=high.max(q.x)
+            let d=dist(q,first).min(dist(q,last))
+            if d<best {best=d;row=i;before=start;column=q.x}
+        }
+    }
+    let right=((first.x+last.x)*0.5).to_i64().to_f64()>column
+    if (right && high<=first.x.max(last.x)) || (!right && low>=first.x.min(last.x)) {
+        if row==0 {return 0}
+        if row+1==scans.len() {return scans.len()}
+    }
+    if before {if row==0 {0} else {row-1}} else {row+1}
+}
+
+fn top_gap(p:Vec<XY>,pitch:f64,h:f64) -> Option<SurfaceGap> {
+    top_widths(top_chain(p,pitch),h,false)
+}
+
+fn top_widths(chain:Vec<GapSpan>,h:f64,flip:bool) -> Option<SurfaceGap> {
+    let spans=Vec.new<GapSpan>()
+    for i in 0..chain.len() {
+        if flip {
+            let e=chain[chain.len()-1-i]
+            foot_split(mut spans,e.b,e.a,e.to,e.from)
+        } else {
+            let e=chain[i]
+            foot_split(mut spans,e.a,e.b,e.from,e.to)
+        }
+    }
+    let .Some(g)=cap_widths(spans,h) else {return .None}
+    if g.widths.len()==2 && g.widths[0]==g.widths[1] {
+        return .Some(SurfaceGap{path:g.path,width:g.width})
+    }
+    .Some(move g)
+}
+
+fn finish_recess(mut scans:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,patch:Vec<XY>,frame:SolidFrame,pitch:f64,h:f64,job:Job) {
+    // One linked run. Bound polygon clipping work on large surfaces.
+    if scans.len()<3 || scans.len()>127 || patch.len()>128 || !job.monotonic_line {return}
+    for i in 0..scans.len() {if scans[i].dry!=(i%2==1) {return}}
+    let gaps=Vec.new<SurfaceGap>()
+    let slots=Vec.new<u64>()
+    for p in top_residual(patch,scans,frame.center,pitch) {
+        let chain=top_chain(p,pitch)
+        if chain.is_empty() {continue}
+        // FillRectilinear plans orientation on the thick polyline
+        // before VariableWidth splits and groups its changing flows.
+        let index=top_slot(scans,chain[0].a,chain[chain.len()-1].b,frame)
+        let path=Vec.with_capacity<XY>(chain.len()+1)
+        path.push(brim_point(frame.center,chain[0].a))
+        for e in chain {path.push(brim_point(frame.center,e.b))}
+        let flip=reverse_surface(scans,index,index==0,path,job.width)
+        let .Some(g)=top_widths(chain,h,flip) else {continue}
+        for slot in slots {if index==slot {return}}
+        slots.push(index)
+        gaps.push(move g)
+    }
+    // Work backwards so replacing a dry link with multiple extrusions
+    // leaves all earlier indices valid.
+    let stop=scans.len()+1
+    while stop>0 {
+        stop-=1
+        for i in 0..slots.len() {
+            if slots[i]==stop {
+                let path=Vec.new<XY>()
+                for q in gaps[i].path {path.push(brim_point(frame.center,q))}
+                insert_surface(mut scans,mut arcs,mut wipes,stop,stop==0,gaps[i],mut path,false,job)
+            }
+        }
+    }
+}
+
+test "surface gaps extend a straight skeleton to both caps and reject a short one" {
+    let strip=single_ring([4,0,0,200000,0,200000,15000,0,15000])
+    if top_gap(strip,37707.0,0.2) is .Some(g) {
+        assert g.path.len()==2
+        let a=g.path[0]
+        let b=g.path[1]
+        assert a.y==7500.0 && b.y==7500.0 && dist(a,b)==200000.0
+        assert (g.width.to_f64()-0.19292037).abs()<0.000001
+    } else {assert false}
+    assert top_gap(single_ring([4,0,0,24000,0,24000,15000,0,15000]),37707.0,0.2).is_none()
+}
+
+test "projected top gaps retain the curved chord and subdivide a widening channel" {
+    let p=single_ring([12,997769,-321784,997769,-205869,993524,-201684,979403,-159388,993377,-117101,997769,-112731,997769,3350,940116,-19841,891058,-48385,779203,-159655,891497,-270376,940471,-298829])
+    for origin in [XY{x:0.0,y:0.0},XY{x:128.12345,y:126.0}] {
+        let frame=recess_frame(origin,false)
+        let lines=recess_top(p,origin,37707.0,false,0.42)
+        let count=0u64
+        for island in top_residual(p,lines,origin,37707.0) {
+            let .Some(g)=top_gap(island,37707.0,0.2) else {continue}
+            let at=top_slot(lines,g.path[0],g.path[g.path.len()-1],frame)
+            if at==3 {
+                assert g.path.len()==3 && g.widths.is_empty()
+                assert (g.width.to_f64()-0.09948404).abs()<0.0000001
+            } else {
+                assert at==lines.len() && g.widths.len()==3
+                assert (g.widths[1].to_f64()-0.16241974).abs()<0.0000001
+            }
+            count+=1
+        }
+        assert count==2
+    }
+}

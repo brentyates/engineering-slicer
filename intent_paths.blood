@@ -1,0 +1,183 @@
+namespace engineering_slicer
+
+// The ordinary wall policy still owns every outside perimeter. Only a
+// named bore gets additional concentric walls. The drill is a future
+// operation. Reserve radial stock without changing the modeled opening.
+fn bolt_walls(f:Feature,p:Placement,pitch:f64) -> u64 {
+    let retained=if f.walls==0 {4u64} else {f.walls}
+    let stock=(f.drill_mm-f.diameter*p.item.scale).max(0.0)*0.5
+    retained+(stock/pitch).ceil().to_u64()
+}
+
+fn reverse_ring(poly:Vec<i64>,at:u64) -> Vec<i64> {
+    let n=poly[at].to_u64()
+    let out=Vec.with_capacity<i64>(1+2*n)
+    out.push(poly[at])
+    for i in 0..n {
+        let k=at+1+(n-i-1)*2
+        out.push(poly[k]);out.push(poly[k+1])
+    }
+    move out
+}
+
+fn clear_bore(shell:Vec<i64>,skip:u64,c:XY,limit:f64) -> bool {
+    let i=0u64
+    while i<shell.len() {
+        let end=i+1+2*shell[i].to_u64()
+        if i!=skip {
+            let a=point(shell,end-2)
+            let k=i+1
+            while k<end {
+                let b=point(shell,k)
+                let dx=b.x-a.x
+                let dy=b.y-a.y
+                let t=(((c.x-a.x)*dx+(c.y-a.y)*dy)/(dx*dx+dy*dy).max(1e-12)).clamp(0.0,1.0)
+                if dist(c,tower_between(a,b,t))<limit {return false}
+                a=b
+                k+=2
+            }
+        }
+        i=end
+    }
+    true
+}
+
+fn reinforce_holes(mut walls:Vec<Vec<i64>>,mut residues:Vec<f64>,mut shell:Vec<i64>,job:Job,p:Placement,layer:u64,base:u64,inset:f64,outer:f64,inner:f64,correction:f64) -> bool {
+    let pitch=inner-correction
+    for f in job.intent.features {
+        if f.role!="bolt" || !active_feature(f,layer) || bridge_slot(f,layer) {continue}
+        if walls.len()<base || base==0 || pitch<=0.0 {return false}
+        let last=inset+(base-1).to_f64()*pitch+(if base>1 {(outer-inner)*0.5} else {0.0})
+        let target=bolt_walls(f,p,pitch)
+        if target>16 {return false}
+        let center=track_center(f,p,layer)
+        let radius=f.diameter*p.item.scale*0.5
+        let .Some(at)=bore_at(shell,center,radius+last,0.09) else {return false}
+        if target<=base {continue}
+        let positive=reverse_ring(shell,at)
+        for depth in base..target {
+            let step=if depth==1 {(outer+inner)*0.5-correction} else {pitch}
+            positive=offset(positive,step)
+            if positive.is_empty() || 1+2*positive[0].to_u64()!=positive.len() {return false}
+            let ring=reverse_ring(positive,0)
+            let .Some(geometry)=ring_bore(ring,0) else {return false}
+            if dist(center,XY{x:geometry.x,y:geometry.y})>0.025 {return false}
+            if depth==target-1 {
+                // Require a full additional pitch to every other wall.
+                let extent=0.0f64
+                for j in 0..ring[0].to_u64() {extent=extent.max(dist(center,point(ring,1+2*j)))}
+                if !clear_bore(shell,at,center,extent+pitch) {return false}
+                let stop=at+1+2*shell[at].to_u64()
+                let trimmed=Vec.with_capacity<i64>(shell.len()+ring.len())
+                for j in 0..at {trimmed.push(shell[j])}
+                for v in ring {trimmed.push(v)}
+                for j in stop..shell.len() {trimmed.push(shell[j])}
+                shell=move trimmed
+            }
+            if depth==walls.len() {walls.push([]);residues.push(0.0)}
+            for v in ring {walls[depth].push(v)}
+        }
+    }
+    true
+}
+
+// Tag added loops before sorting and arc fitting. The edge tag survives
+// both seam rotation and compaction. 1..32 are features, 33..48 paths.
+fn tag_bolt(mut lines:Vec<Stroke>,start:u64,design:Intent,p:Placement,layer:u64) {
+    let begin=start
+    while begin<lines.len() {
+        let end=begin+1
+        while end<lines.len() && !lines[end].seam {end+=1}
+        let loop_box=wall_loop(lines,begin,end,0)
+        let center=tower_between(loop_box.lo,loop_box.hi,0.5)
+        for i in 0..design.features.len() {
+            let f=design.features[i]
+            if f.role=="bolt" && active_feature(f,layer) && dist(track_center(f,p,layer),center)<0.03 {
+                for j in begin..end {lines[j].intent_id=(i+1).to_u8()}
+                break
+            }
+        }
+        begin=end
+    }
+}
+
+// A band can be clipped into multiple islands even though it has plenty
+// of plastic. Check that a single road approaches both anchors. For a
+// bolt use the actual last wall centerline, including drilling stock.
+fn endpoint_range(shell:Vec<i64>,center:XY,f:Feature,pitch:f64) -> f64 {
+    let reach=0.5*pitch+0.01
+    if f.role=="anchor" {return reach}
+    let i=0u64
+    while i<shell.len() {
+        if ring_bore(shell,i) is .Some(b) {
+            if dist(center,XY{x:b.x,y:b.y})<0.03 {return b.radius+reach}
+        }
+        i+=1+2*shell[i].to_u64()
+    }
+    0.0
+}
+
+// Parallel roads run along each explicitly named connection. Clip before
+// hatching and subtract the band before ordinary infill or the next path.
+fn place_load_paths(mut lines:Vec<Stroke>,mut core:Vec<i64>,shell:Vec<i64>,design:Intent,p:Placement,pitch:f64,layer:u64) {
+    for i in 0..design.paths.len() {
+        if core.is_empty() {break}
+        let path=design.paths[i]
+        let from=design.features[feature_id(design,path.from)]
+        let to=design.features[feature_id(design,path.to)]
+        if !active_feature(from,layer) || !active_feature(to,layer) || bridge_slot(from,layer) || bridge_slot(to,layer) {continue}
+        let a=track_center(from,p,layer)
+        let b=track_center(to,p,layer)
+        let normal=normal(a,b)
+        let mask=Vec.new<i64>()
+        mask.push(4)
+        for v in [a,b,b,a] {
+            let w=if mask.len()<5 {path.width*0.5} else {-path.width*0.5}
+            mask.push(micron(v.x+normal.x*w))
+            mask.push(micron(v.y+normal.y*w))
+        }
+        let band=inside(core,mask)
+        if band.is_empty() {continue}
+        let k=lines.len()
+        let angle=std.f64.atan2(b.y-a.y,b.x-a.x)*180.0/std.f64.PI
+        hatch(mut lines,band,angle,pitch,.Tie)
+        if lines.len()>k {
+            let ra=endpoint_range(shell,a,from,pitch)
+            let rb=endpoint_range(shell,b,to,pitch)
+            let reached=false
+            for j in k..lines.len() {
+                lines[j].intent_id=(33+i).to_u8()
+                if reached {continue}
+                let x=lines[j].a
+                let y=lines[j].b
+                if (dist(x,a)<=ra && dist(y,b)<=rb) || (dist(y,a)<=ra && dist(x,b)<=rb) {
+                    lines[j].spans_path=true
+                    reached=true
+                }
+            }
+            core=diff(core,mask)
+        }
+    }
+}
+
+@derive(std.Json)
+struct Effect {
+    bridge_layers:u64=0, bridge_moves:u64=0, last_bridge_layer:u64=0
+    name:str,role:str,extra_loops:u64=0,layers:u64=0,last_layer:u64=0
+    length_mm:f64=0.0,volume_mm3:f64=0.0,direct_layers:u64=0
+}
+
+fn record_effect(mut effects:Vec<Effect>,count:u64,line:Stroke,layer:u64,len:f64,volume:f64) {
+    let key=line.intent_id.to_u64()
+    let id=if key<=32 {key-1} else {count+key-33}
+    if line.kind==.Bridge {
+        if effects[id].last_bridge_layer!=layer {effects[id].bridge_layers+=1;effects[id].last_bridge_layer=layer}
+        effects[id].bridge_moves+=1
+        return
+    }
+    if effects[id].last_layer!=layer {effects[id].layers+=1;effects[id].last_layer=layer}
+    if line.seam {effects[id].extra_loops+=1}
+    if line.spans_path {effects[id].direct_layers+=1}
+    effects[id].length_mm+=len
+    effects[id].volume_mm3+=volume
+}

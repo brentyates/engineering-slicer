@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+test "AMS rehearsal arc extrema include the actual sweep and line width" {
+    let a=XY{x:40.0,y:248.0}
+    let b=XY{x:42.0,y:248.0}
+    let offset=XY{x:1.0,y:0.0}
+    let outward=TowerBox{}
+    tower_extent(mut outward,a,b,offset,true,0.25)
+    assert outward.ymax==249.25 && !tower_inside(outward)
+    let inward=TowerBox{}
+    tower_extent(mut inward,a,b,offset,false,0.25)
+    assert inward.ymax==248.25 && inward.ymin==246.75 && tower_inside(inward)
+    let circle=TowerBox{}
+    tower_extent(mut circle,a,a,offset,true,0.25)
+    assert circle.xmax==42.25 && circle.xmin==39.75 && circle.ymin==246.75 && circle.ymax==249.25
+    let clip=TowerBox{xmin:17.9,ymin:27.9,xmax:22.0,ymax:32.0}
+    assert !tower_inside(clip)
+}
+
+test "AMS rehearsal tower comparison keeps shell and wipe order, ignores progress only" {
+    let shell="; WIPE_TOWER_START\nG1  X10 E0.4\n; WIPE_TOWER_END\n"
+    let wipe="; CP TOOLCHANGE START\n; WIPE_TOWER_START\n; FilamentChangeGCodeStart\nT1\n; CP_TOOLCHANGE_WIPE CT0 FL1\nG1  X24 E0.02\n; WIPE_TOWER_END\n; CP TOOLCHANGE END\n"
+    let layer="$shell$wipe"
+    let expected=tower_blocks(layer)
+    assert !expected.is_empty() && !expected.contains("T1")
+    assert expected==tower_blocks(layer.replace("G1  X10","M73 P2 R1\nG1  X10"))
+    assert expected!=tower_blocks(layer.replace("X10","X11"))
+    assert expected!=tower_blocks(layer.replace("X24","X25"))
+    assert expected!=tower_blocks("$wipe$shell")
+    assert tower_blocks(shell).is_empty() && tower_blocks(wipe).is_empty()
+}
+
+test "AMS rehearsal detects equal-count tower edits to positions, speed, extrusion, retract and arc" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let opts=arguments(["plan",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),"--filament-ids","[1,2]",
+            "--load-settings",std.path.join(dir,"two-1/settings.json"),"--ams-rehearsal","true"])?
+        let d=workspace_for(model,opts)?
+        slice_plate(mut d)?
+        let program=build_rehearsal(d.plan,d.job,d.layers,d.change_script,x1c_scripts()?)?
+        let bytes=std.bytes.Bytes.new()
+        insert_progress(mut bytes,program,predict_tools(program,true))
+        let text=bytes.to_str()?
+        let report=verify_dual(d.plan,d.job,d.layers,text)?
+        let check=report.tower_audit
+        assert check.checked && check.deposits==4520 && check.arcs>0 && check.dry_moves>0 && check.retract_moves>0
+        assert tower_inside(check.footprint) && check.slot1_mm>0.0 && check.slot2_mm>0.0
+        for bad in [text.replace("X170.388 Y214.506  E0.1140","X170.389 Y214.506  E0.1140"),
+                    text.replace("E0.1140 F990","E0.1141 F990"),text.replace("E0.1140 F990","E0.1140 F991"),
+                    text.replace("X165.888  F600","X165.885  F600"),text.replace("G1 E-0.8000 F1800","G1 E-0.7900 F1800"),
+                    text.replace("G3  X185.040","G2  X185.040"),text.replace("I-4.711 J-3.166","I-4.712 J-3.166"),
+                    text.replace("G1  Y215.006  E0.0190","G1  Y215.006 Y215.006  E0.0190")] {
+            assert text!=bad
+            let accepted:Option<Rehearsal> = try verify_dual(d.plan,d.job,d.layers,bad)
+            assert accepted.is_none()
+        }
+    }
+}
+
+test "AMS rehearsal checks the three rear placements against the same limits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        for path in ["tower-imports/default","tower-routes/back","tower-routes/linear"] {
+            let dir=std.path.join(pack,path)
+            let models=std.path.join(pack,"pinned05")
+            let opts=arguments(["plan",std.path.join(models,"20mm_cube.obj"),"--add",std.path.join(models,"cube_with_hole.obj"),
+                "--filament-ids","[1,2]","--load-settings",std.path.join(dir,"settings.json"),"--ams-rehearsal","true",
+                "--reference",std.path.join(dir,"plate_1.gcode")])?
+            if path=="tower-routes/back" {
+                let failed:Option<Report> = try execute("plan",opts,"")
+                assert failed.is_none()
+                opts.data.insert("ams_fit_tower","true")
+                let mixed:Option<Report> = try execute("plan",opts,"")
+                assert mixed.is_none()
+                let _remove=opts.data.remove("reference")
+                let fitted=execute("plan",opts,"")?
+                let shift=fitted.plan.tools.tower.shift_mm
+                let proof=fitted.stats.ams.tower_audit
+                assert fitted.stats.ams.assembled && !fitted.stats.ams.reference_checked
+                assert proof.checked && proof.refined_bounds && proof.footprint.ymax<=249.0
+                assert shift.x==0.0 && (shift.y+0.2).abs()<0.00001
+                let d=workspace_for(std.path.join(models,"20mm_cube.obj"),opts)?
+                assert d.job.ams_fit_tower
+                command(mut d,"up27")?
+                assert d.job.build_plate=="supertack" && !d.change_script.is_empty() && d.studio_config.is_empty()
+                assert d.plan.tools.tower.shift_mm.y==shift.y
+                history(mut d,true)?
+                command(mut d,"ams-fit")?
+                assert !d.job.ams_fit_tower && d.plan.tools.tower.shift_mm.y==0.0
+                history(mut d,true)?
+                assert d.job.ams_fit_tower && d.plan.tools.tower.shift_mm.y==shift.y
+                let file=zip.Archive.from_bytes(model_archive(d.board,d.plan,d.job)?)?
+                let project=project_info(file)?
+                assert project.settings.ams_fit_tower
+                let saved=Options{data:Map.new<str,str>()}
+                assert restore_process(mut saved,file)? && flag(saved,"ams_fit_tower",false)?
+                continue
+            }
+            let run=execute("plan",opts,"")?
+            let audit=run.stats.ams.tower_audit
+            assert audit.checked && audit.refined_bounds && audit.footprint.ymax>246.0 && audit.footprint.ymax<=249.0
+            assert audit.reference_layers==50 && audit.equal_layers==47 && audit.first_difference==1
+            assert run.stats.ams.motion_intervals_equal==50 && run.settings.output.is_empty()
+            run.plan.tools.tower.origin.y+=3.0
+            let outside:Option<Vec<f64>> = try rehearsal_bounds(run.plan,run.settings)
+            assert outside.is_none()
+        }
+    }
+}

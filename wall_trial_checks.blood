@@ -1,0 +1,145 @@
+namespace engineering_slicer
+
+// Keep the exhaustive 0.102 algorithm here as an independent oracle for
+// the optimized proposal search. It still builds infill, seams and arcs.
+fn exhaustive_wall_options(design:Intent,job:Job,plan:Plan,sections:Vec<Section>) -> Vec<WallOption> needs {std.tasks.Tasks} {
+    let options=Vec.new<WallOption>()
+    if job.machine!="x1c" || !job.classic_walls {return move options}
+    let test_job=process_for(job,plan.parts[0].item)
+    test_job.experimental=true
+    test_job.collar=0.0
+    test_job.ties=0.0
+    let initial=std.num.max(3u64,test_job.walls+1)
+    for f in design.features {
+        if f.first_layer==0 {continue}
+        let ids=Vec.new<u64>()
+        for i in f.first_layer-1..f.last_layer {ids.push(i)}
+        for count in initial..std.num.min(initial+3,17u64) {
+            let probe=f.clone()
+            probe.walls=count
+            probe.role="bolt"
+            test_job.intent=Intent{up:design.up.clone(),features:[probe.clone()]}
+            let fits=std.tasks.par_map_dynamic(ids.view_of(),2) { i =>
+                let layer=generate(test_job,plan,0,sections,[],i)
+                let added=0u64
+                for stroke in layer.lines {if stroke.intent_id==1 && stroke.seam {added+=1}}
+                let base=if test_job.single_top && i+1==sections.len() && test_job.top>0 {1u64} else {test_job.walls}
+                !layer.intent_failed && !layer.lost && added==count-base
+            }
+            let last=0u64
+            let best=0u64
+            let run=0u64
+            for i in 0..fits.len() {
+                if fits[i] {run+=1} else {run=0}
+                if run>best {last=f.first_layer+i;best=run}
+            }
+            if best<5 {break}
+            let narrowed=narrow_track(probe,last+1-best,last)
+            options.push(WallOption{feature:move narrowed,layers:best})
+        }
+    }
+    move options
+}
+
+
+fn compare_wall_trials(d:Desk,design:Intent,sections:Vec<Section>) needs {std.tasks.Tasks,std.sys.Clock,std.sys.Stdio} {
+    let before=std.time.Timer.start()
+    let reference=exhaustive_wall_options(design,d.job,d.plan,sections)
+    let old_ms=before.elapsed_ns().to_f64()/1e6
+    let after=std.time.Timer.start()
+    let result=wall_options(design,d.job,d.plan,sections)
+    let new_ms=after.elapsed_ns().to_f64()/1e6
+    std.sys.Stdio.eprintln("Tracks ${design.features.len()} · proposals ${result.len()} · full ${old_ms} ms · shared ${new_ms} ms")
+    assert std.json.encode(result)==std.json.encode(reference)
+}
+
+test "wall trials reproduce every isolated proposal on flat and fine stepped holes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        for step in ["0.20","0.12"] {
+            let o=arguments(["plan",path.clone(),"--orientation","z","--experimental","--layer",step.clone(),"--plate","supertack"])?
+            let d=workspace_for(path,o)?
+            let refs=0u64
+            let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+            let layers=cut_instance(idx,d.job,0)?
+            let design=scan_tracks(layers,d.plan.parts[0],d.plan.step)?
+            assert design.features.len()==2
+            compare_wall_trials(d,design,layers)
+            d.job.single_top=false
+            d.job.seam_position="nearest"
+            d.job.arc_fitting=false
+            d.job.foot_compensation=0.0
+            d.plan.parts[0].item.walls=3
+            compare_wall_trials(d,design,layers)
+        }
+    }
+}
+
+test "wall trials keep first longest span, layer gaps and narrowing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--experimental","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+        let layers=cut_instance(idx,d.job,0)?
+        let design=scan_tracks(layers,d.plan.parts[0],d.plan.step)?
+        assert design.features[0].last_layer==20 && design.features[1].first_layer==21
+        // Substituting the wrong bore creates two equal nine-layer runs.
+        layers[9].paths=layers[22].paths.clone()
+        layers[10].paths=layers[22].paths.clone()
+        let options=wall_options(design,d.job,d.plan,layers)
+        assert !options.is_empty() && options[0].layers==9 && options[0].feature.first_layer==1 && options[0].feature.last_layer==9
+        compare_wall_trials(d,design,layers)
+        // An isolated proposal with less than five consecutive fits is
+        // ineligible. Keep other track spans and ordering unchanged.
+        design.features[0].last_layer=4
+        design.features[1].shift_x=0.08
+        compare_wall_trials(d,design,layers)
+        let results=wall_options(design,d.job,d.plan,layers)
+        for r in results {assert r.feature.name!=design.features[0].name}
+        d.job.classic_walls=false
+        assert wall_options(design,d.job,d.plan,layers).is_empty()
+    }
+}
+
+test "wall trials fall back on prepared sections and preserve the original stack" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--orientation","z","--experimental","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+        let layers=cut_instance(idx,d.job,0)?
+        let design=scan_tracks(layers,d.plan.parts[0],d.plan.step)?
+        assert design.features.len()==6
+        layers[12].contact_wall=[XY{x:30.0,y:40.0},XY{x:31.0,y:40.0},XY{x:31.0,y:42.0}]
+        let saved=layers[12].paths.clone()
+        let original=std.json.encode(design)
+        compare_wall_trials(d,design,layers)
+        assert original==std.json.encode(design) && saved==layers[12].paths
+    }
+}
+
+test "wall trials keep the array role neutral and allow selecting a single proposal" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/mount-16.obj"
+        let o=arguments(["studio",path.clone(),"--orientation","z","--experimental","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        command(mut d,"purpose-scan")?
+        assert d.catalog.features.len()==32 && d.proposals.len()==96 && d.job.intent.features.is_empty()
+        for k in 0..32u64 {
+            assert d.catalog.features[k].role=="unassigned"
+            for j in 0..3u64 {
+                let opt=d.proposals[k*3+j]
+                assert opt.feature.name==d.catalog.features[k].name && opt.feature.walls==3+j && opt.layers==20
+            }
+        }
+        command(mut d,"purpose-fit94")?
+        assert d.job.intent.features[31].role=="bolt" && d.job.intent.features[31].walls==4
+        for k in 0..31u64 {assert d.job.intent.features[k].role=="unassigned"}
+        slice_plate(mut d)?
+        assert d.stats.effects[31].layers==20 && d.stats.effects[31].extra_loops>=40
+        assert d.plan.counterbores.is_empty()
+    }
+}

@@ -1,0 +1,167 @@
+namespace engineering_slicer
+
+// A stand-alone arch keeps the short support experiment accessible from
+// both ends. The source supplied to channel-sample remains untouched.
+@derive(std.Json)
+struct BraceCoupon {
+    verified:bool=false,source_layer:u64=0,source_first:u64=0,source_last:u64=0,flare_layers:u64=0
+    parent_archive_sha256:str="",parent_model_sha256:str="",control_sha256:str=""
+    layer:u64=0,roof_layer:u64=0,pad_lines:u64=0
+    dx_mm:f64=0.0,dy_mm:f64=0.0
+    bars:Vec<BracePath> = []
+}
+
+fn coupon_arch() -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    // XZ profile, 10 mm between legs. The underside starts at Z 12.4,
+    // one 0.2 mm layer above the final stem. Eight 0.2 mm layers form the roof.
+    let mesh=read_text_mesh(r#"v 0 0 0
+v 6 0 0
+v 6 0 12.4
+v 16 0 12.4
+v 16 0 0
+v 22 0 0
+v 22 0 14
+v 0 0 14
+v 0 8 0
+v 6 8 0
+v 6 8 12.4
+v 16 8 12.4
+v 16 8 0
+v 22 8 0
+v 22 8 14
+v 0 8 14
+f 1 2 3 8
+f 8 3 4 7
+f 4 5 6 7
+f 16 11 10 9
+f 15 12 11 16
+f 15 14 13 12
+f 2 1 9 10
+f 3 2 10 11
+f 4 3 11 12
+f 5 4 12 13
+f 6 5 13 14
+f 7 6 14 15
+f 8 7 15 16
+f 1 8 16 9"#,true)?
+    validate(mesh)?
+    if !paired_source(mesh) || !coupon_connected(mesh) || micron(coupon_contact(mesh))!=96000 {reject("Invalid arch fixture")?}
+    move mesh
+}
+
+fn coupon_shift(m:WallMark,c:BraceCoupon) -> WallMark {
+    WallMark{a:reach_point(XY{x:m.a.x+c.dx_mm,y:m.a.y+c.dy_mm}),b:reach_point(XY{x:m.b.x+c.dx_mm,y:m.b.y+c.dy_mm})}
+}
+
+// Source rows and the selected bar are in machine coordinates. Folds in
+// the new mask use Y + 2. Deliberately preserve the original lane pitch.
+fn coupon_folds(rows:Vec<Vec<WallMark>>,parent:BraceReport,n:u64,mut c:BraceCoupon) -> Vec<Vec<WallMark>> needs {std.sys.Stdio} fails {std.Malformed} {
+    if !parent.verified || n<=30 || n>rows.len() || rows.len()-n<30 {reject("Choose a verified crossbar with thirty layers on each side")?}
+    let bars=Vec.new<BracePath>()
+    for bar in parent.bars {
+        if bar.layer>=n-30 && bar.layer<=n+30 {bars.push(bar.clone())}
+    }
+    if bars.len()!=1 || bars[0].layer!=n || bars[0].stems.len()!=4 {reject("Choose an isolated crossbar layer listed in the parent review")?}
+    let old=bars[0]
+    c.source_first=n-29
+    c.source_last=n+18
+    c.flare_layers=12
+    c.source_layer=n
+    c.layer=31
+    c.roof_layer=63
+    c.pad_lines=19
+    c.dx_mm=124.0-old.bar.a.x
+    c.dy_mm=126.0-(micron((old.bar.a.y+old.bar.b.y)*0.5).to_f64()*0.001)
+    let bar=BracePath{layer:c.layer,bar:coupon_shift(old.bar,c),stems:[]}
+    let folds=Vec.new<Vec<WallMark>>()
+    let pad=Vec.new<WallMark>()
+    for k in 0..c.pad_lines {
+        let x=122.86+k.to_f64()*0.46
+        pad.push(brace_mark(WallMark{a:XY{x,y:122.2},b:XY{x,y:129.8}},2.0))
+    }
+    folds.push(move pad)
+    for layer in c.source_first..=c.source_last {
+        let row=rows[layer-1]
+        if row.len()!=4 {reject("Missing traced support in coupon range")?}
+        let lines=Vec.new<WallMark>()
+        for k in 0..4u64 {
+            let m=coupon_shift(row[k],c)
+            if micron(m.a.x)!=124000+2000*k.to_i64() || m.a.x!=m.b.x || m.a.y<122.2 || m.b.y>129.8 ||
+               micron(m.b.y-m.a.y)<800 {reject("Stem leaves the supported footprint of the arch")?}
+            if layer==n {
+                let source=coupon_shift(old.stems[k],c)
+                if m.a.x!=source.a.x || m.b.x!=source.b.x || m.a.y!=source.a.y || m.b.y!=source.b.y {reject("Traced stem disagrees with brace")?}
+                bar.stems.push(m)
+            }
+            lines.push(brace_mark(m,2.0))
+        }
+        folds.push(move lines)
+    }
+    // Adapt the last 2.4 mm to the arch. Limit outward growth per side
+    // to 0.28 mm on each layer, leaving room inside the 0.34 mm check.
+    for _ in 0..c.flare_layers {
+        let row=Vec.new<WallMark>()
+        for m in folds[folds.len()-1] {
+            let a=reach_point(XY{x:m.a.x,y:(m.a.y-0.28).max(124.2)})
+            let b=reach_point(XY{x:m.b.x,y:(m.b.y+0.28).min(131.8)})
+            row.push(WallMark{a,b})
+        }
+        folds.push(move row)
+    }
+    while folds.len()<70 {folds.push([])}
+    c.bars.push(move bar)
+    move folds
+}
+
+fn make_arch_pair(parent:AutoReport,source:SupportPlan,layer:u64,scripts:MachineScripts) -> BranchReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let rows=Vec.new<Vec<WallMark>>()
+    let trace=BraceReport{}
+    if !parent.detour.verified || !parent.braces.verified || !parent.replay.checked || parent.archive_sha256.is_empty() ||
+       !brace_trace(source.masks[0].folds,parent.detour,mut rows,mut trace) {reject("Coupon requires a replayed channel with four traced stems")?}
+    let c=BraceCoupon{parent_archive_sha256:parent.archive_sha256.clone(),parent_model_sha256:parent.model_sha256.clone()}
+    let folds=coupon_folds(rows,parent.braces,layer,mut c)?
+    let arch=coupon_arch()?
+    let r=AutoReport{model_sha256:mesh_digest(arch),max_branches:0}
+    r.note="Offline arch fixture. Both programs use a shared support foot, twelve widening tip layers, a 0.20 mm roof gap, 30 mm/s support setting and limited wipes. Only the trial ties four stems together. Cooling, roof, first layer and removal differ from the parent. No physical test."
+    let board=single_board("support-arch.stl",move arch)
+    board.items[0].dx= -1.0
+    let o=arguments(["studio","support-arch.stl","--machine","x1c","--experimental","--plate","supertack","--bottom","5",
+        "--orientation","z","--support","--support-base","strand","--support-route","short","--support-speed","30","--limit-wipes","true"])?
+    let job=to_job(o,"slice",preset_for(o))?
+    job.mode="measure"
+    job.output=""
+    let plan=arrange(board.assets,board.items,job)?
+    let sections=sections_for(board,job,mut plan)?
+    if plan.layers!=70 || plan.empty_top!=0 || micron(plan.first)!=200 || micron(plan.step)!=200 || !job.limit_wipes {reject("Unexpected arch process")?}
+    let support=mixed_support(sections[0],plan,job)
+    if support.masks[0].targets[60].is_empty() {reject("Arch roof is missing")?}
+    support.masks[0].folds=move folds
+    support.cap_supports=true
+    let before=BranchScan{enabled:true,track:true,bind_model:true}
+    let after=BranchScan{enabled:true,track:true,bind_model:true}
+    let center=XY{x:127.0,y:126.0}
+    let buf=Vec.new<u8>()
+    let a=mixed_program(board,job,plan,sections,support,scripts,r.band,center,11.0,true,1,WallAnchor{},[],true,mut buf,mut before)?
+    r.baseline=branch_summary(a,before)
+    r.trial=r.baseline.clone()
+    r.coupon=c.clone()
+    let clean=std.bytes.Bytes.new()
+    let control=branch_archive(move buf,scripts,a,mut r,mut clean)?
+    c.control_sha256=r.archive_sha256.clone()
+    support.braces=c.bars.clone()
+    let data=Vec.new<u8>()
+    let b=mixed_program(board,job,plan,sections,support,scripts,r.band,center,11.0,true,1,WallAnchor{},[],true,mut data,mut after)?
+    r.trial=branch_summary(b,after)
+    let check=AccessDetour{control:r.baseline.clone()}
+    let why=check_route_change(before,after,r.trial,mut check,true)
+    if !why.is_empty() {reject(why)?}
+    if a.motion.wipes.above_limit!=0 || b.motion.wipes.above_limit!=0 || a.motion.flow.above_nominal!=0 || b.motion.flow.above_nominal!=0 ||
+       r.baseline.support_lines!=259 || r.trial.support_lines!=264 || r.trial.roots!=19 || r.trial.empty_layers!=0 {reject("Unexpected arch coverage, flow or wipe rate")?}
+    c.verified=true
+    r.coupon=move c
+    let read=std.bytes.Bytes.new()
+    let trial=branch_archive(move data,scripts,b,mut r,mut read)?
+    r.improved=true
+    r.status="Verified arch comparison"
+    BranchReview{report:move r,bytes:move trial,uncapped:move control}
+}

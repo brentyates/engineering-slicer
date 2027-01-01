@@ -1,0 +1,201 @@
+namespace engineering_slicer
+
+// A private, single-owner socket. The UI thread applies each request between frames.
+fn live_path() -> str needs {std.sys.Env} {
+    let home=std.sys.Env.var("HOME") ?? ""
+    "$home/Library/Caches/engineering-slicer.sock"
+}
+
+fn live_read(fd:std.os.Fd,limit:u64,timeout:u64) -> str needs {std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed} {
+    let timer=std.time.Timer.start()
+    std.sys.Net.set_nonblocking(fd,true)?
+    let buf=std.bytes.Bytes.with_capacity(1024)
+    while buf.len()<limit && timer.elapsed_ms()<timeout {
+        let before=buf.len()
+        let n=std.sys.Net.recv_upto(fd,mut buf,std.num.min(8192u64,limit-before)) catch {
+            std.sys.IoError{kind:.WouldBlock,..}=>{std.sys.Clock.sleep(std.time.millis(2));continue}
+            _=>?
+        }
+        if n==0 {break}
+        let end=std.bytes.find(buf,before,buf.len(),"\n")
+        if end<buf.len() {return std.text.from_utf8_slice(buf.view_of()[..end])?}
+    }
+    ""
+}
+
+// The accepted Mac socket is nonblocking. Keep the offset through short
+// writes so a full inspection page can cross several socket buffers.
+fn live_reply(fd:std.os.Fd,answer:str) needs {std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let tx=std.bytes.Bytes.new()
+    tx.push_str(answer)
+    tx.push_byte(10)
+    let offset=0u64
+    let timer=std.time.Timer.start()
+    while offset<tx.len() && timer.elapsed_ms()<300 {
+        let n=std.sys.Net.send_from(fd,tx,offset) catch {
+            std.sys.IoError{kind:.WouldBlock,..}=>{std.sys.Clock.sleep(std.time.millis(1));continue}
+            _=>?
+        }
+        if n==0 {return}
+        offset+=n
+    }
+}
+
+fn live_request(a:LiveAction) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env} fails {std.sys.IoError,std.Malformed} {
+    let fd=std.sys.Unix.connect(live_path())?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd,"${std.json.encode(a)}\n")?
+    live_read(fd,65536,180000)?
+}
+
+fn live_call(a:LiveAction) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env} {
+    let reply=live_request(a) ?? ""
+    if reply.is_empty() {return r#"{"ok":false,"error":"No response. Open Engineering Slicer and check status before retrying."}"#}
+    move reply
+}
+
+fn live_client(mut s:Workbench,fd:std.os.Fd,mut w:ui.Scene<WindowAction>,mut sh:ui.Window) needs {ui.WindowHost,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let line=live_read(fd,4096,120)?
+    if line.is_empty() {return}
+    let a=std.json.decode<LiveAction>(line)?
+    let editing=s.draft.pending || s.editing_xy || s.drag.number>0
+    if s.connected && !editing && (a.revision==0 || a.revision==s.revision) {announce(mut s,mut w,mut sh,"AI",a.action)}
+    let answer=if !s.connected {r#"{"ok":false,"error":"Live access paused"}"#}
+        else if a.revision!=0 && a.revision!=s.revision {r#"{"ok":false,"error":"Revision changed. Refresh status."}"#}
+        else if a.action=="inspect" {inspect_live(s,if a.value.is_empty() {1u64} else {std.num.parse_u64(a.value) ?? 0})}
+        else if s.draft.pending && a.action!="status" {r#"{"ok":false,"error":"Finish the object settings in the window first."}"#}
+        else if a.action=="object-process" && a.revision==0 {r#"{"ok":false,"error":"Supply a revision for object settings."}"#}
+        else if editing && a.action!="status" {r#"{"ok":false,"error":"Finish the current placement in the window first."}"#}
+        else if a.action=="place" && a.revision==0 {r#"{"ok":false,"error":"Supply the current revision to place a part."}"#}
+        else if a.action=="place" && s.d.preview {r#"{"ok":false,"error":"Return to Prepare before moving a part."}"#}
+        else if a.action=="place" && !placement_error(s.d,a.value).is_empty() {std.json.encode(PlacementError{error:placement_error(s.d,a.value)})}
+        else if desktop_action(mut s,a,true) ?? false {live_state(s)}
+        else {r#"{"ok":false,"error":"Action unavailable. Check the document, selection, mode and value."}"#}
+    live_reply(fd,answer)?
+}
+
+fn live_cli(args:Vec<str>) -> u8 needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Stdio,std.sys.Fs} fails {std.sys.IoError} {
+    if args.len()>4 {return 2}
+    let action=if args.len()>1 {args[1].clone()} else {"status"}
+    let value=if args.len()>2 {args[2].clone()} else {""}
+    if action=="add" || action=="open" || action=="compare-file" || action=="compare-walls" {value=std.path.resolve(value)?}
+    let revision=if args.len()>3 {std.num.parse_u64(args[3]) ?? std.u64.MAX} else {0u64}
+    let result=if action=="find" {find_live(value)} else {live_call(LiveAction{action:move action,value:move value,revision})}
+    std.sys.Stdio.write_out("$result\n")?
+    if result.starts_with("{\"ok\":true") {0} else {1}
+}
+fn live_tools() -> str {
+    let choices=std.json.encode(live_actions())
+    let fields="\"action\":{\"type\":\"string\",\"enum\":$choices},\"value\":{\"type\":\"string\",\"maxLength\":128}"
+    let rev=r#""revision":{"type":"integer","minimum":1}"#
+    let step="{\"type\":\"object\",\"required\":[\"action\"],\"additionalProperties\":false,\"properties\":{$fields}}"
+    let tools:Vec<str> = [
+        "{\"name\":\"slicer_live\",\"description\":\"Read status or change the visible plate. Use slicer_find_commands to discover values. Pass the latest revision for every edit. No file or printer control.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"action\"],\"additionalProperties\":false,\"properties\":{$fields,$rev}}}",
+        r#"{"name":"slicer_inspect","description":"Inspect the open plate, objects, dimensions, material, time, orientation estimates, reference comparison, measured openings, review results and activity. Read-only. Objects and openings are paged 32 at a time.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"page":{"type":"integer","minimum":1},"revision":{"type":"integer","minimum":1}}}}"#,
+        r#"{"name":"slicer_find_commands","description":"Search live commands by words and list accepted values. Empty query lists all commands. No document access.","inputSchema":{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","maxLength":128}}}}"#,
+        "{\"name\":\"slicer_batch\",\"description\":\"Run up to 12 visible steps, checking the revision before each. Stops at first failure or intervening edit. Completed steps remain. Inspect after review before choosing an axis.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"revision\",\"steps\"],\"additionalProperties\":false,\"properties\":{$rev,\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":12,\"items\":$step}}}}"
+    ]
+    "{\"tools\":[${std.text.join(tools,",")}]}"
+}
+
+// Validate the entire shape before sending any step. Application constraints
+// (such as layer bounds after a new slice) are checked on the live document.
+fn only_fields(args:std.json.Value,keys:[str]) -> bool fails {std.json.Bad,std.Malformed} {
+    if !args.is_object() {return false}
+    let c=std.json.Cursor.new(args.encode())
+    loop {
+        let .Some(f)=c.next_field()? else {break}
+        if !among(keys,f.key_str()?) {return false}
+    }
+    true
+}
+
+fn parse_live_step(args:std.json.Value,revision:u64) -> LiveAction fails {std.Malformed} {
+    let action=(args.get("action") ?? .Null).as_str() ?? ""
+    if !among(live_actions(),action) || (action!="status" && revision==0) {fail std.Malformed{at:0}}
+    let value=""
+    if has_live_field(args,"value") {
+        let .Some(v)=(args.get("value") ?? .Null).as_str() else {fail std.Malformed{at:0}}
+        value=v.clone()
+    }
+    let needs_value=among(["increase","decrease","layer","select","set","bore","outline-point","place","object-process","apply-axis"],action)
+    if needs_value==value.is_empty() || value.len()>128 {fail std.Malformed{at:0}}
+    if among(["increase","decrease"],action) && !among(desktop_settings(),value) {fail std.Malformed{at:0}}
+    if action=="place" {let _=parse_center(value)?}
+    if action=="object-process" {let _=read_process(value)?}
+    if action=="apply-axis" && !among(["x","-x","y","-y","z","-z"],value) {fail std.Malformed{at:0}}
+    if among(["layer","select","bore","outline-point"],action) && (std.num.parse_u64(value) ?? 0)==0 {fail std.Malformed{at:0}}
+    LiveAction{action:move action,value:move value,revision}
+}
+
+fn has_live_field(args:std.json.Value,key:str) -> bool {
+    let item:Option<std.json.Value> = try args.get(key)
+    item.is_some()
+}
+
+fn live_batch(steps:std.json.Value,revision:u64) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env} fails {std.Malformed,std.json.Bad} {
+    if !steps.is_array() || steps.len()<1 || steps.len()>12 || revision==0 {fail std.Malformed{at:0}}
+    let pending=Vec.new<LiveAction>()
+    for i in 0..steps.len() {
+        let step=steps.at(i) ?? .Null
+        if !only_fields(step,["action","value"])? {fail std.Malformed{at:i}}
+        pending.push(parse_live_step(step,revision)?)
+    }
+    let summary=Vec.new<str>()
+    let current=revision
+    let raw=""
+    for i in 0..pending.len() {
+        let a=pending[i]
+        raw=live_call(LiveAction{action:a.action.clone(),value:a.value.clone(),revision:current})
+        let result=std.json.Value.parse(raw)?
+        let next=(result.get("revision") ?? .Null).as_u64() ?? 0
+        if !((result.get("ok") ?? .Null).as_bool() ?? false) || next==0 {
+            return "{\"ok\":false,\"completed\":$i,\"failed_step\":${i+1},\"steps\":[${std.text.join(summary,",")}],\"error\":$raw}"
+        }
+        current=next
+        summary.push("{\"action\":${std.json.encode(a.action)},\"revision\":$current}")
+    }
+    "{\"ok\":true,\"revision\":$current,\"completed\":${summary.len()},\"steps\":[${std.text.join(summary,",")}],\"state\":$raw}"
+}
+
+fn run_live_tool(name:str,args:std.json.Value) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env} fails {std.Malformed,std.json.Bad} {
+    let revision=(args.get("revision") ?? .Null).as_u64() ?? 0
+    if revision==0 && has_live_field(args,"revision") {fail std.Malformed{at:0}}
+    if name=="slicer_live" && only_fields(args,["action","value","revision"])? {
+        return live_call(parse_live_step(args,revision)?)
+    }
+    if name=="slicer_inspect" && only_fields(args,["page","revision"])? {
+        let page=if has_live_field(args,"page") {(args.get("page") ?? .Null).as_u64() ?? 0} else {1u64}
+        if page==0 {fail std.Malformed{at:0}}
+        return live_call(LiveAction{action:"inspect",value:"$page",revision})
+    }
+    if name=="slicer_find_commands" && only_fields(args,["query"])? {
+        if !has_live_field(args,"query") {return find_live("")}
+        let .Some(q)=(args.get("query") ?? .Null).as_str() else {fail std.Malformed{at:0}}
+        if q.len()>128 {fail std.Malformed{at:0}}
+        return find_live(q)
+    }
+    if name=="slicer_batch" && only_fields(args,["steps","revision"])? {
+        return live_batch(args.get("steps") ?? .Null,revision)?
+    }
+    fail std.Malformed{at:0}
+}
+
+fn live_rpc(text:str) -> str needs {std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} {
+    let req=std.json.Value.parse(text) ?? .Null
+    let id=req.get("id") ?? .Null
+    let method=(req.get("method") ?? .Null).as_str() ?? ""
+    if !req.is_object() || method=="initialize" || method=="ping" {return rpc(text,"")}
+    if id.is_null() {return ""}
+    let prefix="{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},"
+    if method=="tools/list" {return "${prefix}\"result\":${live_tools()}}"}
+    if method!="tools/call" {return "${prefix}\"error\":{\"code\":-32601,\"message\":\"Unknown method\"}}"}
+    let params=req.get("params") ?? .Null
+    let name=(params.get("name") ?? .Null).as_str() ?? ""
+    let args=params.get("arguments") ?? (std.json.Value.parse("{}") ?? .Null)
+    let raw=run_live_tool(name,args) catch {
+        _=>{return "${prefix}\"error\":{\"code\":-32602,\"message\":\"Check tool fields, value and revision. Use slicer_find_commands for valid arguments.\"}}"}
+    }
+    let failed= !raw.starts_with("{\"ok\":true")
+    "${prefix}\"result\":{\"isError\":$failed,\"structuredContent\":$raw,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(raw)}}]}}"
+}

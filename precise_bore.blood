@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+// Restore the local 10 nm contour only if both polygonal boundaries
+// agree to within the arc tolerance. The planner still selects each loop,
+// its depth and its direction. Refuse mixed runs or ambiguous geometry.
+fn precise_loop(run:[Stroke],aim:BoreAim,tol:f64,origin:XY) -> Vec<Stroke> {
+    let n=aim.profile.len()
+    if n<12 || n>128 || run.len()<12 || run.len()>128 || tol<=0.0 {return []}
+    if run[0].kind!=.Inner && run[0].kind!=.Wall {return []}
+    let wall=if run[0].kind==.Inner {brim_miter(brim_miter(aim.profile,-aim.spacing-aim.opening),aim.opening)} else {aim.profile.clone()}
+    if wall.len()!=n {return []}
+    wall=reduced_lip(wall,tol*100000.0)
+    n=wall.len()
+    if n<12 || n>run.len()+1 {return []}
+    // Only the original loop anchor carries its depth tag.
+    let depth=0u8
+    for e in run {
+        if e.wall_depth>0 {
+            if depth>0 && depth!=e.wall_depth {return []}
+            depth=e.wall_depth
+        }
+    }
+    if depth>1 {return []}
+    let lines=Vec.with_capacity<Stroke>(n)
+    for k in 0..n {
+        let edge=run[0]
+        edge.a=brim_point(origin,wall[(n-k)%n])
+        edge.b=brim_point(origin,wall[n-k-1])
+        edge.seam=k==0
+        edge.wall_depth=if k==0 {depth} else {0u8}
+        lines.push(edge)
+    }
+    if !agrees_with_loop(run,lines,tol) || !agrees_with_loop(lines,run,tol) {return []}
+    move lines
+}
+
+fn agrees_with_loop(a:[Stroke],b:[Stroke],tol:f64) -> bool {
+    let j=0u64
+    let advanced=0u64
+    for i in 0..a.len() {
+        let edge=a[i]
+        if edge.kind!=a[0].kind || edge.arc!=0 || edge.width!=a[0].width ||
+           dist(edge.b,a[(i+1)%a.len()].a)>1e-7 {return false}
+        let lim=if i==0 {b.len()} else {4u64}
+        let ok=false
+        for _ in 0..lim {
+            let other=b[j]
+            if segment_distance_sq(edge.a,other.a,other.b)<=tol*tol &&
+                (edge.b.x-edge.a.x)*(other.b.x-other.a.x)+(edge.b.y-edge.a.y)*(other.b.y-other.a.y)>0.0 {
+                ok=true
+                break
+            }
+            j=(j+1)%b.len()
+            if i>0 {advanced+=1}
+            if advanced>b.len() {return false}
+        }
+        if !ok {return false}
+    }
+    advanced+4>=b.len()
+}
+
+// The midpoint of a pair of vertices is truncated on the signed model
+// lattice. Translating before rounding can change a boundary E word.
+fn precise_bend(run:[Stroke],tol:f64,origin:XY) -> Option<Bend> {
+    let path=Vec.with_capacity<XY>(run.len()+1)
+    path.push(tower_grid(XY{x:run[0].a.x-origin.x,y:run[0].a.y-origin.y}))
+    for e in run {path.push(tower_grid(XY{x:e.b.x-origin.x,y:e.b.y-origin.y}))}
+    let .Some(c)=fitted_circle(path,tol) else {return .None}
+    let offset=XY{x:c.center.x-path[0].x,y:c.center.y-path[0].y}
+    let .Some(arc)=checked_sweep(run,tol,true,.Some(offset)) else {return .None}
+    arc.radius=c.radius
+    arc.sweep=directed_sweep(path[0],path[path.len()-1],offset,false)
+    arc.offset=offset
+    .Some(arc)
+}
+
+// Test what the printer receives after XY and IJ decimal formatting.
+// Include the full original loop, even facets removed when simplifying
+// the lip. A failed test discards this fit before publishing any strokes.
+fn verified_bore(arc:Bend,span:[Stroke],planned:[Stroke],tol:f64) -> Option<Bend> {
+    let a=span[0].a
+    let b=span[span.len()-1].b
+    let offset=XY{x:arc_component(arc.offset.x),y:arc_component(arc.offset.y)}
+    let start=XY{x:arc_component(a.x),y:arc_component(a.y)}
+    let end=XY{x:arc_component(b.x),y:arc_component(b.y)}
+    let center=XY{x:start.x+offset.x,y:start.y+offset.y}
+    let radius=dist(start,center)
+    if arc.sweep<=std.f64.PI || (dist(end,center)-radius).abs()>0.001 {return .None}
+    let checked=arc
+    for e in planned {
+        if (e.a.x-center.x)*(e.b.y-center.y)<=(e.a.y-center.y)*(e.b.x-center.x) {return .None}
+        let far=dist(e.a,center)-radius
+        let near=radius-segment_distance_sq(center,e.a,e.b).sqrt()
+        checked.error_mm=checked.error_mm.max(far).max(near)
+        if checked.error_mm>tol {return .None}
+    }
+    .Some(checked)
+}

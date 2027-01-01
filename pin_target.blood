@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+// Clearance is reported to half a micron. Compare with an integer target
+// without rounding a 24.5 µm measurement up to a 25 µm request.
+fn meets_pin_target(mm:f64,goal:u64) -> bool {
+    mm>=goal.to_f64()/1000.0
+}
+
+// Keep the baseline setting untouched. Search the whole-micron grid up
+// to 30 µm farther out, including the 200 µm cap. In coarse mode use
+// only every tenth step and the capped endpoint.
+fn target_steps(start:f64,refine:bool) -> Vec<u64> {
+    let out=Vec.new<u64>()
+    let from=(start*1000.0+1e-8).floor().to_u64()
+    if from>=200 {return move out}
+    let last=std.num.min(200u64,from+30)
+    for n in from+1..last+1 {
+        if refine || (n-from)%10==0 || n==last {out.push(n)}
+    }
+    move out
+}
+
+// Project the limiting pin against the candidate Strand centerlines on
+// the printer grid. This is a screen only. Brim, model and the other pin
+// paths are all checked on the final emitted program before selection.
+fn projected_support_margin(s:Supports,axis:PinAudit,job:Job,edge:f64) -> f64 {
+    let pin=axis.clone()
+    for i in 0..s.folds.len() {
+        let z=detail_z(i+1,job.layer)
+        let height=if i==0 {job.initial_height} else {job.layer}
+        let width=stroke_width(job,.Support,i,s.folds.len(),0.0)
+        for line in s.folds[i] {
+            let a=printed_point(line.a,2.0)
+            let b=printed_point(line.b,2.0)
+            let stroke=PinStroke{a,b,radius:width*0.5,bottom:z-height,top:z}
+            pin_measure(mut pin,stroke,i+1,"support",true,width,edge)
+        }
+    }
+    radial_margin(pin.removable.diameter_mm,pin.required_mm)
+}
+
+fn target_candidate(board:Board,job:Job,plan:Plan,stack:Vec<Vec<Section>>,scripts:MachineScripts,base:SupportReach,index:u64,mut report:PinTuneReport) -> Option<TuneSlice> needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let k=weakest_route(report.rows[0].clearance)
+    if k>=plan.pin_axes.len() || plan.pin_axes[k].opening!=report.opening {fail std.Malformed{at:0}}
+    let settings=job.clone()
+    settings.record_roofs=true
+    settings.mode="measure"
+    settings.output=""
+    let steps=target_steps(report.rows[0].extra_mm,report.refine)
+    if plan.parts.len()!=1 || stack.len()!=1 || stack[0].len()<plan.parts[0].layers {fail std.Malformed{at:0}}
+    let sections=stack[0].view_of()[..plan.parts[0].layers]
+    let grid=pin_grid(sections,settings,plan.step)
+    for n in steps {
+        let extra=n.to_f64()/1000.0
+        settings.pin_routes[index].support_extra_mm=extra
+        let mask=pin_grid_mask(grid,sections,settings,plan.pin_axes)
+        let reach=probe_roofs(mask)?
+        let probe=PinProbe{extra_um:n}
+        if !compare_pin_reach(mut probe.loss,base,reach,mask.targets) {fail std.Malformed{at:0}}
+        probe.within_budget=probe.loss.new_far_mm2==0.0 && probe.loss.near_mm2<=report.max_loss_mm2+1e-9
+        let margin=projected_support_margin(mask,plan.pin_axes[k],job,report.edge_mm)
+        probe.support_margin_mm=.Some(margin)
+        let candidate=probe.within_budget && meets_pin_target(margin,report.min_margin_um)
+        report.probes.push(move probe)
+        if !candidate {continue}
+        let cache=slice_support(board,settings,plan,stack)?
+        if cache.masks.len()!=1 || !same_pin_geometry(mask,cache.masks[0]) {fail std.Malformed{at:0}}
+        let proposal=PinProposal{extra_um:n,reach:move reach,cache:move cache}
+        let row=PinTrial{extra_mm:extra}
+        let tested:Option<TuneSlice>=provide {std.sys.Stdio.Capture} {
+            let result:Option<TuneSlice>=try evaluate_pins(board,settings,plan,stack,scripts,base,mut row,.Some(move proposal))
+            move result
+        }
+        if tested.is_some() {
+            row.status=pin_trial_status(report.rows[0],row,report.max_loss_mm2)
+            if row.status=="eligible" && !meets_pin_target(row.minimum_mm,report.min_margin_um) {row.status="below_target"}
+        }
+        let accept=row.status=="eligible"
+        report.rows.push(move row)
+        if accept {
+            report.selected=report.rows.len()-1
+            return move tested
+        }
+    }
+    .None
+}

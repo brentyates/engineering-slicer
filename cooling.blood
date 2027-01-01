@@ -1,0 +1,152 @@
+namespace engineering_slicer
+
+// Uniform cooling for the X1C. The previous layer ends inside the
+// layer-change block, so the next layer inherits its wipe and travel.
+struct CoolingState {
+    // GCodeEditor starts at writer zero before the start template.
+    // In plate space nozzle Y=0 corresponds to Y=2.
+    at:XY = XY { x:0.0,y:2.0 }
+    kind:Kind = .Skirt
+    transition:f64 = 0.0, width:f64 = 0.0
+}
+struct SpeedBand { nominal:f64,length:f64 }
+
+// Limit the fastest groups first, leaving already-slow extrusions alone.
+// The 0.1% allowance matches the threshold used by Studio's cooling buffer.
+fn cooling_limit(bands:Vec<SpeedBand>,fixed_time:f64,seconds:f64,minimum:f64) -> u64 {
+    let budget = seconds*1.001-fixed_time
+    if budget<=0.0 || bands.is_empty() { return 0 }
+    let duration = 0.0f64
+    let distance = 0.0f64
+    for band in bands {
+        duration += band.length/band.nominal
+        distance += band.length
+    }
+    if duration>=budget { return 0 }
+    let limit = distance/budget
+    for _ in 0..bands.len() {
+        // Even when the mean speed falls below the minimum, slower
+        // overhangs can leave less time for the adjustable strokes.
+        let remaining = budget
+        let fast = 0.0f64
+        for band in bands {
+            if band.nominal<=limit { remaining -= band.length/band.nominal }
+            else { fast += band.length }
+        }
+        if remaining<=0.0 || fast<=0.0 { break }
+        let next = fast/remaining
+        if (limit-next).abs()<1e-7 { break }
+        limit = next
+    }
+    (60.0*limit.max(minimum)).round().to_u64()
+}
+
+fn quantized_point(p:XY) -> XY {
+    XY { x:(p.x*1000.0).round()/1000.0,y:(p.y*1000.0).round()/1000.0 }
+}
+
+fn wipe_time(mut state:CoolingState,run:[Stroke],speed:f64,previous_e:f64,origin:XY,wipes:Vec<WallWipe>) -> f64 {
+    let points = run_wipe(run,origin,wipes)
+    if points.is_empty() { return 0.8/30.0 }
+    state.at = quantized_point(points[points.len()-1])
+    let length = if run[run.len()-1].kind==.Gap { dist(run[run.len()-1].a,run[run.len()-1].b).min(2.0) } else { 2.0 }
+    (length+previous_e)/speed+0.04/30.0
+}
+
+fn cool_plate(mut plate:PlateLayer,mut state:CoolingState,job:Job,plan:Plan,i:u64) {
+    if job.machine!="x1c" { return }
+    plate.previous_kind = state.kind
+    plate.previous_width = state.width
+    let fixed_time = state.transition
+    if i==0 { fixed_time += 0.8/30.0+0.4/500.0 }
+    let h = layer_h(plan,i)
+    let first = true
+    let previous_e = 0.0f64
+    let speed = 30.0f64
+    let bands = Vec.new<SpeedBand>()
+    let objects = plate.objects.len()
+    for obj in plate.objects {
+        objects -= 1
+        let origin = motion_origin(plan.parts[obj.part],plan.parts.len()==1)
+        let start = 0u64
+        let width = 0.0f64
+        let area = 0.0f64
+        for k in 0..obj.lines.len() {
+            let line = obj.lines[k]
+            let locked = locked_roof(line,job) || line.fixed_speed
+            let here = quantized_point(line.a)
+            let there = quantized_point(line.b)
+            let travel = dist(state.at,here)
+            let reposition = first || travel>=0.001
+            if first {
+                fixed_time += (travel+0.2)/500.0+0.8/30.0
+                previous_e = 0.8
+                first = false
+            } else if travel>=1.0 && !line.internal_travel {
+                if k>start {
+                    fixed_time += wipe_time(mut state,obj.lines.view_of()[start..k],speed,previous_e,origin,obj.wipes)
+                } else { fixed_time += 0.8/30.0 }
+                let d = dist(state.at,here)
+                let ramp = d.min(7.632455)
+                fixed_time += ((ramp*ramp+0.16).sqrt()+d-ramp+0.4)/500.0+0.8/30.0
+                previous_e = 0.8
+            } else if reposition { fixed_time += travel/500.0 }
+            let new_rate=reposition || line.kind==.Gap || k==0 || line.width!=obj.lines[k-1].width ||
+                         line.fixed_speed!=obj.lines[k-1].fixed_speed || line.speed!=obj.lines[k-1].speed ||
+                         obj.lines[k-1].kind!=line.kind
+            if new_rate || line.speed_block {
+                let rate = wall_rate(job,line,i,h,plan.parts[obj.part].layers,obj.solid_width)
+                area = rate.area
+                width = stroke_width(job,line.kind,i,plan.parts[obj.part].layers,path_width(line,obj.solid_width))
+                speed = rate.nominal/60.0
+                // The Studio relative-E time parser carries the preceding E
+                // word into an F-only line. It affects scheduling only.
+                if locked { fixed_time += previous_e/speed }
+                let found = locked
+                for band in mut bands {
+                    if !found && band.nominal==speed {
+                        band.length += previous_e
+                        found = true
+                        break
+                    }
+                }
+                if !found { bands.push(SpeedBand { nominal:speed,length:previous_e }) }
+                if reposition || line.speed==0.0 { start = k }
+            }
+            if line.seam { start = k }
+            let length = if line.arc==0 { dist(here,there) } else {
+                let arc = obj.arcs[line.arc.to_u64()-1]
+                arc.sweep.abs()*arc.radius
+            }
+            if locked { fixed_time += length/speed }
+            for band in mut bands {
+                if !locked && band.nominal==speed {
+                    band.length += length
+                    // Monotonic top infill emits a separate speed block for
+                    // each run and each dry link before duplicate F removal.
+                    // Both inherit the most recent extrusion in the parser.
+                    if k>0 && (line.dry || obj.lines[k-1].dry) { band.length += previous_e }
+                    break
+                }
+            }
+            if !line.dry { previous_e = ((if line.arc==0 { dist(line.a,line.b) } else { length })*area*100000.0/(std.f64.PI*0.875*0.875)).round()*0.00001 }
+            state.at = there
+        }
+        if objects==0 && !obj.lines.is_empty() {
+            state.kind = obj.lines[obj.lines.len()-1].kind
+            state.width = width
+            state.transition = wipe_time(mut state,obj.lines.view_of()[start..obj.lines.len()],speed,previous_e,origin,obj.wipes)
+            let circle = 2.0*std.f64.PI*1.217
+            state.transition += (circle*circle+0.16).sqrt()/500.0
+            if i==0 { state.transition += 1.6/30.0 }
+        }
+    }
+    plate.cooling_feed = cooling_limit(bands,fixed_time,job.cooling_seconds,job.minimum_speed)
+}
+
+test "uniform cooling honors minimum speed, fixed time and already slower strokes" {
+    let bands:Vec<SpeedBand> = [SpeedBand { nominal:10.0,length:10.0 },SpeedBand { nominal:200.0,length:200.0 }]
+    assert cooling_limit(bands,0.0,1.5,20.0)==0
+    assert cooling_limit(bands,1.0,6.0,20.0)==2996
+    assert cooling_limit(bands,1.0,20.0,20.0)==1200
+}

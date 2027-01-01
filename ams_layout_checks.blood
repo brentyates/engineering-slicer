@@ -1,0 +1,65 @@
+namespace engineering_slicer
+
+test "Bed leveling parser ignores comments and modes and requires a single area" {
+    let a="G29 A X118 Y107 I74.6129 J134.262"
+    assert leveling_command("; $a\nG29.1 Z0.0\n  $a\r\nG29.2 S1\n")==a
+    assert leveling_command("$a\n$a\n").is_empty()
+    assert leveling_command("; $a\nG29\n").is_empty()
+}
+
+test "Compact is unavailable on single-spool parts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c"])?)?
+        assert !compact_allowed(d.plan,d.job)
+        let bad:Option<CompactTrial>=try compact_layout(d.plan,d.job)
+        assert bad.is_none()
+    }
+}
+
+test "Compact centers the shorter grid and audits leveling with undo and redo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),
+            "--filament-ids","[1,2]","--load-settings",std.path.join(dir,"two-1/settings.json")])?)?
+        let script=d.change_script.clone()
+        assert d.plan.parts[0].center_y==114.0
+        command(mut d,"ams-compact")?
+        let r=d.plan.tools.compact
+        assert r.changed && r.tried==2 && r.columns==1 && r.after_mm2<r.before_mm2
+        assert d.plan.parts[0].center_y==139.0 && d.plan.parts[1].center_y==117.0
+        assert !compact_layout(d.plan,d.job)?.report.changed && d.change_script==script
+        history(mut d,true)?
+        assert d.plan.parts[0].center_y==114.0 && d.plan.parts[1].center_y==142.0
+        history(mut d,false)?
+        assert d.plan.parts[0].center_y==139.0 && d.change_script==script
+        slice_plate(mut d)?
+        let cmd="G29 A X118 Y107 I74.6129 J134.262"
+        assert leveling_audit(d.plan,d.job,cmd)?.checked
+        for bad in ["","$cmd\n$cmd",cmd.replace("Y107","Y104")] {
+            let rejected:Option<LevelingAudit>=try leveling_audit(d.plan,d.job,bad)
+            assert rejected.is_none()
+        }
+        check_ams_brims(d.plan,d.job)?
+        d.plan.parts[1].brim_extent=3.0
+        let collision:Option<()>=try check_ams_brims(d.plan,d.job)
+        assert collision.is_none()
+    }
+}
+
+test "A compact X1C rehearsal matches the Studio leveling command independently" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let run=execute("plan",arguments(["plan",model,"--add",std.path.join(dir,"cube_with_hole.obj"),
+            "--filament-ids","[1,2]","--load-settings",std.path.join(dir,"two-1/settings.json"),
+            "--compact-plate","true","--ams-rehearsal","true","--reference",std.path.join(dir,"two-1/plate_1.gcode")])?,"")?
+        let a=run.stats.ams
+        assert run.plan.tools.compact.changed && a.leveling.checked && a.comparison.leveling_equal
+        assert a.leveling.command=="G29 A X118 Y107 I74.6129 J134.262" && a.comparison.object_sequence_equal
+    }
+}

@@ -1,0 +1,275 @@
+namespace engineering_slicer
+
+// Three adjacent square cells share the edges of their top and bottom
+// faces. Omit the internal faces to produce one continuous rail.
+fn bolt_rail() -> str { test_rail(false) }
+
+fn test_rail(flange:bool) -> str {
+    let obj="# 54 x 18 x 8 mm rail. Three 8.4 x 4 mm recesses and 4.4 mm passages.\n"
+    if flange {obj="# 54 x 22 x 24 mm angle with 8 mm foot and 3.4, 4.4 and 5.5 mm through holes.\n"}
+    let n=64u64
+    for cell in 0..3u64 {
+        let bore=if !flange || cell==1 {2.2f64} else if cell==0 {1.7} else {2.75}
+        let head=if flange {3.2+cell.to_f64()} else {4.2f64}
+        let depth=if flange {3+cell} else {4u64}
+        let radii=[9.0f64,9.0,bore,bore,head,head]
+        let heights=[0u64,8,8,depth,depth,0]
+        for k in 0..6u64 {
+            for j in 0..n {
+                let (s,c)=std.f64.sin_cos(2.0*std.f64.PI*j.to_f64()/n.to_f64())
+                let r=if k<2 {9.0/c.abs().max(s.abs())} else {radii[k]}
+                let x=(r*c*100000.0).round()/100000.0+18.0*cell.to_f64()-18.0
+                let y=(r*s*100000.0).round()/100000.0
+                obj.push("v $x $y ${heights[k]}\n")
+            }
+        }
+    }
+    for cell in 0..3u64 {
+        let base=cell*6*n+1
+        for k in 0..6u64 {
+            for j in 0..n {
+                if flange && k==0 && j>=8 && j<24 {continue}
+                if k==0 && ((cell<2 && (j<8 || j>=56)) || (cell>0 && j>=24 && j<40)) {continue}
+                let a=base+k*n+j
+                let b=base+k*n+(j+1)%n
+                let c=base+((k+1)%6)*n+(j+1)%n
+                let d=base+((k+1)%6)*n+j
+                obj.push("f $a $b $c\nf $a $c $d\n")
+            }
+        }
+    }
+    if flange {
+        // Share the back edge of the foot. Match every edge vertex on
+        // the extrusion so the taller web forms one manifold with the foot.
+        let offset=3*6*n+1
+        for i in 0..=48u64 {
+            let j=8+i%16
+            let (s,c)=std.f64.sin_cos(2.0*std.f64.PI*j.to_f64()/n.to_f64())
+            let x=(9.0/s*c*100000.0).round()/100000.0+18.0-18.0*(i/16).to_f64()
+            obj.push("v $x 9 0\nv $x 13 0\nv $x 13 24\nv $x 9 24\nv $x 9 8\n")
+        }
+        for i in 0..48u64 {
+            for k in 0..4u64 {
+                let a=offset+5*i+k
+                obj.push("f ${a+5} ${a+6} ${a+1}\nf ${a+5} ${a+1} $a\n")
+            }
+        }
+        for k in 0..3u64 {
+            let right=offset+k
+            let left=right+240
+            obj.push("f $right ${right+1} ${offset+4}\nf ${left+1} $left ${offset+244}\n")
+        }
+    }
+    move obj
+}
+
+fn rail_intent(mut design:Intent) {
+    for f in mut design.features {
+        if f.x.abs()<1.0 {f.role="cosmetic";continue}
+        f.role="bolt"
+        f.walls=4
+        if f.first_layer==21 {f.bridge=if f.x<0.0 {"partiallybridge"} else {"sacrificiallayer"}}
+    }
+}
+
+test "bolt pair rail selectively bridges two identical shoulders and keeps cosmetic support" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("bolt-rail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"rail.obj")
+        std.sys.Fs.write_atomic(path,bolt_rail())?
+        if std.sys.Env.var("ENGINEERING_SLICER_WRITE_RAIL") is .Some(target) {std.sys.Fs.write_atomic(target,bolt_rail())?}
+        let o=arguments(["plan",path.clone(),"--orientation","z","--plate","supertack","--support","--experimental"])?
+        let scan=features(o,"")?
+        assert scan.counterbore_options.len()==3 && scan.intent.features.len()==6
+        for pair in scan.counterbore_options {assert pair.first_layer==21 && pair.open && pair.film}
+        rail_intent(mut scan.intent)
+        o.data.insert("intent",std.json.encode(scan.intent))
+        let run=execute("plan",o,"")?
+        assert run.plan.counterbores.len()==2 && run.stats.support_mm3>0.0
+        for i in 0..scan.intent.features.len() {
+            let f=scan.intent.features[i]
+            let e=run.stats.effects[i]
+            if f.role=="cosmetic" {assert e.extra_loops==0 && e.bridge_moves==0;continue}
+            assert e.layers+e.bridge_layers==20 && e.extra_loops>=e.layers*2
+            if f.bridge=="partiallybridge" {assert e.bridge_layers==2 && e.bridge_moves==42}
+            if f.bridge=="sacrificiallayer" {assert e.bridge_layers==1 && e.bridge_moves==26}
+        }
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        if std.sys.Env.var("ENGINEERING_SLICER_RAIL_SVG") is .Some(target) {std.sys.Fs.write_atomic(target,bolt_rail_map(d))?}
+        let count=0u64
+        for layer in d.layers {
+            for line in layer.objects[0].lines {
+                if line.kind!=.Support {continue}
+                count+=1
+                assert (line.a.x-d.plan.parts[0].center_x).abs()<4.2 && (line.b.x-d.plan.parts[0].center_x).abs()<4.2
+            }
+        }
+        assert count>0
+    }
+}
+
+test "bolt pair editor assigns and restores both roles and verifies strict review" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/counterbore.obj"
+        let o=arguments(["studio",path.clone(),"--experimental","--orientation","z","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        command(mut d,"purpose-scan")?
+        command(mut d,"purpose-open1")?
+        assert d.job.intent.features[0].role=="bolt" && d.job.intent.features[1].bridge=="partiallybridge"
+        command(mut d,"purpose-cosmetic0")?
+        assert d.job.intent.features[0].role=="bolt"
+        command(mut d,"purpose-film1")?
+        assert d.job.intent.features[1].bridge=="sacrificiallayer"
+        command(mut d,"part-undo")?
+        assert d.job.intent.features[1].bridge=="partiallybridge"
+        d.job.load=[1.0f64,0.0,0.0]
+        d.job.intent.review=DesignReview{required:true,confirmed:true,min_bores:2,max_z_fraction:0.25,support:"clear_bores",reinforcement:"bolts"}
+        slice_plate(mut d)?
+        assert d.stats.review.checked && d.stats.review.support_mask_layers_checked==40
+        assert d.stats.effects[1].layers==18 && d.stats.effects[1].bridge_moves==42
+        assert d.stats.support_mm3==0.0
+        d.stats.effects[1].bridge_moves-=1
+        let bad:Option<()> = try check_named_seats(d.job.intent,d.plan,d.stats)
+        assert bad.is_none()
+        d.stats.effects[1].layers-=1
+        let lost:Option<ReviewEvidence> = try review_effects(d.job,d.plan,d.stats)
+        assert lost.is_none()
+    }
+}
+
+test "bolt pair invalid selections refuse the entire slice instead of silently dropping an assignment" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--support","--orientation","z"])?
+        let scan=features(o,"")?
+        rail_intent(mut scan.intent)
+        for bad in ["head","missing","short","mode","mixed","reference","cosmetic"] {
+            let d=scan.intent.clone()
+            let trial=o.clone()
+            for f in mut d.features {
+                if f.x<1.0 {continue}
+                if f.first_layer==1 {
+                    if bad=="head" {f.bridge="partiallybridge"}
+                    if bad=="missing" {f.role="unassigned"}
+                    if bad=="cosmetic" {f.role="cosmetic";f.walls=0}
+                }
+                if f.first_layer==21 {
+                    if bad=="short" {f.last_layer=39}
+                    if bad=="mode" {f.bridge="auto"}
+                }
+            }
+            if bad=="mixed" {trial.data.insert("counterbore_hole_bridging","partiallybridge")}
+            if bad=="reference" {trial.data.insert("reference","unused.gcode")}
+            trial.data.insert("intent",std.json.encode(d))
+            let result:Option<Report> = try execute("plan",trial,"")
+            assert result.is_none()
+        }
+    }
+}
+
+test "bolt pair selection follows the model after a quarter turn and project reload" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["plan",path.clone(),"--experimental","--orientation","z","--support","--plate","supertack"])?
+        let scan=features(o,"")?
+        rail_intent(mut scan.intent)
+        o.data.insert("intent",std.json.encode(scan.intent))
+        o.data.insert("edits",r#"[{"part":1,"rotate":90,"x":0,"y":0,"scale":1.0}]"#)
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        assert d.plan.counterbores.len()==2
+        for s in d.plan.counterbores {
+            let f=scan.intent.features[s.passage-1]
+            assert (s.x-d.plan.parts[0].center_x).abs()<0.01
+            assert (s.y-d.plan.parts[0].center_y-f.x).abs()<0.01
+            assert s.last_layer==(if f.x<0.0 {22u64} else {21u64})
+        }
+        let tmp=std.r#test.TempDir.with_prefix("rail-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let saved=std.path.join(tmp.path(),"rail.3mf")
+        std.sys.Fs.write_atomic(saved,model_archive(d.board,d.plan,d.job)?)?
+        let reload=arguments(["plan",saved.clone(),"--experimental","--plate","supertack"])?
+        let next=execute("plan",reload,"")?
+        assert std.json.encode(d.plan.counterbores)==std.json.encode(next.plan.counterbores)
+        assert std.json.encode(d.stats.effects)==std.json.encode(next.stats.effects)
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let actual=Vec.new<u8>()
+            let report=execute_job("package",reload,"",true,mut actual)?
+            let scripts=x1c_scripts()?
+            assert report.plan.counterbores.len()==2
+            assert checked_plate(actual.clone())?==checked_plate(preview_archive(d,scripts)?)?
+            assert read_x1c(move actual,scripts,false,"")?.x1c_audit.motion.checked_layers==40
+        }
+    }
+}
+
+// Optional diagnostic drawn from the same strokes the editor previews.
+fn bolt_rail_map(d:Desk) -> str {
+    let a="<svg xmlns='http://www.w3.org/2000/svg' width='960' height='912' viewBox='0 0 960 912' font-family='Helvetica,Arial,sans-serif' fill='#173442'><rect width='960' height='912' rx='15' fill='#f3f6f6'/><text x='36' y='48' font-size='26' font-weight='bold'>Three identical recesses, one part</text><text x='924' y='47' font-size='15' text-anchor='end'>X1C   ·   0.20 mm   ·   Standard supports on</text>"
+    let labels=["Open bolt passage","Cosmetic recess","Removable film"]
+    let ids=[18u64,20,21,22]
+    let tags=["Below","Shoulder","Crossing","Round walls"]
+    let p=d.plan.parts[0]
+    for col in 0..3u64 {
+        let center=XY{x:p.center_x+18.0*col.to_f64()-18.0,y:p.center_y}
+        let x=174+254*col
+        a.push("<text x='${x+102}' y='94' font-size='17' font-weight='bold' text-anchor='middle'>${labels[col]}</text>")
+        for j in 0..ids.len() {
+            let i=ids[j]
+            let y=114+j*184
+            let id=col*4+j
+            if col==0 {
+                a.push("<text x='36' y='${y+76}' font-size='19' font-weight='bold'>Layer ${i+1}</text><text x='36' y='${y+100}' font-size='15'>${tags[j]}</text>")
+            }
+            a.push("<g transform='translate($x $y)'><defs><clipPath id='s$id'><rect width='204' height='170' rx='5'/></clipPath></defs><g clip-path='url(#s$id)'><rect width='204' height='170' fill='#102633'/><g transform='translate(102 85) scale(13)' fill='none' stroke-linecap='round' stroke-width='.34'>")
+            let lo=XY{x:0.0,y:0.0}
+            let hi=lo
+            for line in d.layers[i].objects[0].lines {
+                if line.dry {continue}
+                let u=XY{x:line.a.x-center.x,y:line.a.y-center.y}
+                let v=XY{x:line.b.x-center.x,y:line.b.y-center.y}
+                let color=if line.kind==.Support {"#ff7394"} else if line.kind==.Bridge {"#ffbb53"} else if line.intent_id!=0 {"#6ce4b9"} else if line.kind==.Wall {"#a2c8d8"} else {"#50778b"}
+                if line.arc!=0 {
+                    let bend=d.layers[i].objects[0].arcs[line.arc.to_u64()-1]
+                    svg_arc(mut a,mut lo,mut hi,u,v,bend.offset,bend.sweep<0.0,color)
+                } else {
+                    if (u.x>8.0 && v.x>8.0) || (u.x< -8.0 && v.x< -8.0) {continue}
+                    a.push("<path stroke='$color' d='M${u.x} ${-u.y}L${v.x} ${-v.y}'/>")
+                }
+            }
+            a.push("</g></g></g>")
+        }
+    }
+    a.push("<path d='M36 858H924' stroke='#cadee4'/><text x='36' y='889' font-size='15'>Amber · bridges      Mint · extra walls      Pink · support</text><text x='924' y='889' text-anchor='end' font-size='14'>Sliced paths   /   Hardware untested</text></svg>")
+    move a
+}
+
+test "bolt pair tuning adds only selected passage walls while keeping both bridges" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let o=arguments(["estimate",path.clone(),"--recipe","examples/bolt-rail.json","--plate","supertack","--experimental","--support"])?
+        let d=workspace_for(path,o)?
+        slice_plate(mut d)?
+        let original=d.stats.effects.clone()
+        let support=d.stats.support_mm3
+        command(mut d,"prepare")?
+        tune_form(mut d,"target=1&max_grams=100&max_minutes=")?
+        assert d.tuning.selected==4 && d.tuning.rows.len()==5
+        command(mut d,"tuned-4")?
+        slice_plate(mut d)?
+        assert d.job.intent.features[1].walls==8 && d.stats.support_mm3==support
+        assert d.stats.effects[1].extra_loops==original[1].extra_loops+72
+        assert d.stats.effects[1].bridge_moves==42 && d.stats.effects[5].bridge_moves==26
+        for j in 0..original.len() {
+            if j!=1 {assert d.stats.effects[j].extra_loops==original[j].extra_loops}
+        }
+        o.data.insert("max_grams","100")
+        o.data.insert("tune_bolt","H2")
+        let r=execute("estimate",o,"")?
+        assert r.tuning.selected==4 && r.settings.intent.features[1].walls==8
+        assert std.json.encode(r.stats.effects)==std.json.encode(d.stats.effects)
+    }
+}

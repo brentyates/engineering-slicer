@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+// Two builds of one root object. Plate order differs from build order.
+// Filtering by object ID alone or by a bounding box picks the wrong copy.
+fn part_fixture(instance:str,kind:str,printable:str,paint:str) -> Vec<u8> fails {zip.Error} {
+    let a=zip.Archive.new()
+    let model=r#"<model unit="millimeter"><resources>
+<object id="1"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="3" y="0" z="0"/>
+<vertex x="0" y="4" z="0"/><vertex x="0" y="0" z="5"/></vertices>
+<triangles><triangle v1="0" v2="2" v3="1" PAINT/><triangle v1="0" v2="1" v3="3"/>
+<triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/></triangles></mesh></object>
+<object id="7"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 7 0 0"/></components></object>
+</resources><build><item objectid="7" printable="ENABLED"/><item objectid="7" transform="0 2 0 -2 0 0 0 0 2 435.2 128 0"/></build></model>"#
+    a.put("3D/3dmodel.model",model.replace("ENABLED",printable).replace("PAINT",paint),.Deflated)?
+    let config=r#"<config><object id="7"><metadata key="name" value="Fixture"/><metadata key="extruder" value="1"/>
+<part id="1" subtype="KIND"/></object>
+<plate><metadata key="plater_id" value="2"/><model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="COPY"/></model_instance></plate>
+<plate><metadata key="plater_id" value="9"/><model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance></plate></config>"#
+    a.put("Metadata/model_settings.config",config.replace("COPY",instance).replace("KIND",kind),.Deflated)?
+    a.to_bytes()
+}
+
+test "studio parts selects by plate metadata, preserves transforms and restricts outputs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-parts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=part_fixture("1","normal_part","1","")?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"a.3mf"),raw)?
+        let o=arguments(["studio-parts","a.3mf"])?
+        let index=parts_command(o,tmp.path())?
+        assert index.items.len()==2 && index.plates==2 && !index.selected && !index.saved
+        assert index.items[0].instance_id==1 && index.items[1].source_plate==9
+        assert tools_list().contains("studio_parts")
+        let old:Option<Mesh>=try read_3mf(raw)
+        assert old.is_none()
+        o.data.insert("output","out.3mf")
+        let ambiguous:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert ambiguous.is_none()
+        o.data.insert("source_plate","2")
+        o.data.insert("item","1")
+        o.data.insert("source_sha256","stale")
+        let stale:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert stale.is_none() && !std.sys.Fs.exists(std.path.join(tmp.path(),"out.3mf"))?
+        o.data.insert("source_sha256",index.source_sha256.clone())
+        let result=parts_command(o,tmp.path())?
+        assert result.saved && result.size_mm.x==8.0 && result.size_mm.y==6.0 && result.size_mm.z==10.0
+        for name in ["out.3mf","../escaped.3mf","candidate.gcode.3mf"] {
+            o.data.insert("output",name.clone())
+            let bad:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert bad.is_none()
+        }
+        let p=std.path.join(tmp.path(),"out.3mf")
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        assert d.board.items.len()==1 && d.board.items[0].filament==1
+        assert d.plan.parts[0].size.x==8.0 && d.plan.parts[0].size.y==6.0
+        assert d.job.build_plate=="supertack" && d.job.limit_flow && d.job.limit_wipes && !d.job.experimental
+    }
+}
+
+test "studio parts refuses duplicate membership, missing instances, disabled builds, paint and modifiers" {
+    provide {std.sys.Host} {
+        // Reject paint on the ordinary 3MF path too, even for a single
+        // printable root. Exercise the XML reader independently of plate count.
+        let painted=part_fixture("1","normal_part","1","paint_color=\"1\"")?
+        let unsupported:Option<Assembly>=try assembly_from(zip.Archive.from_bytes(painted)?)
+        assert unsupported.is_none()
+        let raw=part_fixture("0","normal_part","1","")?
+        let bad:Option<StudioIndex>=try studio_index(zip.Archive.from_bytes(raw)?,raw)
+        assert bad.is_none()
+        for bytes in [part_fixture("1","negative_part","1","")?,part_fixture("1","normal_part","0","")?,
+                     part_fixture("2","normal_part","1","")?,part_fixture("1","normal_part","1","paint_color=\"1\"")?] {
+            let a=zip.Archive.from_bytes(bytes)?
+            let index=studio_index(a,bytes)?
+            let refused:Option<Desk>=try member_desk(a,index.items[0])
+            assert refused.is_none()
+        }
+    }
+}
+
+test "studio parts picker binds selection to upload, cancels and replaces only on success" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        let raw=part_fixture("1","normal_part","1","")?
+        let token=hex_digest(std.crypto.sha256(raw))
+        let form=Upload{name:"project.3mf",bytes:raw.clone()}
+        load_document(mut d,form.clone(),false,false,false)?
+        assert d.model==p
+        let bad:Option<()>=try choose_member(mut d,"stale",0)
+        assert bad.is_none() && d.model==p
+        choose_member(mut d,token,0,false,true)?
+        assert d.choice.bytes.is_empty() && d.model==p
+        load_document(mut d,form.clone(),false,false,false)?
+        choose_member(mut d,token,0)?
+        assert d.choice.bytes.is_empty() && d.model=="Fixture" && d.plan.parts[0].size.x==8.0
+        assert d.undo.is_empty() && d.layers.is_empty() && can_prepare(d)
+    }
+}

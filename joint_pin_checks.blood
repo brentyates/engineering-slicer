@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+fn joint_fixture() -> SideCatalog {
+    SideCatalog{checked:true,openings:[
+        SideRun{id:"X8-test",label:"X8",gauge_mm:1.88,through_mm:3.157},
+        SideRun{id:"X9-test",label:"X9",gauge_mm:1.82,through_mm:3.40},
+        SideRun{id:"X7-test",label:"X7",gauge_mm:2.10,through_mm:8.80}]}
+}
+
+test "joint pins parse strict input and require the highest requested plane" {
+    provide {std.sys.Host} {
+        let c=joint_fixture()
+        let raw=r#"[{"opening":"X9-test","pin_mm":1.45,"radial_mm":0.07},{"opening":"X8-test","pin_mm":1.5,"radial_mm":0.10}]"#
+        let opts=arguments(["test-detail","any.3mf","--pins",raw.clone(),"--bridge-fit"])?
+        let g=detail_goal(opts,c)?
+        assert g.pins.len()==2 && g.pins[0].opening.label=="X8" && g.pins[1].opening.label=="X9"
+        assert g.pins[0].pin_mm==1.5 && g.pins[1].radial_mm==0.07
+        assert g.bridge_fit && !g.full_part && g.through_mm==3.4 && detail_layer(g,0.12)?==28
+        let from_form=joint_options("group=pins&d-X8-test=1.5&g-X8-test=0.10&d-X9-test=1.45&g-X9-test=0.07&d-X7-test=&g-X7-test=&bridge_fit=true",c)?
+        assert std.json.encode(detail_goal(from_form,c)?)==std.json.encode(g)
+        for key in ["purpose","opening","through_mm","radial_mm","pin_mm"] {
+            let mixed=opts.clone()
+            mixed.data.insert(key.clone(),"1")
+            let bad:Option<DetailGoal>=try detail_goal(mixed,c)
+            assert bad.is_none()
+        }
+        for value in [raw.replace("X8-test","X9-test"),raw.replace("X8-test","X8-stale"),raw.replace("0.10","-0.01"),raw.replace("1.45","0"),raw.replace("pin_mm","diameter"),raw.replace("1.45,","1.45,\"extra\":1,"),"[]","{}"] {
+            opts.data.insert("pins",value.clone())
+            let invalid:Option<DetailGoal>=try detail_goal(opts,c)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "joint pins withhold the set for a single mesh conflict before generating motion" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=joint_fixture()
+        let opts=joint_options("group=pins&d-X8-test=1.5&g-X8-test=0.10&d-X9-test=1.74&g-X9-test=0.10",c)?
+        let g=detail_goal(opts,c)?
+        assert g.pins[0].margin_mm>0.0 && g.pins[1].margin_mm<0.0
+        let file="examples/ledge.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack","--orientation","z"])?)?
+        let trial=detail_search(d.board,d.job,MachineScripts{},g)?
+        assert trial.archive.is_empty() && !trial.report.checked && trial.report.reason=="insufficient_sampled_clearance"
+        for body in ["group=pins&d-X9-test=1","group=pins&g-X8-test=0","group=pins&g-X1-stale=","group=pins&d-X8-test=&d-X8-test="] {
+            let bad:Option<Options>=try joint_options(body,c)
+            assert bad.is_none()
+        }
+        let single=joint_options("group=pins&d-X8-test=1.5&g-X8-test=0.1",c)?
+        let bad:Option<DetailGoal>=try detail_goal(single,c)
+        assert bad.is_none()
+    }
+}
+
+test "joint pins modal audit equals separate traversals and checks every axis independently" {
+    provide {std.sys.Host} {
+        let code="; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\n; FEATURE: Outer wall\n; LINE_WIDTH: 0.4\nG1 Z0.2\nG1 X9 Y10\nG2 X11 Y10 I1 J0 E0.2\n; CHANGE_LAYER\n; LAYER_HEIGHT: 0.2\nG1 Z0.4\nG1 X9 Y14\nG1 X11 Y14 E0.1\n"
+        let spans=layer_spans(code)
+        let t=SideTarget{purpose:"pin",opening:SideRun{gauge_mm:1.8},pin_mm:1.2,radial_mm:0.05}
+        let a=V{x:9.9,y:11.0,z:0.1}
+        let b=V{x:10.1,y:11.0,z:0.1}
+        let c=V{x:10.0,y:13.0,z:0.37}
+        let d=V{x:12.0,y:13.0,z:0.37}
+        let pins=Vec.new<PinAudit>()
+        pins.push(start_pin(t,c,d)?)
+        pins.push(start_pin(t,a,b)?)
+        audit_pin_group(code,spans,0.20,mut pins)?
+        assert std.json.encode(pins[0])==std.json.encode(pin_body(code,spans,0.20,t,c,d)?)
+        assert std.json.encode(pins[1])==std.json.encode(pin_body(code,spans,0.20,t,a,b)?)
+        assert pins[0].fits && !pins[1].fits && limiting_pin(pins)?.available_mm==0.0
+        pins.clear()
+        pins.push(start_pin(t,a,b)?)
+        pins.push(start_pin(t,V{x:20.0,y:12.0,z:9.0},V{x:21.0,y:12.0,z:9.0})?)
+        let missing:Option<()>=try audit_pin_group(code,spans,0.20,mut pins)
+        assert missing.is_none()
+    }
+}
+
+test "joint pins isolate distinct conflicts from a common limiting bridge" {
+    let a=cab_pin_control()
+    let b=a.clone()
+    assert !independent_conflicts([a.clone(),b.clone()],a)
+    b.model.layer+=1
+    assert independent_conflicts([a.clone(),b.clone()],a)
+    b.fits=true
+    assert !independent_conflicts([a.clone(),b.clone()],a)
+    b=a.clone()
+    b.model.to_xy.y+=0.1
+    assert independent_conflicts([a.clone(),b.clone()],a)
+}
+
+test "joint pins Cab door preserves both gauges in one corrected test" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_PIN_DOOR") else {return}
+        let raw=r#"[{"opening":"X9-D9759DBB799FCA2D","pin_mm":1.5,"radial_mm":0.1},{"opening":"X8-D9759DBB799FCA2D","pin_mm":1.5,"radial_mm":0.1}]"#
+        let o=arguments(["test-detail",file.clone(),"--experimental","--plate","supertack","--bridge-fit","--pins",raw.clone()])?
+        let r=detail_command(o,"")?
+        assert r.passed && r.bridge.changed==1 && r.reference_pins.len()==2 && r.chosen.pins.len()==2
+        assert !r.control_pins[0].fits && r.control_pins[1].fits
+        assert (r.reference_pins[0].available_mm-1.724).abs()<1e-6
+        assert r.control_pins[1].available_mm==r.reference_pins[1].available_mm
+        for i in 0..2u64 {
+            assert r.reference_pins[i].fits && r.chosen.pins[i].fits
+            assert r.reference_pins[i].available_mm==r.chosen.pins[i].available_mm
+        }
+    }
+}

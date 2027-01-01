@@ -1,0 +1,142 @@
+namespace engineering_slicer
+
+// Compare one layer at a time. A role and feed can both carry across
+// CHANGE_LAYER. Never sort support paths or discard their direction here.
+@derive(std.Json)
+struct FeedIssue {
+    reason:str="", layer:u64=0, deposit:u64=0, role:str=""
+    reference_mm_s:f64=0.0, expected_mm_s:f64=0.0, candidate_mm_s:f64=0.0
+}
+
+@derive(std.Json)
+struct FinishGuard {
+    finish_opening:str="",axis:FinishAxis=FinishAxis{}
+    checked:bool=false, passed:bool=false, automatic:bool=false, limit:WallLimit=WallLimit{}
+    reference_layers:u64=0, candidate_layers:u64=0, compared:u64=0
+    selected:u64=0, slower:u64=0, same:u64=0, faster:u64=0, changed_layers:u64=0
+    wrong_target:u64=0, outside_changed:u64=0, other_role_changed:u64=0
+    peak_before_mm_s:f64=0.0, peak_after_mm_s:f64=0.0, first:FeedIssue=FeedIssue{}
+    note:str="Ordered positive XY deposits at parsed X1C precision. Each selected wall feed must equal the lower of its control and the ceiling. Other deposit feeds must match. Excludes travel, retraction, acceleration, scripts and physical results. Counts stop at the first path mismatch."
+}
+
+fn finish_blocked(r:FinishGuard) -> bool {r.checked && !r.passed}
+
+@derive(Copy)
+struct FeedState {step:f64=0.20,x:f32=0.0f32,y:f32=0.0f32,z:f32=0.0f32,f:f32=0.0f32,ready:bool=false,role:u64=0}
+
+@derive(Copy)
+struct FeedMove {cmd:u8,role:u64,ax:f32,ay:f32,x:f32,y:f32,i:f32,j:f32,e:f32,f:f32}
+
+fn feed_roles() -> Vec<str> {
+    ["","Outer wall","Overhang wall","Inner wall","Gap infill","Brim","Skirt","tie","Top surface",
+        "Internal solid infill","Bottom surface","Bridge","collar","local","Sparse infill","Floating vertical shell","support","Custom"]
+}
+
+fn feed_layer(src:[u8],mut s:FeedState,number:u64,roles:Vec<str>) -> Vec<FeedMove> needs {std.sys.Stdio} fails {std.Malformed} {
+    let rows=Vec.new<FeedMove>()
+    let pos=0u64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..end]
+        pos=end+1
+        if row.is_empty() {continue}
+        if at_bytes(row,0,"; FEATURE: ") {
+            s.role=0
+            for k in 1..roles.len() {
+                if std.bytes.eq(row[11..],roles[k]) {s.role=k;break}
+            }
+            if s.role==0 {reject("Unknown deposition role on layer $number")?}
+        }
+        if row[0]==84 || at_bytes(row,0,"M82") || at_bytes(row,0,"M220") || at_bytes(row,0,"M221") {
+            reject("Expected single-spool, relative-E motion without speed or flow overrides")?
+        }
+        if row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+        if row.len()<3 || row[1]<48 || row[1]>51 || row[2]!=32 {reject("Unsupported motion in wall feed comparison")?}
+        let w=motion_words(row[3..])
+        if w.malformed || w.extra || (w.has_f && !(w.f>0.0 && w.f<=30000.0)) {reject("Invalid model move on layer $number")?}
+        let previous=s
+        if w.has_f {s.f=w.f}
+        if w.has_z {s.z=w.z}
+        if w.has_x {s.x=w.x}
+        if w.has_y {s.y=w.y}
+        if w.has_x && w.has_y {s.ready=true}
+        if w.e<=0.0 || (!w.has_x && !w.has_y && row[1]<50) {continue}
+        let arc=row[1]>=50
+        if !previous.ready || s.role==0 || s.role==roles.len()-1 || s.f<=0.0 || !w.has_x || !w.has_y ||
+           w.has_z || micron(s.z.to_f64())!=micron(x1c_z(number,s.step)) || row[1]==48 || w.has_p ||
+           (arc && !(w.has_i && w.has_j)) || (!arc && (w.has_i || w.has_j)) {
+            reject("Expected labeled, positioned X1C deposition with a known feed on layer $number")?
+        }
+        rows.push(FeedMove{cmd:row[1],role:s.role,ax:previous.x,ay:previous.y,x:s.x,y:s.y,i:w.i,j:w.j,e:w.e,f:s.f})
+    }
+    if rows.is_empty() {reject("No deposits on layer $number")?}
+    move rows
+}
+
+fn same_feed_path(a:FeedMove,b:FeedMove) -> bool {
+    a.role==b.role && a.cmd==b.cmd && a.ax==b.ax && a.ay==b.ay && a.x==b.x && a.y==b.y &&
+    a.i==b.i && a.j==b.j && a.e==b.e
+}
+
+fn compare_wall_feeds(before:[u8],after:[u8],limit:WallLimit) -> FinishGuard needs {std.sys.Stdio} fails {std.Malformed} {
+    compare_axis_feeds(before,after,limit,"",FinishAxis{})?
+}
+
+fn compare_axis_feeds(before:[u8],after:[u8],limit:WallLimit,opening:str,axis:FinishAxis) -> FinishGuard needs {std.sys.Stdio} fails {std.Malformed} {
+    if axis.active!= !opening.is_empty() {reject("Missing pin finish axis for control comparison.")?}
+    let left=deposit_ranges(before)?
+    let right=deposit_ranges(after)?
+    if limit.speed==0 || limit.end>left.len() {reject("Supply a wall ceiling and a range within the control plate")?}
+    let r=FinishGuard{checked:true,limit,axis,finish_opening:opening.clone(),reference_layers:left.len(),candidate_layers:right.len()}
+    let step=deposit_step(before,left[0].begin)?
+    if step!=deposit_step(after,right[0].begin)? {
+        r.first=FeedIssue{reason:"layer_spacing",layer:2}
+        return move r
+    }
+    if left.len()!=right.len() {
+        r.first=FeedIssue{reason:"layer_count",layer:std.num.min(left.len(),right.len())+1}
+        return move r
+    }
+    let a=FeedState{step}
+    let b=FeedState{step}
+    let roles=feed_roles()
+    for k in 0..left.len() {
+        let layer=k+1
+        let x=feed_layer(before[left[k].begin..left[k].end],mut a,layer,roles)?
+        let y=feed_layer(after[right[k].begin..right[k].end],mut b,layer,roles)?
+        let inside=in_finish_band(limit,layer)
+        let center=finish_center(limit,axis,layer,step)
+        let changed=false
+        for j in 0..std.num.max(x.len(),y.len()) {
+            if j>=x.len() || j>=y.len() || !same_feed_path(x[j],y[j]) {
+                if r.first.layer==0 {r.first=FeedIssue{reason:"ordered_path",layer,deposit:j+1}}
+                return move r
+            }
+            let p=x[j]
+            let q=y[j]
+            let expected=p.f.to_f64()
+            let reason=""
+            if finish_deposit(limit,layer,p,center) {
+                expected=expected.min(limit.speed.to_f64()*60.0)
+                r.selected+=1
+                r.peak_before_mm_s=r.peak_before_mm_s.max(p.f.to_f64()/60.0)
+                r.peak_after_mm_s=r.peak_after_mm_s.max(q.f.to_f64()/60.0)
+                if p.f>q.f {r.slower+=1} else if p.f<q.f {r.faster+=1} else {r.same+=1}
+                if p.f!=q.f {changed=true}
+                if q.f.to_f64()!=expected {r.wrong_target+=1;reason="wall_target"}
+            } else if p.f!=q.f {
+                if inside && p.role!=1 && p.role!=2 && !(limit.crossings && p.role==3) {r.other_role_changed+=1;reason="other_role"}
+                else {r.outside_changed+=1;reason="outside_range"}
+            }
+            if !reason.is_empty() && r.first.layer==0 {
+                r.first=FeedIssue{reason:move reason,layer,deposit:j+1,role:roles[p.role].clone(),
+                    reference_mm_s:p.f.to_f64()/60.0,expected_mm_s:expected/60.0,candidate_mm_s:q.f.to_f64()/60.0}
+            }
+            r.compared+=1
+        }
+        if changed {r.changed_layers+=1}
+    }
+    if r.selected==0 && r.first.reason.is_empty() {r.first=FeedIssue{reason:"no_walls",layer:std.num.max(1u64,limit.start)}}
+    r.passed=r.first.reason.is_empty()
+    move r
+}

@@ -1,0 +1,145 @@
+namespace engineering_slicer
+
+test "AMS return clips the swept segment in XY and Z, including a stationary descent" {
+    let box=TowerBox{xmin:10.0,xmax:12.0,ymin:8.0,ymax:9.0}
+    let a=XY{x:0.0,y:8.5}
+    let b=XY{x:20.0,y:8.5}
+    assert return_hits(a,0.2,b,0.2,box,0.2)
+    assert !return_hits(a,0.2,b,0.6,box,0.3)
+    assert return_hits(b,0.6,a,0.2,box,0.43)
+    assert !return_hits(b,0.6,a,0.2,box,0.39)
+    let edge=XY{x:10.0,y:9.0}
+    assert return_hits(edge,3.2,edge,0.2,box,0.2)
+    assert !return_hits(edge,3.2,edge,0.6,box,0.2)
+    assert !return_hits(XY{x:13.0,y:9.0},0.2,b,0.2,box,0.2)
+    assert return_hits(XY{x:5.0,y:9.0},0.2,XY{x:15.0,y:9.0},0.2,box,0.2)
+}
+
+fn return_rows_for_test(source:str) -> Vec<str> {
+    let rows=Vec.new<str>()
+    for raw in source.lines() {
+        let line=raw.trim()
+        if !line.is_empty() && !line.starts_with("M73 P") {rows.push(line.clone())}
+    }
+    move rows
+}
+
+test "AMS return checks the tower landing and rejects shifted parts, brims and changed Z" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let args:Vec<str>=["studio",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),"--filament-ids","[1,2]",
+            "--load-settings",std.path.join(dir,"two-1/settings.json")]
+        let d=workspace_for(model,arguments(args)?)?
+        let t=d.plan.tools.tower
+        let source=return_text(t,0,0.2,d.job.retraction_minimum_travel)
+        let rows=return_rows_for_test(source)
+        let checked=verify_return(rows,d.plan,d.job,0)?
+        assert checked.lifted && checked.legs==6 && checked.distance_mm>50.0
+        for pair in [["F30000","F30001"],["G1 Z.2","G1 Z.3"],[" Z.6"," Z.4"],
+            ["G1 E2 F1800","G1 E3 F1800"],["G4 S0","M82"],["M106 P2 S0","M106 P2 S1"],
+            ["M106 P3 S150","M106 P3 S0"],["G1 X","G1 E1 X"],["G1 X","G1 X0 X"],["G1 X163.104","G1 X163.106"]] {
+            let bad=source.replace(pair[0],pair[1])
+            assert bad!=source
+            let report:Option<ReturnTrace>=try verify_return(return_rows_for_test(bad),d.plan,d.job,0)
+            assert report.is_none()
+        }
+        let first=t.return_paths[0][1]
+        let blocked=d.plan.clone()
+        blocked.parts[0].center_x=first.x
+        blocked.parts[0].center_y=first.y
+        let collision:Option<ReturnTrace>=try verify_return(rows,blocked,d.job,0)
+        assert collision.is_none()
+        blocked.parts[0].center_x=first.x+blocked.parts[0].size.x*0.5+0.5
+        blocked.parts[0].brim_extent=0.0
+        let _clear=verify_return(rows,blocked,d.job,0)?
+        blocked.parts[0].brim_extent=1.0
+        let brim:Option<ReturnTrace>=try verify_return(rows,blocked,d.job,0)
+        assert brim.is_none()
+    }
+}
+
+@derive(std.Json)
+struct ReturnStudy {
+    capture:str, changes:u64=0, legs:u64=0, lifted:u64=0, xy_mm:f64=0.0
+}
+
+fn read_return_study(plan:Plan,job:Job,src:str,capture:str) -> ReturnStudy needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=ReturnStudy{capture:capture.clone()}
+    let rows=Vec.new<str>()
+    let active=false
+    for raw in src.lines() {
+        let line=raw.trim()
+        if line=="; FilamentChangeGCodeEnd" {
+            assert !active
+            active=true
+            rows.truncate(0)
+        } else if line.starts_with("; CP_TOOLCHANGE_WIPE ") {
+            assert active
+            let trace=verify_return(rows,plan,job,result.changes)?
+            result.changes+=1
+            result.legs+=trace.legs
+            if trace.lifted {result.lifted+=1}
+            result.xy_mm+=trace.distance_mm
+            active=false
+        } else if active && !line.is_empty() && !line.starts_with("M73 P") {rows.push(line.clone())}
+    }
+    assert !active && result.changes==plan.tools.changes.len()
+    move result
+}
+
+test "AMS return replays the 29 Studio captures and both cab roof orders" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let .Some(manifest)=std.sys.Env.var("ENGINEERING_SLICER_PURGE_SERIES") else {return}
+        let .Some(kit)=std.sys.Env.var("ENGINEERING_SLICER_COLOUR_KIT") else {return}
+        let series=std.json.Value.parse(std.sys.Fs.read_text(manifest)?)?
+        let cases=series.get("cases") ?? .Null
+        assert cases.is_array() && cases.len()==29
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let studies=Vec.new<ReturnStudy>()
+        for j in 0..cases.len() {
+            let entry=cases.at(j) ?? .Null
+            let name=(entry.get("capture") ?? .Null).as_str() ?? ""
+            assert !name.is_empty() && !name.starts_with("/") && !name.contains("..")
+            let folder=std.path.join(pack,name)
+            let args:Vec<str>=["studio",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),"--filament-ids","[1,2]",
+                "--load-settings",std.path.join(folder,"settings.json")]
+            let d=workspace_for(model,arguments(args)?)?
+            let source=std.sys.Fs.read_text(std.path.join(folder,"plate_1.gcode"))?
+            let r=read_return_study(d.plan,d.job,source,name)?
+            assert r.changes==50
+            studies.push(move r)
+        }
+        let scripts=x1c_templates(true)?
+        for file in ["Roof-1.3mf","Roof-1-auto.3mf","Roof-2.3mf","Roof-2-auto.3mf"] {
+            let path=std.path.join(kit,file)
+            let d=workspace_for(path,arguments(["studio",path.clone()])?)?
+            slice_plate(mut d)?
+            let prog=build_rehearsal(d.plan,d.job,d.layers,scripts.filament,scripts)?
+            let timed=std.bytes.Bytes.new()
+            insert_progress(mut timed,prog,predict_tools(prog,true))
+            let text=timed.to_str()?
+            let r=read_return_study(d.plan,d.job,text,file)?
+            assert r.changes==(if file.ends_with("-auto.3mf") {2u64} else {3u64})
+            studies.push(move r)
+            if file=="Roof-1-auto.3mf" {
+                let proof=verify_dual(d.plan,d.job,d.layers,text)?
+                assert proof.assembled && proof.tower_wipes==2
+                for pair in [["G1 Y256 ; move Y","G1 Y255 ; move Y"],["G1 X165 F15000; wipe","G1 X166 F15000; wipe"],
+                    ["G1 Z3.2 F3000","G1 Z2.8 F3000"],["; FilamentChangeGCodeEnd","; FilamentChangeGCodeEnd\nG1 X30 Y20"],
+                    ["G1 X163.104 Y241.262","G1 X163.104 Y241.292"],["G1 E2 F1800\n\nG4 S0","G1 E1 F1800\n\nG4 S0"]] {
+                    let altered=text.replace(pair[0],pair[1])
+                    assert altered!=text
+                    let report:Option<Rehearsal>=try verify_dual(d.plan,d.job,d.layers,altered)
+                    assert report.is_none()
+                }
+            }
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_RETURN_TOTALS") is .Some(report) {
+            std.sys.Fs.write_atomic(report,std.bytes.of_str(std.json.encode(studies)))?
+        }
+    }
+}

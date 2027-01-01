@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+test "split tips preserve Studio slot requirements with a single concealed contact plane" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/oblique.obj"
+        let args=arguments(["studio",p.clone(),"--experimental","--orientation","z","--plate","supertack","--support","--support-route","short","--support-base","canopy","--brim-type","no_brim","--recipe","examples/concealed.json"])?
+        let d=workspace_for(p,args)?
+        slice_plate(mut d)?
+        let c=d.stats.canopy.oblique
+        assert c.isolated && c.strokes.len()==1 && c.split.len()==2 && c.offset_um==246
+        assert c.clearance.checked && c.clearance.center_to_model_mm>=0.554 && c.clearance.center_to_model_mm<0.555
+        assert d.stats.support_reach.roofs[0].lost_samples==0 && d.stats.support_reach.far_mm2==0.0
+        assert d.stats.strand.verified_deposits==30 && d.stats.strand.verified_planes==29
+        let code=std.bytes.Bytes.new()
+        code.push_str("M83\n")
+        code.push_bytes(d.spool.view_of())
+        let audit=support_bearing(code)?
+        assert audit.pairs==28 && audit.miss_mm==0.0 && audit.separate_planes==0
+        for n in 1..=29u64 {
+            let plane=replay_tips(code,n.to_i64()*200)?
+            let expected=if n==29 {c.split.clone()} else {c.strokes.clone()}
+            assert plane.lines.len()==expected.len()
+            for tip in expected {
+                let found=false
+                for l in plane.lines {
+                    if (dist(l.a,tip.a)<0.0001 && dist(l.b,tip.b)<0.0001) ||
+                       (dist(l.b,tip.a)<0.0001 && dist(l.a,tip.b)<0.0001) {found=true}
+                }
+                assert found
+            }
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_SLOT_STUDIO") is .Some(file) {
+            args.data.insert("reference",file)
+            args.data.insert("roof_layer","31")
+            let review=inspect_roofs(args,"")?
+            assert review.passed && review.reference[0].roof.pin.bands==review.requirements[0].bands
+            assert review.reference[0].raised_samples==0 && review.requirements[0].surface=="concealed"
+        }
+        let settings=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut settings,d.job)?
+        let saved=to_job(settings,"plan","balanced")?
+        assert saved.roof_pins[0].surface=="concealed"
+        command(mut d,"standard-tips")?
+        assert !d.preview && d.job.roof_pins[0].surface=="standard"
+        slice_plate(mut d)?
+        assert reach_blocked(d.job,d.stats.support_reach)
+        assert d.stats.canopy.oblique.limits.len()==48
+        assert d.stats.canopy.oblique.split.is_empty() && d.stats.support_reach.roofs[0].lost_samples==48
+        command(mut d,"concealed-tips")?
+        assert !d.preview && d.job.roof_pins[0].surface=="concealed"
+        command(mut d,"part-undo")?
+        assert d.job.roof_pins[0].surface=="standard"
+    }
+}
+
+test "split tips check both endpoints, spacing and all supporting layers" {
+    let root=WallMark{a:XY{x:110.0,y:110.0},b:XY{x:120.0,y:120.0}}
+    let .Some(a)=split_arm(root,[],0.246) else {assert false;return}
+    let .Some(b)=split_arm(root,[],-0.246) else {assert false;return}
+    let s=ObliqueReport{layer:5,strokes:[root],split:[a,b]}
+    let g=LaneGrid{}
+    assert verify_with_slots([[root],[root],[a,b]],g,s).unsupported_layer==0
+    assert verify_with_slots([[root],[root],[a]],g,s).unsupported_layer==3
+    assert verify_with_slots([[root],[a],[a,b]],g,s).unsupported_layer==2
+    assert verify_with_slots([[root],[root],[a,b,root]],g,s).unsupported_layer>0
+    s.split[1]=a
+    assert verify_with_slots([[root],[root],[a,a]],g,s).unsupported_layer>0
+    let x=a
+    x.b.x+=0.7
+    assert !split_backed(root,x)
+    s.split[1]=x
+    assert verify_with_slots([[root],[root],[a,x]],g,s).unsupported_layer>0
+}
+
+test "split tips keep ends and release gaps protected and refuse an obstructed fork" {
+    let m=WallMark{a:XY{x:100.0,y:96.0},b:XY{x:100.0,y:104.0}}
+    let blank=Section{index:0,valid:true,paths:[]}
+    let sections:Vec<Section>=[blank.clone(),blank.clone(),blank.clone()]
+    sections[1].paths=chamber_box(100555,93000,2000,16000)
+    assert split_clear(m,sections.view_of(),1)
+    sections[1].paths=chamber_box(100539,93000,2000,16000)
+    assert !split_clear(m,sections.view_of(),1)
+    sections[1].paths=chamber_box(99000,104600,2000,16000)
+    assert !split_clear(m,sections.view_of(),1)
+    sections[1].paths=[]
+    sections[2].paths=chamber_box(100211,93000,2000,16000)
+    assert !split_clear(m,sections.view_of(),1)
+    sections[2].paths=chamber_box(100213,93000,2000,16000)
+    assert split_clear(m,sections.view_of(),1)
+    sections[1].paths=chamber_box(99700,91500,2500,13000)
+    let plan=Supports{masks:[],overhangs:[],folds:[[m],[m]]}
+    let o=ObliqueReport{strokes:[m]}
+    split_tip(mut plan,mut o,sections.view_of(),[TipTarget{p:XY{x:100.65,y:100.0},radius:0.42}],1)
+    assert o.split.is_empty() && plan.folds[1].len()==1 && plan.folds[1][0].a.x==100.0
+}
+
+test "split tips exclusion bounds retain the next layer and give no credit at tangency" {
+    let t=TipTarget{p:XY{x:100.0,y:110.0},radius:0.42}
+    let wall=TipObstacle{line:strand_test_line(100.135,102.0,118.0),pad:0.632}
+    let limit=tip_exclusion([wall],t)
+    assert limit.excluded_um==556
+    assert limit.point.x==100.0 && limit.point.y==108.0
+    let next=TipObstacle{line:strand_test_line(99.7,102.0,118.0),pad:0.212}
+    let tighter=tip_exclusion([wall,next],t)
+    // The far side of the first line also counts in a capsule-only
+    // certificate. Its distance at the right disk extremum is 285 µm.
+    assert tighter.excluded_um==286
+    let right=TipObstacle{line:strand_test_line(100.26,102.0,118.0),pad:0.632}
+    assert tip_exclusion([right,next],t).excluded_um==349
+}
+
+test "split tips require an explicit declaration on one eligible roof" {
+    let p=RoofPin{layer:31,bands:"2",target_sha256:"60BB9AEF545B0CB9B99265889B12D17004937DFD4AFB85D1A612F2A0881DDEE3"}
+    assert p.surface=="standard"
+    p.surface="hidden"
+    assert !roof_pins_valid([p.clone()])
+    p.surface="concealed"
+    assert roof_pins_valid([p.clone()])
+    let q=p.clone()
+    q.layer=32
+    q.surface="standard"
+    assert !roof_pins_valid([p.clone(),q])
+    p.layer=3
+    assert !roof_pins_valid([p.clone()])
+    p.layer=259
+    assert !roof_pins_valid([p.clone()])
+}

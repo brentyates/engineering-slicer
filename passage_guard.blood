@@ -1,0 +1,196 @@
+namespace engineering_slicer
+
+// All diameters are in mm at print scale. This is a geometric fit check,
+// before sag, shrinkage, extrusion variation and first-layer deformation.
+@derive(std.Json)
+struct PassageCheck {
+    backing:BackingDecision=BackingDecision{}
+    landing:BridgeLanding=BridgeLanding{}
+    head:HeadCheck=HeadCheck{}
+    part:u64, passage:u64, after_film:bool, required_mm:f64
+    mesh_mm:f64, sections_mm:f64, clear_mm:f64, path_mm:f64=1e9, tight_layer:u64=0, role:str=""
+    bridge_moves:u64=0, layers_checked:u64=0
+}
+
+fn lower_mm(v:f64) -> f64 { (v.max(0.0)*1000.0).floor()/1000.0 }
+
+fn seat_endpoint(a:XY,b:XY) -> bool {
+    micron(a.x)==micron(b.x) && micron(a.y-2.0)==micron(b.y-2.0)
+}
+
+// Consume exactly one intended bank or membrane stroke at export precision.
+// A second coincident deposit must still be tested for interference.
+fn take_seat_line(mut expected:Vec<Stroke>,a:XY,b:XY) -> bool {
+    for k in 0..expected.len() {
+        let e=expected[k]
+        if e.dry {continue}
+        if (seat_endpoint(a,e.a) && seat_endpoint(b,e.b)) || (seat_endpoint(a,e.b) && seat_endpoint(b,e.a)) {
+            expected[k].dry=true
+            return true
+        }
+    }
+    false
+}
+
+fn check_passage_layer(src:[u8],plate:PlateLayer,i:u64,job:Job,plan:Plan,start:XY,mut checks:Vec<PassageCheck>) needs {std.sys.Stdio} fails {std.Malformed} {
+    let number=i+1
+    let expected=Vec.new<Vec<Stroke>>()
+    let probes=Vec.new<Vec<LandingPoint>>()
+    for s in plan.counterbores {
+        if i==0 {
+            let required=if s.passage==0 {0.0f64} else {job.intent.features[s.passage-1].min_passage_mm}
+            checks.push(PassageCheck{head:head_check(s,job.intent),part:s.part,passage:s.passage,after_film:s.first_layer==s.last_layer,
+                required_mm:required,mesh_mm:lower_mm(s.mesh_passage_mm),sections_mm:lower_mm(s.section_passage_mm),
+                clear_mm:lower_mm(s.mesh_passage_mm.min(s.section_passage_mm))})
+        }
+        probes.push(landing_points(s,number))
+        let bank=Vec.new<Stroke>()
+        if number>=s.first_layer && number<=s.last_layer {bridge_seat(mut bank,s,i)}
+        expected.push(move bank)
+    }
+    let groups=seat_moves(plan.counterbores,checks,number)
+    let pos=0u64
+    let obj=0u64
+    let index=0u64
+    let prev=XY{x:arc_component(start.x),y:arc_component(start.y-2.0)+2.0}
+    let z=0i64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..end]
+        pos=end+1
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_z {z=micron(w.z.to_f64())}
+        if !w.has_x && !w.has_y {continue}
+        let a=prev
+        if w.has_x {prev.x=arc_component(w.x.to_f64())}
+        if w.has_y {prev.y=arc_component(w.y.to_f64())+2.0}
+        if !w.has_e || w.e<0.0 {continue}
+        while obj<plate.objects.len() {
+            if index>=plate.objects[obj].lines.len() {obj+=1;index=0;continue}
+            if !plate.objects[obj].lines[index].dry {break}
+            index+=1
+        }
+        if obj>=plate.objects.len() {reject("Extra deposit in passage check at layer $number.")?}
+        let layer=plate.objects[obj]
+        let line=layer.lines[index]
+        index+=1
+        let b=prev
+        let arc=line.arc!=0
+        let cw=row[1]==50
+        let offset=XY{x:arc_component(w.i.to_f64()),y:arc_component(w.j.to_f64())}
+        if w.malformed || w.extra || w.has_p || !w.has_x || !w.has_y || z!=micron(layer_z(plan,i)) ||
+            dist(a,line.a)>0.002 || !seat_endpoint(b,line.b) || row[1]==48 ||
+            arc!=(row[1]>=50) || arc!=w.has_i || arc!=w.has_j {
+            reject("Passage motion differs from planned deposit on layer $number, stroke $index.")?
+        }
+        if arc {
+            let bend=layer.arcs[line.arc.to_u64()-1]
+            if cw!=(bend.sweep<0.0) || micron(offset.x)!=micron(bend.offset.x) || micron(offset.y)!=micron(bend.offset.y) {reject("Passage arc changed on layer $number.")?}
+        }
+        let width=if line.pin_diameter>0.0 {line.pin_diameter} else {stroke_width(job,line.kind,i,plan.parts[layer.part].layers,path_width(line,layer.solid_width))}
+        let left=a.x.min(b.x)
+        let right=a.x.max(b.x)
+        let bottom=a.y.min(b.y)
+        let top=a.y.max(b.y)
+        if arc {
+            // Enclose the full circle and both rounded endpoints.
+            let radius=(offset.x*offset.x+offset.y*offset.y).sqrt()
+            left=left.min(a.x+offset.x-radius)
+            right=right.max(a.x+offset.x+radius)
+            bottom=bottom.min(a.y+offset.y-radius)
+            top=top.max(a.y+offset.y+radius)
+        }
+        let local= !groups.bins.is_empty() && width<=2.0 && right-left<=12.0 && top-bottom<=12.0
+        let candidates=if local {groups.bins[seat_cell((bottom+top)*0.5)*16+seat_cell((left+right)*0.5)].view_of()} else {groups.all.view_of()}
+        for j in candidates {
+            let s=plan.counterbores[j]
+            if !probes[j].is_empty() && layer.part+1==s.part && w.e>0.0 && line.kind!=.Support && line.kind!=.Brim && line.kind!=.Skirt {
+                let extent=s.half_window_mm+0.211+width*0.5
+                if left<=s.x+extent && right>=s.x-extent && top>=s.y-extent && bottom<=s.y+extent {
+                    land_bead(mut probes[j],a,b,offset,cw,width,left,right,bottom,top)
+                }
+            }
+            if !arc && line.kind==.Bridge && w.e>0.0 && layer.part+1==s.part && line.intent_id.to_u64()==s.passage &&
+                (a.x-s.x).abs()<=s.half_window_mm+0.002 && (a.y-s.y).abs()<=s.half_window_mm+0.002 &&
+                micron(width)==420 && take_seat_line(mut expected[j],a,b) {
+                checks[j].bridge_moves+=1
+                if checks[j].after_film {continue}
+            }
+            // Keep the full recess protected from support even after a
+            // smaller shaft has already established the minimum opening.
+            let bound=checks[j].path_mm.max(s.recess_mm)
+            if number<s.first_layer {bound=bound.max(checks[j].head.path_mm)}
+            let r=(bound+width)*0.5+0.001
+            if left>s.x+r || right<s.x-r || bottom>s.y+r || top<s.y-r {continue}
+            let gap=shaft_distance(XY{x:s.x,y:s.y},a,b,offset,cw)*2.0-width
+            if line.kind==.Support && gap<(if number<s.first_layer {s.recess_mm} else {s.bore_mm}) {
+                reject("Support intrudes into a protected bolt recess on layer $number.")?
+            }
+            let size=lower_mm(gap)
+            if number<s.first_layer && size<checks[j].head.path_mm {
+                checks[j].head.path_mm=size
+                checks[j].head.clear_mm=checks[j].head.clear_mm.min(size)
+                checks[j].head.tight_layer=number
+            }
+            if size<checks[j].path_mm {
+                checks[j].path_mm=size
+                checks[j].clear_mm=checks[j].clear_mm.min(size)
+                checks[j].tight_layer=number
+                checks[j].role=label(line.kind)
+            }
+        }
+    }
+    while obj<plate.objects.len() {
+        for k in index..plate.objects[obj].lines.len() {
+            if !plate.objects[obj].lines[k].dry {reject("Missing deposit in passage check on layer $number.")?}
+        }
+        obj+=1
+        index=0
+    }
+    for j in 0..expected.len() {
+        for bank in expected[j] {if !bank.dry {reject("Missing counterbore bridge stroke on layer $number.")?}}
+        if !probes[j].is_empty() {checks[j].landing=landing_result(probes[j],number)}
+        checks[j].layers_checked+=1
+    }
+    if !plate.decisions.is_empty() {record_backing(plate,number,mut checks)?}
+}
+
+fn finish_passages(plan:Plan,checks:Vec<PassageCheck>,preview:bool) needs {std.sys.Stdio} fails {std.Malformed} {
+    if checks.len()!=plan.counterbores.len() {reject_input("Incomplete counterbore clearance check.")?}
+    for j in 0..checks.len() {
+        let g=checks[j]
+        let s=plan.counterbores[j]
+        let count=if g.after_film {(2.0*s.half_window_mm/0.38).round().to_u64()} else {6*s.rows}
+        if g.tight_layer==0 || g.layers_checked!=plan.layers || g.bridge_moves!=count || g.clear_mm<=0.0 {
+            reject_input("Counterbore ${j+1} has no verified open passage.")?
+        }
+        if g.head.tight_layer==0 {reject_input("Missing head recess deposits for counterbore ${j+1}.")?}
+        if !preview && head_blocked(g.head) {
+            if !s.pocket.measured {reject_input("Bolt passage ${g.passage} has no verified flat shoulder. Cannot check head clearance.")?}
+            reject_input("Bolt passage ${g.passage} needs head space Ø${g.head.required_mm} mm, depth ${g.head.required_depth_mm} mm. Nominal recess Ø${mm3dp(g.head.clear_mm)} mm, depth ${mm3dp(g.head.depth_mm)} mm.")?
+        }
+        if !preview && g.required_mm>g.clear_mm {
+            reject_input("Bolt passage ${g.passage} requires Ø${g.required_mm} mm. Nominal clearance is Ø${mm3dp(g.clear_mm)} mm. Tightest path at layer ${g.tight_layer} (${g.role}).")?
+        }
+    }
+}
+// Exact distance to a line or the circular part of a G2/G3 sweep.
+// Include the rounded endpoint even if it is slightly off the circle.
+fn shaft_distance(center:XY,a:XY,b:XY,offset:XY,clockwise:bool) -> f64 {
+    if offset.x==0.0 && offset.y==0.0 {return segment_distance_sq(center,a,b).sqrt()}
+    let origin=XY{x:a.x+offset.x,y:a.y+offset.y}
+    let sweep=directed_sweep(a,b,offset,clockwise)
+    let r=dist(a,origin)
+    let d=dist(center,origin)
+    let nearest=dist(center,a).min(dist(center,b))
+    if d==0.0 || directed_sweep(a,center,offset,clockwise).abs()<=sweep.abs() {
+        nearest=nearest.min((r-d).abs())
+    }
+    nearest
+}
+
+fn passage_blocked(checks:Vec<PassageCheck>) -> bool {
+    for g in checks {if g.required_mm>g.clear_mm || head_blocked(g.head) {return true}}
+    false
+}

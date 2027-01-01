@@ -1,0 +1,241 @@
+namespace engineering_slicer
+
+// Union of the central box and the two diagonal strips in WipeTower.cpp.
+// The four exposed end faces are bisected by the original box corners.
+fn rib_corners(w:f64,d:f64,rib:f64) -> Vec<XY> {
+    let box = rib_scaled(XY{x:w,y:d})
+    let w = box.x
+    let d = box.y
+    let diag = (w*w+d*d).sqrt()
+    let x = (50000.0*rib*d/diag).round()/100000.0
+    let y = (50000.0*rib*w/diag).round()/100000.0
+    let a = ((x+y*w/d)*100000.0).round()/100000.0
+    let b = ((y+x*d/w)*100000.0).round()/100000.0
+    [XY{x:0.0,y:b},XY{x:-x,y},XY{x,y:-y},XY{x:a,y:0.0},
+     XY{x:w-a,y:0.0},XY{x:w-x,y:-y},XY{x:w+x,y},XY{x:w,y:b},
+     XY{x:w,y:d-b},XY{x:w+x,y:d-y},XY{x:w-x,y:d+y},XY{x:w-a,y:d},
+     XY{x:a,y:d},XY{x:x,y:d+y},XY{x:-x,y:d-y},XY{x:0.0,y:d-b}]
+}
+
+fn rib_scaled(p:XY) -> XY {
+    XY {x:(p.x/0.00001).to_i64().to_f64()*0.00001,y:(p.y/0.00001).to_i64().to_f64()*0.00001}
+}
+
+fn rib_fillet(mut out:Vec<XY>,a:XY,b:XY,c:XY) {
+    let l = dist(a,b)
+    let r = dist(b,c)
+    if l<=1e-6 || r<=1e-6 { out.push(b);return }
+    let x = (b.x-a.x)/l
+    let y = (b.y-a.y)/l
+    let u = (c.x-b.x)/r
+    let v = (c.y-b.y)/r
+    let cos = (x*u+y*v).to_f32().to_f64()
+    if cos.abs()>=0.866025403784 { out.push(b);return }
+    let t = (l.min(r)/2.1).min(2.0).to_f32().to_f64()
+    let left = tower_between(b,a,t/l)
+    let right = tower_between(b,c,t/r)
+    let sign = if x*v-y*u<0.0 { -1.0 } else { 1.0 }
+    let angle = std.f64.atan2((1.0-cos*cos).sqrt(),cos).to_f32().to_f64()*0.5
+    let dis = sign*t/std.f64.sin(angle)/dist(left,right)
+    let raw = XY{x:b.x-(right.y-left.y)*dis,y:b.y+(right.x-left.x)*dis}
+    let center = rib_scaled(raw)
+    let radius = (dist(left,raw)/0.00001).to_i64().to_f64()
+    let p = rib_scaled(left)
+    let q = rib_scaled(right)
+    let start = std.f64.atan2(p.y-center.y,p.x-center.x)
+    if start<0.0 { start+=2.0*std.f64.PI }
+    let sweep = std.f64.atan2(q.y-center.y,q.x-center.x)-start
+    if sweep< -std.f64.PI { sweep+=2.0*std.f64.PI }
+    for j in 0..20u64 {
+        let theta = (start+(j.to_f64()/20.0).to_f32().to_f64()*sweep).to_f32().to_f64()
+        let (s,co) = std.f64.sin_cos(theta)
+        out.push(tower_grid(XY{x:center.x+co.to_f32().to_f64()*radius*0.00001,y:center.y+s.to_f32().to_f64()*radius*0.00001}))
+    }
+    out.push(q)
+}
+
+// generate_support_wall_new uses the box directly for an unribbed wall.
+// With skip points disabled the original polygon goes to the fitter
+// without the float round trip used to cut an opening.
+fn tower_wall(t:PrimeTower,layer:u64,arcs:bool) -> TowerWall {
+    let w=t.width
+    let d=t.depth
+    let gap=2.5*t.line
+    let left=layer%4==0 || layer%4==3
+    let pos=if layer%2==0 { t.line } else { d-t.pitch }
+    let trail=Vec.new<XY>()
+    let step=gap
+    if t.rib==0.0 {
+        trail=[XY{x:w,y:0.0},XY{x:w,y:d},XY{x:0.0,y:d},XY{x:0.0,y:0.0}]
+    } else {
+        let base=rib_corners(w,d,t.rib)
+        let inset=if t.fillet { (dist(base[2],base[3])/2.1).min(2.0) } else { 0.0 }
+        step=(0.45*(w-base[3].x*2.0-2.0*inset)).max(0.0).min(gap)
+        if t.fillet {trail=rounded_ribs(base,w,d)}
+        else {for n in 0..16u64 {trail.push(base[(n+4)%16])}}
+    }
+    let wall=TowerWall {}
+    if !t.openings {
+        let start=0u64
+        if t.rib>0.0 {
+            for k in 1..trail.len() {
+                if trail[k].y<trail[start].y || (trail[k].y==trail[start].y && trail[k].x>trail[start].x) { start=k }
+            }
+            start=(start+1)%trail.len()
+        }
+        let loop_path=Vec.new<XY>()
+        for j in 0..=trail.len() {
+            let p=trail[(j+start)%trail.len()]
+            let q=XY{x:(p.x*100000.0).round(),y:(p.y*100000.0).round()}
+            wall.contour.push(q)
+            loop_path.push(XY{x:q.x*0.00001,y:q.y*0.00001})
+        }
+        fit_tower_wall(mut wall,loop_path,arcs)
+        return move wall
+    }
+    let split:Vec<XY>=[XY{x:w*0.5,y:0.0},XY{x:w*0.5+step,y:0.0}]
+    for p in trail {split.push(p)}
+    split.push(XY{x:0.5*w-step,y:0.0})
+    split.push(XY{x:0.5*w,y:0.0})
+    cut_tower_opening(move split,w,pos,gap,left,arcs)
+}
+
+fn rounded_ribs(base:Vec<XY>,w:f64,d:f64) -> Vec<XY> {
+    let trail = Vec.new<XY>()
+    // The union with the box can leave a short edge on either side
+    // of a corner. Keep both intersections until the offset pass.
+    let corner_points = Vec.new<XY>()
+    for n in 0..16u64 {
+        let i = (n+4)%16
+        corner_points.clear()
+        rib_fillet(mut corner_points,base[(i+15)%16],base[i],base[(i+1)%16])
+        if i%4==2 {
+            let a = trail[trail.len()-1]
+            let b = corner_points[0]
+            let corner = XY{x:if i==6 || i==10 { w } else { 0.0 },y:if i>=10 { d } else { 0.0 }}
+            if (a.x-b.x).abs()>1e-9 && (a.y-b.y).abs()>1e-9 {
+                let u = tower_grid(tower_between(a,b,(corner.x-a.x)/(b.x-a.x)))
+                let v = tower_grid(tower_between(a,b,(corner.y-a.y)/(b.y-a.y)))
+                let first = if i==6 || i==14 { v } else { u }
+                let last = if i==6 || i==14 { u } else { v }
+                if dist(a,first)<dist(a,last) {
+                    trail.push(first)
+                    if dist(first,corner)>0.0 && dist(last,corner)>0.0 { trail.push(corner) }
+                    trail.push(last)
+                }
+            }
+        }
+        let start = trail.len()
+        for p in corner_points { trail.push(p) }
+        // The second union uses the float-scaled box. Clip the ends of
+        // the two inset straight edges where that box overlaps the arcs.
+        let end = trail.len()-1
+        if (i==7 || i==8) && end==start+20 {
+            let idx = if i==7 { end } else { start }
+            let p = trail[idx]
+            let q = trail[if i==7 {idx-1} else {idx+1}]
+            if p.x<w && q.x>w { trail[idx]=tower_grid(tower_between(p,q,(w-p.x)/(q.x-p.x))) }
+        }
+        if (i==11 || i==12) && end==start+20 {
+            let idx = if i==11 { end } else { start }
+            let p = trail[idx]
+            let q = trail[if i==11 {idx-1} else {idx+1}]
+            if p.y<d && q.y>d { trail[idx]=tower_grid(tower_between(p,q,(d-p.y)/(q.y-p.y))) }
+        }
+
+    }
+    move trail
+}
+
+fn cut_tower_opening(move trail:Vec<XY>,w:f64,pos:f64,gap:f64,left:bool,arcs:bool) -> TowerWall {
+    let wall = TowerWall {}
+    for p in mut trail {
+        p.x=p.x.to_f32().to_f64()
+        p.y=p.y.to_f32().to_f64()
+    }
+    // Cast the horizontal ray from the wipe start, then walk the actual
+    // contour on both sides. A gap can extend onto the adjacent fillet.
+    for i in 1..trail.len() {
+        let a = trail[i-1]
+        let b = trail[i]
+        if (a.y>pos)==(b.y>pos) { continue }
+        let dx = b.x.to_f32()-a.x.to_f32()
+        let dy = b.y.to_f32()-a.y.to_f32()
+        let x = if left { 0.0f32 } else { w.to_f32() }
+        let num = dx*(pos.to_f32()-a.y.to_f32())-dy*(x-a.x.to_f32())
+        let hit = XY{x:(x+(num.to_f64()/dy.to_f64()).to_f32()).to_f64(),y:pos.to_f32().to_f64()}
+        if (left && hit.x>0.0) || (!left && hit.x<w) { continue }
+        let before = i-1
+        let after = i
+        let p = hit
+        let q = hit
+        let remain = gap
+        while before>0 && dist(p,trail[before])<remain {
+            remain=(remain.to_f32()-rib_distance(p,trail[before])).to_f64()
+            p=trail[before]
+            before-=1
+        }
+        p=rib_walk(p,trail[before],remain)
+        remain=gap
+        while after+1<trail.len() && dist(q,trail[after])<remain {
+            remain=(remain.to_f32()-rib_distance(q,trail[after])).to_f64()
+            q=trail[after]
+            after+=1
+        }
+        q=rib_walk(q,trail[after],remain)
+        // WipeTower::insert_points compares squared distance with
+        // EPSILON. Reuse the existing vertex within 0.01 mm, including
+        // in the unbroken outline passed to the brim offsets.
+        let insert_p = rib_distance2(p,trail[before]).to_f64()>=0.0001
+        if insert_p && rib_distance2(p,trail[before+1]).to_f64()<0.0001 {
+            before+=1
+            insert_p=false
+        }
+        let tail = Vec.new<XY>()
+        if rib_distance2(q,trail[after-1]).to_f64()<0.0001 { after-=1 }
+        else if rib_distance2(q,trail[after]).to_f64()>=0.0001 { tail.push(q) }
+        for k in after..trail.len() { tail.push(trail[k]) }
+        // The brim encloses the full contour including the skipped span.
+        let skipped = Vec.new<XY>()
+        for k in before+1..after { skipped.push(rib_grid(trail[k])) }
+        trail.truncate(before+1)
+        if insert_p { trail.push(p) }
+        fit_rib_trail(mut wall,trail,arcs)
+        for xy in skipped { wall.contour.push(xy) }
+        fit_rib_trail(mut wall,tail,arcs)
+        return move wall
+    }
+    fit_rib_trail(mut wall,trail,arcs)
+    move wall
+}
+
+fn fit_rib_trail(mut wall:TowerWall,trail:Vec<XY>,arcs:bool) {
+    let points = Vec.with_capacity<XY>(trail.len())
+    for p in trail {
+        let grid = rib_grid(p)
+        wall.contour.push(grid)
+        points.push(XY{x:grid.x*0.00001,y:grid.y*0.00001})
+    }
+    fit_tower_wall(mut wall,points,arcs)
+}
+
+fn rib_grid(p:XY) -> XY {
+    XY{x:(p.x.to_f32()/0.00001f32).to_i64().to_f64(),y:(p.y.to_f32()/0.00001f32).to_i64().to_f64()}
+}
+
+fn rib_distance2(a:XY,b:XY) -> f32 {
+    let x = b.x.to_f32()-a.x.to_f32()
+    let y = b.y.to_f32()-a.y.to_f32()
+    x*x+y*y
+}
+
+fn rib_distance(a:XY,b:XY) -> f32 {
+    rib_distance2(a,b).to_f64().sqrt().to_f32()
+}
+
+fn rib_walk(a:XY,b:XY,d:f64) -> XY {
+    let size = rib_distance(a,b)
+    if size<=1e-9f32 { return a }
+    let k = d.to_f32()/size
+    XY{x:(a.x.to_f32()+k*(b.x.to_f32()-a.x.to_f32())).to_f64(),y:(a.y.to_f32()+k*(b.y.to_f32()-a.y.to_f32())).to_f64()}
+}

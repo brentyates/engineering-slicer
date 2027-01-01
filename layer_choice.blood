@@ -1,0 +1,93 @@
+namespace engineering_slicer
+
+// Same mesh, pose and sampled axes for both jobs. A new side scan may have
+// different endpoints, a different ordering or even a different run count.
+@derive(std.Json)
+struct LayerOption {
+    missing_top_sections:u64=0
+    layer_mm:f64=0.0, passed:bool=false, reason:str="", bridge_status:str=""
+    full_seconds:f64=0.0, full_grams:f64=0.0, full_sha256:str="", trial_sha256:str=""
+    required_layers:u64=0, test_layers:u64=0, test_height_mm:f64=0.0, command_count:u64=0
+    limiting_opening:str="", margin_mm:f64=0.0
+    full_pins:Vec<PinAudit> = [], test_pins:Vec<PinAudit> = []
+}
+
+fn on_grid(source:DetailGoal,step:f64) -> DetailGoal {
+    let g=source.clone()
+    g.through_mm=0.0
+    for t in mut g.pins {
+        t.opening.through_mm=side_cover(t.opening.high_mm,step)
+        g.through_mm=g.through_mm.max(t.opening.through_mm)
+    }
+    if g.target.purpose=="pin" {
+        g.target.opening.through_mm=side_cover(g.target.opening.high_mm,step)
+        g.through_mm=g.target.opening.through_mm
+    }
+    move g
+}
+
+fn layer_option(r:DetailReport,step:f64) -> LayerOption {
+    let row=LayerOption{missing_top_sections:r.missing_top_sections,layer_mm:step,passed:r.passed,reason:r.reason.clone(),bridge_status:r.bridge.status.clone(),
+        full_seconds:r.full_seconds,full_grams:r.full_grams,full_sha256:r.full_sha256.clone(),trial_sha256:r.trial_sha256.clone(),
+        required_layers:r.required_layers,test_layers:r.chosen.layers,test_height_mm:r.chosen.height_mm,command_count:r.chosen.command_count,
+        full_pins:r.reference_pins.clone(),test_pins:r.chosen.pins.clone()}
+    if r.reference_pin.checked {
+        if row.full_pins.is_empty() {row.full_pins.push(r.reference_pin.clone())}
+        row.limiting_opening=r.reference_pin.label.clone()
+        row.margin_mm=r.reference_pin.margin_mm
+    }
+    if r.chosen.pin.checked {
+        if row.test_pins.is_empty() {row.test_pins.push(r.chosen.pin.clone())}
+        if r.chosen.pin.margin_mm<row.margin_mm {
+            row.limiting_opening=r.chosen.pin.label.clone()
+            row.margin_mm=r.chosen.pin.margin_mm
+        }
+    }
+    move row
+}
+
+// The order is always fine, standard. Equal scores retain the input grid.
+fn prefer_fine(f:LayerOption,s:LayerOption,policy:str,original:f64) -> bool {
+    if f.passed!=s.passed {return f.passed}
+    if f.passed {
+        if policy=="fine" {return true}
+        if policy=="clearance" && (f.margin_mm-s.margin_mm).abs()>1e-9 {return f.margin_mm>s.margin_mm}
+        if policy=="time" && (f.full_seconds-s.full_seconds).abs()>1e-6 {return f.full_seconds<s.full_seconds}
+    }
+    original==0.12
+}
+
+fn layer_decision(f:LayerOption,s:LayerOption,policy:str) -> str {
+    if !f.passed && !s.passed {return "Neither plan passed. Original settings retained."}
+    if !f.passed || !s.passed {return "Only this plan passed the full and short checks."}
+    if policy=="fine" {return "Both passed. Chose the smaller layer height."}
+    if policy=="clearance" && (f.margin_mm-s.margin_mm).abs()>1e-9 {return "Both passed. Chose the larger minimum radial margin."}
+    if policy=="time" && (f.full_seconds-s.full_seconds).abs()>1e-6 {return "Both passed. Chose the shorter estimated full print."}
+    "Both passed with equal scores. Kept the original layer height."
+}
+
+fn detail_search(board:Board,source:Job,scripts:MachineScripts,goal:DetailGoal) -> DetailResult needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    if goal.layer_choice=="current" {return detail_at_layer(board,source,scripts,goal)?}
+    if request_pins(goal).is_empty() || !among(["fine","clearance","time"],goal.layer_choice) ||
+        (source.layer!=0.12 && source.layer!=0.20) || source.finish.end!=0 || source.finish.start!=0 ||
+        source.top<5 || source.bottom<5 || !source.classic_walls || (source.support && source.support_base!="strand") {
+        reject("Compare pins with Classic walls, five or more top and bottom layers, no layer finish band and either Strand or no support")?
+    }
+    let timer=std.time.Timer.start()
+    let job=source.clone()
+    job.layer=0.12
+    let fine=detail_at_layer(board,job,scripts,on_grid(goal,job.layer))?
+    job.layer=0.20
+    let standard=detail_at_layer(board,job,scripts,on_grid(goal,job.layer))?
+    let a=layer_option(fine.report,0.12)
+    let b=layer_option(standard.report,0.20)
+    let first=prefer_fine(a,b,goal.layer_choice,source.layer)
+    let result=if first {move fine} else {move standard}
+    result.report.source_layer_mm=source.layer
+    if result.report.passed {result.report.selected_layer_mm=if first {0.12} else {0.20}}
+    result.report.decision=layer_decision(a,b,goal.layer_choice)
+    result.report.comparison.push(move a)
+    result.report.comparison.push(move b)
+    result.report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move result
+}

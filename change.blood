@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+fn change_digest() -> str { "BD8DE5F4E33B9F66281D77CC493C394EC6B9118BC6BCE38CDD2AE1B9AE208689" }
+
+// Single nozzle X1C, standard 1.75 mm Generic PLA. This expander accepts
+// only the resolved change script of the pinned Studio profile.
+fn change_template(conf:Options) -> str needs { std.sys.Stdio } fails { std.Malformed,std.json.Bad } {
+    let ids = std.json.decode<Vec<str>>(opt(conf,"filament_settings_id","[]"))?
+    if ids.len()!=2 || ids[0]!="Generic PLA" || ids[1]!="Generic PLA" { reject("Expected two Generic PLA presets")? }
+    for key in ["filament_diameter","filament_max_volumetric_speed","nozzle_temperature","nozzle_temperature_range_high","retract_length_toolchange"] {
+        let expected = match key { "filament_diameter"=>"1.75","filament_max_volumetric_speed"=>"12","nozzle_temperature"=>"220","nozzle_temperature_range_high"=>"240",_=>"2" }
+        let values = std.json.decode<Vec<str>>(opt(conf,key,"[]"))?
+        if values.len()!=2 || values[0]!=expected || values[1]!=expected { reject("Unsupported X1C $key")? }
+    }
+    if first_setting(conf,"default_acceleration","")?!="10000" || first_setting(conf,"initial_layer_acceleration","")?!="500" {
+        reject("Unsupported X1C acceleration")?
+    }
+    pinned_script(opt(conf,"change_filament_gcode",""),change_digest())?
+}
+
+// GCode.cpp get_path_of_change_filament. Search the merged X intervals
+// around the chute, leaving 2 mm on either side and clearing the cutter.
+fn chute_path(parts:Vec<Placement>) -> Vec<XY> {
+    let lo = 54.0
+    let hi = 54.0
+    let left = true
+    for _ in 0..parts.len() {
+        let changed = false
+        for p in parts {
+            let x = p.center_x-0.5*p.size.x
+            if x<30.0 && p.center_y-0.5*p.size.y<30.0 { left=false }
+            let a = x-2.0
+            let b = x+p.size.x+2.0
+            if a<=hi && b>=lo && (a<lo || b>hi) {
+                lo = lo.min(a)
+                hi = hi.max(b)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let path = if lo>0.0 && (left || lo>=30.0) && 54.0-lo<hi-54.0 { lo } else { hi }
+    let y = if path<30.0 { 30.0 } else { 0.0 }
+    [XY {x:path.max(30.0),y},XY {x:path,y},XY {x:path,y:245.0}]
+}
+
+// Studio placeholder expressions use six significant digits.
+fn template_number(x:f64) -> str {
+    if x==0.0 { return "0" }
+    let scale = 1u64
+    while x*scale.to_f64()<100000.0 && scale<1000000000000 { scale *= 10 }
+    let b = std.bytes.Bytes.new()
+    if x<1.0 && (x*scale.to_f64()).round()<scale.to_f64() { b.push_byte(48) }
+    decimal_word(mut b,x,scale)
+    b.to_str() ?? ""
+}
+
+fn change_text(script:str,plan:Plan,index:u64) -> str needs { std.sys.Stdio } fails { std.Malformed } {
+    let swap = plan.tools.changes[index]
+    let z = mm3dp(layer_z(plan,swap.layer-1)+3.0)
+    let next = swap.next-1
+    let feed = (60.0*12.0/(std.f64.PI*0.875*0.875).to_f32().to_f64()).to_u64()
+    let pulse = swap.pulse_mm
+    let code = script.replace("{max_layer_z + 3.0}",z)
+    for which in ["old","new"] {
+        code = code.replace("[${which}_filament_temp]","220").replace("[${which}_retract_length_toolchange]","2")
+        code = code.replace("[${which}_filament_e_feedrate]","$feed").replace("{${which}_filament_e_feedrate}","$feed")
+    }
+    code = code.replace("{nozzle_temperature_range_high[previous_extruder]}","240").replace("{nozzle_temperature_range_high[next_extruder]}","240").replace("[nozzle_temperature_range_high]","240")
+    code = code.replace("[next_extruder]","$next").replace("[initial_layer_acceleration]","500").replace("[default_acceleration]","10000")
+    let path = chute_path(plan.parts)
+    for i in 0..path.len() {
+        code = code.replace("[travel_point_${i+1}_x]",template_number(path[i].x)).replace("[travel_point_${i+1}_y]",template_number(path[i].y))
+    }
+    let excess = (pulse-23.7).max(0.0)
+    code = code.replace("{(flush_length_1 - 23.7) * 0.02}",template_number(excess*0.02))
+    code = code.replace("{(flush_length_1 - 23.7) * 0.23}",template_number(excess*0.23))
+    code = code.replace("{flush_length_1}",template_number(pulse))
+    for i in 2..5u64 {
+        code = code.replace("{flush_length_$i * 0.02}",template_number(pulse*0.02)).replace("{flush_length_$i * 0.18}",template_number(pulse*0.18))
+    }
+    let out = "; FilamentChangeGCodeStart\n"
+    let enabled:Vec<bool> = [true]
+    let last_feed = ""
+    for row in code.lines() {
+        let n = enabled.len()-1
+        if row.starts_with("{if ") {
+            let active = match row {
+                "{if toolchange_count == 2}" => index==1,
+                "{if old_filament_temp > 142 && next_extruder < 255}" | "{if next_extruder < 255}" => true,
+                "{if flush_length_1 > 1}" => pulse>1.0,
+                "{if flush_length_1 > 23.7}" => pulse>23.7,
+                "{if flush_length_2 > 1}" => swap.pulses>=2 && pulse>1.0,
+                "{if flush_length_3 > 1}" => swap.pulses>=3 && pulse>1.0,
+                "{if flush_length_4 > 1}" => swap.pulses>=4 && pulse>1.0,
+                "{if layer_z <= (initial_layer_print_height + 0.001)}" => swap.layer==1,
+                _ => { reject("Unexpected change script condition")?; false }
+            }
+            if enabled[n] && active { out.push("\n") }
+            enabled.push(active && enabled[n])
+        } else if row=="{else}" {
+            enabled[n] = enabled[n-1] && !enabled[n]
+            if enabled[n] { out.push("\n") }
+        } else if row=="{endif}" {
+            enabled.truncate(n)
+            if enabled[n-1] { out.push("\n") }
+        } else if enabled[n] {
+            if row.contains("{") || row.contains("[") { reject("Unresolved filament change value in $row")? }
+            let line = row.clone()
+            if line.starts_with("G1 ") && line.contains(" F") {
+                let f = line.split(" F")[1].split(";")[0].trim().clone()
+                if f==last_feed { line = line.replace(" F$f","") }
+                last_feed = move f
+            }
+            out.push("$line\n")
+            if row=="T$next" { out.push("M73 E${plan.tools.changes.len()-index-1}\n") }
+        }
+    }
+    out.push("; FilamentChangeGCodeEnd\n")
+    move out
+}

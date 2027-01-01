@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+// The single-spool X1C model body uses relative E. Retraction is local to
+// each transfer. A later prime cannot compensate for an earlier missed one.
+@derive(std.Json)
+struct RetractionAudit {
+    checked:bool=false, pulls:u64=0, restores:u64=0, wipe_pulls:u64=0
+    scan_pairs:u64=0, peak_wipe_error_mm:f64=0.0, parked_retracted:bool=false
+}
+
+struct FilamentState {
+    report:RetractionAudit=RetractionAudit{}
+    pulled:bool=false, changed_z:bool=false, deposited:bool=false
+    segments:u64=0, amount:f64=0.0
+}
+
+fn filament_error(layer:u64,detail:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    reject_input("X1C retraction mismatch near layer $layer. $detail")?
+}
+
+fn filament_scan(mut state:FilamentState,body:[u8],pos:u64,n:u64,feed:f32,recovery:bool) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    // Studio restores and immediately retracts at the *old* Z for the
+    // first-layer scan. Both commands inherit the preceding F1800.
+    let block="M976 S1 P1 ; scan model before printing 2nd layer\nM400 P100\nG1 E.8\nG1 E-.8\n"
+    if n!=2 || !recovery || !state.pulled || state.changed_z || state.report.scan_pairs!=0 ||
+       feed!=1800.0 || !at_bytes(body,pos,block) {
+        filament_error(n,"Expected the first-layer scan and its paired 0.8 mm moves.")?
+    }
+    state.report.scan_pairs=1
+    pos+block.len()
+}
+
+fn filament_marker(mut state:FilamentState,start:bool,wiping:bool,n:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if start==wiping || state.pulled || !state.deposited || (start && state.segments!=0) {
+        filament_error(n,"Unexpected wipe boundary.")?
+    }
+    if !start {
+        // Independent five-place E rounding plus one unit for clipping
+        // the nominal 2 mm path on the model grid. Bound long traces too.
+        let error=(state.amount-0.76).abs()
+        let limit=(0.00001+0.000005*state.segments.to_f64()).min(0.0001)
+        if state.segments==0 || error>limit+0.0000001 {
+            filament_error(n,"Wipe must retract 0.76 mm before the final 0.04 mm.")?
+        }
+        state.report.peak_wipe_error_mm=state.report.peak_wipe_error_mm.max(error)
+    }
+}
+
+fn filament_move(mut state:FilamentState,row:[u8],w:MotionWords,wiping:bool,n:u64,at_layer:bool) needs {std.sys.Stdio} fails {std.Malformed} {
+    let xy=w.has_x || w.has_y
+    if wiping {
+        if !w.has_e && !xy && !w.has_z {return}
+        if !xy || !(w.e<0.0 && w.e>= -0.76002) {
+            filament_error(n,"Expected only retracting XY moves during the wipe.")?
+        }
+        state.amount+=(0.0-w.e.to_f64())
+        state.segments+=1
+        return
+    }
+    let tail=state.segments!=0
+    if tail && !std.bytes.eq(row,"G1 E-.04 F1800") {
+        filament_error(n,"Missing 0.04 mm pull after the wipe.")?
+    }
+    if w.has_z {
+        if !state.pulled {filament_error(n,"Z travel needs a complete 0.8 mm retraction.")?}
+        state.changed_z=true
+        return
+    }
+    if !w.has_e {return}
+    if xy {
+        if state.pulled || state.report.restores==0 || w.e<=0.0 {
+            filament_error(n,"Check the restore before deposition and the wipe boundaries.")?
+        }
+        state.deposited=true
+        return
+    }
+    if w.e>0.0 {
+        if !state.pulled || !state.changed_z || !at_layer || !std.bytes.eq(row,"G1 E.8 F1800") {
+            filament_error(n,"Restore exactly 0.8 mm at F1800 after returning to print height.")?
+        }
+        state.pulled=false
+        state.report.restores+=1
+        return
+    }
+    if state.pulled || (!state.deposited && state.report.pulls!=0) || (!tail && !std.bytes.eq(row,"G1 E-.8 F1800")) {
+        filament_error(n,"Expected one complete retraction before travel at F1800.")?
+    }
+    if tail {state.report.wipe_pulls+=1}
+    state.report.pulls+=1
+    state.segments=0
+    state.amount=0.0
+    state.pulled=true
+    state.changed_z=false
+    state.deposited=false
+}
+
+fn filament_finish(mut state:FilamentState,layers:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !state.pulled || !state.changed_z || state.report.restores==0 ||
+       state.report.pulls!=state.report.restores+1 || (layers>1 && state.report.scan_pairs!=1) {
+        filament_error(layers,"Expected the final lift with filament retracted and all earlier restores complete.")?
+    }
+    state.report.checked=true
+    state.report.parked_retracted=true
+}

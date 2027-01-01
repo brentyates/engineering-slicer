@@ -1,0 +1,93 @@
+namespace engineering_slicer
+
+test "first footprint uses plate coordinates and excludes lifts and dry travel" {
+    provide {std.sys.Host} {
+        let src=replay_sample()?
+        let text=src.replace("G1 X88 Y113","G1 X75 Y105\nG1 X88 Y111").replace("G1 X89 Y113 E.035","G1 X89 Y111 E.035")
+        let r=read_x1c(replay_zip(text,"supertack_plate")?,replay_fixture(),false,"")?
+        let f=r.x1c_audit.footprint
+        assert f.checked && f.deposits==1 && f.arcs==0
+        assert f.min_y==113.0 && f.max_y==113.0 && f.min_x==88.0 && f.max_x==89.0
+        assert f.left_mm==0.0 && f.front_mm==0.0 && f.right_mm==79.0 && f.back_mm==30.0
+        assert r.x1c_audit.motion.min_x==75.0 && r.x1c_audit.motion.min_y==105.0
+    }
+}
+
+test "first footprint rejects displaced extrusion despite a fresh checksum" {
+    provide {std.sys.Host} {
+        let src=replay_sample()?
+        let scripts=replay_fixture()
+        for bad in [src.replace("G1 X88 Y113","G1 X87.998 Y113"),
+            src.replace("X89 Y113","X168.002 Y113"),
+            src.replace("X89 Y113","X89 Y110.998"),
+            src.replace("X89 Y113","X89 Y141.002")] {
+            assert bad!=src
+            let _ok=checked_plate(replay_zip(bad,"supertack_plate")?)?
+            let r:Option<Evidence>=try read_x1c(replay_zip(bad,"supertack_plate")?,scripts,false,"")
+            assert r.is_none()
+        }
+        let tiny=src.replace("G1 X88 Y113","G1 X87.999 Y113")
+        let a=read_x1c(replay_zip(tiny,"supertack_plate")?,scripts,false,"")?
+        let f=a.x1c_audit.footprint
+        assert f.checked && f.minimum_mm<0.0 && f.minimum_mm>= -f.rounding_mm
+        assert f.closest_edge=="left"
+        let o=arguments(["inspect","changed.gcode.3mf","--x1c-audit","true"])?
+        let issue=input_issue(std.u64.MAX,"X1C first-layer extrusion crosses the back edge of the G29 leveling area by 1 mm.",o,"inspect")
+        assert issue.contains("leveling_coverage") && issue.contains("Do not print")
+    }
+}
+
+test "first footprint includes interior extrema on directed arcs and full turns" {
+    provide {std.sys.Host} {
+        let src=replay_sample()?
+        let scripts=replay_fixture()
+        // Endpoints are legal for both sweeps. Only the longer one bows
+        // left of X88. Source and packaged program have the same checksum.
+        let normal=src.replace("G1 X89 Y113 E.035","G3 X89 Y114 I0 J1 E.12")
+        let r=read_x1c(replay_zip(normal,"supertack_plate")?,scripts,false,"")?
+        let f=r.x1c_audit.footprint
+        assert f.arcs==1 && f.deposits==1 && f.min_x==88.0 && f.max_x==89.0 && f.max_y==116.0
+        for arc in ["G2 X89 Y114 I0 J1 E.36","G2 X88 Y113 I0 J1 E.48","G3 X88 Y113 I0 J1 E.48"] {
+            let changed=src.replace("G1 X89 Y113 E.035",arc)
+            let a:Option<Evidence>=try read_x1c(replay_zip(changed,"supertack_plate")?,scripts,false,"")
+            assert a.is_none()
+        }
+        let inside=src.replace("G1 X88 Y113","G1 X90 Y113").replace("G1 X89 Y113 E.035","G3 X90 Y113 I0 J1 E.48")
+        let a=read_x1c(replay_zip(inside,"supertack_plate")?,scripts,false,"")?
+        let q=a.x1c_audit.footprint
+        assert q.checked && q.arcs==1 && q.min_x==89.0 && q.max_x==91.0 && q.min_y==115.0 && q.max_y==117.0
+    }
+}
+
+test "first footprint excludes higher layers and checks rounded G29 fields" {
+    provide {std.sys.Host} {
+        let text="; CHANGE_LAYER\nG1 X90 Y116 Z.2 F3000\nG1 X91 E.03\nG1 X89 E-.1\n; CHANGE_LAYER\nG1 Z.4\nG1 X51 E.04\n"
+        let f=FirstFootprint{}
+        let a=replay_finish_grid(text,2,2,2,MachineScripts{},WallLimit{},0.2,FinishAxis{},mut f)?
+        let limits=planned_leveling([88.000045f64,113.00049,80.00006,30.00001])?
+        assert limits[0]==88.0 && limits[1]==113.0 && limits[2]==80.0001 && limits[3]==30.0
+        check_footprint(mut f,limits)?
+        assert a.min_x==51.0 && f.min_x==90.0 && f.deposits==1 && f.minimum_mm==2.0 && f.checked
+    }
+}
+
+test "first footprint expands for experimental support roots without losing the original area" {
+    provide {std.sys.Host} {
+        let sample=FirstFootprint{deposits:74,min_x:114.0,min_y:111.098,max_x:142.0,max_y:141.22}
+        let area:Vec<f64>=[114.75,114.75,26.5,26.5]
+        cover_experimental(mut area,sample)?
+        let fields=planned_leveling(area)?
+        assert fields[0]==113.7 && fields[1]==110.8 && fields[2]==28.6 && fields[3]==30.7
+        check_footprint(mut sample,fields)?
+        assert sample.minimum_mm>0.279 && sample.minimum_mm<0.281
+        let ordinary:Vec<f64>=[100.00001,111.0,48.5,32.0]
+        cover_experimental(mut ordinary,sample)?
+        assert ordinary[0]==100.00001 && ordinary[1]==111.0 && ordinary[2]==48.5 && ordinary[3]==32.0
+        let lower:Vec<f64>=[100.00001,114.75,48.5,32.0]
+        cover_experimental(mut lower,sample)?
+        assert lower[0]==100.00001 && lower[2]==48.5 && lower[1]==110.8 && lower[1]+lower[3]>=146.75
+        sample.min_y=22.01
+        let blocked:Option<()>=try cover_experimental(mut area,sample)
+        assert blocked.is_none()
+    }
+}

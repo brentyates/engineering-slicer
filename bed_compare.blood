@@ -1,0 +1,81 @@
+namespace engineering_slicer
+
+// Register the two model traces once by the first layer's XY bounds.
+// Never independently align a later wall, bridge or feature to its match.
+@derive(std.Json)
+struct BedDelta {
+    sample_mm:f64=0.0,reference_mm:f64=0.0,missing:bool=false
+    max_mm:f64=0.0,over_limit:u64=0,uncertain:u64=0,within:bool=false
+}
+
+@derive(std.Json)
+struct BedMatch {
+    motion_checked:bool=false,motion_layers:u64=0,motion_commands:u64=0,feed_layers:u64=0,support_layers:u64=0
+    checked:bool=false,within:bool=false,limit_mm:f64=0.05
+    shift:XY=XY{x:0.0,y:0.0}
+    model:Vec<BedDelta> = [],walls:Vec<BedDelta> = [],bridges:Vec<BedDelta> = []
+    note:str=""
+}
+
+fn trace_middle(trace:WallTrace) -> XY {
+    let lo=trace.marks[0].a
+    let hi=lo
+    for e in trace.marks {
+        lo.x=lo.x.min(e.a.x.min(e.b.x));lo.y=lo.y.min(e.a.y.min(e.b.y))
+        hi.x=hi.x.max(e.a.x.max(e.b.x));hi.y=hi.y.max(e.a.y.max(e.b.y))
+    }
+    tower_between(lo,hi,0.5)
+}
+
+fn bed_delta(sample:WallTrace,reference:WallTrace,shift:XY,z:f64,limit:f64) -> BedDelta {
+    let d=BedDelta{}
+    if sample.marks.is_empty() || reference.marks.is_empty() {
+        d.missing=sample.marks.is_empty()!=reference.marks.is_empty()
+        d.within= !d.missing
+        for e in sample.marks {d.sample_mm+=dist(e.a,e.b)}
+        for e in reference.marks {d.reference_mm+=dist(e.a,e.b)}
+        return move d
+    }
+    let moved=WallTrace{}
+    for e in sample.marks {
+        moved.marks.push(WallMark{a:XY{x:e.a.x+shift.x,y:e.a.y+shift.y},b:XY{x:e.b.x+shift.x,y:e.b.y+shift.y}})
+    }
+    let a=wall_distance(moved,reference,z,limit)
+    let b=wall_distance(reference,moved,z,limit)
+    d.sample_mm=a.length_mm
+    d.reference_mm=b.length_mm
+    d.max_mm=a.max_mm.max(b.max_mm)
+    d.over_limit=a.over_limit+b.over_limit
+    d.uncertain=a.uncertain_intervals+b.uncertain_intervals
+    d.within=d.over_limit==0 && d.uncertain==0
+    move d
+}
+
+fn compare_bed(sample:Vec<BedPlane>,reference:Vec<BedPlane>) -> BedMatch needs {std.sys.Stdio} fails {std.Malformed} {
+    if sample.len()!=3 || reference.len()!=3 || sample[0].model.marks.is_empty() || reference[0].model.marks.is_empty() {
+        reject("Compare two complete sets of three model layers")?
+    }
+    let a=trace_middle(sample[0].model)
+    let b=trace_middle(reference[0].model)
+    let s=BedMatch{checked:true,within:true,shift:XY{x:b.x-a.x,y:b.y-a.y}}
+    for i in 0..3u64 {
+        let z=sample[i].z
+        if (z-reference[i].z).abs()>0.0005 {reject("Sample and reference must have the same model heights")?}
+        s.model.push(bed_delta(sample[i].model,reference[i].model,s.shift,z,s.limit_mm))
+        s.walls.push(bed_delta(sample[i].outer,reference[i].outer,s.shift,z,s.limit_mm))
+        s.bridges.push(bed_delta(sample[i].bridges,reference[i].bridges,s.shift,z,s.limit_mm))
+        if !s.model[i].within || !s.walls[i].within || !s.bridges[i].within {s.within=false}
+    }
+    s.note="First three model heights. One translation by the centers of layer-one model bounds. Both directions on tessellated centerlines. Max is the largest sampled distance. Missing means that only one trace has this role. Within requires no missing roles, excess distances or unresolved intervals. Check length, support, order, E, speed, cooling and fit separately."
+    move s
+}
+
+fn bed_reference(path:str) -> Vec<BedPlane> needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let src=std.sys.Fs.read(path)?
+    let archive=path.ends_with(".3mf") || path.ends_with(".3MF")
+    if !archive && !path.ends_with(".gcode") && !path.ends_with(".GCODE") {reject("Choose a sliced plate reference")?}
+    let code=if archive {checked_plate(move src)?} else {move src}
+    let scene=SupportScene{}
+    let _=bed_paths(code,mut scene)?
+    move scene.bed_layers
+}

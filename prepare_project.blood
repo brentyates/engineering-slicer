@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct PreparationPose {
+    bores:BoreReview=BoreReview{}
+    outline:OutlineCheck=OutlineCheck{}
+    up:str, status:str, reason:str, seconds:f64, grams:f64, support_grams:f64
+    overhang_layers:u64, isolated_mm:f64, walls_checked:bool
+}
+
+@derive(std.Json)
+struct Preparation {
+    passed:bool=false, saved:bool=false, stage:str="orientation", message:str=""
+    plate:str="", support:bool=false, selected_up:str="", predicted_sha256:str=""
+    project_sha256:str="", saved_sha256:str="", elapsed_ms:f64=0.0
+    poses:Vec<PreparationPose> = [], check:ProjectCheck=ProjectCheck{}
+    note:str="Editable project only. Review first layer, overhangs, support removal and fit before separate checked export. Hardware untested."
+}
+
+fn can_prepare(d:Desk) -> bool {
+    !d.preview && !d.job.experimental && can_compare_contact(d.job) && d.job.flow==12.0 &&
+        d.board.items.len()==1 && d.board.items[0].filament==1 && !d.plan.tools.preview_only &&
+        d.studio_config.is_empty() && d.change_script.is_empty()
+}
+
+fn preparation_reason(p:OrientationCost) -> str {
+    if !p.exclusion.is_empty() {return p.exclusion.clone()}
+    if p.status!="estimated" {return p.status.clone()}
+    if !p.within_budget {return "outside budget"}
+    if !p.uses_requested_seams {return "seam change"}
+    pose_contact_issue(p)
+}
+
+// Compare without editing the open part. Only a recommended axis is applied,
+// and its predicted program must survive both Preview and editable restoration.
+fn prepare_part(mut d:Desk,grams:f64,minutes:f64,mut raw:Vec<u8>) -> Preparation needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    if !can_prepare(d) {reject_input("Prepare one ordinary single-spool X1C part before adding local settings.")?}
+    let timer=std.time.Timer.start()
+    let state=snapshot(d)
+    state.job.limit_flow=true
+    state.job.limit_wipes=true
+    let axes=compare_axes(d.board,state.job,grams,minutes,[],true,"")?
+    let r=Preparation{plate:axes.plate.clone(),support:axes.support,selected_up:axes.recommended_up.clone()}
+    let selected=axes.poses.len()
+    for i in 0..axes.poses.len() {
+        let p=axes.poses[i]
+        let reason=preparation_reason(p)
+        if p.orientation==r.selected_up && reason.is_empty() && p.program_sha256.len()==64 {selected=i}
+        r.poses.push(PreparationPose{bores:p.bores.clone(),outline:p.outline.clone(),up:p.orientation.clone(),status:p.status.clone(),reason:move reason,
+            seconds:p.seconds,grams:p.grams,support_grams:p.support_grams,overhang_layers:p.overhang_layers,
+            isolated_mm:p.walls.isolated_mm,walls_checked:p.walls.checked})
+    }
+    if selected==axes.poses.len() {
+        r.message="No orientation passed. Plate unchanged. Compare wall contact and check the process limits."
+        for p in r.poses {
+            if p.outline.attention {
+                r.message="No orientation passed. Plate unchanged. Review the flagged model edges on each axis."
+                break
+            }
+        }
+        axes.apply_limits=true
+        d.orientations=move axes
+    } else {
+        r.predicted_sha256=axes.poses[selected].program_sha256.clone()
+        state.job.orientation=selected.to_i64()
+        state.items[0].axis= -2
+        apply_change(mut d,move state,"Orientation and motion limits applied.",false)?
+        d.gauge_sha256=r.predicted_sha256.clone()
+        slice_for_review(mut d)?
+        review_copy(mut d,0.03,mut raw)
+        let c=d.project_check
+        r.stage="replay"
+        if !c.passed {r.message=c.message.clone()}
+        else if !c.checked_export_available {r.message=c.export_note.clone()}
+        else if std.json.encode(c.bores)!=std.json.encode(axes.poses[selected].bores) {r.message="Round opening measurements changed on replay. Inspect the plate."}
+        else if c.bores.attention {r.message="Review the round openings before accepting this orientation."}
+        else if !c.outline.checked || c.outline.attention || c.outline.part_layers!=c.layers || c.program_sha256!=r.predicted_sha256 || !c.walls.checked || c.walls.attention ||
+                c.walls.isolated_mm>0.0 || c.walls.planes+1!=c.layers || raw.is_empty() {
+            r.message="The reopened program did not confirm the selected pose. Review the plate."
+        } else {
+            r.stage="review"
+            r.passed=true
+            r.project_sha256=hex_digest(std.crypto.sha256(raw))
+            r.message="Prepared ${r.selected_up} up with flow and wipe limits. Program matched after reopening. Inspect Preview."
+        }
+        r.check=c.clone()
+    }
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    d.status=r.message.clone()
+    move r
+}
+
+fn prepare_command(o:Options,root:str) -> Preparation needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    for k in o.data.keys_view() {
+        if !among(["model","plate","support","max_grams","max_minutes","output"],k) {
+            reject_input("Prepare accepts model, plate, support, max_grams, max_minutes and optional output.")?
+        }
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    if !(path.ends_with(".stl") || path.ends_with(".STL") || path.ends_with(".obj") || path.ends_with(".OBJ")) {
+        reject_input("Prepare one STL or OBJ. Use check-project for saved 3MF files.")?
+    }
+    if !among(["supertack","textured-pei"],opt(o,"plate","")) {reject_input("Confirm --plate supertack or --plate textured-pei.")?}
+    let dest=""
+    if o.data.contains("output") {
+        dest=scoped(root,opt(o,"output",""))?
+        if !dest.ends_with(".3mf") || dest.ends_with(".gcode.3mf") || std.sys.Fs.exists(dest)? {
+            reject_input("Choose a new editable .3mf file. Use package-checked separately for printer files.")?
+        }
+    }
+    let grams=real(o,"max_grams",1e9,0.01,50000.0)?
+    let minutes=real(o,"max_minutes",1e9,0.01,50000.0)?
+    let settings=o.clone()
+    let _=settings.data.remove("max_grams")
+    let _=settings.data.remove("max_minutes")
+    let _=settings.data.remove("output")
+    let d=scoped_desk(path,settings,root)?
+    let raw=Vec.new<u8>()
+    let r=prepare_part(mut d,grams,minutes,mut raw)?
+    if r.passed && !dest.is_empty() {
+        if std.sys.Fs.exists(dest)? {reject_input("Choose a new editable .3mf file.")?}
+        std.sys.Fs.write_atomic(dest,raw)?
+        r.saved=true
+        let copy:Option<Vec<u8>>=try std.sys.Fs.read(dest)
+        let digest=if copy is .Some(bytes) {hex_digest(std.crypto.sha256(bytes))} else {""}
+        r.saved_sha256=move digest
+        if r.saved_sha256!=r.project_sha256 {
+            r.passed=false
+            r.stage="readback"
+            r.message="The saved project could not be verified. Do not use this copy."
+        }
+    }
+    move r
+}

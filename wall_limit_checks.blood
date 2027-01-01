@@ -1,0 +1,122 @@
+namespace engineering_slicer
+
+test "wall limit applies to the initial layer, tips and slopes without changing extrusion area" {
+    provide {std.sys.Host} {
+        let o=arguments(["plan","examples/coupon.stl","--experimental","--finish-speed","40"])?
+        let job=to_job(o,"plan","balanced")?
+        let stock=job.clone()
+        stock.finish=WallLimit{}
+        for k in [Kind.Wall,Kind.Overhang,Kind.Tip,Kind.Inner,Kind.Skin,Kind.Support,Kind.Brim] {
+            for i in [0u64,3] {
+                let normal=extrusion_rate(stock,k,i,0.2,40,0.0)
+                let r=extrusion_rate(job,k,i,0.2,40,0.0)
+                assert r.area==normal.area
+                if k==.Wall || k==.Overhang {assert r.nominal==2400.0 && r.feed==2400}
+                else {assert r.nominal==normal.nominal && r.feed==normal.feed}
+            }
+        }
+        let slow=Stroke{kind:.Overhang,speed:12.0,a:XY{x:0.0,y:0.0},b:XY{x:2.0,y:0.0}}
+        assert wall_rate(job,slow,1,0.2,40,0.0).nominal==720.0
+        job.finish=WallLimit{speed:10,start:2,end:2}
+        assert extrusion_rate(job,.Tip,1,0.2,40,0.0).feed==600
+        assert extrusion_rate(job,.Wall,0,0.2,40,0.0).feed==3000
+        assert extrusion_rate(job,.Wall,2,0.2,40,0.0).feed>2400
+    }
+}
+
+test "wall limit rejects missing opt-in, unsupported printer, partial and stale ranges" {
+    provide {std.sys.Host} {
+        let path="examples/coupon.stl"
+        let missing:Option<Desk>=try workspace_for(path,arguments(["studio",path.clone(),"--finish-speed","40"])?)
+        let wrong:Option<Desk>=try workspace_for(path,arguments(["studio",path.clone(),"--experimental","--finish-speed","40","--machine","p1s"])?)
+        assert missing.is_none() && wrong.is_none()
+        for v in ["0","9","121","-1","40.5"] {
+            let invalid:Option<Desk>=try workspace_for(path,arguments(["studio",path.clone(),"--experimental","--finish-speed",v.clone(),"--finish-start","1","--finish-end","20"])?)
+            assert invalid.is_none()
+        }
+        for v in ["0","9","41"] {
+            let invalid:Option<Desk>=try workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--finish-speed","40","--finish-start","10","--finish-end",v.clone()])?)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "wall limit checks inherited feed and arcs at inclusive boundaries" {
+    provide {std.sys.Host} {
+        let src="; CHANGE_LAYER\nG1 X90 Y100 Z.2 F18000\n; FEATURE: Outer wall\nG1 X110 E.1 F6000\n; CHANGE_LAYER\nG1 Z.4\nG1 F2400\nG1 X100 E.1\n; FEATURE: Overhang wall\nG2 X90 Y100 I-5 J0 E.2\n; FEATURE: Inner wall\nG1 X80 E.1 F4800\n; CHANGE_LAYER\nG1 Z.6\n; FEATURE: Outer wall\nG1 X70 E.1\n"
+        let limit=WallLimit{speed:40,start:2,end:2}
+        let a=replay_wall_limit(src,3,3,5,MachineScripts{},limit)?
+        assert a.walls.moves==4 && a.walls.selected_moves==2 && a.walls.peak_mm_s==100.0
+        assert a.walls.selected_peak_mm_s==40.0 && a.walls.selected_peak_layer==2
+        check_finish_moves(limit,a.walls,2)?
+        let wrong:Option<()>=try check_finish_moves(limit,a.walls,3)
+        let empty:Option<()>=try check_finish_moves(limit,WallFeedAudit{},0)
+        assert wrong.is_none() && empty.is_none()
+        for bad in [src.replace("G1 F2400\n",""),src.replace("G2 X90","G2 F2400.1 X90")] {
+            let rejected:Option<MotionAudit>=try replay_wall_limit(bad,3,3,5,MachineScripts{},limit)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "wall limit Prepare changes survive project settings and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z"])?)?
+        assert tools_list().contains("finish_start")
+        wall_limit_form(mut d,"finish_speed=35&finish_start=5&finish_end=14")?
+        assert d.job.experimental && d.job.finish.speed==35 && d.job.finish.end==14
+        for bad in ["finish_speed=20&finish_start=3","finish_speed=40&finish_end=9","finish_speed=40&finish_speed=50","finish_speed=40&finish_start=1&finish_end=45","finish_speed=40&output=x"] {
+            let rejected:Option<()>=try wall_limit_form(mut d,bad)
+            assert rejected.is_none() && d.job.finish.speed==35 && d.undo.len()==1
+        }
+        let o=arguments(["plan",path.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        let restored=to_job(o,"plan","balanced")?
+        assert std.json.encode(restored.finish)==std.json.encode(d.job.finish)
+        wall_limit_form(mut d,"remove=yes")?
+        assert d.job.finish.speed==0
+        history(mut d,true)?
+        assert d.job.finish.speed==35
+        wall_limit_form(mut d,"finish_speed=40&finish_start=&finish_end=")?
+        assert d.job.finish.start==0 && d.job.finish.end==0
+    }
+}
+
+test "wall limit coupon replays capped walls through Preview and CLI" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let path="examples/coupon.stl"
+            let o=arguments(["package",path.clone(),"--experimental","--orientation","z","--finish-speed","40","--plate","supertack"])?
+            let d=workspace_for(path,o)?
+            command(mut d,"slice")?
+            assert d.stats.x1c_motion.walls.selected_peak_mm_s<=40.0
+            let code=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+            let data=Vec.new<u8>()
+            let run=execute_job("package",o,"",true,mut data)?
+            assert checked_plate(move data)?==code
+            let a=run.stats.x1c_motion.walls
+            assert a.selected_moves==a.moves && a.moves>0 && a.moves==run.stats.finish_moves
+            let t=finish_trace(code,40.0)?
+            assert t.outer.above_cap_e_mm==0.0 && t.overhang.above_cap_e_mm==0.0
+        }
+    }
+}
+
+test "wall limit retains the control cooling schedule inside and outside the selected range" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let a=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--cooling-seconds","15"])?)?
+        let b=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--cooling-seconds","15",
+            "--finish-speed","30","--finish-start","7","--finish-end","22"])?)?
+        slice_plate(mut a)?
+        slice_plate(mut b)?
+        assert a.layers.len()==40 && b.layers.len()==40 && a.stats.strokes==b.stats.strokes
+        let cooled=0u64
+        for i in 0..a.layers.len() {
+            assert a.layers[i].cooling_feed==b.layers[i].cooling_feed
+            if i>=6 && i<22 && a.layers[i].cooling_feed>0 {cooled+=1}
+        }
+        assert cooled>0 && a.stats.filament_mm==b.stats.filament_mm
+    }
+}

@@ -1,0 +1,76 @@
+namespace engineering_slicer
+
+fn wall_fixture(y:str,extra:bool) -> str {
+    let code=contact_case("G1 Y$y\nG1 X20 E1")
+    code=code.replace("M83\n","M83\n; MACHINE_START_GCODE_END\n")
+    code=code.replace("; Z_HEIGHT: 0.2","M73 L1\n; Z_HEIGHT: 0.2")
+    let insert=if extra {"; Z_HEIGHT: 0.3\n; LAYER_HEIGHT: 0.1\nM73 L2\n; FEATURE: Support\nG1 X40 Y40 Z0.3\nG1 X50 E1\n; CHANGE_LAYER\nM73 L3\n; FEATURE: Inner wall\n"} else {"M73 L2\n"}
+    code.replace("; Z_HEIGHT: 0.4","${insert}; Z_HEIGHT: 0.4")
+}
+
+test "wall comparison uses physical intervals across extra support planes and preserves warning direction" {
+    provide {std.sys.Host} {
+        let a=wall_fixture("11",false)
+        let b=wall_fixture("10",true)
+        let v=wall_comparison(a,b)?
+        assert v.aligned && !v.exact && v.candidate.layers==2 && v.reference.layers==3
+        assert v.candidate.planes==1 && v.reference.planes==1 && v.warnings.len()==1
+        assert v.warnings[0].candidate.layer==2 && v.warnings[0].reference.layer==3
+        assert v.warnings[0].z_mm==0.4 && v.more==1 && v.new_warnings==1
+        assert v.largest_increase_layer==2 && (v.delta_mm-10.0).abs()<0.001
+        let wide=wall_comparison(a.replace("X20 E1","X22 E1"),b)?
+        assert wide.aligned && wide.extent_warning && wide.extent_layer==2 && wide.extent_reference_layer==3
+        assert wide.extent_z_mm==0.4 && wide.max_extent_change_mm==2.0
+        let reverse=wall_comparison(b,a)?
+        assert reverse.aligned && reverse.less==1 && reverse.cleared==1 && reverse.delta_mm== -v.delta_mm
+        let same=wall_comparison(a,a)?
+        assert same.exact && same.aligned && same.warnings.len()==1 && same.more==0 && same.less==0
+        assert same.delta_mm==0.0 && same.largest_increase_layer==0
+    }
+}
+
+test "wall comparison withholds unmatched planes, rejects incomplete input and confines both files" {
+    provide {std.sys.Host} {
+        let src=wall_fixture("11",false)
+        let changed=src.replace("LAYER_HEIGHT: 0.2\nG1 X10 Y10 Z0.4","LAYER_HEIGHT: 0.12\nG1 X10 Y10 Z0.4")
+        let v=wall_comparison(src,changed)?
+        assert !v.aligned && v.first_mismatch==1 && v.warnings.is_empty() && v.more==0 && v.less==0
+        let broken:Option<WallComparison>=try wall_comparison(src,src.replace("; MACHINE_END_GCODE_START",""))
+        assert broken.is_none()
+        let tmp=std.r#test.TempDir.with_prefix("walls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"model.gcode"),src)?
+        let o=arguments(["compare-walls","model.gcode","--reference","model.gcode"])?
+        let r=compare_walls_command(o,tmp.path())?
+        assert r.aligned && r.exact
+        for key in ["reference","model","output"] {
+            let bad=o.clone()
+            bad.data.insert(key.clone(),"../outside.gcode")
+            let blocked:Option<WallComparison>=try compare_walls_command(bad,tmp.path())
+            assert blocked.is_none()
+        }
+    }
+}
+
+test "wall comparison in preview binds the current program and discards stale or malformed uploads" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        assert tools_list().contains("compare_walls")
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?
+        command(mut d,"slice")?
+        command(mut d,"check-project")?
+        let digest=d.project_check.program_sha256.clone()
+        let bytes=checked_download(d,digest,"supertack")?
+        let body=Upload{name:"a.3mf",bytes:bytes.clone()}
+        let request=digest.clone()
+        wall_reference_upload(mut d,request,body.clone())
+        let v=d.project_check.wall_reference ?? WallComparison{}
+        assert v.aligned && v.exact && v.candidate.planes==39 && v.warnings.is_empty()
+        wall_reference_upload(mut d,"old",body.clone())
+        wall_reference_upload(mut d,request,fixture_file("bad.3mf","bad"))
+        assert d.project_check.program_sha256==digest && d.project_check.checked_export_available
+        command(mut d,"prepare")?
+        assert d.project_check.wall_reference.is_none()
+    }
+}

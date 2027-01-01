@@ -1,0 +1,149 @@
+namespace engineering_slicer
+
+// Coordinates use the original model axes, with XY centered on the bounding
+// box and Z measured from the bed. A run may stop at a recess or a shoulder.
+@derive(std.Json)
+struct SideRun {
+    label:str="", id:str="", samples:u64=0
+    start:V=origin3(), end:V=origin3(), span_mm:f64=0.0
+    diameter_mm:f64=0.0, gauge_mm:f64=0.0
+    low_mm:f64=0.0, high_mm:f64=0.0, through_mm:f64=0.0
+}
+@derive(std.Json)
+struct SideCatalog {
+    checked:bool=false, part:str="", step_mm:f64=0.0, height_mm:f64=0.0
+    openings:Vec<SideRun> = []
+    note:str="Sampled circular runs along model X and Y. XY from box center before plate turns, Z from bed, mm. Gauge is a conservative diameter along the fitted axis at sampled planes only. Ends, access, support, sag, shrinkage and printed fit are unverified."
+}
+@derive(std.Json)
+struct SideTarget {
+    purpose:str="", opening:SideRun=SideRun{}, pin_mm:f64=0.0, radial_mm:f64=0.0
+    margin_mm:f64=0.0
+    note:str=""
+}
+
+fn side_point(f:Feature,probe:Plan,height:f64,i:u64) -> V {
+    let p=probe.parts[0]
+    let c=track_center(f,p,i)
+    let depth=layer_z(probe,i)-0.5*layer_h(probe,i)-0.5*p.size.z
+    if p.axis==2 {return V{x:depth,y:c.y-p.center_y,z:height*0.5-(c.x-p.center_x)}}
+    V{x:c.x-p.center_x,y:depth,z:height*0.5-(c.y-p.center_y)}
+}
+
+// Minimum distance to every edge, including any islands in a circular
+// opening. Reject a center in solid material using even-odd containment.
+fn void_radius(paths:Vec<i64>,c:XY) -> f64 {
+    let at=0u64
+    let solid=false
+    let best:f64=1e9
+    while at<paths.len() {
+        let stop=at+1+2*paths[at].to_u64()
+        let a=point(paths,stop-2)
+        at+=1
+        while at<stop {
+            let b=point(paths,at)
+            if (a.y>c.y)!=(b.y>c.y) && a.x+(c.y-a.y)*(b.x-a.x)/(b.y-a.y)>c.x {solid= !solid}
+            best=best.min(segment_distance_sq(c,a,b))
+            a=b
+            at+=2
+        }
+    }
+    if solid || best==1e9 {return 0.0}
+    best.sqrt()
+}
+
+// Round the edge to microns before adding the two integer layer heights.
+// Ignore only floating noise within 1e-8 of one micron at the boundary.
+fn side_cover(high:f64,step:f64) -> f64 {
+    ((high*1000.0-1e-8).ceil()+2.0*(step*1000.0).round())/1000.0
+}
+
+fn side_axis(board:Board,source:Job,axis:i64,mut catalog:SideCatalog) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let job=source.clone()
+    job.orientation=axis
+    job.finish=WallLimit{}
+    job.finish_opening=""
+    let items=board.items.clone()
+    items[0].axis=axis
+    items[0].turns=0
+    items[0].dx=0.0
+    items[0].dy=0.0
+    items[0].keep_center=false
+    let probe=arrange(board.assets,items,job)?
+    let p=probe.parts[0]
+    let refs=0u64
+    let idx=schedule(board,probe,p,mut refs)?
+    let sections=cut_planes(idx,job,0,true)?
+    let tracks=scan_tracks(sections,p,probe.step)?
+    let prefix=if axis==2 {"X"} else {"Y"}
+    for k in 0..tracks.features.len() {
+        let f=tracks.features[k]
+        let first=if f.first_layer==0 {0u64} else {f.first_layer-1}
+        let stop=if f.last_layer==0 {p.layers} else {f.last_layer}
+        if stop<first+5 {continue}
+        let a=side_point(f,probe,catalog.height_mm,first)
+        let b=side_point(f,probe,catalog.height_mm,stop-1)
+        let span=length(sub(b,a))
+        let axial=if axis==2 {b.x-a.x} else {b.y-a.y}
+        if axial<=0.0 {reject("Invalid side scan depth")?}
+        let radius:f64=1e9
+        let lo:f64=1e9
+        let hi:f64= -1e9
+        for i in first..stop {
+            let c=track_center(f,p,i)
+            let paths=sections[i].paths
+            let ring=bore_at(paths,c,f.diameter*0.5,0.025) ?? paths.len()
+            if ring>=paths.len() {reject("Circular run changed during measurement")?}
+            radius=radius.min(void_radius(paths,c))
+            for j in 0..paths[ring].to_u64() {
+                let q=point(paths,ring+1+j*2)
+                let z=catalog.height_mm*0.5-(if axis==2 {q.x-p.center_x} else {q.y-p.center_y})
+                lo=lo.min(z)
+                hi=hi.max(z)
+            }
+        }
+        // A tilted cylinder intersects each plane in an ellipse. Its
+        // semi-major axis is its radius multiplied by span / axial.
+        let gauge=(2000.0*radius*axial/span).floor()/1000.0
+        let cover=side_cover(hi,source.layer)
+        catalog.openings.push(SideRun{label:"$prefix${k+1}",samples:stop-first,start:a,end:b,span_mm:span,
+            diameter_mm:f.diameter,gauge_mm:gauge,low_mm:lo,high_mm:hi,through_mm:cover})
+    }
+}
+
+fn side_catalog(d:Desk) -> SideCatalog needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if d.preview {reject("Scan openings in Prepare")?}
+    measure_sides(d.board,d.job,d.plan)?
+}
+
+fn measure_sides(board:Board,job:Job,plan:Plan) -> SideCatalog needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if job.sample_layers!=0 || !job.experimental || job.machine!="x1c" || job.build_plate!="supertack" ||
+        plan.parts.len()!=1 || plan.parts[0].axis!=0 || plan.parts[0].item.scale!=1.0 || plan.tools.preview_only ||
+        !job.fixed_layers || (job.layer!=0.12 && job.layer!=0.20) || !job.intent.features.is_empty() || job.intent.review.required {
+        reject("Scan one full upright, unscaled X1C SuperTack part at 0.12 or 0.20 mm without active design constraints")?
+    }
+    let p=plan.parts[0]
+    let catalog=SideCatalog{part:p.item.name.clone(),step_mm:job.layer,height_mm:p.size.z}
+    side_axis(board,job,2,mut catalog)?
+    side_axis(board,job,4,mut catalog)?
+    // Bind the picker to this observation set. Always remeasure on CLI/MCP.
+    let digest=std.crypto.sha256(std.json.encode(catalog))
+    let token=hex_digest(digest[0..8])
+    for row in mut catalog.openings {row.id="${row.label}-$token"}
+    catalog.checked=true
+    move catalog
+}
+
+fn select_side(catalog:SideCatalog,id:str,purpose:str,pin:f64,clearance:f64) -> SideTarget needs {std.sys.Stdio} fails {std.Malformed} {
+    if !catalog.checked || (purpose!="pin" && purpose!="visual") {reject("Scan the part and choose pin or visual")?}
+    if purpose=="pin" && (!(pin>0.0 && pin<=245.0) || !(clearance>=0.0 && clearance<=10.0)) {reject("Specify pin diameter and radial clearance in mm")?}
+    if purpose=="visual" && (pin!=0.0 || clearance!=0.0) {reject("Pin dimensions require pin purpose")?}
+    for item in catalog.openings {
+        if item.id!=id {continue}
+        let target=SideTarget{opening:item.clone(),purpose:purpose.clone(),pin_mm:pin,radial_mm:clearance,note:catalog.note.clone()}
+        if purpose=="pin" {target.margin_mm=(item.gauge_mm-pin)*0.5-clearance}
+        return move target
+    }
+    reject("Unknown or stale opening. Run side-openings again.")?
+    SideTarget{}
+}

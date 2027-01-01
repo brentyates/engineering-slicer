@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+// Fixed centers keep every deposit on the same line as its foundation.
+// Pitch leaves room between adjacent ribs even on the wider first layer.
+fn rib_lanes(wide:bool) -> LaneGrid {
+    let pitch=if wide {1320i64} else {1120i64}
+    let half=121000/pitch
+    LaneGrid{round:true,origin:128000-half*pitch,pitch,count:(2*half+1).to_u64()}
+}
+
+fn rib_radius(i:u64,wide:bool) -> i64 {
+    if wide {310} else if i==0 {250} else {210}
+}
+
+// Reserve the current wall and both neighboring planes. The two
+// micrometers of guard absorb conversion to integer output coordinates.
+fn rib_room(g:LaneGrid,sections:[Section],i:u64,wide:bool,brim:i64) -> StrandSlice {
+    let radius=rib_radius(i,wide)
+    let side=if wide {620i64} else {420i64}
+    let pad=radius+2+if i==0 && !sections[0].brim.is_empty() {brim+side} else {side}
+    let field=lane_barriers(g,sections[i].paths,pad,0)
+    let start=if i>0 {i-1} else {0u64}
+    for j in start..std.num.min(i+2,sections.len()) {
+        if j==i || sections[j].paths==sections[i].paths {continue}
+        let gap=lane_barriers(g,sections[j].paths,radius+52,0)
+        for k in 0..g.count {
+            if gap.rows[k].is_empty() {continue}
+            for span in gap.rows[k] {field.rows[k].push(span)}
+            strand_sort(mut field.rows[k])
+        }
+    }
+    move field
+}
+
+fn support_ribs(sections:[Section],checks:Vec<Clearance>,job:Job) -> Supports needs {std.tasks.Tasks} {
+    let result=strand_requests(sections,checks,false)
+    let wide=job.nozzle_mm==0.6
+    let g=rib_lanes(wide)
+    let brim=micron(job.brim_width+job.brim_object_gap)
+    let room=std.tasks.par_map_dynamic(sections,3) { s => rib_room(g,sections,s.index,wide,brim) }
+    // Find all reachable intervals first. A new island above a blocked
+    // lane cannot acquire a root by being near an overhang.
+    for z in 0..sections.len() {
+        for k in 0..g.count {
+            let start=if lane_x(g,k)<18500 {30500i64} else {22500i64}
+            let next=if z==0 {
+                lane_grow([StrandSpan{lo:start,hi:248250}],room[z].rows[k],start,0)
+            } else {strand_grow(room[z-1].rows[k],room[z].rows[k],start)}
+            room[z].rows[k]=move next
+        }
+    }
+    // Trace only the necessary material back to the bed. A 0.185 mm
+    // taper preserves overlap without the lateral tips used by Strand.
+    let upper=lane_slice(g)
+    let z=sections.len()
+    let reach=g.pitch/2+250
+    while z>0 {
+        z-=1
+        for target in result.targets[z] {
+            let y=target.row.to_i64()*250+125
+            for k in lane_start(g,micron(target.left)-reach)..lane_start(g,micron(target.right)+reach+1) {
+                upper.rows[k].push(StrandSpan{lo:y-650,hi:y+650})
+            }
+        }
+        for k in 0..g.count {
+            if upper.rows[k].is_empty() {continue}
+            strand_sort(mut upper.rows[k])
+            let rails=strand_trace(room[z].rows[k],upper.rows[k])
+            let x=lane_x(g,k).to_f64()*0.001
+            for r in rails {
+                result.folds[z].push(WallMark{a:XY{x,y:r.lo.to_f64()*0.001},b:XY{x,y:r.hi.to_f64()*0.001}})
+            }
+            upper.rows[k]=move rails
+        }
+    }
+    if job.support_base=="slim_ribs" || job.support_base=="edge_ribs" {slim_support(mut result)}
+    if job.support_base=="edge_ribs" {add_edge_rib(mut result,sections,brim)}
+    move result
+}
+
+fn check_rib_totals(t:StrandReport) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !t.checked || t.release_layers!=1 || t.unsupported_layer!=0 || t.tips!=0 ||
+       t.lines!=t.clearance_lines || t.lines!=t.verified_deposits || t.layers!=t.verified_planes {
+        reject("Rib counts differ between planning, wall clearance and emitted motion.")?
+    }
+}

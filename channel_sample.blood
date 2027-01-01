@@ -1,0 +1,180 @@
+namespace engineering_slicer
+
+// Keep the support grid at its original machine XY. Only Z is rebased.
+// A new crop must find and verify a route independently of the full plate.
+@derive(std.Json)
+struct ChannelCrop {
+    x:f64=0.0,y:f64=0.0,radius:f64=0.0,base_z:f64=0.0,top_z:f64=0.0
+    access_diameter_mm:f64=0.0
+    mesh_sha256:str="",contact_mm2:f64=0.0,size:V=origin3(),triangles:u64=0
+}
+
+fn channel_options(o:Options) -> ChannelCrop needs {std.sys.Stdio} fails {std.Malformed} {
+    let keys=["x","y","radius","base_z","top_z","access_diameter_mm"]
+    for key in o.data.keys_view() {
+        if !among(["model","experimental","brace_supports","coupon_layer","expect_sha256","output","x","y","radius","base_z","top_z","access_diameter_mm"],key) {reject("Unexpected channel-sample option")?}
+    }
+    for key in keys {if !o.data.contains(key) {reject("Missing $key for the channel sample")?}}
+    if !flag(o,"experimental",false)? {reject("Enable the experimental channel sample explicitly")?}
+    let c=ChannelCrop{x:real(o,"x",0.0,5.0,249.0)?,y:real(o,"y",0.0,5.0,248.0)?,
+        radius:real(o,"radius",0.0,8.0,40.0)?,base_z:real(o,"base_z",0.0,0.6,240.0)?,
+        top_z:real(o,"top_z",0.0,3.0,245.0)?,access_diameter_mm:tool_size(o,true)?}
+    for z in [c.base_z,c.top_z] {
+        if (z*5.0-(z*5.0).round()).abs()>1e-6 {reject("Cut heights must lie on the 0.20 mm grid")?}
+    }
+    if c.top_z-c.base_z<2.399999 {reject("Retain at least twelve layers between cuts")?}
+    move c
+}
+
+fn channel_mesh(mesh:Mesh,mut box:ChannelCrop) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    let cx=box.x-128.0+(mesh.lo.x+mesh.hi.x)*0.5
+    let cy=box.y-126.0+(mesh.lo.y+mesh.hi.y)*0.5
+    if cx<mesh.lo.x || cx>mesh.hi.x || cy<mesh.lo.y || cy>mesh.hi.y || mesh.lo.z+box.top_z>=mesh.hi.z {
+        reject("Keep the channel center and upper cut within the upright model")?
+    }
+    let rad=box.radius
+    let a=coupon_edge(mesh,5,rad-cy)?
+    let b=coupon_edge(a,4,rad+cy)?
+    let c=coupon_edge(b,3,rad-cx)?
+    let e=coupon_edge(c,2,rad+cx)?
+    let f=coupon_edge(e,1,-(mesh.lo.z+box.base_z))?
+    let part=read_mesh(cut_specimen(f,box.top_z+mesh.lo.z-f.lo.z,true)?.stl)?
+    validate(part)?
+    box.contact_mm2=coupon_contact(part)
+    if (part.lo.z-mesh.lo.z-box.base_z).abs()>0.0005 || (part.hi.z-mesh.lo.z-box.top_z).abs()>0.0005 ||
+       !paired_source(part) || part.skipped!=part.fine.len() || !coupon_connected(part) || box.contact_mm2<40.0 {
+        reject("Choose a closed, connected channel with both cuts and at least 40 mm² of planar base")?
+    }
+    box.triangles=part.faces.len()+part.fine.len()
+    box.size=sub(part.hi,part.lo)
+    box.mesh_sha256=mesh_digest(part)
+    move part
+}
+
+fn arch_layer(o:Options,braces:bool) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if !o.data.contains("coupon_layer") {return 0}
+    if !braces {reject("Enable brace_supports to select a coupon layer")?}
+    integer(o,"coupon_layer",0,31,1225)?
+}
+
+fn review_channel(mesh:Mesh,move box:ChannelCrop,braces:bool,coupon:u64) -> BranchReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let clock=std.time.Timer.start()
+    validate(mesh)?
+    let part=channel_mesh(mesh,mut box)?
+    let offset=XY{x:0.5*(part.lo.x+part.hi.x-mesh.lo.x-mesh.hi.x),y:0.5*(part.lo.y+part.hi.y-mesh.lo.y-mesh.hi.y)}
+    let r=AutoReport{model_sha256:mesh_digest(mesh),max_branches:0,channel:move box}
+    r.note="Offline channel sample. Add base_z to compare heights with the centered upright source. Inspect both cut faces, support transitions, first layer and cooling. Verify against full paths separately. Clearance does not establish removal."
+    r.braces.requested=braces
+    r.detour.requested=true
+    r.access_tool.diameter_mm=r.channel.access_diameter_mm
+    let board=single_board("channel.stl",move part)
+    board.items[0].dx=offset.x
+    board.items[0].dy=offset.y
+    let options=arguments(["studio","channel.stl","--machine","x1c","--experimental","--plate","supertack","--bottom","5",
+        "--orientation","z","--support","--support-base","strand","--support-route","short"])?
+    let job=to_job(options,"slice",preset_for(options))?
+    job.mode="measure"
+    job.output=""
+    let plan=arrange(board.assets,board.items,job)?
+    let sections=sections_for(board,job,mut plan)?
+    if plan.empty_top!=0 || plan.layers!=((r.channel.top_z-r.channel.base_z)*5.0).round().to_u64() {
+        reject("The sample does not occupy the requested layer range")?
+    }
+    let scripts=x1c_scripts()?
+    let support=mixed_support(sections[0],plan,job)
+    let plain=support.masks[0].folds.clone()
+    let center=XY{x:r.channel.x,y:r.channel.y}
+    let before=BranchScan{enabled:true,track:true,bind_model:true}
+    let after=BranchScan{enabled:true,track:true,bind_model:true}
+    let bytes=Vec.new<u8>()
+    let prior=Vec.new<Vec<WallMark>>()
+    let a=mixed_program(board,job,plan,sections,support,scripts,r.band,center,r.channel.radius,true,1,WallAnchor{},prior,true,mut bytes,mut before)?
+    r.baseline=branch_summary(a,before)
+    r.trial=r.baseline.clone()
+    let clean=std.bytes.Bytes.new()
+    let original=branch_archive(move bytes,scripts,a,mut r,mut clean)?
+    r.detour.control=r.baseline.clone()
+    r.detour.control_sha256=r.archive_sha256.clone()
+    r.archive_sha256=""
+    let why=plan_with_tool(plain,mut support,sections[0],plan,job,mut r.detour,mut r.access_tool)
+    if why.is_empty() {
+        let changed=Vec.new<u8>()
+        let b=mixed_program(board,job,plan,sections,support,scripts,r.band,center,r.channel.radius,true,1,WallAnchor{},prior,true,mut changed,mut after)?
+        r.trial=branch_summary(b,after)
+        why=check_detour(before,after,r.trial,mut r.detour)
+        if why.is_empty() {
+            r.detour.verified=true
+            let program=std.bytes.Bytes.new()
+            let trial=branch_archive(move changed,scripts,b,mut r,mut program)?
+            if braces {
+                r.braces.control=r.trial.clone()
+                r.braces.control_sha256=r.archive_sha256.clone()
+                r.archive_sha256=""
+                r.note.push(" The paired control is the unbraced reroute. Detour and access_tool describe that control. For braced access use braces.stops and braces.tool.")
+                let reason=plan_braces(support,sections[0],plan,r.detour,r.access_tool,mut r.braces)
+                if reason.is_empty() {
+                    support.braces=r.braces.bars.clone()
+                    let final=Vec.new<u8>()
+                    let scan=BranchScan{enabled:true,track:true,bind_model:true}
+                    let c=mixed_program(board,job,plan,sections,support,scripts,r.band,center,r.channel.radius,true,1,WallAnchor{},prior,true,mut final,mut scan)?
+                    r.trial=branch_summary(c,scan)
+                    let check=AccessDetour{control:r.braces.control.clone()}
+                    reason=check_route_change(after,scan,r.trial,mut check,true)
+                    if reason.is_empty() {
+                        r.braces.verified=true
+                        let read=std.bytes.Bytes.new()
+                        let braced=branch_archive(move final,scripts,c,mut r,mut read)?
+                        if coupon>0 {
+                            let pair=make_arch_pair(r,support,coupon,scripts)?
+                            pair.report.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+                            return move pair
+                        }
+                        r.improved=true
+                        r.status="Verified crossbar paths"
+                        r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+                        return BranchReview{report:move r,bytes:move braced,uncapped:move trial}
+                    }
+                }
+                r.status="Crossbars held"
+                r.braces.reason=move reason
+                r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+                return BranchReview{report:move r}
+            }
+            r.improved=true
+            r.status="Verified channel reroute"
+            r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+            return BranchReview{report:move r,bytes:move trial,uncapped:move original}
+        }
+    }
+    r.status="Channel reroute held"
+    r.detour.reason=move why
+    r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+    BranchReview{report:move r}
+}
+
+fn channel_sample(o:Options,root:str) -> AutoReport needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let box=channel_options(o)?
+    let path=opt(o,"model","")
+    if !(path.ends_with(".stl") || path.ends_with(".STL")) {reject("Use a single upright STL")?}
+    let write=o.data.contains("output")
+    if write!=o.data.contains("expect_sha256") {reject("Saving needs a new path and reviewed digest")?}
+    let dest=opt(o,"output","")
+    let output=""
+    let expected=""
+    if write {
+        expected=digest_option(opt(o,"expect_sha256",""))?
+        output=scoped(root,dest)?
+        if !dest.ends_with(".gcode.3mf") || std.sys.Fs.exists(output)? {reject("Choose a new .gcode.3mf output")?}
+    }
+    let braces=flag(o,"brace_supports",false)?
+    let result=review_channel(load_model(scoped(root,path)?)?,move box,braces,arch_layer(o,braces)?)?
+    if write {
+        let control=expected==route_control(result.report)
+        if !result.report.improved || (!result.report.detour.verified && !result.report.coupon.verified) || (!control && expected!=result.report.archive_sha256) || std.sys.Fs.exists(output)? {
+            reject("Review a verified channel sample before saving")?
+        }
+        if control {std.sys.Fs.write_atomic(output,result.uncapped)?} else {std.sys.Fs.write_atomic(output,result.bytes)?}
+        result.report.output=dest.clone()
+    }
+    move result.report
+}

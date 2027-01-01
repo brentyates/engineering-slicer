@@ -1,0 +1,495 @@
+namespace engineering_slicer
+
+// Classic wall support bands, in Studio's 10 nm model coordinates.
+// A convex lower layer intersects one wall segment in at most one
+// interval. Clip against its supporting half-planes without building
+// an intermediate polygon for every edge.
+@derive(Copy)
+struct Interval { lo:f64 = 0.0,hi:f64 = 1.0 }
+
+fn inside_interval(a:XY,b:XY,ring:Vec<XY>) -> Interval {
+    let result = Interval {}
+    if ring.len()<3 { return Interval { hi:0.0 } }
+    for j in 0..ring.len() {
+        let p = ring[j]
+        let q = ring[(j+1)%ring.len()]
+        let from = (q.x-p.x)*(a.y-p.y)-(q.y-p.y)*(a.x-p.x)
+        let to = (q.x-p.x)*(b.y-p.y)-(q.y-p.y)*(b.x-p.x)
+        if from<0.0 && to<0.0 { return Interval { hi:0.0 } }
+        if from<0.0 { result.lo=result.lo.max(from/(from-to)) }
+        if to<0.0 { result.hi=result.hi.min(from/(from-to)) }
+        if result.lo>=result.hi { return Interval { hi:0.0 } }
+    }
+    result
+}
+
+fn clip_crossing(a:XY,b:XY,t:f64) -> XY {
+    XY { x:(a.x+t*(b.x-a.x)).to_i64().to_f64(),y:(a.y+t*(b.y-a.y)).to_i64().to_f64() }
+}
+
+fn span_point(a:XY,b:XY,t:f64) -> XY {
+    XY { x:(a.x+t*(b.x-a.x)).round(),y:(a.y+t*(b.y-a.y)).round() }
+}
+
+@derive(Copy)
+struct WallSpan { a:XY,b:XY,degree:f64,free:bool = false }
+
+fn support_degree(a:XY,b:XY,base:Vec<XY>,band:f64) -> f64 {
+    let mid = XY { x:((a.x+b.x)*0.5).to_i64().to_f64(),y:((a.y+b.y)*0.5).to_i64().to_f64() }
+    let distance = band*band
+    for i in 0..base.len() {
+        distance=distance.min(segment_distance_sq(mid,base[i],base[(i+1)%base.len()]))
+    }
+    let fraction = distance.sqrt().to_f32().to_f64()/band
+    if fraction<0.1 { return fraction*10.0 }
+    if fraction<0.25 { return 1.0+(fraction-0.1)/0.15 }
+    (1.0+4.0*fraction).min(5.0)
+}
+
+fn add_span(mut out:Vec<WallSpan>,a:XY,b:XY,value:f64,free:bool,tolerance:f64) {
+    if dist(a,b)<1.0 { return }
+    let degree = (value/0.1).floor()*0.1
+    if !out.is_empty() {
+        let last = out[out.len()-1]
+        if last.degree==degree && last.free==free && dist(last.b,a)<1.0 &&
+           segment_distance_sq(a,last.a,b)<(if free {100.0} else {tolerance*tolerance}) && dist(last.a,b)>dist(last.a,a) {
+            out[out.len()-1].b=b
+            return
+        }
+    }
+    out.push(WallSpan {a,b,degree,free})
+}
+
+// The non-const Point product constructor calls lrint on each component.
+fn lattice_even(v:f64) -> f64 {
+    let r=v.floor()
+    if v-r==0.5 {return 2.0*(v*0.5).round()}
+    v.round()
+}
+
+// OverhangDetector splits long spans into two 0.6 mm sample regions
+// and a middle section. Interpolate in degree space before quantizing.
+fn graded_span(mut out:Vec<WallSpan>,a:XY,b:XY,base:Vec<XY>,band:f64,tolerance:f64) {
+    let length = dist(a,b)
+    if length<120000.0 {
+        add_span(mut out,a,b,support_degree(a,b,base,band),false,tolerance)
+        return
+    }
+    let u = span_point(a,b,60000.0/length)
+    let v = span_point(a,b,1.0-60000.0/length)
+    let left = support_degree(a,u,base,band)
+    let right = support_degree(v,b,base,band)
+    add_span(mut out,a,u,left,false,tolerance)
+    let middle = dist(u,v)
+    if middle<120000.0 || (right-left).abs()<0.1 {
+        add_span(mut out,u,v,(left+right)*0.5,false,tolerance)
+    } else {
+        let n = (middle/60000.0).min((right-left).abs()/0.1/0.6).to_u64()
+        let prev = u
+        for i in 1..=n {
+            let f=i.to_f64()*(middle/n.to_f64())/middle
+            // Point + dir*t rounds the displacement before translation.
+            let next=XY{x:u.x+lattice_even((v.x-u.x)*f),y:u.y+lattice_even((v.y-u.y)*f)}
+            add_span(mut out,prev,next,left+(right-left)*f,false,tolerance)
+            prev=next
+        }
+    }
+    add_span(mut out,v,b,right,false,tolerance)
+}
+
+fn split_support(ring:Vec<XY>,lower:Vec<XY>,width:f64,slow:bool,tolerance:f64) -> Vec<WallSpan> {
+    let inset = 0.5*width-0.1*(0.2+0.5*width)
+    let base = if slow { brim_inset(lower,(inset*100000.0).round()) } else { Vec.new<XY>() }
+    let reach = brim_miter(lower,20000.0)
+    let band = (0.2+inset)*100000.0
+    let out = Vec.new<WallSpan>()
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i+1)%ring.len()]
+        let overlap = inside_interval(a,b,reach)
+        let p = clip_crossing(a,b,overlap.lo)
+        let q = clip_crossing(a,b,overlap.hi)
+        add_span(mut out,a,p,5.0,true,tolerance)
+        if !slow {
+            add_span(mut out,p,q,0.0,false,tolerance)
+        } else if dist(p,q)>=1.0 {
+            let supported = inside_interval(p,q,base)
+            let u = clip_crossing(p,q,supported.lo)
+            let v = clip_crossing(p,q,supported.hi)
+            graded_span(mut out,p,u,base,band,tolerance)
+            add_span(mut out,u,v,0.0,false,tolerance)
+            graded_span(mut out,v,q,base,band,tolerance)
+        }
+        add_span(mut out,q,b,5.0,true,tolerance)
+    }
+    move out
+}
+
+// Speeds are set on model-space paths before layer cooling. The
+// breakpoints are 0%, 10%, 25%, 50%, 75% and full overhang.
+fn slope_target(job:Job,kind:Kind,degree:f64) -> f64 {
+    let normal = if kind==.Wall { job.outer_speed } else { job.inner_speed }
+    if kind==.Overhang {
+        if !job.enable_overhang_speed || degree>5.0 { return job.bridge_speed }
+        return if job.overhang_totally_speed==0.0 { job.bridge_speed } else { job.overhang_totally_speed }
+    }
+    if degree==0.0 || !job.enable_overhang_speed { return normal }
+    let speeds = [normal,job.overhang_1_4_speed,job.overhang_2_4_speed,job.overhang_3_4_speed,job.overhang_4_4_speed,job.overhang_totally_speed]
+    let index = degree.to_u64()
+    let low = if speeds[index]==0.0 { normal } else { speeds[index] }
+    if index>=4 { return low }
+    let high = if speeds[index+1]==0.0 { normal } else { speeds[index+1] }
+    low+(high-low)*(degree-index.to_f64())
+}
+
+fn wall_rate(job:Job,line:Stroke,i:u64,h:f64,layers:u64,solid_width:f64) -> Rate {
+    if line.kind==.Floating && line.width>0.0f32 {
+        let rate=extrusion_rate(job,.Skin,i,h,layers,line.width.to_f64())
+        rate.nominal=rate.nominal.min(60.0*if line.fixed_speed {job.bridge_speed} else {job.vertical_shell_speed})
+        rate.feed=rate.nominal.floor().max(1.0).to_u64()
+        return rate
+    }
+    if line.kind==.Bridge && !line.thick_bridge && line.width>0.0f32 {
+        let rate=extrusion_rate(job,.Skin,i,h,layers,line.width.to_f64())
+        rate.nominal=60.0*job.bridge_speed.min(job.flow*job.flow_ratio/rate.area)
+        rate.feed=rate.nominal.floor().max(1.0).to_u64()
+        return rate
+    }
+    let rate=extrusion_rate(job,line.kind,i,h,layers,path_width(line,solid_width))
+    if line.speed>0.0 {
+        rate.nominal=rate.nominal.min(line.speed*60.0)
+        rate.feed=(rate.nominal+1e-7).floor().max(1.0).to_u64()
+    }
+    rate
+}
+
+// Split in either direction along the loop. Only accelerate away from
+// a slower neighbor. The transition curve is v = coefficient * x².
+fn grade_ramp(input:Vec<Stroke>,coefficient:f64,reverse:bool) -> Vec<Stroke> {
+    let result = Vec.new<Stroke>()
+    let speed = 0.0f64
+    let target = 0.0f64
+    let active = false
+    for i in 0..input.len() {
+        let line = input[if reverse { input.len()-1-i } else { i }]
+        if line.speed!=target || i==0 || line.kind==.Overhang {
+            // A deceleration window includes the first lower-speed
+            // group after the last change larger than 10 mm/s.
+            let window=reverse && i+1<input.len() && input[input.len()-2-i].speed>line.speed+10.0
+            active=i>0 && line.kind!=.Overhang && ((!reverse && line.speed-speed>10.0) ||
+                (reverse && (line.speed-target>10.0 || (window && line.speed>speed))))
+            target=line.speed
+        }
+        if !active {
+            result.push(line)
+            speed=line.speed
+            continue
+        }
+        let a = if reverse { line.b } else { line.a }
+        let b = if reverse { line.a } else { line.b }
+        loop {
+            let length = dist(a,b)
+            let step = if active && length>=60000.0 { 40000.0 } else { length }
+            let p = if step==length { b } else { XY {
+                x:a.x+((b.x-a.x)*step/length).to_i64().to_f64(),
+                y:a.y+((b.y-a.y)*step/length).to_i64().to_f64()
+            } }
+            let x = (speed/coefficient).sqrt()+step*0.00001
+            speed=target.min(coefficient*x*x)
+            let edge = line
+            edge.speed=speed
+            edge.a=if reverse { p } else { a }
+            edge.b=if reverse { a } else { p }
+            result.push(edge)
+            if speed>=target { active=false }
+            if step==length { break }
+            a=p
+        }
+    }
+    let count=result.len()
+    if reverse { reverse_edges(mut result,0,count) }
+    move result
+}
+
+// Fit in object space while the seam and every sampling point are
+// still on the original lattice. Never merge overhang speed changes.
+fn fit_inner_ledge(mut arcs:Vec<Bend>,raw:Vec<Stroke>,tolerance:f64) -> Vec<Stroke> {
+    if raw.len()<3 {return []}
+    let points=Vec.new<XY>()
+    for s in raw {
+        if s.kind!=.Inner || s.fixed_speed || s.speed!=raw[0].speed {return []}
+        points.push(XY{x:s.a.x*0.00001,y:s.a.y*0.00001})
+    }
+    let last=raw[raw.len()-1].b
+    points.push(XY{x:last.x*0.00001,y:last.y*0.00001})
+    let fit=TowerWall{}
+    fit_sampled_wall(mut fit,points,true,tolerance)
+    if fit.arcs.is_empty() {return []}
+    let out=Vec.new<Stroke>()
+    for s in fit.lines {
+        let line=raw[0]
+        line.a=XY{x:(s.a.x*100000.0).round(),y:(s.a.y*100000.0).round()}
+        line.b=XY{x:(s.b.x*100000.0).round(),y:(s.b.y*100000.0).round()}
+        if s.arc>0 {
+            arcs.push(fit.arcs[s.arc.to_u64()-1])
+            line.arc=arcs.len().to_u32()
+        }
+        out.push(line)
+    }
+    move out
+}
+
+fn ledge_loop(mut arcs:Vec<Bend>,ring:Vec<XY>,lower:Vec<XY>,job:Job,outer:bool,height:f64,origin:XY,align:Option<XY>,notch:Option<XY>) -> Vec<Stroke> {
+    let width=if outer { job.outer_width } else { job.inner_width }
+    let spans=split_support(ring,lower,width,job.enable_overhang_speed,job.arc_tolerance*100000.0)
+    if spans.len()<3 { return [] }
+    let start=0u64
+    let best=1e30
+    let rear=ring[0]
+    for p in ring {
+        if p.y>rear.y || (p.y==rear.y && p.x>rear.x) { rear=p }
+    }
+    let source=rear
+    if outer && job.seam_position=="aligned" {
+        if align is .Some(point) { rear=point }
+    }
+    // Locate the supported end of the back corner on the outside loop.
+    // Projecting the seam onto the inner loop can still land on a slope.
+    for i in 0..spans.len() {
+        let prev=spans[(i+spans.len()-1)%spans.len()]
+        let span=spans[i]
+        let score=dist(rear,span.a)
+        if outer && job.seam_position=="aligned" && prev.degree>0.0 && span.degree>0.0 { score+=100000.0 }
+        if score<best { start=i;best=score }
+    }
+    if notch is .Some(fit) {
+        if align_span(mut spans,fit,job.seam_gap*400.0) is .Some(j) {start=j}
+    }
+    emit_ledge(mut arcs,spans,start,source,job,outer,height,origin,false)
+}
+
+fn emit_ledge(mut arcs:Vec<Bend>,spans:Vec<WallSpan>,start:u64,source:XY,job:Job,outer:bool,height:f64,origin:XY,group_turns:bool) -> Vec<Stroke> {
+    let raw = Vec.new<Stroke>()
+    for i in 0..spans.len() {
+        let j=(start+i)%spans.len()
+        let span=spans[j]
+        let kind:Kind = if span.free { .Overhang } else if outer { .Wall } else { .Inner }
+        let degree=span.degree
+        if span.free {
+            let before=spans[(j+spans.len()-1)%spans.len()]
+            let after=spans[(j+1)%spans.len()]
+            // A closed input polyline is open at its rear vertex when
+            // Clipper divides the free spans into bridge candidates.
+            if (!before.free || dist(span.a,source)<1.0) && (!after.free || dist(span.b,source)<1.0) { degree=6.0 }
+        }
+        let rate=extrusion_rate(job,kind,1,height,2,0.0)
+        let speed=slope_target(job,kind,degree).min(rate.nominal/60.0)
+        // Adjacent segments on the same support polyline share one F
+        // word. Both the source vertex and the new seam break that run.
+        let block=!group_turns || i==0 || j==0 || dist(span.a,source)<1.0 ||
+            spans[j-1].degree!=span.degree || spans[j-1].free!=span.free
+        raw.push(Stroke { a:span.a,b:span.b,kind,speed,speed_block:block,fixed_speed:span.free || degree.to_u64()>job.overhang_cooling })
+    }
+    let count=raw.len()
+    let end=clip_wall(mut raw,0,count,job.seam_gap*400.0,.Some(XY{x:0.0,y:0.0}))
+    raw.truncate(end)
+    let coefficient=job.smooth_coefficient*job.velocity_factor
+    if job.smooth_speed_discontinuity_area && coefficient>0.0 {
+        let up=grade_ramp(raw,coefficient,false)
+        raw=grade_ramp(up,coefficient,true)
+    }
+    if !outer && job.arc_fitting {
+        let fitted=fit_inner_ledge(mut arcs,raw,job.arc_tolerance)
+        if !fitted.is_empty() {raw=move fitted}
+    }
+    let graded=false
+    for line in raw {if line.speed!=raw[0].speed {graded=true;break}}
+    // GCode::set_speed_transition emits each split path separately.
+    // The cooling parser sees the F words before redundant ones are removed.
+    for line in mut raw {
+        line.speed_block=graded && line.speed_block
+        line.a=XY{x:origin.x+line.a.x*0.00001,y:origin.y+line.a.y*0.00001}
+        line.b=XY{x:origin.x+line.b.x*0.00001,y:origin.y+line.b.y*0.00001}
+    }
+    raw[0].seam=true
+    move raw
+}
+
+// A closed contour can begin on a long edge. Rounding may place that
+// anchor a single lattice unit inside the chord. Preserve it when the
+// remainder of the ring is convex, so the wall can split at the anchor.
+fn slope_convex(ring:Vec<XY>) -> bool {
+    if brim_convex(ring) { return true }
+    if ring.len()<4 || segment_distance_sq(ring[0],ring[ring.len()-1],ring[1])>1.0 { return false }
+    let rest=Vec.with_capacity<XY>(ring.len()-1)
+    for i in 1..ring.len() { rest.push(ring[i]) }
+    brim_convex(rest)
+}
+
+// Limit this fast path to single convex islands. A cavity or separate
+// island needs a union of intervals and a separate nesting decision.
+fn prepare_slopes(mut sections:Vec<Section>,idx:Index,job:Job,p:Placement) {
+    if job.machine!="x1c" || job.experimental || !job.classic_walls || !job.detect_overhang_wall ||
+       job.print_in_clockwise || (job.seam_position!="aligned" && job.seam_position!="back") { return }
+    for i in 1..sections.len() {
+        if sections[i-1].paths==sections[i].paths { continue }
+        for k in i-1..=i {
+            let paths=sections[k].paths.view_of()
+            if !sections[k].slope.is_empty() || paths.is_empty() || paths.len()>129 || paths.len()!=1+2*paths[0].to_u64() { continue }
+            let contour=closed_contour(idx,k,p)
+            if slope_convex(contour) { sections[k].slope=move contour }
+        }
+    }
+    if !job.project_top || !job.single_top || !job.roof_shell || !job.fixed_layers || job.walls!=2 ||
+       job.pattern!="grid" || job.direction!=45.0 || job.density<=0.0 || job.density>=1.0 ||
+       job.bottom<2 || job.top<=1 || job.top>=sections.len() {return}
+    // Keep concave projections separate from convex overhang masks.
+    for i in job.top+1..sections.len() {
+        if !sections[i].slope.is_empty() || sections[i].paths.is_empty() || sections[i].paths.len()>257 {continue}
+        let k=i-job.top
+        let target=if !sections[k].slope.is_empty() {k} else {k-1}
+        if sections[target].slope.is_empty() {continue}
+        let raw=projection_contour(idx,i,p,sections[target].slope)
+        if raw.len()>=3 && raw.len()<=256 {sections[i].projection=close_surface(raw)}
+    }
+    if job.seam_position=="aligned" && sections.len()>=6 {
+        for i in 1..sections.len()-1 {
+            if sections[i].slope.is_empty() || sections[i-1].slope.is_empty() || sections[i+1].projection.is_empty() {continue}
+            let fitted=notch_alignment(sections,idx,i,p,job)
+            if fitted is .Some(targets) {
+                sections[i].aligned=.Some(targets[0].aligned)
+                for j in 1..targets.len() {
+                    let k=i+j
+                    sections[k].recess=.Some(targets[j])
+                    let high=k+job.top
+                    if high<sections.len() && sections[high].paths.len()<=257 &&
+                       sections[high].slope.is_empty() && sections[high].projection.is_empty() {
+                        let raw=projection_contour(idx,high,p,sections[k].projection)
+                        if raw.len()>=3 && raw.len()<=256 {sections[high].projection=close_surface(raw)}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// PerimeterGenerator simplifies the current surface before offsetting
+// walls. The lower support mask still uses the original slice. Preserve
+// finer points for arc fitting, as in ExPolygon::simplify_p.
+fn classic_inset(contour:Vec<XY>,job:Job) -> Vec<XY> {
+    let delta=(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5
+    if contour.len()<=4 { return brim_inset(contour,delta) }
+    let tolerance=job.arc_tolerance/0.00001*if job.arc_fitting {0.2} else {1.0}
+    let surface=simplify_ring_from(contour,tolerance,0)
+    // The scanline anchor can be a fraction of a lattice step inside
+    // the closing edge. Clip the offset at its reflex join.
+    if !brim_convex(surface) {return shell_offset(surface,delta)}
+    brim_inset(surface,delta)
+}
+
+fn slope_walls(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,sections:Vec<Section>,job:Job,i:u64,depth:u64,p:Placement,single:bool,h:f64,mut pocket:bool) -> bool {
+    if i==0 || depth==0 || sections[i].slope.is_empty() || sections[i-1].slope.is_empty() ||
+       sections[i].paths==sections[i-1].paths || !lines.is_empty() { return false }
+    let origin=motion_origin(p,single)
+    origin.x+=p.arrange_shift.x
+    origin.y+=p.arrange_shift.y
+    let (first,step)=wall_pitches(job.outer_width,job.inner_width,h)
+    let opening=(0.6*step).floor()*0.5-1.0
+    let wall=classic_inset(sections[i].slope,job)
+    let loops=Vec.new<Vec<Stroke>>()
+    let align:Option<XY> = .None
+    if fill_box(sections[i].paths,0.0) is .Some(box) {
+        if fill_box(sections[i-1].paths,0.0) is .Some(prev) {
+            let shift=(box.x-prev.x)*100000.0
+            if shift>0.0 && box.y==prev.y && wall.len()==4 && (box.w-prev.w).abs()<0.00001 {
+                let rear=wall[1]
+                let inset=0.1*(0.2+0.5*job.outer_width)*100000.0
+                let loss=(shift-inset).max(0.0)
+                if shift>100000.0*(0.2+0.5*job.outer_width) {
+                    align=.Some(wall[2])
+                } else if i>1 {
+                    align=.Some(XY { x:rear.x-shift-loss,y:rear.y })
+                }
+            }
+        }
+    }
+    for k in 0..depth {
+        if k>0 {
+            let distance=if k==1 { first } else { step }
+            wall=brim_miter(brim_inset(wall,distance+opening),opening)
+            // The inset may straighten the nearly collinear anchor of the outer loop.
+            if wall.len()>3 && segment_distance_sq(wall[0],wall[wall.len()-1],wall[1])==0.0 {
+                wall=foot_reduce(wall,0.0)
+            }
+        }
+        if !slope_convex(wall) { return false }
+        let strokes=ledge_loop(mut arcs,wall,sections[i-1].slope,job,k==0,h,origin,align,sections[i].aligned)
+        if strokes.is_empty() { return false }
+        loops.push(move strokes)
+    }
+    for k in 0..depth {
+        let j=if job.inner_first { depth-k-1 } else { k }
+        for line in loops[j] { lines.push(line) }
+    }
+    if depth>1 && depth==job.walls && !job.support {
+        let before=lines.len()
+        if i<job.bottom {
+            pocket=wall_pocket(mut lines,wall,sections[i-1].slope,job,origin,step,opening,h)
+        } else if job.bottom>=3 {
+            if !sections[i-2].gap.is_empty() {
+                pocket=shell_pocket(mut lines,mut arcs,wall,sections[i-1].slope,job,origin,step,h)
+            }
+            if !pocket {
+                pocket=adaptive_pocket(mut lines,mut arcs,mut wipes,wall,sections,i,job,origin,step,h)
+            }
+        }
+        if pocket && single && before>0 && before<lines.len() && job.fixed_layers {
+            for j in before..lines.len() {
+                if j!=before && lines[j].kind!=.Core && lines[j-1].wipe==0 {continue}
+                let a=lines[j-1].b
+                let b=lines[j].a
+                if !lines[j].internal_travel && dist(a,b)>=job.retraction_minimum_travel {
+                    lines[j].spiral_lift=pocket_lift(a,b,origin,sections,i,job)
+                }
+            }
+        }
+    }
+    true
+}
+
+// PrintObject::detect_overhangs_for_lift. Use a separate overhang
+// tolerance for travel. Thin unsupported slivers disappear on opening.
+fn crosses_overhang(a:XY,b:XY,current:Vec<XY>,lower:Vec<XY>,width:f64) -> bool {
+    if !slope_convex(current) || !slope_convex(lower) {return false}
+    let margin=width*0.1
+    let support=brim_miter(lower,3.0*margin)
+    let hit=inside_interval(a,b,support)
+    if hit.lo==0.0 && hit.hi==1.0 {return false}
+    let over=single_ring(combine_grid(integer_ring(current),integer_ring(support),.Difference,true))
+    if over.is_empty() {return false}
+    let zone=foot_wall(foot_wall(over,margin),-margin)
+    if zone.is_empty() {return false}
+    if winding(edges(integer_ring(zone)),a.x,a.y)!=0 {return true}
+    for i in 0..zone.len() {
+        if tower_crossing(a,b,zone[i],zone[(i+1)%zone.len()]).is_some() {return true}
+    }
+    false
+}
+
+// GCode::needs_retraction tests the planned travel before wiping,
+// limited to the length of the 3 degree ramp. Keep float Z bounds.
+fn pocket_lift(from:XY,to:XY,origin:XY,sections:Vec<Section>,i:u64,job:Job) -> bool {
+    let start=XY{x:((from.x-origin.x)*100000.0).round(),y:((from.y-origin.y)*100000.0).round()}
+    let stop=XY{x:((to.x-origin.x)*100000.0).round(),y:((to.y-origin.y)*100000.0).round()}
+    let (s,c)=std.f64.sin_cos(std.f64.PI/60.0)
+    let length=dist(start,stop)
+    let limit=40000.0*c/s
+    if length>limit {stop=span_point(start,stop,limit/length)}
+    let floor_z=((job.initial_height+i.to_f64()*job.layer).to_f32()-0.4f32).to_f64()
+    let k=i
+    while k>0 && job.initial_height+k.to_f64()*job.layer>=floor_z {
+        if crosses_overhang(start,stop,sections[k].slope,sections[k-1].slope,job.width*100000.0) {return true}
+        k-=1
+    }
+    false
+}

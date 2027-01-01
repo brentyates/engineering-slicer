@@ -1,0 +1,240 @@
+namespace engineering_slicer
+
+// Geometry uses section XY until the report is assembled, where Y is
+// shifted to match the X1C program. Indices are zero based internally.
+@derive(Copy)
+struct HiddenRun {start:u64,line:WallMark}
+@derive(std.Json)
+struct AccessLane {
+    x_mm:f64,old_y_mm:f64,new_y_mm:f64,approach:str
+}
+@derive(std.Json)
+struct AccessDetour {
+    requested:bool=false,verified:bool=false,reason:str=""
+    first_layer:u64=0,last_layer:u64=0,section_layer:u64=0,z_mm:f64=0.0
+    selected:Vec<AccessLane> = []
+    changed_layers:u64=0,first_change:u64=0,last_change:u64=0
+    samples:u64=0,loss:SupportLoss=SupportLoss{}
+    control:BranchSummary=BranchSummary{},control_sha256:str=""
+    wall_planes:u64=0,worse_planes:u64=0
+    model_sha256:str=""
+    note:str="One blocked run, up to five lanes. Direction is from the middle of the new stem toward the outside. A 1 mm diameter approach checks model sections and adjacent supports near one height, excluding the chosen stem. This does not prove extraction or printed clearance."
+}
+
+fn same_stem(a:WallMark,b:WallMark) -> bool {
+    micron(a.a.x)==micron(b.a.x) && micron(a.b.x)==micron(b.b.x) &&
+        a.a.y<b.b.y && b.a.y<a.b.y
+}
+
+fn hidden_stem(m:WallMark,runs:Vec<AirRun>,j:u64) -> bool {
+    let x=micron(m.a.x)
+    let g=LaneGrid{}
+    if m.a.x!=m.b.x || m.a.y>=m.b.y || x<g.origin || (x-g.origin)%g.pitch!=0 {return false}
+    let p=tower_between(m.a,m.b,0.5)
+    !side_exit(runs[j].shape.all,p.x*1000.0,p.y*1000.0) &&
+        !vertical_exit(runs,j,p.x*1000.0,p.y*1000.0)
+}
+
+// Retain a continuous chain, not just the total number of hidden
+// midpoints on a lane. A break in visibility starts a new chain.
+fn buried_group(folds:Vec<Vec<WallMark>>,air:AirMap,mut report:AccessDetour) -> Vec<WallMark> {
+    if !air.checked || air.unresolved || air.sealed_cavities!=0 || air.runs.is_empty() {return []}
+    let prev=Vec.new<HiddenRun>()
+    let best=0u64
+    let j=0u64
+    let x=0.0f64
+    let y=0.0f64
+    for i in 0..folds.len() {
+        while j+1<air.runs.len() && air.runs[j].last<i {j+=1}
+        let next=Vec.new<HiddenRun>()
+        for m in folds[i] {
+            if !hidden_stem(m,air.runs,j) {continue}
+            if next.len()>=512 {return []}
+            let start=i
+            for h in prev {
+                if same_stem(h.line,m) {start=std.num.min(start,h.start)}
+            }
+            let length=i+1-start
+            if length>best {
+                best=length
+                report.first_layer=start+1
+                report.last_layer=i+1
+                x=m.a.x
+                y=(m.a.y+m.b.y)*0.5
+            }
+            next.push(HiddenRun{start,line:m})
+        }
+        prev=move next
+    }
+    if best<12 {return []}
+    // Trace the chosen lane back to the middle, including bends.
+    let index=(report.last_layer+report.first_layer)/2-1
+    let i=report.last_layer
+    let seed=WallMark{a:XY{x,y},b:XY{x,y}}
+    while i>index {
+        i-=1
+        while j>0 && air.runs[j].first>i {j-=1}
+        let count=0u64
+        let chosen=seed
+        for m in folds[i] {
+            if same_stem(m,seed) && hidden_stem(m,air.runs,j) {count+=1;chosen=m}
+        }
+        if count!=1 {return []}
+        seed=chosen
+    }
+    report.section_layer=index+1
+    let group=Vec.new<WallMark>()
+    for m in folds[index] {
+        if (m.a.x-x).abs()<=4.0 && m.a.y<seed.b.y && m.b.y>seed.a.y && hidden_stem(m,air.runs,j) {
+            for prior in group {if prior.a.x==m.a.x {return []}}
+            group.push(m)
+        }
+    }
+    move group
+}
+
+fn block_lanes(mut field:StrandSlice,group:Vec<WallMark>) {
+    for m in group {
+        let k=strand_start(micron(m.a.x))
+        field.rows[k].push(StrandSpan{lo:micron(m.a.y)-1250,hi:micron(m.b.y)+1250})
+        strand_sort(mut field.rows[k])
+    }
+}
+
+// A 0.50 mm radius with 0.01 mm allowance. Check at least 0.60 mm
+// vertically on either side even at the fine pitch. Only the chosen
+// support itself is excluded from this approach to the middle.
+fn exposed_stem(m:WallMark,i:u64,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,positive:bool) -> bool {
+    if i<5 || i+5>=folds.len() || i+5>=sections.len() {return false}
+    let p=tower_between(m.a,m.b,0.5)
+    let q=XY{x:p.x,y:if positive {260.0f64} else {-4.0f64}}
+    for j in (i-5)..=(i+5) {
+        if !strand_clear_section(p,q,sections[j].paths,0.51) {return false}
+        let hits=0u64
+        for r in folds[j] {
+            if same_stem(r,m) {hits+=1;continue}
+            if gap_between(p,q,r.a,r.b)<0.76 {return false}
+        }
+        if hits!=1 {return false}
+    }
+    true
+}
+
+fn detour_match(group:Vec<WallMark>,prior:Vec<WallMark>,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,mut r:AccessDetour) -> bool {
+    match_route(group,prior,folds,sections,mut r,false)
+}
+
+fn match_route(group:Vec<WallMark>,prior:Vec<WallMark>,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,mut r:AccessDetour,check_window:bool) -> bool {
+    let i=r.section_layer-1
+    for old in group {
+        let mid=(old.a.y+old.b.y)*0.5
+        let hits=0u64
+        for m in folds[i] {
+            if m.a.x!=old.a.x || m.b.x!=old.a.x {continue}
+            let y=(m.a.y+m.b.y)*0.5
+            if same_stem(m,old) {return false}
+            if (y-mid).abs()>12.0 {continue}
+            // An unrelated stem on the same X lane can be closer than
+            // the replacement. Require a genuinely new, disjoint span.
+            let present=false
+            for original in prior {if same_stem(m,original) {present=true;break}}
+            if present {continue}
+            if !check_window && !exposed_stem(m,i,folds,sections,y>mid) {return false}
+            hits+=1
+            r.selected.push(AccessLane{x_mm:m.a.x,old_y_mm:mid-2.0,new_y_mm:y-2.0,approach:if y>mid {"+Y"} else {"-Y"}})
+        }
+        if hits!=1 {return false}
+    }
+    !group.is_empty()
+}
+
+fn same_support_row(a:Vec<WallMark>,b:Vec<WallMark>) -> bool {
+    if a.len()!=b.len() {return false}
+    for i in 0..a.len() {
+        if a[i].a.x!=b[i].a.x || a[i].a.y!=b[i].a.y || a[i].b.x!=b[i].b.x || a[i].b.y!=b[i].b.y {return false}
+    }
+    true
+}
+
+fn detour_samples(mut reach:SupportReach,targets:Vec<RoofStrip>,lines:Vec<WallMark>,i:u64) {
+    let plane=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+    for m in lines {plane.lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+    measure_roof(mut reach,targets,plane,i,[],true)
+}
+
+fn plan_detour(plain:Vec<Vec<WallMark>>,mut support:SupportPlan,sections:Vec<Section>,plan:Plan,job:Job,mut d:AccessDetour) -> str needs {std.tasks.Tasks} {
+    let tool=AccessTool{}
+    plan_with_tool(plain,mut support,sections,plan,job,mut d,mut tool)
+}
+
+fn plan_with_tool(plain:Vec<Vec<WallMark>>,mut support:SupportPlan,sections:Vec<Section>,plan:Plan,job:Job,mut d:AccessDetour,mut tool:AccessTool) -> str needs {std.tasks.Tasks} {
+    let group=buried_group(plain,support.air,mut d)
+    if group.is_empty() {return "No unambiguous blocked stem lasting at least twelve layers"}
+    let plane=d.section_layer-1
+    d.z_mm=layer_z(plan,plane)
+    if tool.diameter_mm>0.0 {
+        d.note="Each approach starts outside the model along the indicated Y side. The common interval tests fixed midpoint positions, neighboring supports and model sections with a radial allowance of 0.01 mm. A straight approach cannot establish removal."
+        if !tool_group(mut group,plain,sections,plane,mut tool) {return "Ambiguous tool-width expansion or more than five lanes"}
+    }
+    let routed=route_mixed(sections.view_of()[..plan.layers],job,plan.band,support.mixed_roofs,plane,group)
+    let before=SupportReach{}
+    let after=SupportReach{}
+    for i in 0..plain.len() {
+        let current=support.masks[0].folds[i]
+        if same_support_row(plain[i],routed.folds[i]) {
+            // Preserve every previously verified wall edit.
+            if !same_support_row(current,plain[i]) {routed.folds[i]=current.clone()}
+            continue
+        }
+        if i==0 || !same_support_row(current,plain[i]) {return "Reroute overlaps a root or a wall edit"}
+        if d.changed_layers==0 {d.first_change=i+1}
+        d.last_change=i+1
+        d.changed_layers+=1
+        if routed.targets[i].is_empty() {continue}
+        detour_samples(mut before,routed.targets[i],current,i)
+        detour_samples(mut after,routed.targets[i],routed.folds[i],i)
+    }
+    d.samples=before.samples
+    if d.changed_layers==0 || !match_route(group,plain[plane],routed.folds,sections,mut d,tool.diameter_mm>0.0) {
+        return "No unique replacement with a clear side approach"
+    }
+    if tool.diameter_mm>0.0 && !tool_window(d,routed.folds,sections,plan,mut tool) {
+        return "Insufficient common clearance for the selected tool"
+    }
+    if d.samples>0 && (!compare_pin_reach(mut d.loss,before,after,routed.targets) || d.loss.points>0) {
+        return "A roof sample lost coverage"
+    }
+    let checked=strand_verify(routed.folds)
+    if !checked.checked || checked.unsupported_layer!=0 {return "A support path lost its foundation"}
+    support.masks[0].folds=move routed.folds
+    ""
+}
+
+fn check_detour(a:BranchScan,b:BranchScan,t:BranchSummary,mut d:AccessDetour) -> str {
+    check_route_change(a,b,t,mut d,false)
+}
+
+fn check_route_change(a:BranchScan,b:BranchScan,t:BranchSummary,mut d:AccessDetour,allow_equal:bool) -> str {
+    if a.planes!=b.planes || a.rows.len()!=b.rows.len() || a.planes==0 ||
+        a.model_digest.is_empty() || a.model_digest!=b.model_digest {return "Model deposit comparison failed"}
+    d.model_sha256=a.model_digest.clone()
+    for i in 0..a.rows.len() {
+        let p=a.rows[i]
+        let q=b.rows[i]
+        if p.layer!=q.layer || micron(p.z_mm)!=micron(q.z_mm) {return "Wall schedule changed"}
+        if p.layer==0 {continue}
+        d.wall_planes+=1
+        if q.total.isolated_mm>p.total.isolated_mm+0.001 || q.longest.length_mm>p.longest.length_mm+0.001 {
+            d.worse_planes+=1
+        }
+    }
+    if d.worse_planes>0 || d.wall_planes!=a.planes {return "Wall contact regressed or the scan is incomplete"}
+    let c=d.control
+    if !c.access_checked || !t.access_checked || t.enclosed!=0 || t.indirect>c.indirect || (!allow_equal && t.indirect==c.indirect) ||
+        c.layers!=t.layers || micron(c.top_mm)!=micron(t.top_mm) || c.roots!=t.roots ||
+        t.crowded_mm>c.crowded_mm+0.001 || t.empty_layers>c.empty_layers || t.far_mm2>c.far_mm2+0.001 ||
+        t.worst.longest.length_mm>c.worst.longest.length_mm+0.001 || t.isolated_mm>c.isolated_mm+0.001 {
+        return "Whole-part support checks failed"
+    }
+    ""
+}

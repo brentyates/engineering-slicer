@@ -1,0 +1,210 @@
+namespace engineering_slicer
+
+// Store the actual brace and the four original stem endpoints in machine
+// coordinates. The supporting plate uses Y + 2 internally.
+@derive(std.Json)
+struct BracePath {layer:u64,bar:WallMark,stems:Vec<WallMark>}
+@derive(std.Json)
+struct BraceReport {
+    requested:bool=false,verified:bool=false,reason:str=""
+    control_sha256:str="",control:BranchSummary=BranchSummary{}
+    bars:Vec<BracePath> = [],stops:Vec<BraceStop> = []
+    last_layer:u64=0,max_gap_layers:u64=0,roof_samples:u64=0
+    tool:AccessTool=AccessTool{}
+    note:str="Machine XY. Each bar is deposited first across four stems on the previous plane. Stem halves stop 0.32 mm from the crossing along Y. From +Y use the stop for your Z height. Withdraw before changing depth or height. Nominal limits are 0.50 mm inside the entry end and 0.21 mm clear of other supports. Stiffness, bridge sag and removal are untested."
+}
+
+fn route_control(r:AutoReport) -> str {
+    if r.coupon.verified {return r.coupon.control_sha256.clone()}
+    if r.braces.requested {r.braces.control_sha256.clone()} else {r.detour.control_sha256.clone()}
+}
+
+fn brace_mark(m:WallMark,offset:f64) -> WallMark {
+    WallMark{a:reach_point(XY{x:m.a.x,y:m.a.y+offset}),b:reach_point(XY{x:m.b.x,y:m.b.y+offset})}
+}
+
+fn brace_trace(folds:Vec<Vec<WallMark>>,d:AccessDetour,mut rows:Vec<Vec<WallMark>>,mut r:BraceReport) -> bool {
+    if d.selected.len()!=4 || d.section_layer==0 || d.section_layer>folds.len() {return false}
+    let mid=d.section_layer-1
+    let lanes=d.selected.clone()
+    lanes.sort_by {a,b => a.x_mm.cmp(b.x_mm)}
+    for _ in folds {rows.push([])}
+    for k in 0..4u64 {
+        let lane=lanes[k]
+        if lane.approach!="+Y" || micron(lane.x_mm-lanes[0].x_mm)!=2000*k.to_i64() {return false}
+        let p=XY{x:lane.x_mm,y:lane.new_y_mm+2.0}
+        for down in [true,false] {
+            let seed=WallMark{a:p,b:p}
+            for j in 0..folds.len() {
+                if (down && j>mid) || (!down && mid+j>=folds.len()) {break}
+                let i=if down {mid-j} else {mid+j}
+                let count=0u64
+                let next=seed
+                for m in folds[i] {
+                    if same_stem(seed,m) {next=m;count+=1}
+                }
+                if count==0 && !down && j>0 {break}
+                if count!=1 || next.a.x!=next.b.x || next.a.y>=next.b.y {return false}
+                if down || j>0 {rows[i].push(brace_mark(next,-2.0))}
+                r.last_layer=std.num.max(r.last_layer,i+1)
+                seed=next
+            }
+        }
+    }
+    r.last_layer>50
+}
+
+fn brace_index(stems:Vec<WallMark>,line:WallMark) -> u64 {
+    for k in 0..stems.len() {
+        let m=stems[k]
+        if micron(m.a.x)==micron(line.a.x) && micron(m.b.x)==micron(line.b.x) &&
+           micron(m.a.y)==micron(line.a.y.min(line.b.y)-2.0) && micron(m.b.y)==micron(line.a.y.max(line.b.y)-2.0) {return k}
+    }
+    stems.len()
+}
+
+fn brace_halves(b:BracePath,k:u64) -> (WallMark,WallMark) {
+    let m=brace_mark(b.stems[k],2.0)
+    let y=b.bar.a.y+2.0+(b.bar.b.y-b.bar.a.y)*k.to_f64()/3.0
+    let low=reach_point(XY{x:m.a.x,y:y-0.32})
+    let high=reach_point(XY{x:m.b.x,y:y+0.32})
+    (WallMark{a:m.a,b:low},WallMark{a:high,b:m.b})
+}
+
+// Every neighboring lane is 2 mm away. A bar is a single short bridge
+// with four landings on intact material. The following layer sees at
+// most 0.16 mm from the reconstructed stem to a deposited centerline.
+fn brace_site(rows:Vec<Vec<WallMark>>,folds:Vec<Vec<WallMark>>,sections:Vec<Section>,i:u64,
+    tool:AccessTool,aim:Vec<XY>,slope:f64) -> Option<BracePath> {
+    if i<2 || i+1>=folds.len() || rows[i].len()!=4 || rows[i-1].len()!=4 {return .None}
+    let x=rows[i][0].a.x
+    let lo=0.0f64
+    let hi=256.0f64
+    for j in i-1..=i {
+        for m in rows[j] {
+            let dy=slope*(m.a.x-x)
+            lo=lo.max(m.a.y+1.12-dy)
+            hi=hi.min(m.b.y-1.12-dy)
+        }
+    }
+    if lo>hi {return .None}
+    let radius=tool.diameter_mm*0.5+0.21
+    let y=(lo*1000.0-1e-7).ceil()*0.001
+    while y<=hi+1e-8 {
+        let a=reach_point(XY{x,y})
+        let b=reach_point(XY{x:x+6.0,y:y+6.0*slope})
+        for p in aim {
+            if gap_between(a,b,p,XY{x:p.x,y:260.0})<radius+0.21-1e-8 {return .None}
+        }
+        let bar=WallMark{a,b}
+        let m=brace_mark(bar,2.0)
+        let free=true
+        for j in i-1..=i+1 {
+            if !support_segment_clear(m.a,m.b,sections[j].paths,0.631) {free=false;break}
+        }
+        if free {
+            for n in folds[i] {
+                if brace_index(rows[i],n)==4 && gap_between(m.a,m.b,n.a,n.b)<0.621 {free=false;break}
+            }
+        }
+        if free {return .Some(BracePath{layer:i+1,bar,stems:rows[i].clone()})}
+        y+=0.05
+    }
+    .None
+}
+
+fn brace_row(before:Vec<WallMark>,bar:BracePath) -> Vec<WallMark> {
+    let out:Vec<WallMark>=[brace_mark(bar.bar,2.0)]
+    for m in before {
+        let k=brace_index(bar.stems,m)
+        if k==4 {out.push(m);continue}
+        let (lo,hi)=brace_halves(bar,k)
+        out.push(lo)
+        out.push(hi)
+    }
+    move out
+}
+
+fn plan_braces(support:SupportPlan,sections:Vec<Section>,plan:Plan,d:AccessDetour,tool:AccessTool,mut r:BraceReport) -> str {
+    let rows=Vec.new<Vec<WallMark>>()
+    let folds=support.masks[0].folds
+    if plan.band.blocks!=0 || tool.planes==0 || !brace_trace(folds,d,mut rows,mut r) {
+        return "Need four neighboring main stems with a common positive Y approach down to the bed"
+    }
+    if micron(plan.first)!=200 || micron(plan.step)!=200 || plan.layers!=folds.len() ||
+       !brace_stops(rows,tool,mut r.stops) {return "Cannot keep four tool stops inside the stems across all requested heights"}
+    let updated=folds.clone()
+    let current=0u64
+    let before=SupportReach{}
+    let after=SupportReach{}
+    let targets=support.masks[0].targets
+    while current+50<r.last_layer {
+        let next=current+50
+        let done=false
+        while next>=current+3 && !done {
+            let i=next-1
+            let aim=brace_aims(r.stops,next)
+            for slope in [0.0f64,0.21,-0.21] {
+                let .Some(bar)=brace_site(rows,folds,sections,i,tool,aim,slope) else {continue}
+                let changed=brace_row(folds[i],bar)
+                if changed.len()!=folds[i].len()+5 {return "Brace landing count changed"}
+                if !targets[i].is_empty() {
+                    detour_samples(mut before,targets[i],folds[i],i)
+                    detour_samples(mut after,targets[i],changed,i)
+                }
+                updated[i]=move changed
+                r.bars.push(move bar)
+                r.max_gap_layers=std.num.max(r.max_gap_layers,next-current)
+                current=next
+                done=true
+                break
+            }
+            if !done {next-=1}
+        }
+        if !done {return "Cannot keep crossbars within 10 mm while preserving tool clearance and stem lengths"}
+    }
+    r.max_gap_layers=std.num.max(r.max_gap_layers,r.last_layer-current)
+    let loss=SupportLoss{}
+    r.roof_samples=before.samples
+    if before.samples>0 && (!compare_pin_reach(mut loss,before,after,targets) || loss.points>0) {return "Brace lost roof coverage"}
+    for k in 0..r.stops.len() {
+        let band=r.stops[k].clone()
+        if !brace_stop_room(mut band,rows,updated,sections,tool.diameter_mm) {return "A height band lost contact or has less than 0.21 mm of tool clearance"}
+        r.stops[k]=move band
+    }
+    r.tool=tool.clone()
+    r.tool.added.clear()
+    ""
+}
+
+// Apply only after verifying the intact routed stems. Leave all regular
+// supports and all model lines in their original relative order.
+fn deposit_brace(mut lines:Vec<Stroke>,b:BracePath,lower:Vec<WallMark>) needs {std.sys.Stdio} fails {std.Malformed} {
+    if b.stems.len()!=4 {reject("Expected four brace landings")?}
+    let mark=brace_mark(b.bar,2.0)
+    let out:Vec<Stroke>=[Stroke{a:mark.a,b:mark.b,kind:.Support,crossing_cap:20}]
+    let used=[false,false,false,false]
+    for line in lines {
+        if line.kind!=.Support || line.dry {out.push(line);continue}
+        let k=brace_index(b.stems,WallMark{a:line.a,b:line.b})
+        if k==4 {out.push(line);continue}
+        let (lo,hi)=brace_halves(b,k)
+        let mid=tower_between(mark.a,mark.b,k.to_f64()/3.0)
+        let landings=0u64
+        for m in lower {
+            if micron(m.a.x)==micron(mid.x) && micron(m.b.x)==micron(mid.x) &&
+               m.a.y+0.42<=mid.y && m.b.y-0.42>=mid.y {landings+=1}
+        }
+        if landings!=1 || micron(lo.b.y-lo.a.y)<800 || micron(hi.b.y-hi.a.y)<800 ||
+           !strand_backed(lo,lower) || !strand_backed(hi,lower) || used[k] {
+            reject("Missing or ambiguous brace foundation")?
+        }
+        used[k]=true
+        let left=Stroke{a:lo.a,b:lo.b,kind:.Support,crossing_cap:30}
+        let right=Stroke{a:hi.b,b:hi.a,kind:.Support,crossing_cap:30}
+        if line.a.y<line.b.y {out.push(left);out.push(right)}
+        else {out.push(right);out.push(left)}
+    }
+    if !used[0] || !used[1] || !used[2] || !used[3] || out.len()!=lines.len()+5 {reject("Incomplete crossbar")?}
+    lines=move out
+}

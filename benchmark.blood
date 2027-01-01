@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct BenchSample {
+    elapsed_ms:f64, timings:Timing, exact:bool, archive_exact:bool
+}
+
+@derive(std.Json)
+struct Benchmark {
+    serial_archive:bool=false,archive_sha256:str="",archive_bytes:u64=0,archive_matches:u64=0,first_archive_mismatch_run:u64=0
+    version:str = "0.127.0", model:str, plate:str, experimental:bool, workers:u64
+    strategy:str, density:f64, pattern:str, candidates:u64, layers:u64, strokes:u64
+    grams:f64, machine_seconds:f64, warmup_ms:f64, runs:u64
+    matched:u64 = 0, repeatable:bool = false
+    gcode_bytes:u64 = 0, gcode_sha256:str = ""
+    min_ms:f64 = 0.0, median_ms:f64 = 0.0, p95_ms:f64 = 0.0
+    first_mismatch_run:u64 = 0, differences:Vec<PlateCheck> = []
+    samples:Vec<BenchSample> = [], warnings:Vec<str>
+}
+
+// Conventional median, nearest-rank P95. Always at least two samples.
+fn bench_summary(mut times:Vec<f64>) -> (f64,f64,f64) {
+    times.sort()
+    let n=times.len()
+    let median=(times[(n-1)/2]+times[n/2])*0.5
+    (times[0],median,times[(95*n+99)/100-1])
+}
+
+fn benchmark(o:Options,root:str) -> Benchmark needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError, std.json.Bad, zip.Error } {
+    for key in ["output","preview","preview_layer","force","reference"] {
+        if o.data.contains(key) { reject("benchmark does not accept $key")? }
+    }
+    let n=integer(o,"runs",5,2,25)?
+    let opts=o.clone()
+    opts.serial_archive=flag(o,"serial_archive",false)?
+    let _serial=opts.data.remove("serial_archive")
+    let _runs=opts.data.remove("runs")
+    let bytes=Vec.new<u8>()
+    let warm=execute_job("package",opts,root,true,mut bytes)?
+    let archive_sha256=hex_digest(std.crypto.sha256(bytes))
+    let archive_bytes=bytes.len()
+    let expected=parse_programs("warm.3mf",move bytes)?
+    let result=Benchmark {
+        serial_archive:opts.serial_archive,archive_sha256:move archive_sha256,archive_bytes,
+        model: warm.settings.mesh.clone(), plate:warm.settings.build_plate.clone(),
+        experimental:warm.settings.experimental, workers:warm.workers,
+        strategy:warm.strategy.clone(), density:warm.settings.density,
+        pattern:warm.settings.pattern.clone(), candidates:warm.candidates.len()+warm.tuning.rows.len(),
+        layers:warm.plan.layers, strokes:warm.stats.strokes, grams:warm.stats.estimated_grams_pla,
+        machine_seconds:warm.stats.estimated_total_seconds, warmup_ms:warm.elapsed_ms,
+        runs:n, warnings:move warm.warnings
+    }
+    let times=Vec.new<f64>()
+    for i in 0..n {
+        let payload=Vec.new<u8>()
+        let report=execute_job("package",opts,root,true,mut payload)?
+        // Decompression, checksum validation and comparison are outside the timer.
+        let archive_exact=payload.len()==result.archive_bytes && hex_digest(std.crypto.sha256(payload))==result.archive_sha256
+        if archive_exact {result.archive_matches+=1}
+        else if result.first_archive_mismatch_run==0 {result.first_archive_mismatch_run=i+1}
+        let actual=parse_programs("sample.3mf",move payload)?
+        let check=verify_programs(expected,actual)
+        if i==0 {
+            result.gcode_bytes=check.plates[0].reference_bytes
+            result.gcode_sha256=check.plates[0].reference_sha256.clone()
+        }
+        times.push(report.elapsed_ms)
+        result.samples.push(BenchSample {elapsed_ms:report.elapsed_ms,timings:move report.timings,exact:check.exact,archive_exact})
+        if check.exact { result.matched+=1 }
+        else if result.first_mismatch_run==0 {
+            result.first_mismatch_run=i+1
+            result.differences=move check.plates
+        }
+    }
+    let (best,median,tail)=bench_summary(mut times)
+    result.min_ms=best
+    result.median_ms=median
+    result.p95_ms=tail
+    result.repeatable=result.matched==n && result.archive_matches==n
+    move result
+}
+
+test "benchmark reports median and nearest rank P95" {
+    let a:Vec<f64>=[7.0f64,3.0,5.0,4.0]
+    let (best,median,tail)=bench_summary(mut a)
+    assert best==3.0 && median==4.5 && tail==7.0
+    let b=Vec.new<f64>()
+    for i in 1..22 { b.push(i.to_f64()) }
+    let (_,middle,p95)=bench_summary(mut b)
+    assert middle==11.0 && p95==20.0
+}

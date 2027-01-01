@@ -1,0 +1,316 @@
+namespace engineering_slicer
+
+// Tab segments are in plate coordinates. Bound arc chord error by 2 µm.
+// A rejected segment cannot seed a disconnected outer strip farther out.
+@derive(std.Json)
+struct TabReport {
+    fixed:TabAudit=TabAudit{}, neck_strokes:u64=0
+    runs:u64=0, bands:u64=0, strokes:u64=0, pitch_mm:f64=0.0
+    nominal_area_mm2:f64=0.0, inner_length_mm:f64=0.0
+    next_section_gap_mm:f64=0.0, support_center_gap_mm:f64=0.0
+    under_flare:bool=false, connector_trials:u64=0
+    support_checked:bool=false, neck_bound_mm2:f64=0.0, outer_gap_mm:f64=0.0
+}
+
+fn tab_marks(layer:Layer,support:bool) -> Vec<WallMark> {
+    let marks=Vec.new<WallMark>()
+    for s in layer.lines {
+        if s.dry || s.kind==.Brim || s.kind==.Skirt || (s.kind==.Support)!=support {continue}
+        if s.arc==0 {marks.push(WallMark{a:s.a,b:s.b});continue}
+        let arc=layer.arcs[s.arc.to_u64()-1]
+        let count=(arc.sweep.abs()*(arc.radius/0.016).sqrt()).ceil().max(1.0).to_u64()
+        let a=s.a
+        for i in 1..=count {
+            let b=if i==count {s.b} else {arc_point(s.a,arc,i.to_f64()/count.to_f64())}
+            marks.push(WallMark{a,b})
+            a=b
+        }
+    }
+    move marks
+}
+
+fn tab_clearance(a:XY,b:XY,marks:Vec<WallMark>) -> f64 {
+    let best=1e6f64
+    for m in marks {
+        if a.x.max(b.x)+best<m.a.x.min(m.b.x) || a.x.min(b.x)-best>m.a.x.max(m.b.x) ||
+           a.y.max(b.y)+best<m.a.y.min(m.b.y) || a.y.min(b.y)-best>m.a.y.max(m.b.y) {continue}
+        best=best.min(gap_between(a,b,m.a,m.b))
+    }
+    best
+}
+
+fn tab_rays(hull:Vec<XY>,width:f64) -> Vec<AnchorRay> {
+    let raw=anchor_rays(hull,width)
+    let out=Vec.new<AnchorRay>()
+    for i in 0..raw.len() {
+        let a=raw[i]
+        let b=raw[(i+1)%raw.len()]
+        let n=(dist(a.base,b.base)/0.25).ceil().max(1.0).to_u64()
+        out.push(a)
+        for k in 1..n {
+            let t=k.to_f64()/n.to_f64()
+            out.push(AnchorRay{base:XY{x:a.base.x+t*(b.base.x-a.base.x),y:a.base.y+t*(b.base.y-a.base.y)},dir:XY{x:a.dir.x+t*(b.dir.x-a.dir.x),y:a.dir.y+t*(b.dir.y-a.dir.y)}})
+        }
+    }
+    move out
+}
+
+// Work outward. Break at an excluded sector, then drop short fragments
+// before passing the mask to the next band. Join across the index wrap.
+fn tab_runs(mut lines:Vec<Stroke>,ring:Vec<XY>,mut keep:Vec<bool>,mut report:TabReport) {
+    let n=ring.len()
+    let start=0u64
+    for i in 0..n {if !keep[i] {start=i;break}}
+    let j=start
+    while j<start+n {
+        if !keep[j%n] {j+=1;continue}
+        let begin=j
+        let length=0.0f64
+        while j<start+n && keep[j%n] {
+            length+=dist(ring[j%n],ring[(j+1)%n])
+            j+=1
+        }
+        if length<0.65 && !(report.bands==0 && report.neck_bound_mm2>0.0 && length>=0.4) {
+            for k in begin..j {keep[k%n]=false}
+            continue
+        }
+        let first=lines.len()
+        for k in begin..j {
+            let a=ring[k%n]
+            let b=ring[(k+1)%n]
+            lines.push(Stroke{a,b,kind:.Brim})
+        }
+        simplify_trail(mut lines,first,0.00001)
+        if j-begin==n {lines[first].seam=true}
+        report.nominal_area_mm2+=length*report.pitch_mm
+        if report.bands==0 {report.inner_length_mm+=length}
+        report.runs+=1
+    }
+}
+
+// One connected inner run may approach a flare only under a caller's
+// explicit area limit. Bound the entire swept strip, including both caps,
+// with an extra 2 µm radial allowance for endpoint quantization.
+fn tab_capsule(length:f64) -> f64 {
+    let radius=0.252f64
+    std.f64.PI*radius*radius+2.0*radius*length
+}
+
+fn tab_candidate(keep:Vec<bool>,ring:Vec<XY>,budget:f64,i:u64) -> (u64,f64) {
+    let n=ring.len()
+    let length=0.0f64
+    let j=i
+    while j<i+n && keep[j%n] {
+        let size=length+dist(ring[j%n],ring[(j+1)%n])
+        if tab_capsule(size)>budget {break}
+        length=size
+        j+=1
+    }
+    (j,length)
+}
+
+fn tab_neck(mut keep:Vec<bool>,ring:Vec<XY>,budget:f64,mut report:TabReport) {
+    let n=ring.len()
+    let best=0.0f64
+    let start=0u64
+    let end=0u64
+    for i in 0..n {
+        let (j,length)=tab_candidate(keep,ring,budget,i)
+        if length>=0.4 && length>best+1e-7 {best=length;start=i;end=j}
+    }
+    for i in 0..n {keep[i]=false}
+    if best==0.0 {return}
+    report.neck_bound_mm2=tab_capsule(best)
+    for i in start..end {keep[i%n]=true}
+}
+
+// Grow each end along newly available adjacent arcs, never across a blocked
+// sector. Every emitted run must share a sector with the previous band.
+fn widen_tabs(mut keep:Vec<bool>,allowed:Vec<bool>,ring:Vec<XY>) {
+    let n=ring.len()
+    for i in 0..n {keep[i]=keep[i] && allowed[i]}
+    let seeds=keep.clone()
+    for i in 0..n {
+        if !seeds[i] {continue}
+        for sign in [1u64,n-1] {
+            let j=(i+sign)%n
+            let length=0.0f64
+            while allowed[j] && !seeds[j] {
+                length+=dist(ring[j],ring[(j+1)%n])
+                if length>0.75 {break}
+                keep[j]=true
+                j=(j+sign)%n
+            }
+        }
+    }
+}
+
+// Search alternative starts only for a covered connector. A slightly
+// shorter connector can reach a much wider clear patch around a support.
+// Cache the outer masks once and bound the total band replay work.
+fn covered_tab(mut lines:Vec<Stroke>,mut report:TabReport,eligible:Vec<bool>,ring:Vec<XY>,rays:Vec<AnchorRay>,count:u64,roof:Vec<Edge>,above:Vec<WallMark>,support:Vec<WallMark>,budget:f64,margin:f64) {
+    let n=ring.len()
+    let choices=Vec.new<u64>()
+    let ends=Vec.new<u64>()
+    let bounds=Vec.new<f64>()
+    for i in 0..n {
+        let (j,length)=tab_candidate(eligible,ring,budget,i)
+        if length>=0.4 {
+            choices.push(i)
+            ends.push(j)
+            bounds.push(tab_capsule(length))
+        }
+    }
+    if choices.is_empty() {return}
+    let rings=Vec.new<Vec<XY>>()
+    let allowed=Vec.new<Vec<bool>>()
+    for j in 2..=count {
+        let band=anchor_ring(rays,j.to_f64()*report.pitch_mm)
+        let mask=Vec.new<bool>()
+        for i in 0..n {
+            let a=band[i]
+            let b=band[(i+1)%n]
+            mask.push(dist(a,b)>=0.002 && winding(roof,a.x*1000.0,a.y*1000.0)==0 &&
+                tab_clearance(a,b,above)>=0.27+margin && tab_clearance(a,b,support)>=0.52+margin)
+        }
+        allowed.push(move mask)
+        rings.push(move band)
+    }
+    let tries=std.num.min(choices.len(),std.num.min(128u64,4000000u64/(count*n)))
+    for t in 0..tries {
+        let k=t*choices.len()/tries
+        let trial=TabReport{pitch_mm:report.pitch_mm,support_checked:report.support_checked,
+            under_flare:true,neck_bound_mm2:bounds[k],connector_trials:tries}
+        let keep=Vec.new<bool>()
+        for _ in 0..n {keep.push(false)}
+        for i in choices[k]..ends[k] {keep[i%n]=true}
+        let strokes=Vec.new<Stroke>()
+        tab_runs(mut strokes,ring,mut keep,mut trial)
+        trial.strokes=strokes.len()
+        trial.bands=1
+        for j in 0..rings.len() {
+            let before=strokes.len()
+            widen_tabs(mut keep,allowed[j],rings[j])
+            tab_runs(mut strokes,rings[j],mut keep,mut trial)
+            if strokes.len()==before {break}
+            trial.bands+=1
+        }
+        if trial.bands>=2 && trial.nominal_area_mm2>report.nominal_area_mm2+1e-7 {
+            report=move trial
+            lines=move strokes
+        }
+    }
+}
+
+fn add_tabs(mut layer:Layer,job:Job,sections:Vec<Section>) -> TabReport needs {std.sys.Stdio} fails {std.Malformed} {
+    plan_tabs(mut layer,job,sections,[])?
+}
+
+fn plan_tabs(mut layer:Layer,job:Job,sections:Vec<Section>,next_support:Vec<WallMark>) -> TabReport needs {std.sys.Stdio} fails {std.Malformed} {
+    if sections.len()<2 || sections[1].paths.is_empty() {reject("Tabs require a second model layer")?}
+    let hull=anchor_outline(layer)
+    if hull.len()<3 {reject("Tabs need a printable contact outline")?}
+    // A positive margin protects the pair of edges, including cases
+    // where each bead loses half that much width at the contact. Allow
+    // another 10 microns for the two centerline rounding errors.
+    let margin=job.tab_margin_mm
+    let pitch=(brim_pitch(job)*0.00001).min(0.490-margin)
+    let count=(job.brim_width/pitch).floor().to_u64()
+    let rays=tab_rays(hull,job.brim_width+pitch)
+    let roof=edges(sections[1].paths)
+    let above=Vec.new<WallMark>()
+    for edge in roof {
+        above.push(WallMark{a:XY{x:edge.a.x.to_f64()*0.001,y:edge.a.y.to_f64()*0.001},b:XY{x:edge.b.x.to_f64()*0.001,y:edge.b.y.to_f64()*0.001}})
+    }
+    let model=tab_marks(layer,false)
+    let support=tab_marks(layer,true)
+    for mark in next_support {support.push(mark)}
+    let n=rays.len()
+    if n<3 || n>12000 || (support.len()+above.len()+model.len())*n*count>80000000 {
+        reject("Tab search exceeds the first-layer comparison limit. Reduce width or change pose.")?
+    }
+    let report=TabReport{pitch_mm:pitch,support_checked:!support.is_empty()}
+    let keep=Vec.new<bool>()
+    for _ in 0..n {keep.push(true)}
+    let lines=Vec.new<Stroke>()
+    let second=anchor_ring(rays,2.0*pitch)
+    for j in 1..=count {
+        let ring=anchor_ring(rays,j.to_f64()*pitch)
+        let before=lines.len()
+        let allowed=Vec.new<bool>()
+        let neck=Vec.new<bool>()
+        let covered=Vec.new<bool>()
+        for i in 0..n {
+            let a=ring[i]
+            let b=ring[(i+1)%n]
+            let m=XY{x:(a.x+b.x)*0.5,y:(a.y+b.y)*0.5}
+            // Keep a bead radius plus 20 µm outside the next model
+            // section and two bead radii plus 20 µm off supports.
+            let gap=tab_clearance(a,b,above)
+            let outside=winding(roof,m.x*1000.0,m.y*1000.0)==0
+            let usable=dist(a,b)>=0.002 &&
+                tab_clearance(a,b,support)>=0.52+margin &&
+                (j>1 || tab_clearance(m,m,model)<=pitch+0.005)
+            allowed.push(usable && outside && gap>=0.27+margin)
+            if j==1 {
+                // A neck that cannot reach the next band adds no useful tab.
+                let p=second[i]
+                let q=second[(i+1)%n]
+                let reaches=usable && winding(roof,p.x*1000.0,p.y*1000.0)==0 &&
+                    tab_clearance(p,q,above)>=0.27+margin && tab_clearance(p,q,support)>=0.52+margin
+                neck.push(reaches && outside && gap>=0.025)
+                covered.push(reaches)
+            }
+        }
+        if j==1 {keep=move allowed} else {widen_tabs(mut keep,allowed,ring)}
+        tab_runs(mut lines,ring,mut keep,mut report)
+        if j==1 && lines.is_empty() && job.tab_overlap_mm2>0.0 {
+            keep=move neck
+            tab_neck(mut keep,ring,job.tab_overlap_mm2,mut report)
+            // On a steep flare even the center of a connector can sit
+            // under layer two. Charge its entire capsule, just as for
+            // the preferred outside neck. Never extend this exception.
+            if report.neck_bound_mm2==0.0 {
+                covered_tab(mut lines,mut report,covered,ring,rays,count,roof,above,support,job.tab_overlap_mm2,margin)
+                break
+            }
+            tab_runs(mut lines,ring,mut keep,mut report)
+        }
+        if j==1 && report.neck_bound_mm2>0.0 {report.strokes=lines.len()}
+        if lines.len()==before {break}
+        report.bands+=1
+    }
+    if report.bands<2 {reject("No clear connected tab with two bands. Inspect the flare and supports or try another orientation.")?}
+    let neck_strokes=report.strokes
+    report.neck_strokes=neck_strokes
+    report.strokes=lines.len()
+    report.outer_gap_mm=1e6
+    report.next_section_gap_mm=1e6
+    if report.support_checked {report.support_center_gap_mm=1e6}
+    for k in 0..lines.len() {
+        let line=lines[k]
+        let distance=tab_clearance(line.a,line.b,above)
+        if k>=neck_strokes {report.outer_gap_mm=report.outer_gap_mm.min(distance)}
+        report.next_section_gap_mm=report.next_section_gap_mm.min(distance)
+        if report.support_checked {
+            report.support_center_gap_mm=report.support_center_gap_mm.min(tab_clearance(line.a,line.b,support))
+        }
+    }
+    if report.under_flare {report.next_section_gap_mm=0.0}
+    if report.outer_gap_mm<0.269 || (!report.under_flare && report.next_section_gap_mm<0.024) || (report.support_checked && report.support_center_gap_mm<0.519) {
+        reject("Tab lost clearance after joining the first-layer paths")?
+    }
+    // Start on the larger outside runs. Leave the narrow connection
+    // until the rest of the tab is on the bed.
+    let finished=Vec.with_capacity<Stroke>(lines.len()+layer.lines.len())
+    let end=lines.len()
+    while end>0 {
+        let first=end-1
+        while first>0 && dist(lines[first-1].b,lines[first].a)<0.001 {first-=1}
+        for i in first..end {finished.push(lines[i])}
+        end=first
+    }
+    for line in layer.lines {finished.push(line)}
+    layer.lines=move finished
+    move report
+}

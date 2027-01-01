@@ -1,0 +1,136 @@
+namespace engineering_slicer
+
+// A review is a set of manufacturing constraints. It is never a strength
+// rating. All directions are in the source model's frame.
+@derive(std.Json)
+struct DesignReview {
+    cases:Vec<LoadCase> = [], priority:str=""
+    required:bool=false, confirmed:bool=false, access:str="report"
+    min_bores:i64= -1, max_z_fraction:f64= -1.0, support:str="", reinforcement:str=""
+}
+
+@derive(std.Json)
+struct ReviewEvidence {
+    loads:LoadScreen=LoadScreen{}
+    next_action:str="", checked:bool=false, load_z_fraction:f64=0.0
+    holes:u64=0, bolts:u64=0, support_mask_layers_checked:u64=0
+    direct_band_layers:u64=0
+}
+
+fn review_inputs(job:Job) -> str {
+    let r=job.intent.review
+    let problem=load_problem(r)
+    if !problem.is_empty() {return move problem}
+    if !valid_direction(job.load) {
+        return "Set the primary load direction in model coordinates."
+    }
+    if !(r.max_z_fraction>=0.0 && r.max_z_fraction<=1.0) {return "Choose a limit for the load component across layers."}
+    if !r.cases.is_empty() && r.priority.is_empty() {return "Choose an orientation priority for multiple load cases."}
+    if r.min_bores<0 || r.min_bores>32 {return "Set the minimum number of visible bore sections, including zero if none are required."}
+    if r.reinforcement=="bolts" && r.min_bores==0 {return "Bolt reinforcement requires at least one visible bore."}
+    if !among(["off","clear_bores","allow"],r.support) {return "Choose where support may be placed."}
+    if job.support!=(r.support!="off") {return "Support setting conflicts with the review. Set support to match the policy."}
+    if !among(["base","bolts","linked"],r.reinforcement) {return "Choose the required reinforcement."}
+    ""
+}
+
+fn review_problem(job:Job,plan:Plan) -> str {
+    let inputs=review_inputs(job)
+    if !inputs.is_empty() {return inputs}
+    let r=job.intent.review
+    let loads=screen_loads(job,plan.parts[0].axis)
+    if loads.checks.len()!=r.cases.len()+1 {return "Review all load vectors and limits."}
+    if loads.min_margin< -1e-9 {return "${loads.limiting_case} · too much of the load crosses layers. Change orientation or review the limit."}
+    let holes=0u64
+    let bolts=0u64
+    for f in job.intent.features {
+        if f.role!="anchor" {holes+=1}
+        if f.role=="unassigned" {return "Assign a purpose to ${f.name}."}
+        if f.role=="bolt" {
+            bolts+=1
+            if f.walls<=job.walls {return "Set ${f.name} to more walls than the global wall count."}
+        }
+    }
+    if holes<r.min_bores.to_u64() {return "Find and classify at least ${r.min_bores} bore sections in this orientation."}
+    if r.reinforcement=="base" && (bolts>0 || !job.intent.paths.is_empty()) {return "Base mode excludes bolt reinforcement and load paths."}
+    if r.reinforcement=="bolts" && bolts==0 {return "Identify at least one reinforced bolt hole."}
+    if r.reinforcement=="linked" && job.intent.paths.is_empty() {return "Connect a pair of load endpoints."}
+    if !r.confirmed {return "Confirm the selected up axis and review all holes, including any missed by the scanner."}
+    if up_axis(plan.parts[0].axis.to_u64())!=job.intent.up {return "Up axis changed. Review holes again."}
+    ""
+}
+
+// Rescan geometry before bottom repair. Matching names alone could accept
+// an omitted bore, a moved hole or an incomplete section of a longer track.
+fn review_catalog(sections:Vec<Section>,job:Job,p:Placement,step:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let scan=scan_tracks(sections,p,step)?
+    if scan.features.len()<job.intent.review.min_bores.to_u64() {reject("Too few detected bore sections. Review orientation.")?}
+    for h in scan.features {
+        let found=false
+        for f in job.intent.features {
+            if f.role=="anchor" || h.first_layer!=f.first_layer || h.last_layer!=f.last_layer {continue}
+            if dist(placed_feature(f,p),placed_feature(h,p))<=0.025 && (h.diameter-f.diameter).abs()*p.item.scale<=0.06 {
+                found=true
+                break
+            }
+        }
+        if !found {reject("Missing role for the full detected span of ${h.name}. Scan the chosen orientation and review its endpoints.")?}
+    }
+}
+
+// A conservative veto on the planned masks, including support that may
+// disappear when the mask is inset. Never silently remove a support column.
+fn bore_conflict(design:Intent,p:Placement,support:Supports) -> str {
+    for i in 0..support.masks.len() {
+        if !support.folds.is_empty() {
+            for f in design.features {
+                if f.role=="anchor" || !active_feature(f,i) {continue}
+                let c=track_center(f,p,i)
+                let limit=f.diameter*p.item.scale*0.5+(if i==0 {0.252} else {0.212})
+                for m in support.folds[i] {
+                    if segment_distance_sq(c,m.a,m.b)<=limit*limit {return "Support intersects ${f.name} on layer ${i+1}."}
+                }
+            }
+        }
+        let mask=support.masks[i]
+        if mask.is_empty() {continue}
+        let boundary=edges(mask)
+        for f in design.features {
+            if f.role=="anchor" || !active_feature(f,i) {continue}
+            let c=track_center(f,p,i)
+            let radius=f.diameter*p.item.scale*0.5+0.002
+            let blocked=winding(boundary,c.x*1000.0,c.y*1000.0)!=0
+            for edge in boundary {
+                let a=XY{x:edge.a.x.to_f64()*0.001,y:edge.a.y.to_f64()*0.001}
+                let b=XY{x:edge.b.x.to_f64()*0.001,y:edge.b.y.to_f64()*0.001}
+                if segment_distance_sq(c,a,b)<=radius*radius {blocked=true;break}
+            }
+            if blocked {return "Support intersects ${f.name} on layer ${i+1}."}
+        }
+    }
+    ""
+}
+
+fn review_effects(job:Job,plan:Plan,stats:Stats) -> ReviewEvidence needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=ReviewEvidence{checked:true,loads:screen_loads(job,plan.parts[0].axis),load_z_fraction:plan.selected.load_z_fraction}
+    if job.intent.review.support=="clear_bores" {result.support_mask_layers_checked=plan.layers}
+    for i in 0..job.intent.features.len() {
+        let f=job.intent.features[i]
+        if f.role!="anchor" {result.holes+=1}
+        if f.role!="bolt" {continue}
+        result.bolts+=1
+        let span=if f.first_layer==0 {plan.layers} else {f.last_layer-f.first_layer+1}
+        if i>=stats.effects.len() || stats.effects[i].bridge_layers!=bridge_count(f.bridge) || span<=stats.effects[i].bridge_layers {reject("Incomplete bridge coverage on ${f.name}.")?}
+        span-=stats.effects[i].bridge_layers
+        if i>=stats.effects.len() || stats.effects[i].layers!=span || stats.effects[i].extra_loops<span*(f.walls-job.walls) {
+            reject("Incomplete additional walls on ${f.name}. Inspect wall clearance and layer range.")?
+        }
+    }
+    for e in stats.effects {
+        if e.role=="load_path" {
+            if job.intent.review.reinforcement=="linked" && e.direct_layers==0 {reject("No direct infill connects ${e.name}. Check for interruptions.")?}
+            result.direct_band_layers+=e.direct_layers
+        }
+    }
+    move result
+}

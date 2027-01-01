@@ -1,0 +1,157 @@
+namespace engineering_slicer
+
+@derive(Copy)
+struct RibArc { to:u64, a:u64, b:u64 }
+
+fn rib_abscissa(s:RibSite,q:XY) -> f64 {
+    (((q.x-s.a.x)*(s.b.x-s.a.x)+(q.y-s.a.y)*(s.b.y-s.a.y))/dist(s.a,s.b).floor()).to_i64().to_f64()
+}
+
+// VoronoiUtils::discretize_parabola. Keep the apex and the final
+// angle marking even when the curve is shorter than a single step.
+fn rib_curve(s:RibSite,t:RibSite,from:XY,to:XY) -> Vec<RibVertex> {
+    let p=t.a
+    let foot=bead_project(s.a,s.b,p)
+    let length=dist(foot,p)
+    let d=length.floor()
+    if d<1.0 {return []}
+    let c=(p.y-foot.y)/length
+    let sn=(foot.x-p.x)/length
+    let base=rib_abscissa(s,p)
+    let sx=rib_abscissa(s,from)-base
+    let ex=rib_abscissa(s,to)-base
+    let dir=if rib_key(s)<rib_key(t) {-1.0f64} else {1.0f64}
+    let mark=(std.f64.atan2((std.f64.PI/18.0).to_f32().to_f64()*0.5,1.0)*d).floor()
+    let lo=sx.min(ex)
+    let hi=sx.max(ex)
+    let n=((hi-lo)/80000.0).round().to_u64()
+    let cuts=Vec.new<f64>()
+    let start=if dir<0.0 {hi} else {lo}
+    for i in 1..n {
+        let x=start+dir*((hi-lo)*i.to_f64()/n.to_f64()).floor()
+        cuts.push(x)
+    }
+    if lo<0.0 && hi>0.0 {cuts.push(0.0)}
+    if lo<dir*mark && dir*mark<hi {cuts.push(dir*mark)}
+    if n>1 && lo< -dir*mark && -dir*mark<hi && cuts[n-2]*dir> -mark {cuts.push(-dir*mark)}
+    cuts.sort()
+    if sx>ex {cuts.reverse()}
+    let out=Vec.new<RibVertex>()
+    for x in cuts {
+        let y=(x*x/(2.0*d)).floor()+(d*0.5).floor()
+        let center=XY{x:foot.x+(c*x-sn*y).round(),y:foot.y+(c*y+sn*x).round()}
+        let last=if dir<0.0 {p} else {bead_project(s.a,s.b,center)}
+        out.push(RibVertex{a:s.index,b:t.index,c:s.index,center,radius:dist(center,last).floor()})
+    }
+    move out
+}
+
+// Two point cells share a straight bisector. Their separation still
+// changes along it. Mirror SkeletalTrapezoidation::discretize by
+// sampling in sweep order and retaining the angular transition marks.
+fn rib_bisector(s:RibSite,t:RibSite,from:XY,to:XY) -> Vec<RibVertex> {
+    let left=s.a
+    let right=t.a
+    if left.x>right.x || (left.x==right.x && left.y>right.y) {
+        left=t.a
+        right=s.a
+    }
+    let axis=XY{x:left.y-right.y,y:right.x-left.x}
+    let length=dist(left,right).floor()
+    if length<1.0 {return []}
+    let mid=XY{x:((left.x+right.x)*0.5).to_i64().to_f64(),y:((left.y+right.y)*0.5).to_i64().to_f64()}
+    let start=from
+    let end=to
+    let reverse=(end.x-start.x)*axis.x+(end.y-start.y)*axis.y<0.0
+    if reverse {start=to;end=from}
+    let (sn,cs)=std.f64.sin_cos((std.f64.PI/18.0).to_f32().to_f64()*0.5)
+    let mark=(length.to_f32()*(0.5*sn/cs).to_f32()).to_f64().floor()
+    let steps=((dist(start,end).floor()+40000.0)/80000.0).floor().to_u64()
+    steps+=steps%2
+    let out=Vec.new<RibVertex>()
+    let x=(((start.x-mid.x)*axis.x+(start.y-mid.y)*axis.y)/length).to_i64().to_f64()
+    for i in 1..=std.num.max(steps,1u64) {
+        let q=end
+        if i<steps {
+            q=XY{x:start.x+((end.x-start.x)*i.to_f64()/steps.to_f64()).to_i64().to_f64(),
+                 y:start.y+((end.y-start.y)*i.to_f64()/steps.to_f64()).to_i64().to_f64()}
+        }
+        let u=(((q.x-mid.x)*axis.x+(q.y-mid.y)*axis.y)/length).to_i64().to_f64()
+        for m in [-mark,mark] {
+            if x<m && m<u && (i<steps || m>0.0) {
+                let center=XY{x:mid.x+(axis.x*m/length).to_i64().to_f64(),y:mid.y+(axis.y*m/length).to_i64().to_f64()}
+                out.push(RibVertex{a:s.index,b:t.index,c:s.index,center,radius:dist(center,right).floor()})
+            }
+        }
+        if i<steps {out.push(RibVertex{a:s.index,b:t.index,c:s.index,center:q,radius:dist(q,right).floor()})}
+        x=u
+    }
+    if reverse {out.reverse()}
+    move out
+}
+
+fn rib_connect(mut arcs:Vec<Vec<RibArc>>,i:u64,j:u64,a:u64,b:u64) {
+    arcs[i].push(RibArc{to:j,a,b})
+    arcs[j].push(RibArc{to:i,a,b})
+}
+
+fn rib_graph(p:Vec<XY>,mut nodes:Vec<RibVertex>) -> Vec<Vec<RibArc>> {
+    sampled_rib_graph(p,mut nodes,false)
+}
+
+// Only floating shells consume the extra point-cell transition samples.
+// Solid bands keep their original medial sites for fitting arc centers.
+fn sampled_rib_graph(p:Vec<XY>,mut nodes:Vec<RibVertex>,floating:bool) -> Vec<Vec<RibArc>> {
+    let arcs=Vec.new<Vec<RibArc>>()
+    let n=nodes.len()
+    let collapsed=Vec.new<(u64,RibVertex)>()
+    for i in 0..n {arcs.push([])}
+    for i in 0..n {
+        for j in i+1..n {
+            let u=nodes[i]
+            let v=nodes[j]
+            if !rib_link(u,v) {continue}
+            let a=if rib_has(v,u.a) {u.a} else {u.b}
+            let b=if rib_has(v,u.c) {u.c} else {u.b}
+            let last=i
+            if b>=p.len() && (floating || a<p.len()) {
+                let left=rib_site(p,a)
+                let right=rib_site(p,b)
+                let samples=if left.point {rib_bisector(left,right,u.center,v.center)}
+                            else {rib_curve(left,right,u.center,v.center)}
+                // collapseSmallEdges retains the source of the last
+                // half-edge built, opposite the sweep that sampled it.
+                // Defer replacement so adjacent edges still use the
+                // original Voronoi endpoints during discretization.
+                let along=if left.point {
+                    let dot=(v.center.x-u.center.x)*(left.a.y-right.a.y)+(v.center.y-u.center.y)*(right.a.x-left.a.x)
+                    let first=left.a.x<right.a.x || (left.a.x==right.a.x && left.a.y<=right.a.y)
+                    (dot>0.0)==first
+                } else {(rib_abscissa(left,u.center)>rib_abscissa(left,v.center))==(rib_key(left)<rib_key(right))}
+                for vertex in samples {
+                    if !floating && (bead_dist2(vertex.center,u.center)<1.0 || bead_dist2(vertex.center,v.center)<1.0) {continue}
+                    if floating && bead_dist2(vertex.center,u.center)<25.0 {
+                        if along {collapsed.push((i,vertex))}
+                        continue
+                    }
+                    if floating && bead_dist2(vertex.center,v.center)<25.0 {
+                        if !along {collapsed.push((j,vertex))}
+                        continue
+                    }
+                    let k=nodes.len()
+                    arcs.push([])
+                    nodes.push(vertex)
+                    rib_connect(mut arcs,last,k,a,b)
+                    last=k
+                }
+            }
+            rib_connect(mut arcs,last,j,a,b)
+        }
+    }
+    for entry in collapsed {
+        let (i,sample)=entry
+        nodes[i].center=sample.center
+        nodes[i].radius=sample.radius
+    }
+    move arcs
+}

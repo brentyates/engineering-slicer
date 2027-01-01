@@ -1,0 +1,811 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct Stats {
+    objects:Vec<ObjectUsage>=[]
+    outline:OutlineCheck=OutlineCheck{}
+    skin_repairs:Vec<SkinRepair> = []
+    landings:LandingTabs=LandingTabs{}
+    tapered_edges:TaperReport=TaperReport{}
+    paths_measured:bool=false, seat_support:SeatSupport=SeatSupport{}
+    passage_checks:Vec<PassageCheck> = []
+    ams:Rehearsal=Rehearsal {}
+    support_deposits:u64=0, support_limited_moves:u64=0
+    finish_moves:u64=0, flow_limited_moves:u64=0
+    folded_walls:u64=0, folded_layers:Vec<u64> = []
+    trimmed_corners:u64=0, corner_layers:Vec<u64> = []
+    solid_core_layers:Vec<u64> = [], wall_checks:WallChecks=WallChecks{}
+    fine_wall_layers:Vec<u64> = []
+    graded:GradedStats=GradedStats{}
+    effects:Vec<Effect> = []
+    x1c_motion:MotionAudit=MotionAudit{}
+    canopy:CanopyReport=CanopyReport{}
+    strand:StrandReport=StrandReport{}
+    hybrid:HybridReport=HybridReport{}
+    support_reach:SupportReach=SupportReach{}
+    support_pad:SupportPad=SupportPad{}
+    support_route:SupportRoute=SupportRoute{}
+    support_access:SupportAccess=SupportAccess{}
+    review:ReviewEvidence=ReviewEvidence{}
+    tabs:TabReport=TabReport{}
+    anchor_brim:AnchorReport=AnchorReport{}
+    retained_base:bool=false
+    base_model_mm3:f64=0.0, support_mm3:f64=0.0
+    first_support_layer:u64=0, last_support_layer:u64=0
+    bore_seams:Distribution=Distribution{}, aligned_control:SeamComparison=SeamComparison{}
+    model_mm3_by_slot:Vec<f64> = []
+    estimated_total_seconds:f64 = 0.0, estimated_prepare_seconds:f64 = 0.0
+    estimated_filament_mm:f64 = 0.0, estimated_grams_pla:f64 = 0.0
+    grams_pla: f64 = 0.0, motion_minutes: f64 = 0.0
+    overhang_wall_mm:f64 = 0.0
+    gap_mm:f64 = 0.0
+    brim_loops:u64 = 0, brim_mm:f64 = 0.0
+    wall_seams: u64 = 0, arc_moves: u64 = 0, moves_saved: u64 = 0, max_arc_error_mm: f64 = 0.0
+    strokes: u64 = 0, travel_mm: f64 = 0.0, extrusion_mm: f64 = 0.0, filament_mm: f64 = 0.0
+    seconds: f64 = 0.0, volume_mm3: f64 = 0.0, max_flow: f64 = 0.0, support_mm: f64 = 0.0
+    has_roof_variant:bool = false
+    floating_mm: f64 = 0.0, tie_mm: f64 = 0.0, collar_mm: f64 = 0.0, local_mm: f64 = 0.0, aligned_core_mm: f64 = 0.0, core_mm: f64 = 0.0
+    overhang_layers: u64 = 0, support_layers: u64 = 0, retractions: u64 = 0
+}
+
+fn label(kind: Kind) -> str {
+    match kind {
+        .Overhang => "Overhang wall", .Tip => "Outer wall", .Inner => "Inner wall", .Gap => "Gap infill", .Brim => "Brim", .Skirt => "Skirt", .Tie => "tie", .Wall => "Outer wall", .Top => "Top surface", .Skin => "Internal solid infill", .Bridge => "Bridge", .Collar => "collar", .Local => "local",
+        .Core => "Sparse infill", .Floating => "Floating vertical shell", .Support => "support"
+    }
+}
+
+fn fixed(mut b: std.bytes.Bytes, x: f64, scale: u64) {
+    let n = (x*scale.to_f64()).round().to_u64()
+    b.push_u64(n/scale)
+    b.push_byte(46)
+    let rem = n%scale
+    let d = scale/10
+    while d > 1 && rem < d { b.push_byte(48); d /= 10 }
+    b.push_u64(rem)
+}
+
+// Studio drops fractional trailing zeros and the leading zero of a
+// nonzero fraction. Keep rounding independent of locale and float display.
+fn decimal_word(mut b: std.bytes.Bytes,x: f64,scale: u64) {
+    let n = (x.abs()*scale.to_f64()).round().to_u64()
+    if n==0 { b.push_byte(48); return }
+    if x<0.0 { b.push_byte(45) }
+    if n>=scale { b.push_u64(n/scale) }
+    let rem = n%scale
+    if rem==0 { return }
+    b.push_byte(46)
+    let divisor = scale/10
+    while rem<divisor { b.push_byte(48); divisor /= 10 }
+    while rem%10==0 { rem /= 10 }
+    b.push_u64(rem)
+}
+
+// Mesh, project, preview and bed-level coordinates stay in plate space.
+// X1C printer motion subtracts the stock extruder offset of (0, 2) mm.
+fn xy(mut b: std.bytes.Bytes, p: XY,offset_y:f64) {
+    b.push_str(" X")
+    decimal_word(mut b,p.x,1000)
+    b.push_str(" Y")
+    decimal_word(mut b,p.y-offset_y,1000)
+}
+
+// Narrow shells carry a fitted width and participate in normal cooling.
+// Bridge-speed roof loops use the shared layer width instead.
+fn locked_roof(line:Stroke,job:Job) -> bool {
+    line.kind==.Floating && (line.fixed_speed || (line.width==0.0f32 && job.roof_path=="bridge"))
+}
+
+fn path_width(line:Stroke,solid_width:f64) -> f64 {
+    if line.kind==.Brim {return line.width.to_f64()}
+    if line.kind==.Gap || ((line.kind==.Bridge || line.kind==.Skin || line.kind==.Floating) && line.width>0.0f32) { line.width.to_f64() } else { solid_width }
+}
+
+fn stroke_width(job: Job, kind: Kind, i: u64,layers:u64,solid_width:f64) -> f64 {
+    if job.nozzle_mm==0.6 && kind==.Bridge {return job.solid_line_width}
+    if (kind==.Skin || kind==.Bridge || kind==.Floating || kind==.Gap) && solid_width>0.0 { return solid_width }
+    if kind==.Brim && solid_width>0.0 && job.brim_type=="slotted_landings" {return solid_width}
+    if i == 0 { return job.first_width }
+    if kind==.Skin && i+1<layers { return job.solid_line_width }
+    match kind {
+        .Wall => job.outer_width, .Inner | .Overhang => job.inner_width, .Core => job.sparse_width,
+        .Tip => tip_width(job), .Bridge => 0.40, _ => job.width
+    }
+}
+
+@derive(Copy)
+struct Rate { area: f64, feed: u64, nominal: f64 }
+
+fn extrusion_rate(job: Job,kind: Kind,i: u64,h: f64,layers: u64,solid_width:f64) -> Rate {
+    let width = stroke_width(job,kind,i,layers,solid_width)
+    let round_bridge=kind==.Bridge && job.nozzle_mm==0.4
+    let area = (if round_bridge { std.f64.PI*0.25*width*width } else { h*(width-(1.0-std.f64.PI/4.0)*h) })*job.flow_ratio
+    if ((kind==.Skin || kind==.Bridge || kind==.Floating || kind==.Gap) && solid_width>0.0) ||
+       (job.machine=="x1c" && (kind==.Overhang || kind==.Inner || kind==.Wall || kind==.Top || kind==.Core || kind==.Brim)) {
+        let w = width.to_f32()
+        let depth = h.to_f32().to_f64()
+        let section = if round_bridge { (w*w).to_f64()*0.25*std.f64.PI }
+            else { depth*(w.to_f64()-(1.0-std.f64.PI/4.0)*depth) }
+        area = section.to_f32().to_f64()*job.flow_ratio
+    }
+    let target = if kind == .Tip { 15.0 }
+        else if i == 0 && (kind == .Skin || kind == .Core) { job.first_fill_speed }
+        else if i == 0 { job.initial_speed }
+        else if kind == .Floating && job.roof_path=="cooled" { job.vertical_shell_speed }
+        else if kind == .Bridge || kind == .Floating { job.bridge_speed }
+        else if kind == .Overhang { 600.0 }
+        else if kind == .Gap { if job.gap_speed>0.0 { job.gap_speed } else { job.flow/area } }
+        else if kind == .Wall { job.outer_speed }
+        else if kind == .Inner { job.inner_speed }
+        else if kind==.Top || (kind == .Skin && i+1 == layers) { job.top_speed }
+        else if kind == .Skin { job.solid_speed }
+        else { job.speed }
+    // Studio's Flow stores the cross section in single precision before
+    // applying the volumetric speed cap. Keep full precision for E.
+    if job.finish.radius_mm==0 && in_finish_band(job.finish,i+1) && finish_kind(kind) {target=target.min(job.finish.speed.to_f64())}
+    let speed = target.min(job.flow/area)
+    if job.machine=="x1c" {
+        let section = (area/job.flow_ratio).to_f32().to_f64()
+        speed = speed.min(job.flow/section)
+    }
+    let f = (speed*60.0).floor().max(1.0).to_u64()
+    Rate { area,feed:f, nominal:speed*60.0 }
+}
+
+fn emit(mut b: std.bytes.Bytes, mut stats: Stats, mut pos: XY, plate: PlateLayer, i: u64, job: Job, plan: Plan, scripts: MachineScripts) {
+    emit_transfer(mut b,mut stats,mut pos,plate,i,job,plan,scripts,Transfer{})
+}
+
+fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLayer,i:u64,job:Job,plan:Plan,scripts:MachineScripts,transfer:Transfer) {
+    if i==0 {
+        for f in job.intent.features {stats.effects.push(Effect{name:f.name.clone(),role:f.role.clone()})}
+        for path in job.intent.paths {stats.effects.push(Effect{name:"${path.from} → ${path.to}",role:"load_path"})}
+    }
+    let center_finish=finish_center(job.finish,plan.finish_axis,i+1,plan.step)
+    let z = layer_z(plan,i)
+    let h = layer_h(plan,i)
+    let packaged = !scripts.change.is_empty()
+    let labelled=packaged && plan.tools.preview_only
+    let offset_y = if job.machine=="x1c" { 2.0f64 } else { 0.0f64 }
+    let approach = packaged
+    let supported = false
+    if packaged {
+        if i==0 { layer_tag(mut b,plan,0); b.push_str("G1 E-.8 F1800\n") }
+        b.push_str(scripts.change.replace("{layer_num+1}","${i+1}").replace("{layer_num}","$i").replace("[total_layer_count]","${scheduled_layers(plan)}"))
+        b.push_byte(10)
+        if i==0 { b.push_str("M106 S0\nM106 P2 S0\nM204 S6000\n");b.push_str(if labelled {"G1 Z1 F30000\n"} else {"G1 Z.4 F30000\n"}) }
+        else {
+            if i==1 { b.push_str("M106 S255\nM106 P2 S178\n; open powerlost recovery\nM1003 S1\nM976 S1 P1 ; scan model before printing 2nd layer\nM400 P100\nG1 E.8\nG1 E-.8\nM204 S10000\n") }
+            b.push_str("G17\nG3 Z")
+            decimal_word(mut b,layer_z(plan,i-1)+0.4,1000)
+            b.push_str(" I1.217 J0 P1  F30000\n")
+        }
+        if labelled {layer_ids(mut b,plan,plate,i+1,scripts.timelapse)} else {b.push_str(scripts.timelapse)}
+    } else {
+        if i==0 && job.arc_fitting && job.machine=="x1c" { b.push_str("G17\n") }
+        b.push_str("; CHANGE_LAYER\n; Z_HEIGHT: ${z}\n; LAYER_HEIGHT: ${h}\n;LAYER:${i+1}\n")
+        b.push_str("G0 Z")
+        fixed(mut b,z,1000)
+        b.push_str(" F600\n")
+        if i==2 && !job.body_only { b.push_str("M106 S160\n") }
+    }
+    let last_width = plate.previous_width
+    let remaining = plate.objects.len()
+    for layer in plate.objects {
+      if !transfer.text.is_empty() && remaining+transfer.index==plate.objects.len() {
+          b.push_str(transfer.text)
+          approach=true
+          last_width=0.0
+      }
+      remaining -= 1
+      let prev = Kind.Wall
+      let locked = false
+      let active = false
+      let feed_set = 0u64
+      let held_feed=0.0f64
+      let acceleration = 0u64
+      let deposit=ObjectUsage{}
+      let before = stats.volume_mm3
+      let part = layer.part
+      let origin = motion_origin(plan.parts[part],plan.parts.len()==1)
+      let label_id = if packaged { plan.parts[part].label_id } else { part+1 }
+      b.push_str("; OBJECT_ID: ${label_id}\n")
+      if labelled {b.push_str("; start printing object, unique label id: ${label_id}\nM624 ${object_bitmap(1u64<<part)}\n")}
+      if !packaged { b.push_str(";CORE_ANGLE:${layer.angle}\n") }
+      let run = 0u64
+      let index = 0u64
+      let internal_height=false
+      let previous_speed: f64 = 0.0
+      for line in layer.lines {
+        if line.kind==.Overhang { stats.overhang_wall_mm+=dist(line.a,line.b) }
+        if line.kind==.Brim {
+            stats.brim_mm+=dist(line.a,line.b)
+            if line.seam { stats.brim_loops+=1 }
+        } else if line.seam {
+            stats.wall_seams += 1
+            if line.bore_angle!=0 {record_start(mut stats.bore_seams,line.bore_angle)}
+        }
+        let d = dist(pos,line.a)
+        let len = dist(line.a,line.b)
+        if line.dry {
+            b.push_str("G1")
+            xy(mut b,line.b,offset_y)
+            b.push_byte(10)
+            stats.travel_mm += len
+            stats.seconds += len*60.0/feed_set.to_f64()
+            pos = line.b
+            index += 1
+            continue
+        }
+        if line.arc!=0 {
+            let arc = layer.arcs[line.arc.to_u64()-1]
+            len = arc.sweep.abs()*arc.radius
+            stats.arc_moves += 1
+            stats.moves_saved += arc.segments-1
+            stats.max_arc_error_mm = stats.max_arc_error_mm.max(arc.error_mm)
+        }
+        if line.kind==.Gap { stats.gap_mm+=len }
+        let feature_change = !active || prev != line.kind
+        let bridge_shell = locked_roof(line,job)
+        if packaged && locked && !bridge_shell { b.push_str("; Slow Down End\n") }
+        let start=pos
+        if approach || d >= 0.001 || (line.arc!=0 && d>0.000001) {
+            start=line.a
+            let retract = !approach && !line.internal_travel && d >= (if job.machine=="x1c" { 1.0 } else { 2.0 }) && stats.strokes != 0
+            if approach {
+                // After a layer-change wipe the travel starts at the last
+                // retraction point, not the end of the extrusion.
+                let short = !plan.tools.preview_only && i>0 && (line.kind==.Wall || line.kind==.Overhang) &&
+                    job.travel_short_distance_acceleration>0 && d<job.retraction_minimum_travel
+                if short { b.push_str("M204 S${job.travel_short_distance_acceleration}\n") }
+                b.push_str("G1")
+                xy(mut b,line.a,offset_y)
+                if short { b.push_str("\nM204 S10000") }
+                b.push_str("\nG1 Z")
+                decimal_word(mut b,z,1000)
+                b.push_str("\nG1 E.8 F1800\n")
+                approach = false
+            } else if packaged && retract {
+                let after = pos
+                if index>run {
+                    let wipe_feed = if (i==0 && plan.parts[part].brim_extent==0.0) || feed_set==previous_speed.floor().to_u64() { 0.0 } else { previous_speed }
+                    after = wipe_retract(mut b,layer.lines.view_of()[run..index],wipe_feed,i!=0 && acceleration!=10000,origin,layer.wipes,job.limit_wipes,held_feed)
+                } else {
+                    b.push_str("G1 E-.8 F1800\n")
+                    if i>0 && acceleration!=10000 { b.push_str("M204 S10000\n") }
+                }
+                if i==0 { b.push_str("M204 S6000\n") }
+                if line.spiral_lift {spiral_travel(mut b,after,line.a,z,job.bed)}
+                else {raised_travel(mut b,after,line.a,z)}
+            } else {
+                if retract { b.push_str(if job.machine == "x1c" { "G1 E-0.8 F1800\n" } else { "G1 E-0.6 F1800\n" }) }
+                if packaged {
+                    if i==0 { b.push_str("M204 S6000\n") }
+                    else if prev==.Inner && line.kind==.Wall { b.push_str("M204 S250\n") }
+                    else if !line.internal_travel && acceleration!=10000 { b.push_str("M204 S10000\n") }
+                }
+                b.push_str(if packaged { "G1" } else { "G0" })
+                xy(mut b,line.a,offset_y)
+                b.push_str(if packaged { " F30000\n" } else { " F9000\n" })
+                if retract { b.push_str(if job.machine == "x1c" { "G1 E0.8 F1800\n" } else { "G1 E0.6 F1800\n" }) }
+            }
+            if retract {
+                stats.retractions += 1
+                stats.seconds += if job.machine == "x1c" { 1.6/30.0 } else { 0.04 }
+            }
+            stats.travel_mm += d
+            stats.seconds += d/(if packaged { 500.0 } else { 150.0 })
+            feed_set = 0
+            run = index
+        }
+        if (feature_change && line.speed==0.0) || line.seam { run = index }
+        index += 1
+        let rate = wall_rate(job,line,i,h,plan.parts[part].layers,layer.solid_width)
+        previous_speed = rate.nominal
+        let area = rate.area
+        if line.pin_diameter>0.0 {
+            let factor=line.pin_diameter/0.40
+            area*=factor*factor
+        }
+        if packaged && bridge_shell && !locked { b.push_str("; Slow Down Start\n") }
+        locked = bridge_shell
+        let f = if plate.cooling_feed==0 || line.fixed_speed || bridge_shell { rate.feed } else { std.num.min(rate.feed,plate.cooling_feed) }
+        if !packaged && line.kind==.Support && job.support_cap>0 {
+            f=std.num.min(f,job.support_cap*60)
+        }
+        if feature_change {
+            let feature = if line.kind == .Skin && i == 0 { "Bottom surface" }
+                else if line.kind == .Skin && i+1 == plan.parts[part].layers { "Top surface" }
+                else { label(line.kind) }
+            if plan.tools.preview_only || !packaged || active || i==0 || line.kind!=plate.previous_kind || line.kind==.Skin { b.push_str("; FEATURE: $feature\n") }
+            active = true
+            prev = line.kind
+        }
+        if job.nozzle_mm==0.6 || packaged && (feature_change || feed_set!=f || line.kind==.Gap || (line.kind==.Brim && line.width>0.0f32) || ((line.kind==.Skin || line.kind==.Floating) && line.width>0.0f32)) {
+            let width = stroke_width(job,line.kind,i,plan.parts[part].layers,path_width(line,layer.solid_width))
+            if last_width!=width {
+                b.push_str("; LINE_WIDTH: ")
+                if width<1.0 { b.push_byte(48) }
+                decimal_word(mut b,width,if line.kind==.Gap && width<0.1 { 10000000 } else if line.kind==.Floating || line.kind==.Gap || (line.kind==.Skin && line.width>0.0f32) { 1000000 } else { 100000 })
+                b.push_byte(10)
+                last_width = width
+            }
+        }
+        let set_speed = (feature_change && line.speed==0.0) || feed_set!=f
+        if packaged && set_speed {
+            if line.thick_bridge || (line.kind==.Bridge && layer.solid_width>0.0) { b.push_str("; LAYER_HEIGHT: 0.4\n") }
+            else if internal_height { b.push_str("; LAYER_HEIGHT: ${mm3dp(h)}\n") }
+            internal_height=line.thick_bridge
+            b.push_str("G1 F")
+            if bridge_shell || line.fixed_speed || plate.cooling_feed==0 || plate.cooling_feed>rate.feed { held_feed=rate.nominal; decimal_word(mut b,rate.nominal,1000) }
+            else { held_feed=f.to_f64(); b.push_u64(f) }
+            if bridge_shell { b.push_str(";_EXTRUDE_SET_SPEED") }
+            b.push_byte(10)
+            feed_set = f
+        }
+        // A graded overhang and the next wall can share a feed rate
+        // while requiring different acceleration limits.
+        if packaged && (set_speed || feature_change) {
+            let was = acceleration
+            acceleration = if i == 0 { 500 } else if line.kind == .Wall || line.kind==.Overhang { 5000 } else if line.kind==.Top || (line.kind==.Skin && i+1==plan.parts[part].layers) { 2000 } else { 10000 }
+            if (line.speed==0.0 && acceleration!=10000) || (line.speed>0.0 && was!=acceleration && (was!=0 || acceleration!=10000)) { b.push_str("M204 S$acceleration\n") }
+        }
+        let volume = len*area
+        let filament = volume/(std.f64.PI*0.875*0.875)
+        if line.pin_diameter>0.0 && packaged {
+            b.push_str("; Local bridge fit · experimental\n; LINE_WIDTH: ${mm3dp(line.pin_diameter)}\n")
+        }
+        let selected=in_finish_band(job.finish,i+1) && (finish_kind(line.kind) || (job.finish.crossings && line.kind==.Inner))
+        if selected && job.finish.radius_mm>0 {
+            let a=printed_point(start,offset_y)
+            let q=printed_point(line.b,offset_y)
+            if line.arc==0 {selected=circle_intersects(job.finish,center_finish,a,q,false,false,0.0,0.0)}
+            else {
+                let bend=layer.arcs[line.arc.to_u64()-1]
+                selected=circle_intersects(job.finish,center_finish,a,q,true,bend.sweep<0.0,bend.offset.x,bend.offset.y)
+            }
+        }
+        let reduced=0u64
+        if packaged && job.limit_flow {
+            let a=printed_point(start,offset_y)
+            let q=printed_point(line.b,offset_y)
+            let path=if line.arc==0 {dist(a,q)} else {printed_arc_length(a,q,layer.arcs[line.arc.to_u64()-1])}
+            reduced=limited_feed(path,filament,held_feed)
+            if reduced>0 {stats.flow_limited_moves+=1}
+        }
+        // Keep the original modal speed for wipes and the next deposit.
+        if selected && job.finish.radius_mm>0 {
+            let ceiling=job.finish.speed*60
+            if !packaged {f=std.num.min(f,ceiling)}
+            else if (held_feed*1000.0).round()>ceiling.to_f64()*1000.0 && (reduced==0 || reduced>ceiling) {reduced=ceiling}
+        }
+        if packaged && line.crossing_cap>0 {
+            let cap=line.crossing_cap.to_u64()*60
+            if held_feed>cap.to_f64() && (reduced==0 || cap<reduced) {
+                reduced=cap
+                if line.kind==.Support {stats.support_limited_moves+=1}
+            }
+        }
+        if reduced>0 {
+            b.push_str("G1 F")
+            b.push_u64(reduced)
+            b.push_byte(10)
+        }
+        if line.arc==0 { b.push_str("G1") }
+        else { b.push_str(if layer.arcs[line.arc.to_u64()-1].sweep<0.0 { "G2" } else { "G3" }) }
+        xy(mut b,line.b,offset_y)
+        if line.arc!=0 { arc_offsets(mut b,layer.arcs[line.arc.to_u64()-1]) }
+        b.push_str(" E")
+        if packaged { decimal_word(mut b,filament,100000) } else { fixed(mut b,filament,1000000) }
+        if feed_set != f { b.push_str(" F"); b.push_u64(f); feed_set = f }
+        b.push_byte(10)
+        if reduced>0 {
+            b.push_str("G1 F")
+            decimal_word(mut b,held_feed,1000)
+            b.push_byte(10)
+        }
+        if line.pin_diameter>0.0 && packaged {b.push_str("; LINE_WIDTH: 0.4\n")}
+        stats.strokes += 1
+        if selected {stats.finish_moves+=1}
+        let used=if (line.crossing_cap>0 || (selected && job.finish.radius_mm>0)) && reduced>0 {reduced} else {f}
+        stats.seconds += len*60.0/used.to_f64()
+        stats.max_flow = stats.max_flow.max(area*used.to_f64()/60.0)
+        if line.intent_id!=0 {record_effect(mut stats.effects,job.intent.features.len(),line,i+1,len,volume)}
+        add_deposit(mut deposit,line.kind,volume)
+        stats.volume_mm3 += volume
+        stats.filament_mm += filament
+        stats.extrusion_mm += len
+        if line.kind == .Floating {
+            stats.floating_mm += len
+            if line.width==0.0f32 { stats.has_roof_variant=true }
+        }
+        if line.kind == .Support {
+            stats.support_deposits+=1
+            supported = true; stats.support_mm += len; stats.support_mm3+=volume
+            if line.enclosed {record_enclosed(mut stats.support_access,line,i+1,len,volume)}
+            else if line.indirect {record_indirect(mut stats.support_access,i+1,len,volume)}
+            else if stats.support_access.checked {
+                stats.support_access.direct_moves+=1
+                stats.support_access.direct_mm3+=volume
+            }
+        }
+        else if i==0 && line.kind!=.Brim && line.kind!=.Skirt { stats.base_model_mm3+=volume }
+        if line.kind == .Tie { stats.tie_mm += len }
+        if line.kind == .Collar { stats.collar_mm += len }
+        if line.kind == .Local { stats.local_mm += len }
+        if line.kind == .Core {
+            stats.core_mm += len
+            if job.pattern=="graded" {record_grade(mut stats.graded,line.grade,i+1,len,volume)}
+            let c = if line.grade==0 {std.f64.cos((layer.angle-plan.parts[part].angle)*std.f64.PI/180.0)}
+                else {std.f64.cos(std.f64.atan2(line.b.y-line.a.y,line.b.x-line.a.x)-plan.parts[part].angle*std.f64.PI/180.0)}
+            stats.aligned_core_mm += len*c*c
+        }
+        pos = line.b
+      }
+      account_object(mut stats.objects,plan.parts.len(),part,i+1,deposit)
+      if plan.tools.preview_only {
+          if stats.model_mm3_by_slot.is_empty() { stats.model_mm3_by_slot = [0.0,0.0] }
+          stats.model_mm3_by_slot[plan.parts[part].item.filament-1] += stats.volume_mm3-before
+      }
+      if packaged && locked { b.push_str("; Slow Down End\n") }
+      if packaged && remaining==0 {
+          if i+1<plan.layers { layer_tag(mut b,plan,i+1) }
+          else if plan.layers>1 { b.push_str("; close powerlost recovery\nM1003 S0\n") }
+          stats.retractions += 1
+          stats.seconds += 1.6/30.0
+          if index>run {
+              pos = wipe_retract(mut b,layer.lines.view_of()[run..index],previous_speed,(i>0 && prev==.Wall) || (prev==.Skin && i+1==plan.parts[part].layers),origin,layer.wipes,job.limit_wipes,held_feed)
+          } else { b.push_str("G1 E-.8 F1800\n") }
+          if i+1==plan.layers {
+              b.push_str("G17\nG3 Z")
+              decimal_word(mut b,z+0.4,1000)
+              b.push_str(" I1.217 J0 P1  F30000\n")
+          }
+      }
+      if labelled {
+          b.push_str("; stop printing object, unique label id: ${label_id}\nM625\n")
+          if remaining==0 {b.push_str(remaining_ids(plan,i+1))}
+      }
+    }
+    if supported {
+        if stats.support_layers==0 {stats.first_support_layer=i+1}
+        stats.support_layers+=1
+        stats.last_support_layer=i+1
+    }
+}
+
+fn write_job(board:Board,job: Job, plan: Plan, sections: Vec<Vec<Section>>, mut timings: Timing) -> Stats needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let capture = Vec.new<PlateLayer>()
+    let spool = std.bytes.Bytes.new()
+    run_layers(board,job,plan,sections,mut timings,mut capture,mut spool,false,MachineScripts {})?
+}
+
+// Reuse support masks only while geometry, placement and support parameters
+// stay fixed. Sparse density and local additions do not change the masks.
+struct WallIssue { probe:bool=false, layer:u64=0, contact_probe:bool=false, thin_layer:u64=0 }
+struct SupportPlan { cap_supports:bool=false, braces:Vec<BracePath> = [], crossing:BoreCrossing=BoreCrossing{}, mixed_roofs:Vec<Vec<RoofStrip>> = [], pull:RingPull=RingPull{}, bridge:BridgeChoice=BridgeChoice{}, air:AirMap=AirMap{}, masks:Vec<Supports> = [], overhang_layers:u64=0 }
+
+fn support_plan(job:Job,plan:Plan,sections:Vec<Vec<Section>>) -> SupportPlan needs {std.tasks.Tasks} {
+    let supports = Vec.new<Supports>()
+    let overhang = Set.new<u64>()
+    // Keep physical tip sections for surface classification, but never
+    // build a support column for a section that cannot receive a wall.
+    for n in 0..sections.len() {
+        let s = routed_pillars(sections[n].view_of()[..plan.parts[n].layers],job,plan.step,plan.pin_axes)
+        for index in s.overhangs { let _ = overhang.insert(index) }
+        supports.push(move s)
+    }
+    let air=if job.experimental && job.machine=="x1c" && job.support && plan.parts.len()==1 && !plan.tools.preview_only {
+        air_map(sections[0],plan.parts[0].layers)
+    } else {AirMap{}}
+    SupportPlan{air:move air,masks:move supports,overhang_layers:overhang.len()}
+}
+
+fn run_layers(board:Board,job: Job, plan: Plan, sections: Vec<Vec<Section>>, mut timings: Timing, mut layers: Vec<PlateLayer>, mut spool: std.bytes.Bytes, keep: bool, scripts: MachineScripts) -> Stats needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let timer=std.time.Timer.start()
+    let cached=mesh_support(board,job,plan,sections)
+    timings.support_ms=timer.elapsed_ns().to_f64()/1e6
+    let issue=WallIssue{}
+    run_supported(job,plan,sections,cached,mut issue,mut timings,mut layers,mut spool,keep,scripts,false)?
+}
+
+fn order_incoming(mut layer:PlateLayer,job:Job,plan:Plan,i:u64,pos:XY) {
+    if job.seam_position=="nearest" {
+        // The incoming nozzle position becomes known in final plate order.
+        let incoming = if i==0 && job.machine=="x1c" { XY { x:239.0,y:14.0 } } else { pos }
+        for obj in mut layer.objects {
+            let part = obj.part
+            let arcs = obj.arcs.clone()
+            let wipes = Vec.new<WallWipe>()
+            finish_walls(mut obj.lines,mut arcs,mut wipes,job,i,part,incoming,motion_origin(plan.parts[part],plan.parts.len()==1),.None,[],plan.parts[part].angle)
+            obj.wipes = move wipes
+            obj.arcs = move arcs
+            if !obj.lines.is_empty() { incoming = obj.lines[obj.lines.len()-1].b }
+        }
+    }
+}
+
+fn run_supported(job: Job, plan: Plan, sections: Vec<Vec<Section>>, cached:SupportPlan, mut issue:WallIssue, mut timings: Timing, mut layers: Vec<PlateLayer>, mut spool: std.bytes.Bytes, keep: bool, scripts: MachineScripts, preview:bool) -> Stats needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    if job.preserve_support {preserve_check(sections[0],cached.masks[0].masks,plan)?}
+    for seat in plan.counterbores {
+        if !seat_support_clear(seat,cached.masks[seat.part-1].masks) {reject("Support enters a counterbore or shaft exit. Reorient the part.")?}
+    }
+    let timer=std.time.Timer.start()
+    if job.intent.review.required && job.intent.review.support=="clear_bores" {
+        let conflict=bore_conflict(job.intent,plan.parts[0],cached.masks[0])
+        if !conflict.is_empty() {reject(conflict)?}
+    }
+    // Solve cooling against the uncapped plate once. Letting the extra
+    // wall time relax this schedule would speed up unrelated deposits.
+    let cooling_job=job.clone()
+    cooling_job.finish=WallLimit{}
+    let jobs = Vec.new<Job>()
+    for p in plan.parts { jobs.push(process_for(job,p.item)) }
+    let ids = Vec.new<u64>()
+    for i in 0..plan.layers { ids.push(i) }
+    // Only a streamed motion export needs a staging file. Preview,
+    // estimation, optimization and packaging operate entirely in memory.
+    let stream:Option<std.sys.AtomicFile> = if keep || job.mode=="measure" { .None }
+        else { .Some(std.sys.AtomicFile.create(job.output,420)?) }
+    let stats = Stats {}
+    {
+        errdefer { if move stream is .Some(file) { std.sys.AtomicFile.abort(move file) } }
+        let air_run=0u64
+        stats.support_reach.pull=cached.pull
+        stats.support_access.checked=cached.air.checked
+        stats.support_access.unresolved=cached.air.unresolved
+        stats.support_access.sealed_cavities=cached.air.sealed_cavities
+        stats.overhang_layers = cached.overhang_layers
+        let ribs=rib_base(job.support_base)
+        if ribs || job.support_base=="strand" || job.support_base=="canopy" {
+            let stems=if job.support_base=="edge_ribs" {edge_grid()} else if ribs {rib_lanes(job.nozzle_mm==0.6)} else {LaneGrid{}}
+            if job.support_base=="canopy" {
+                stats.canopy=cached.masks[0].canopy.clone()
+                let choice=stats.canopy.trials[stats.canopy.selected]
+                stems=canopy_stems(canopy_grid(choice.cross,choice.phase_um,choice.pitch_um/2))
+            }
+            let slot=stats.canopy.oblique
+            if !slot.split.is_empty() {
+                if job.roof_pins.len()!=1 || job.roof_pins[0].surface!="concealed" || slot.layer!=job.roof_pins[0].layer ||
+                   slot.layer<4 || slot.layer>sections[0].len() {
+                    reject("Concealed tips require an explicit matching roof.")?
+                }
+                for m in slot.split {
+                    if !split_clear(m,sections[0].view_of(),slot.layer-3) {reject("Concealed support tip violates wall clearance.")?}
+                }
+            }
+            if !ring_clear_on_export(cached.masks[0],sections[0].view_of(),job) {reject("Ring support clearance check failed.")?}
+            stats.strand=verify_canopy(cached.masks[0].folds,stems,stats.canopy.oblique,stats.canopy.ring)
+            if !cached.braces.is_empty() {
+                if job.support_base!="strand" || cached.mixed_roofs.is_empty() || plan.band.blocks!=0 || plan.parts.len()!=1 {reject("Unexpected brace process")?}
+                stats.strand.lines+=5*cached.braces.len()
+            }
+            stats.strand.root_study=cached.masks[0].root_study
+            if job.root_target_mm>0 && (stats.strand.root_study.target_mm!=job.root_target_mm ||
+                stats.strand.root_study.roots!=stats.strand.bed_lines) {reject("Support root count changed during generation")?}
+            if stats.strand.unsupported_layer>0 {reject("Strand support continuity failed on layer ${stats.strand.unsupported_layer}.")?}
+        }
+        if ribs {
+            stats.strand.release_layers=1
+            stats.strand.release_mm=job.layer
+        }
+        let fine=fine_strand(job)
+        if fine {
+            stats.strand.release_layers=2
+            stats.strand.release_mm=0.24
+            // Requests on model layers 2 and 3 have no legal support
+            // plane above the bed. Charge them to the far area.
+            let low=cached.masks[0].low_targets
+            let empty=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+            for j in 0..low.len() {
+                measure_target(mut stats.support_reach,low[j],empty,j+2,[],false,0)
+            }
+            stats.support_reach.below_gap_mm2=stats.support_reach.requested_mm2
+        }
+        if job.support_base=="hybrid" {stats.hybrid=cached.masks[0].report.clone()}
+        let pos = XY { x: 0.0, y: 0.0 }
+        let buf = std.bytes.Bytes.with_capacity(262144)
+        if scripts.change.is_empty() {
+            if job.body_only {
+                buf.push_str("; ENGINEERING SLICER TOOLPATH BODY ONLY - NOT A STANDALONE PRINT\n; Requires homed axes, heated bed, primed nozzle and verified machine scripts\nG21\nG90\nM83\nG92 E0\n")
+            } else {
+                buf.push_str("; Engineering Slicer experimental generic Marlin PLA / 0.4 mm nozzle / 1.75 mm filament\n; Verify machine profile and preview before printing\n")
+                buf.push_str("G21\nG90\nM83\nM107\nM140 S${job.bed_temp}\nM104 S150\nG28\nM190 S${job.bed_temp}\nM109 S${job.nozzle_temp}\nG92 E0\n")
+            }
+        }
+        if scripts.change.is_empty() { buf.push_str("; Machine: ${job.machine} | ${job.nozzle_mm} mm | PLA\n") }
+        let start = 0u64
+        let prior_edges=Vec.new<TaperBead>()
+        let cooling = CoolingState {}
+        while start < plan.layers {
+            let stop = std.num.min(plan.layers,start+32)
+            let t = std.time.Timer.start()
+            let batch = std.tasks.par_map_dynamic(ids.view_of()[start..stop],1) { i =>
+                plate_layer(jobs,plan,sections,cached.masks,i,BackingMask{})
+            }
+            timings.paths_ms += t.elapsed_ns().to_f64()/1e6
+            for k in 0..batch.len() {
+                let i = start+k
+                order_incoming(mut batch[k],job,plan,i,pos)
+                if job.auto_backing {
+                    choose_backing(mut batch[k],job,jobs,plan,sections,cached.masks,i,pos,scripts,stats)?
+                }
+                if job.tapered_edges {extend_edges(mut batch[k].objects[0],sections[0][i].paths,job,i,plan.layers,mut prior_edges,mut stats.tapered_edges)}
+                for paths in batch[k].objects {
+                    if !job.experimental && job.machine=="x1c" && !plan.tools.preview_only {
+                        record_outline(mut stats.outline,paths,i,layer_z(plan,i),job.nozzle_mm)
+                    }
+                    if paths.retained_base {stats.retained_base=true}
+                    if paths.folded_walls>0 {
+                        stats.folded_walls+=paths.folded_walls
+                        if stats.folded_layers.is_empty() || stats.folded_layers[stats.folded_layers.len()-1]!=i+1 {stats.folded_layers.push(i+1)}
+                    }
+                    if paths.trimmed_corners>0 {
+                        stats.trimmed_corners+=paths.trimmed_corners
+                        if stats.corner_layers.is_empty() || stats.corner_layers[stats.corner_layers.len()-1]!=i+1 {stats.corner_layers.push(i+1)}
+                    }
+                    for repair in [paths.skin_repair,paths.bridge_repair] {
+                        if repair.failed {reject("Solid fill area mismatch on layer ${i+1} of part ${paths.part+1}. Check the skin, sparse core and bridges.")?}
+                        if repair.parent_mm2!=0.0 {stats.skin_repairs.push(repair)}
+                    }
+                    if paths.fine_inset && paths.lost {
+                        reject("Could not close and verify an inner contour on layer ${i+1} of part ${paths.part+1}. Check thin features and bores.")?
+                    }
+                    if paths.wall_check.rebuilt {stats.wall_checks.rebuilt.push(i+1)}
+                    if paths.wall_check.unresolved {stats.wall_checks.unresolved.push(i+1)}
+                    if paths.solid_core {stats.solid_core_layers.push(i+1)}
+                    if paths.fine_inset {stats.fine_wall_layers.push(i+1)}
+                    if paths.intent_failed {
+                        issue.layer=i+1
+                        if issue.probe {fail std.Malformed{at:0}}
+                        reject("Insufficient clearance for the requested bore walls on layer ${i+1}. Inspect the diameter, thickness and neighboring geometry.")?
+                    }
+                    if paths.lost && issue.contact_probe {issue.thin_layer=i+1;fail std.Malformed{at:0}}
+                    if paths.lost { reject("Layer ${i+1} of part ${paths.part+1} is too thin for the selected line width")? }
+                }
+                if i==0 && contact_brim(job.brim_type) {
+                    if batch.len()<2 || batch[0].objects.len()!=1 || batch[1].objects.len()!=1 {reject("Contact landings need two single-part layers")?}
+                    stats.landings=plan_contact(batch[0].objects[0],batch[1].objects[0],sections[0][1].paths,job.brim_type=="slotted_landings")?
+                    size_slots(mut stats.landings,batch[0].objects[0],batch[1].objects[0],job)?
+                    place_landings(mut batch[0].objects[0],stats.landings)
+                }
+                if i==0 && job.brim_type=="tabs" {
+                    if job.fixed_tabs {
+                        if batch.len()<2 || batch[1].objects.is_empty() {reject("Fixed tabs need a second layer")?}
+                        let above=tab_marks(batch[1].objects[0],true)
+                        stats.tabs=plan_tabs(mut batch[k].objects[0],job,sections[0],above)?
+                        if job.fit_root_tabs {
+                            let fit=std.time.Timer.start()
+                            stats.strand.root_study=fit_bed_roots(mut batch[k].objects[0],mut stats.tabs,
+                                cached.masks[0].folds[0],sections[0],job,plan)?
+                            timings.paths_ms+=fit.elapsed_ns().to_f64()/1e6
+                        }
+                    } else {stats.tabs=add_tabs(mut batch[k].objects[0],job,sections[0])?}
+                }
+                if i==0 && job.brim_type=="anchor" {
+                    stats.anchor_brim=add_anchor(mut batch[k].objects[0],job,sections[0])?
+                }
+                if i==0 && !ribs && job.support_base!="release" && job.support_base!="standard" && job.support_base!="hybrid" && job.support_base!="strand" && job.support_base!="canopy" {
+                    if batch.len()<2 || batch[1].objects.is_empty() {reject("Support pad needs a second layer")?}
+                    let upper=WallTrace{marks:tab_marks(batch[1].objects[0],true)}
+                    stats.support_pad=lay_pad(mut batch[k].objects[0],upper,sections[0],job)?
+                    if stats.tabs.bands>0 && stats.support_pad.active {stats.tabs.support_center_gap_mm=stats.support_pad.tab_distance_mm}
+                }
+                for brace in cached.braces {
+                    if brace.layer==i+1 {
+                        if i<2 || batch[k].objects.len()!=1 {reject("Invalid brace plane")?}
+                        deposit_brace(mut batch[k].objects[0].lines,brace,cached.masks[0].folds[i-1])?
+                    }
+                }
+                if ribs {
+                    let r=rib_radius(i,job.nozzle_mm==0.6).to_f64()*0.001
+                    stats.strand.clearance_lines+=check_lane_clearance(batch[k].objects[0].lines,sections[0].view_of(),i,r,job.width,1)?
+                }
+                if cached.masks.len()==1 && i<cached.masks[0].targets.len() && batch[k].objects.len()==1 {
+                    if !cached.mixed_roofs.is_empty() {
+                        stats.strand.clearance_lines+=mixed_clear(batch[k].objects[0].lines,sections[0],plan,i)?
+                        for j in i+2..std.num.min(plan.layers,i+4) {
+                            if gap_steps(plan.band,j)==j-i {measure_target(mut stats.support_reach,cached.mixed_roofs[j-1],batch[k].objects[0],j+1,[],false,0)}
+                        }
+                    } else if fine {
+                        measure_target(mut stats.support_reach,cached.masks[0].targets[i],batch[k].objects[0],i+4,[],false,0)
+                        stats.strand.clearance_lines+=check_strand_clearance(batch[k].objects[0].lines,sections[0].view_of(),i)?
+                    } else {
+                        measure_roof(mut stats.support_reach,cached.masks[0].targets[i],batch[k].objects[0],i,job.roof_pins,job.record_roofs)
+                    }
+                }
+                for paths in batch[k].objects {count_routes(mut stats.support_route,paths.support_route)}
+                if !batch[k].objects.is_empty() && i<cached.air.levels.len() {
+                    mark_enclosed(mut batch[k].objects[0],cached.air.levels[i])
+                }
+                if cached.air.checked && !batch[k].objects.is_empty() && i<plan.parts[0].layers {
+                    while air_run+1<cached.air.runs.len() && cached.air.runs[air_run].last<i {air_run+=1}
+                    mark_indirect(mut batch[k].objects[0],cached.air.runs,air_run)
+                }
+                if cached.bridge.layer==i+1 {fit_bridge(mut batch[k],cached.bridge)?}
+                // Bind feed ceilings only after support geometry checks.
+                // A feed limit never grants permission for a diagonal.
+                if cached.cap_supports {
+                    if job.support_speed!=30.0 || !job.experimental || job.support_base!="strand" || batch[k].objects.len()!=1 {
+                        reject("Unexpected support coupon speed or process")?
+                    }
+                    bind_support_feed(mut batch[k].objects[0].lines,30)
+                }
+                if job.support_cap>0 {
+                    for layer in mut batch[k].objects {bind_support_feed(mut layer.lines,job.support_cap)}
+                }
+                cool_plate(mut batch[k],mut cooling,cooling_job,plan,i)
+                if cached.crossing.layer==i+1 {bind_crossing(mut batch[k],cached.crossing)?}
+                let offset=buf.len()
+                let start_xy=pos
+                emit(mut buf,mut stats,mut pos,batch[k],i,job,plan,scripts)
+                if i==0 && contact_brim(job.brim_type) {
+                    stats.landings.verified_slots=slot_readback(buf.view_of()[offset..],stats.landings,job,!scripts.change.is_empty())?
+                    stats.landings.verified=check_landings(buf.view_of()[offset..],batch[k].objects[0],stats.landings)?
+                }
+                if job.fixed_tabs && i<2 {
+                    if i==0 {
+                        let count=check_linear_grid(buf.view_of()[offset..],batch[k].objects[0].lines,1,false,job.layer,.Brim,"Brim")?
+                        if count!=stats.tabs.strokes {reject("Fixed tab count changed during emission")?}
+                    } else {
+                        let audit=check_fixed_tabs(batch[0].objects[0],batch[k].objects[0],job,plan.layers,stats.tabs.strokes,stats.tabs.neck_strokes)?
+                        audit.support_moves=stats.tabs.fixed.support_moves
+                        stats.tabs.fixed=audit
+                    }
+                    if !fine {stats.tabs.fixed.support_moves+=check_support_grid(buf.view_of()[offset..],batch[k].objects[0].lines,i+1,batch[k].previous_kind==.Support,job.layer)?}
+                }
+                if !plan.counterbores.is_empty() {check_passage_layer(buf.view_of()[offset..],batch[k],i,job,plan,start_xy,mut stats.passage_checks)?}
+                if fine || ribs || !cached.mixed_roofs.is_empty() {
+                    let height=if plan.band.blocks>0 {layer_z(plan,i)} else if ribs {(i+1).to_f64()*job.layer} else {x1c_z(i+1,job.layer)}
+                    let n=check_linear_z(buf.view_of()[offset..],batch[k].objects[0].lines,i+1,batch[k].previous_kind==.Support,height,.Support,"support")?
+                    if job.fixed_tabs && i<2 {stats.tabs.fixed.support_moves+=n}
+                    stats.strand.verified_deposits+=n
+                    if n>0 {stats.strand.verified_planes+=1}
+                }
+                if job.support_base=="canopy" && (ring_plane(stats.canopy.ring,i+1) || (stats.canopy.ring.first_layer>0 && i+2==stats.canopy.ring.first_layer) || roof_index(job.roof_pins,i+3)<job.roof_pins.len() ||
+                    (!stats.canopy.oblique.strokes.is_empty() && i+3<=stats.canopy.oblique.layer)) && batch[k].objects.len()==1 {
+                    stats.strand.verified_deposits+=check_tip_motion(buf.view_of()[offset..],batch[k].objects[0].lines,i+1,batch[k].previous_kind==.Support)?
+                    stats.strand.verified_planes+=1
+                }
+                if buf.len() >= 262144 { if keep { if !plan.tools.preview_only { spool.push_bytes(buf) } } else if stream is .Some(file) { file.write_all(buf)? }; buf.clear() }
+            }
+            if keep && scripts.change.is_empty() { for layer in move batch { layers.push(move layer) } }
+            start = stop
+        }
+        if fine {check_fine_totals(stats.strand)?}
+        if ribs {check_rib_totals(stats.strand)?}
+        if !preview {check_reach(job,stats.support_reach)?}
+        if job.intent.review.access!="report" && job.support {
+            let issue_text=access_conflict(stats.support_access,job.intent.review.access=="straight")
+            if !issue_text.is_empty() {reject(issue_text)?}
+            if !stats.support_access.checked {reject("Support access was not checked")?}
+        }
+        verify_backing(job,stats.passage_checks)?
+        if !plan.counterbores.is_empty() {finish_passages(plan,stats.passage_checks,preview)?;check_named_seats(job.intent,plan,stats)?}
+        if job.intent.review.required {stats.review=review_effects(job,plan,stats)?}
+        for e in stats.effects {
+            if e.role=="load_path" && e.layers==0 {reject("Load path ${e.name} missed the infill. Check its endpoints and the top and bottom skins.")?}
+        }
+        if scripts.change.is_empty() {
+            if job.body_only {
+                buf.push_str("M400\n; END ENGINEERING SLICER BODY - MACHINE SHUTDOWN REQUIRED\n")
+            } else {
+                buf.push_str("G1 E-0.6 F1800\nM400\nM104 S0\nM140 S0\nM107\n")
+            }
+        }
+        if keep { if !plan.tools.preview_only { spool.push_bytes(buf) } } else if stream is .Some(file) { file.write_all(buf)? }
+    }
+    if move stream is .Some(file) { std.sys.AtomicFile.commit(move file)? }
+    stats.paths_measured=true
+    stats.grams_pla = stats.volume_mm3*0.00124
+    stats.motion_minutes = stats.seconds/60.0
+    timings.gcode_ms = timer.elapsed_ns().to_f64()/1e6 - timings.paths_ms
+    stats
+}
+
+test "fixed decimal output" {
+    let b = std.bytes.Bytes.new()
+    fixed(mut b,0.000045,1000000)
+    fixed(mut b,11.0,1000)
+    assert b.to_str()? == "0.00004511.000"
+}

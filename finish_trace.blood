@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+@derive(Copy,std.Json)
+struct FinishSpeed {
+    e_mm:f64=0.0,unknown_e_mm:f64=0.0,mean_mm_s:f64=0.0,sd_mm_s:f64=0.0
+    peak_mm_s:f64=0.0,peak_z_mm:f64=0.0,above_cap_e_mm:f64=0.0
+}
+
+struct FinishPlane {
+    z:i64,trace:WallTrace=WallTrace{},speed:FinishSpeed=FinishSpeed{}
+}
+
+struct FinishFile {
+    planes:Vec<FinishPlane> = [],outer:FinishSpeed=FinishSpeed{},overhang:FinishSpeed=FinishSpeed{}
+}
+
+// Stable filament-weighted moments. Geometry includes both wall roles.
+// Keep the two speed distributions separate for cooling and gloss studies.
+fn finish_feed(mut s:FinishSpeed,f:f64,e:f64,z:f64,cap:f64) {
+    if f<=0.0 {s.unknown_e_mm+=e;return}
+    s.e_mm+=e
+    let delta=f-s.mean_mm_s
+    s.mean_mm_s+=delta*e/s.e_mm
+    s.sd_mm_s+=delta*(f-s.mean_mm_s)*e
+    if f>s.peak_mm_s {s.peak_mm_s=f;s.peak_z_mm=micron(z).to_f64()/1000.0}
+    if cap>0.0 && f>cap {s.above_cap_e_mm+=e}
+}
+
+fn finish_moments(mut s:FinishSpeed) {
+    if s.e_mm>0.0 {s.sd_mm_s=(s.sd_mm_s.max(0.0)/s.e_mm).sqrt()}
+}
+
+fn finish_trace(src:[u8],cap:f64) -> FinishFile needs {std.sys.Stdio} fails {std.Malformed} {
+    let out=FinishFile{}
+    let pos=0u64
+    let active=false
+    let relative=false
+    let absolute=true
+    let role=0u64
+    let xy=XY{x:0.0,y:0.0}
+    let have_x=false
+    let have_y=false
+    let z=0.0f64
+    let f=0.0f64
+    let total=0u64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let stop=if end>pos && src[end-1]==13 {end-1} else {end}
+        let start=pos
+        while start<stop && (src[start]==32 || src[start]==9) {start+=1}
+        let row=src[start..stop]
+        pos=end+1
+        if row.len()<3 {continue}
+        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {break}
+        if std.bytes.eq(row,"; CHANGE_LAYER") {active=true;continue}
+        if row.len()==3 || row[3]==32 || row[3]==59 {
+            if std.bytes.eq(row[..3],"M83") {relative=true;continue}
+            if std.bytes.eq(row[..3],"M82") {relative=false;continue}
+            if std.bytes.eq(row[..3],"G90") {absolute=true;continue}
+            if std.bytes.eq(row[..3],"G91") {absolute=false;continue}
+        }
+        if !active {continue}
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            role=if std.bytes.eq(row[11..],"Outer wall") {1u64} else if std.bytes.eq(row[11..],"Overhang wall") {2u64} else {0u64}
+            continue
+        }
+        if row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+        if row.len()>4 && std.bytes.eq(row[..4],"G92 ") {
+            let reset=motion_words(row[4..])
+            if reset.has_e && !reset.has_x && !reset.has_y && !reset.has_z && !reset.malformed && !reset.extra {continue}
+        }
+        if row[1]<48 || row[1]>51 || row[2]!=32 || !absolute {
+            reject("Finish comparison needs planar X1C paths with absolute XYZ")?
+        }
+        let w=motion_words(row[3..])
+        // A single-turn X1C lift returns to the same XY and changes modal Z and feed.
+        let lift=(row[1]==50 || row[1]==51) && w.p==1.0 && w.has_z && !w.has_e && !w.has_x && !w.has_y && (w.i!=0.0 || w.j!=0.0)
+        if w.malformed || w.extra || (w.has_p && !lift) {reject("Unsupported motion words in finish comparison")?}
+        if w.has_f {f=w.f.to_f64()/60.0}
+        let prev_z=z
+        if w.has_z {z=w.z.to_f64()}
+        let q=xy
+        if w.has_x {q.x=w.x.to_f64()}
+        if w.has_y {q.y=w.y.to_f64()}
+        let arc=row[1]==50 || row[1]==51
+        if role!=0 && w.e>0.0 && (w.has_x || w.has_y || arc) {
+            if !have_x || !have_y || !relative || row[1]==48 || !(z>0.0 && z<=250.0) || micron(z)!=micron(prev_z) ||
+                xy.x.min(q.x)<0.0 || xy.y.min(q.y)<0.0 || xy.x.max(q.x)>256.0 || xy.y.max(q.y)>256.0 {
+                reject("Expected positioned, planar, relative-E X1C walls inside the bed")?
+            }
+            if arc {
+                let d=XY{x:xy.x+w.i.to_f64(),y:xy.y+w.j.to_f64()}
+                let radius=dist(xy,d)
+                if radius<=0.0 || radius>10000.0 || (radius-dist(d,q)).abs()>0.05 {
+                    reject("Expected consistent I/J wall arcs")?
+                }
+            }
+            let h=micron(z)
+            let n=out.planes.len()
+            if n>0 && out.planes[n-1].z>h {reject("Use a single height-ordered plate for finish comparison")?}
+            if n==0 || out.planes[n-1].z!=h {out.planes.push(FinishPlane{z:h})}
+            let i=out.planes.len()-1
+            let size=out.planes[i].trace.marks.len()
+            trace_mark(mut out.planes[i].trace,xy,q,row[1],w)
+            total+=out.planes[i].trace.marks.len()-size
+            if total>8000000 {reject("Wall comparison exceeds eight million tessellated segments")?}
+            let e=w.e.to_f64()
+            if role==1 {
+                finish_feed(mut out.outer,f,e,z,cap)
+                finish_feed(mut out.planes[i].speed,f,e,z,cap)
+            } else {finish_feed(mut out.overhang,f,e,z,cap)}
+        }
+        have_x=have_x || w.has_x
+        have_y=have_y || w.has_y
+        xy=q
+    }
+    if out.planes.is_empty() {reject("No labeled outer or overhang wall paths")?}
+    finish_moments(mut out.outer)
+    finish_moments(mut out.overhang)
+    move out
+}
+
+fn finish_input(name:str,move data:Vec<u8>,cap:f64) -> FinishFile needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if name.ends_with(".gcode") || name.ends_with(".GCODE") {return finish_trace(data,cap)?}
+    if !name.ends_with(".3mf") && !name.ends_with(".3MF") {reject("Choose a .gcode or a sliced .3mf")?}
+    let archive=zip.Archive.from_bytes_with(data,plate_zip_options())?
+    let count=0u64
+    for entry in archive.entries() {
+        if entry.path.ends_with(".gcode") || entry.path.ends_with(".GCODE") {count+=1}
+    }
+    if count!=1 {reject("Compare one sliced plate at a time")?}
+    let code=archive_plate(archive)?
+    finish_trace(code,cap)?
+}

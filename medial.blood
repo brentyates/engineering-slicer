@@ -1,0 +1,128 @@
+namespace engineering_slicer
+
+// Finite segment Voronoi cells in a small counterclockwise fill polygon.
+// A segment carries its outward unit normal. Reflex corners have their
+// own point cells, separate from the two segments touching the corner.
+@derive(Copy)
+struct RibSite { index:u64, a:XY, b:XY, unit:XY, point:bool }
+@derive(Copy)
+struct RibVertex { a:u64, b:u64, c:u64, center:XY, radius:f64 }
+
+fn rib_site(p:Vec<XY>,id:u64) -> RibSite {
+    let i=id%p.len()
+    let a=p[i]
+    let b=p[(i+1)%p.len()]
+    RibSite{index:id,a,b,unit:normal(a,b),point:id>=p.len()}
+}
+
+fn rib_foot(s:RibSite,q:XY) -> XY {
+    if s.point {s.a} else {bead_project(s.a,s.b,q)}
+}
+
+fn finite_foot(s:RibSite,q:XY) -> bool {
+    if s.point {return true}
+    let t=(q.y-s.a.y)*s.unit.x-(q.x-s.a.x)*s.unit.y
+    t>= -1e-5 && t<=dist(s.a,s.b)+1e-5
+}
+
+fn rib_key(s:RibSite) -> f64 {
+    if s.point {s.a.x} else {s.a.x.min(s.b.x)}
+}
+
+fn insert_rib(mut out:Vec<RibVertex>,p:Vec<XY>,a:RibSite,b:RibSite,c:RibSite,q:XY,r:f64) {
+    if r<1.0 || r>1e8 || !finite_foot(a,q) || !finite_foot(b,q) || !finite_foot(c,q) {return}
+    let min=(r-0.00001)*(r-0.00001)
+    let inside=false
+    for i in 0..p.len() {
+        let left=p[i]
+        let right=p[(i+1)%p.len()]
+        if segment_distance_sq(q,left,right)<min {return}
+        if (left.y>q.y)!=(right.y>q.y) && q.x<left.x+(q.y-left.y)*(right.x-left.x)/(right.y-left.y) {
+            inside=!inside
+        }
+    }
+    if !inside {return}
+    let center=XY{x:q.x.round(),y:q.y.round()}
+    // makeRib writes the integer distance of the last sweep cell.
+    let last=a
+    if rib_key(b)>rib_key(last) {last=b}
+    if rib_key(c)>rib_key(last) {last=c}
+    let radius=dist(center,rib_foot(last,center)).floor()
+    out.push(RibVertex{a:a.index,b:b.index,c:c.index,center,radius})
+}
+
+fn segment_rib(mut out:Vec<RibVertex>,p:Vec<XY>,a:RibSite,b:RibSite,c:RibSite) {
+    // Intersection of two angle bisectors. Work relative to a to
+    // avoid losing precision when the mesh is far from the origin.
+    let u=XY{x:b.unit.x-a.unit.x,y:b.unit.y-a.unit.y}
+    let v=XY{x:c.unit.x-a.unit.x,y:c.unit.y-a.unit.y}
+    let d=bead_area(u,v)
+    if d.abs()<1e-12 {return}
+    let j=(b.a.x-a.a.x)*b.unit.x+(b.a.y-a.a.y)*b.unit.y
+    let k=(c.a.x-a.a.x)*c.unit.x+(c.a.y-a.a.y)*c.unit.y
+    let x=(j*v.y-k*u.y)/d
+    let y=(k*u.x-j*v.x)/d
+    insert_rib(mut out,p,a,b,c,XY{x:a.a.x+x,y:a.a.y+y},-x*a.unit.x-y*a.unit.y)
+}
+
+fn rib_constraint(s:RibSite,origin:XY) -> (XY,f64,f64) {
+    let x=s.a.x-origin.x
+    let y=s.a.y-origin.y
+    if s.point {
+        let length=dist(s.a,origin)
+        return (XY{x:x/length,y:y/length},0.0,0.5*length)
+    }
+    (s.unit,1.0,x*s.unit.x+y*s.unit.y)
+}
+
+fn point_rib(mut out:Vec<RibVertex>,p:Vec<XY>,a:RibSite,b:RibSite,c:RibSite) {
+    // Parameterize the center as c + r * direction. Eliminating r
+    // between the two constraints leaves a line on the unit circle.
+    let (u,i,j)=rib_constraint(a,c.a)
+    let (v,k,l)=rib_constraint(b,c.a)
+    let x=l*u.x-j*v.x
+    let y=l*u.y-j*v.y
+    let h=j*k-l*i
+    let d=x*x+y*y
+    if d<1e-12 || h*h>d*(1.0+1e-12) {return}
+    let z=if (d-h*h).abs()<1e-12*d {0.0} else {(d-h*h).sqrt()}
+    for t in [z,-z] {
+        let dx=(x*h-y*t)/d
+        let dy=(y*h+x*t)/d
+        let s=if j.abs()>l.abs() {u.x*dx+u.y*dy+i} else {v.x*dx+v.y*dy+k}
+        if s.abs()>1e-12 {
+            let r=if j.abs()>l.abs() {j/s} else {l/s}
+            insert_rib(mut out,p,a,b,c,XY{x:c.a.x+r*dx,y:c.a.y+r*dy},r)
+        }
+        if z==0.0 {break}
+    }
+}
+
+fn medial_vertices(p:Vec<XY>) -> Vec<RibVertex> {
+    let n=p.len()
+    // The triple enumeration is bounded to narrow fill pockets. Avoid
+    // the cubic candidate count on full model boundaries.
+    if n<3 || n>48 || shell_area(p)<=0.0 {return []}
+    let sites=Vec.new<RibSite>()
+    let out=Vec.new<RibVertex>()
+    for i in 0..n {
+        for j in 0..i {if bead_dist2(p[i],p[j])<1.0 {return []}}
+        sites.push(rib_site(p,i))
+    }
+    for i in 0..n {
+        if bead_area(sites[(i+n-1)%n].unit,sites[i].unit)<0.0 {sites.push(rib_site(p,i+n))}
+    }
+    for k in 2..sites.len() {
+        for j in 1..k {
+            for i in 0..j {
+                if sites[k].point {point_rib(mut out,p,sites[i],sites[j],sites[k])}
+                else {segment_rib(mut out,p,sites[i],sites[j],sites[k])}
+            }
+        }
+    }
+    // A simple polygon has a tree of interior Voronoi edges. Every
+    // reflex corner adds a point cell. Reject tied multi-site events
+    // or missing vertices instead of joining an incomplete skeleton.
+    if out.len()+2!=sites.len() {return []}
+    move out
+}

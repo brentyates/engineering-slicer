@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+// A landing is evaluated only from earlier extrusions. The regular
+// support-to-support score is immutable. A model near a probe provides
+// context for a possible restart and never proves mechanical support.
+@derive(Copy,std.Json)
+struct Landing {
+    layer:u64=0,z_mm:f64=0.0,bottom_z_mm:f64=0.0
+    restart:bool=false,model_planes_scanned:u64=0
+    length_mm:f64=0.0,support_mm:f64=0.0,model_mm:f64=0.0,unexplained_mm:f64=0.0
+    longest:MissRun=MissRun{},open_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct LandingAudit {
+    checked:bool=false,max_gap_mm:f64=0.0,groups:u64=0
+    length_mm:f64=0.0,support_mm:f64=0.0,model_mm:f64=0.0,unexplained_mm:f64=0.0
+    restarts:u64=0,restart_unexplained_mm:f64=0.0,omitted:u64=0
+    starts:Vec<Landing> = [],worst:Landing=Landing{},focus:Landing=Landing{}
+    note:str=""
+}
+
+fn landing_models(history:Vec<BearingPlane>,bottom:f64,limit:f64,upper:WallTrace,mut model:WallTrace) -> u64 {
+    let x0=256.0f64
+    let y0=256.0f64
+    let x1=0.0f64
+    let y1=0.0f64
+    for e in upper.marks {
+        x0=x0.min(e.a.x).min(e.b.x)
+        y0=y0.min(e.a.y).min(e.b.y)
+        x1=x1.max(e.a.x).max(e.b.x)
+        y1=y1.max(e.a.y).max(e.b.y)
+    }
+    let planes=0u64
+    let j=history.len()
+    while j>0 {
+        j-=1
+        let gap=bottom-history[j].top
+        if gap>limit+0.005 {break}
+        if gap< -0.005 || history[j].model.marks.is_empty() {continue}
+        let n=model.marks.len()
+        for e in history[j].model.marks {
+            if e.a.x.min(e.b.x)>x1+0.401 || e.a.x.max(e.b.x)<x0-0.401 ||
+                e.a.y.min(e.b.y)>y1+0.401 || e.a.y.max(e.b.y)<y0-0.401 {continue}
+            model.marks.push(e)
+        }
+        if n!=model.marks.len() {planes+=1}
+    }
+    planes
+}
+
+fn landing_check(mut audit:LandingAudit,mut scene:SupportScene,history:Vec<BearingPlane>,below:WallTrace,upper:WallTrace,breaks:[u64],baseline:Bearing,bottom:f64) {
+    if !audit.checked || bottom<=0.005 {return}
+    let restart=below.marks.is_empty()
+    let residual=baseline
+    let model=WallTrace{}
+    let planes=0u64
+    let selected=scene.focus<=0.0 || (scene.focus-baseline.z_mm).abs()<=0.005
+    if restart || baseline.miss_mm>0.0 {
+        planes=landing_models(history,bottom,audit.max_gap_mm,upper,mut model)
+        if restart || (planes>0 && baseline.miss_mm>0.0) {
+            // Retessellate neither side. The same mark indices, break
+            // positions and probe grid make the length difference valid.
+            let all=WallTrace{marks:below.marks.clone()}
+            for e in model.marks {all.marks.push(e)}
+            residual=bearing_paths(all,upper,breaks,baseline.layer,baseline.z_mm,bottom)
+        }
+    }
+    let missed=if restart {residual.length_mm} else {baseline.miss_mm.min(residual.length_mm)}
+    let row=Landing{layer:baseline.layer,z_mm:baseline.z_mm,bottom_z_mm:bottom,restart,model_planes_scanned:planes,
+        length_mm:residual.length_mm,support_mm:residual.length_mm-missed,model_mm:(missed-residual.miss_mm).max(0.0),
+        unexplained_mm:residual.miss_mm.min(missed),longest:residual.longest,open_mm:residual.open_mm}
+    audit.groups+=1
+    audit.length_mm+=row.length_mm
+    audit.support_mm+=row.support_mm
+    audit.model_mm+=row.model_mm
+    audit.unexplained_mm+=row.unexplained_mm
+    if restart {
+        audit.restarts+=1
+        audit.restart_unexplained_mm+=row.unexplained_mm
+        if audit.starts.len()<128 {audit.starts.push(row)} else {audit.omitted+=1}
+    }
+    if audit.groups==1 || row.longest.length_mm>audit.worst.longest.length_mm {audit.worst=row}
+    if !selected || (audit.focus.layer>0 && row.longest.length_mm<=audit.focus.longest.length_mm) {return}
+    audit.focus=row
+    if !scene.enabled || scene.wall_audit {return}
+    scene.pair=residual
+    scene.pair.below_z_mm=bottom
+    scene.upper.marks=upper.marks.clone()
+    scene.below.marks=below.marks.clone()
+    scene.model=move model
+}

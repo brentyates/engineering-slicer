@@ -1,0 +1,154 @@
+namespace engineering_slicer
+
+// WipeTowerIntegration::generate_path_to_wipe_tower. Walk a rectangle
+// around the widest course, entering along the first purge line. Studio
+// compares sums of squared leg lengths, including both partial edges.
+fn tower_detour(box:Vec<XY>,entry:XY,side:u64,exit:XY,face:u64,forward:bool) -> (Vec<XY>,f64) {
+    let i=if forward {(side+1)%4} else {side}
+    let last=if forward {face} else {(face+1)%4}
+    let via:Vec<XY>=[entry]
+    let cost=bead_dist2(entry,box[i])
+    while i!=last {
+        let j=(i+if forward {1u64} else {3u64})%4
+        cost+=bead_dist2(box[i],box[j])
+        via.push(box[i])
+        i=j
+    }
+    cost+=bead_dist2(box[last],exit)
+    via.push(box[last])
+    via.push(exit)
+    (move via,cost)
+}
+
+// The engine stores integer points relative to the current object. Both
+// ray intersections are truncated there before returning to plate space.
+fn tower_intersection(p:XY,origin:XY) -> XY {
+    let q=rib_scaled(XY{x:p.x-origin.x,y:p.y-origin.y})
+    XY{x:q.x+origin.x,y:q.y+origin.y}
+}
+
+fn tower_approach(from:XY,to:XY,lo:XY,hi:XY,bed:f64,origin:XY) -> Vec<XY> {
+    if lo.x<=0.0 || lo.y<=0.0 || hi.x>=bed || hi.y>=bed ||
+       to.y<lo.y || to.y>hi.y || to.x<lo.x || to.x>hi.x {return [from,to]}
+    let box:Vec<XY>=[lo,XY{x:hi.x,y:lo.y},hi,XY{x:lo.x,y:hi.y}]
+    let face=if to.x-lo.x<(hi.x-lo.x)*0.5 {3u64} else {1u64}
+    let exit=tower_intersection(XY{x:box[face].x,y:to.y},origin)
+    let via:Vec<XY>=[exit]
+    for k in 0..4u64 {
+        if k==face {continue}
+        let a=box[k]
+        let b=box[(k+1)%4]
+        let v=if a.x==b.x {exit.x-from.x} else {exit.y-from.y}
+        if v.abs()<1e-12 {continue}
+        let u=if a.x==b.x {a.x-from.x} else {a.y-from.y}
+        let t=u/v
+        if t<0.0 || t>1.0 {continue}
+        let hit=tower_between(from,exit,t)
+        if segment_distance_sq(hit,a,b)>1e-12 {continue}
+        // The line intersection is truncated on the integer lattice.
+        hit=tower_intersection(hit,origin)
+        let (ccw,positive)=tower_detour(box,hit,k,exit,face,true)
+        let (cw,negative)=tower_detour(box,hit,k,exit,face,false)
+        via=if positive<negative {move ccw} else {move cw}
+        break
+    }
+    let route:Vec<XY>=[from]
+    for p in via {
+        if dist(p,route[route.len()-1])>0.00001 {route.push(p)}
+    }
+    route.push(to)
+    move route
+}
+
+// The pinned X1C change script finishes the shake at machine X165 Y256.
+// Include its 2 mm tool offset here so every preview point is in plate
+// coordinates. The four wipe directions repeat even as the brim tapers.
+fn plan_returns(mut t:PrimeTower,contour:Vec<XY>,base:XY,bed:f64,parts:Vec<Placement>,changes:Vec<Swap>) {
+    if contour.is_empty() {return}
+    let lo=contour[0]
+    let hi=lo
+    for q in contour {
+        lo.x=lo.x.min(q.x)
+        lo.y=lo.y.min(q.y)
+        hi.x=hi.x.max(q.x)
+        hi.y=hi.y.max(q.y)
+    }
+    // G29 uses the nominal outer contour before the 2 mm routing
+    // margin and before any simplification or machine Y offset.
+    let low=tower_grid(XY{x:base.x+lo.x*0.00001,y:base.y+lo.y*0.00001})
+    let high=tower_grid(XY{x:base.x+hi.x*0.00001,y:base.y+hi.y*0.00001})
+    t.first_layer_box=TowerBox{xmin:low.x,ymin:low.y,xmax:high.x,ymax:high.y}
+    lo.x=(t.origin.x.to_f32()+(lo.x*0.00001).to_f32()).to_f64()-2.0
+    lo.y=(t.origin.y.to_f32()+(lo.y*0.00001).to_f32()).to_f64()-2.0
+    hi.x=(t.origin.x.to_f32()+(hi.x*0.00001).to_f32()).to_f64()+2.0
+    hi.y=(t.origin.y.to_f32()+(hi.y*0.00001).to_f32()).to_f64()+2.0
+    lo=tower_grid(lo)
+    hi=tower_grid(hi)
+    for i in 0..std.num.min(t.layers,4u64) {
+        let start=tower_fill_start(t,i)
+        let end=tower_grid(XY{x:(t.origin.x.to_f32()+start.x.to_f32()).to_f64(),
+                              y:(t.origin.y.to_f32()+start.y.to_f32()).to_f64()})
+        let from=XY{x:165.0,y:258.0}
+        if t.openings {
+            let origin=XY{x:0.0,y:0.0}
+            for p in parts {
+                if p.item.filament==changes[i].previous && p.layers>i {
+                    origin=tower_grid(XY{x:p.center_x,y:p.center_y})
+                }
+            }
+            t.return_paths.push(tower_approach(from,end,lo,hi,bed,origin))
+        }
+        else { t.return_paths.push([from,end]) }
+    }
+}
+
+fn tower_fill_start(t:PrimeTower,i:u64) -> XY {
+    XY{x:if (i+3)%4>=2 {t.line} else {t.width-t.line},
+       y:if i%2==0 {t.line} else {t.line+t.pitch*(t.rows-1).to_f64()}}
+}
+
+// X1C Generic PLA. The restore-fan commands follow the change template.
+// The last approach move is deferred until after the filament start code.
+// Cooling removes repeated feed words. After descending, wait until a leg
+// reaches the retraction threshold before starting the 3-degree ramp.
+fn return_text(t:PrimeTower,i:u64,z:f64,minimum:f64) -> str {
+    if i%4>=t.return_paths.len() {return ""}
+    let route=t.return_paths[i%4].view_of()
+    let b=std.bytes.Bytes.new()
+    if i==0 {b.push_str("M106 S0\nM106 P2 S0\n")}
+    else {b.push_str("M106 S255\nM106 P2 S178\n")}
+    let raised=false
+    for k in 1..route.len() {
+        let p=route[k]
+        if k+1==route.len() {b.push_str("\n; filament start gcode\nM106 P3 S150\n\n\n")}
+        let lift=k>1 && !raised && dist(route[k-1],p)>=minimum
+        if lift {
+            raised=true
+            let a=route[k-1]
+            let leg=dist(a,p)
+            let reach=lift_distance()
+            if leg>reach {
+                b.push_str("G1")
+                xy(mut b,tower_between(a,p,reach/leg),2.0)
+                b.push_str(" Z")
+                decimal_word(mut b,z+0.4,1000)
+                b.push_str("\n")
+            }
+        }
+        b.push_str("G1")
+        xy(mut b,p,2.0)
+        if k==1 {b.push_str(" F30000")}
+        if lift {
+            b.push_str(" Z")
+            decimal_word(mut b,z+0.4,1000)
+        }
+        b.push_str("\n")
+        if k==1 || k+1==route.len() {
+            b.push_str("G1 Z")
+            decimal_word(mut b,z,1000)
+            b.push_str("\n")
+        }
+    }
+    b.push_str("G1 E2 F1800\n\nG4 S0\n")
+    b.to_str() ?? ""
+}

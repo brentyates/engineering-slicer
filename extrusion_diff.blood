@@ -1,0 +1,82 @@
+namespace engineering_slicer
+
+// Supplemental locator for Studio's marked, relative-E output. It never
+// changes a byte or instruction verdict and doesn't infer filament use.
+@derive(std.Json)
+struct ExtrusionDelta {
+    layer:u64 = 0, index:u64 = 0
+    reference_feature:str = "", actual_feature:str = ""
+    reference_move:str = "", actual_move:str = ""
+}
+
+struct DepositionCursor {
+    pos:u64 = 0, begin:u64 = 0, end:u64 = 0
+    label_begin:u64 = 0, label_end:u64 = 0
+}
+
+fn next_deposition(src:[u8],mut c:DepositionCursor) -> bool {
+    while c.pos<src.len() {
+        let start = c.pos
+        let stop = std.num.min(src.len(),std.bytes.find(src,start,src.len(),"\n"))
+        c.pos = stop+1
+        while start<stop && src[start]<=32 { start+=1 }
+        while stop>start && src[stop-1]<=32 { stop-=1 }
+        if stop-start>=11 && std.bytes.eq(src[start..start+11],"; FEATURE: ") {
+            c.label_begin=start+11
+            c.label_end=stop
+            continue
+        }
+        if stop-start<3 || src[start]!=71 || src[start+1]<49 || src[start+1]>51 || src[start+2]>32 { continue }
+        stop = std.num.min(stop,std.bytes.find(src,start,stop,";"))
+        while stop>start && src[stop-1]<=32 { stop-=1 }
+        let words = motion_words(src[start+2..stop])
+        if (words.has_x || words.has_y) && words.e>0.0 {
+            c.begin=start
+            c.end=stop
+            return true
+        }
+    }
+    c.begin=0
+    c.end=0
+    c.label_begin=0
+    c.label_end=0
+    false
+}
+
+fn diagnostic_text(data:[u8]) -> str {
+    if data.len()>192 { return "[long line]" }
+    std.text.from_utf8_slice(data) ?? "[invalid text]"
+}
+
+fn first_deposition_delta(layer:u64,a:[u8],b:[u8]) -> ExtrusionDelta {
+    let x = DepositionCursor {}
+    let y = DepositionCursor {}
+    let index = 0u64
+    loop {
+        let left = next_deposition(a,mut x)
+        let right = next_deposition(b,mut y)
+        if !left && !right { return ExtrusionDelta {} }
+        index+=1
+        if left!=right || !std.bytes.eq(a[x.begin..x.end],b[y.begin..y.end]) {
+            return ExtrusionDelta {layer,index,
+                reference_feature:diagnostic_text(a[x.label_begin..x.label_end]),
+                actual_feature:diagnostic_text(b[y.label_begin..y.label_end]),
+                reference_move:diagnostic_text(a[x.begin..x.end]),
+                actual_move:diagnostic_text(b[y.begin..y.end])}
+        }
+    }
+}
+
+test "positive XY locator skips progress, travel, negative wipes, comments and unretracts" {
+    let a = "; CHANGE_LAYER\nM73 P1 R1\n; FEATURE: Inner wall\nG1 X1 E.1\nG1 E.8\nG1 X2 E-.3\n; CHANGE_LAYER\n; FEATURE: Outer wall\nG1 X1 E.1 ; first\nG3 X2 Y3 I1 J0 E.5\n"
+    let b = "; CHANGE_LAYER\nM73 P1 R2\n; FEATURE: Inner wall\nG1 X1 E.1\nG1 X5 E0\nG1 Y2 ; E.9\n; CHANGE_LAYER\n; FEATURE: Sparse infill\nG1 X1 E.1\nG2 Y3 I1 J0 E.5\n"
+    let result = check_plate("test",a,b)
+    let d = result.first_extrusion_difference
+    assert !result.exact && result.first_instruction==1 && d.layer==2 && d.index==2
+    assert d.reference_feature=="Outer wall" && d.actual_feature=="Sparse infill"
+    assert d.reference_move=="G3 X2 Y3 I1 J0 E.5" && d.actual_move=="G2 Y3 I1 J0 E.5"
+    let missing = check_plate("test",a,"; CHANGE_LAYER\nG1 X1 E.1\n")
+    assert missing.first_extrusion_difference.layer==2 && missing.first_extrusion_difference.actual_move==""
+    let progress = check_plate("test",a,a.replace("P1 R1","P1 R2"))
+    assert !progress.exact && progress.first_extrusion_difference.layer==0
+}

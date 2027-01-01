@@ -1,0 +1,288 @@
+namespace engineering_slicer
+
+// A stroke's arc index is one-based, so ordinary line segments only carry
+// an index. I and J are in the XY plane relative to the current nozzle.
+@derive(Copy)
+struct Bend {
+    offset: XY, sweep: f64, radius: f64, error_mm: f64, segments: u64
+}
+
+fn arc_component(v: f64) -> f64 { (v*1000.0).round()/1000.0 }
+
+// An I/J arc is directed. Endpoints alone leave a choice between the
+// shorter and longer path. Coincident endpoints describe a full circle.
+fn directed_sweep(a:XY,b:XY,offset:XY,clockwise:bool) -> f64 {
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let i=offset.x
+    let j=offset.y
+    let angle=std.f64.atan2(j*dx-i*dy,i*(i-dx)+j*(j-dy))
+    if clockwise && angle>=0.0 { return angle-2.0*std.f64.PI }
+    if !clockwise && angle<=0.0 { return angle+2.0*std.f64.PI }
+    angle
+}
+
+fn fit_bend(run: [Stroke],tol: f64) -> Option<Bend> {
+    fit_sweep(run,tol,false)
+}
+
+// With near-coincident endpoints the perpendicular bisector is unstable.
+// Fit the center to all vertices relative to the starting point. Project
+// it only as far as needed to keep the two radii within one micron.
+// The formatted center still has to pass every chord and endpoint check.
+fn bore_center(run:[Stroke],dx:f64,dy:f64) -> Option<XY> {
+    let a=run[0].a
+    let xx=0.0f64
+    let xy=0.0f64
+    let yy=0.0f64
+    let rx=0.0f64
+    let ry=0.0f64
+    for edge in run {
+        let x=edge.b.x-a.x
+        let y=edge.b.y-a.y
+        let s=x*x+y*y
+        xx+=x*x
+        xy+=x*y
+        yy+=y*y
+        rx+=x*s
+        ry+=y*s
+    }
+    let det=xx*yy-xy*xy
+    if det<=1e-12 {return .None}
+    let i=(rx*yy-ry*xy)/(2.0*det)
+    let j=(ry*xx-rx*xy)/(2.0*det)
+    let limit=0.0009*(i*i+j*j).sqrt()
+    let d2=dx*dx+dy*dy
+    let residual=0.5*d2-dx*i-dy*j
+    let shift=(residual-residual.clamp(-limit,limit))/d2
+    .Some(XY{x:arc_component(i+dx*shift),y:arc_component(j+dy*shift)})
+}
+
+// Fit a circle constrained to the endpoints. The unknown centre lies on
+// the perpendicular bisector. Minimize squared differences in radius².
+// Perimeter vertices are already on the same micron grid as emitted XY.
+fn fit_sweep(run:[Stroke],tol:f64,major:bool) -> Option<Bend> {
+    checked_sweep(run,tol,major,.None)
+}
+
+fn checked_sweep(run:[Stroke],tol:f64,major:bool,candidate:Option<XY>) -> Option<Bend> {
+    if run.len()<4 { return .None }
+    let a = run[0].a
+    let b = run[run.len()-1].b
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    if dx*dx+dy*dy<0.04 { return .None }
+    let numerator: f64 = 0.0
+    let denominator: f64 = 0.0
+    let length_mm: f64 = 0.0
+    let prev = a
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    for edge in run {
+        if edge.a.x!=prev.x || edge.a.y!=prev.y || edge.kind!=run[0].kind || edge.arc!=0 { return .None }
+        let sx = edge.b.x-edge.a.x
+        let sy = edge.b.y-edge.a.y
+        // Preserve corners even when the adjacent chords are very short.
+        if (tx*sy-ty*sx).abs()>0.45*(sx*tx+sy*ty) || sx*sx+sy*sy<1e-10 { return .None }
+        tx = sx
+        ty = sy
+        let u = edge.b.x-a.x
+        let v = edge.b.y-a.y
+        let h = -dy*u+dx*v
+        numerator += (u*(u-dx)+v*(v-dy))*h
+        denominator += h*h
+        length_mm += dist(edge.a,edge.b)
+        prev = edge.b
+    }
+    if denominator<1e-12 || (!major && length_mm>1.58*(dx*dx+dy*dy).sqrt()) { return .None }
+    let k = 0.5*numerator/denominator
+    // GCodeWriter::emit_ij uses the same three fractional digits as XY.
+    // Validate the formatted center against every vertex and chord.
+    let i = arc_component(0.5*dx-k*dy)
+    let j = arc_component(0.5*dy+k*dx)
+    if candidate is .Some(offset) {
+        i=arc_component(offset.x)
+        j=arc_component(offset.y)
+    } else if major {
+        let .Some(center)=bore_center(run,dx,dy) else {return .None}
+        i=center.x
+        j=center.y
+    }
+    let radius = (i*i+j*j).sqrt()
+    if !(radius>=0.5 && radius<=2000.0) { return .None }
+    let sweep = std.f64.atan2(j*dx-i*dy,i*(i-dx)+j*(j-dy))
+    if major {
+        let d=run[0].b
+        let cross=j*(d.x-a.x)-i*(d.y-a.y)
+        sweep=directed_sweep(a,b,XY{x:i,y:j},cross<0.0)
+        if sweep.abs()<=std.f64.PI || sweep.abs()>=2.0*std.f64.PI {return .None}
+    }
+    if sweep.abs()<0.08 || (sweep.abs()*radius-length_mm).abs()>0.0015*length_mm { return .None }
+    let sign = if sweep<0.0 { -1.0f64 } else { 1.0f64 }
+    let err: f64 = 0.0
+    let past_half=false
+    let x = -i
+    let y = -j
+    for edge in run {
+        let u = edge.b.x-a.x-i
+        let v = edge.b.y-a.y-j
+        // A monotone major arc crosses the opposite radial ray once.
+        // Reject reversals and any return to the initial half-plane.
+        if sign*(x*v-y*u)<=0.0 { return .None }
+        let side=sign*(j*u-i*v)
+        if side < -1e-9 {
+            if !major {return .None}
+            past_half=true
+        } else if past_half && side>1e-9 {return .None}
+        let r = (u*u+v*v).sqrt()
+        err = err.max((radius-r).abs())
+        // Radial maxima are at the vertices. A minimum may lie inside the
+        // chord, at the clamped perpendicular projection of the centre.
+        let vx = u-x
+        let vy = v-y
+        let t = (-(x*vx+y*vy)/(vx*vx+vy*vy)).clamp(0.0,1.0)
+        let near_x = x+t*vx
+        let near_y = y+t*vy
+        err = err.max(radius-(near_x*near_x+near_y*near_y).sqrt())
+        if err>tol { return .None }
+        x = u
+        y = v
+    }
+    if major && !past_half {return .None}
+    if ((x*x+y*y).sqrt()-radius).abs()>0.001 { return .None }
+    .Some(Bend { offset:XY { x:i,y:j },sweep,radius,error_mm:err,segments:run.len() })
+}
+
+// The seam gap has shortened the closing chord. Leave that chord alone
+// and try a single long arc through the other vertices of a rounded bore.
+// Keep the bounded short-window fallback for coarse or irregular holes.
+fn compact_bore(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,first:u64,end:u64,out:u64,tol:f64) -> u64 {
+    if end-first>=9 && end-first<=513 && tol>0.0 {
+        let close=lines[end-1]
+        if fit_sweep(lines.view_of()[first..end-1],tol,true) is .Some(fit) {
+            let arc=lines[first]
+            arc.b=close.a
+            arcs.push(fit)
+            arc.arc=arcs.len().to_u32()
+            lines[out]=arc
+            lines[out+1]=close
+            return out+2
+        }
+    }
+    compact_ring(mut lines,mut arcs,first,end,out,tol)
+}
+
+// Called independently for each polygon and before hatching. Shrinking a
+// bounded window keeps the worst-case work linear even on irregular meshes.
+fn compact_ring(mut lines: Vec<Stroke>,mut arcs: Vec<Bend>,first: u64,end: u64,out: u64,tol: f64) -> u64 {
+    if (end-first<4 || tol==0.0) && first==out { return end }
+    let read = first
+    let write = out
+    while read<end {
+        let count = std.num.min(end-read,128u64)
+        let edge = lines[read]
+        while count>=4 && tol>0.0 {
+            if fit_bend(lines.view_of()[read..read+count],tol) is .Some(fit) {
+                edge.b = lines[read+count-1].b
+                arcs.push(fit)
+                edge.arc = arcs.len().to_u32()
+                break
+            }
+            if count==4 { break }
+            count = std.num.max(4u64,count/2)
+        }
+        lines[write] = edge
+        read += if edge.arc==0 { 1 } else { count }
+        write += 1
+    }
+    write
+}
+
+fn arc_point(a: XY,bend: Bend,fraction: f64) -> XY {
+    let (s,c) = std.f64.sin_cos(fraction*bend.sweep)
+    let d = bend.offset
+    XY { x:a.x+d.x*(1.0-c)+d.y*s, y:a.y+d.y*(1.0-c)-d.x*s }
+}
+
+fn arc_offsets(mut out: std.bytes.Bytes,bend: Bend) {
+    out.push_str(" I")
+    decimal_word(mut out,bend.offset.x,1000)
+    out.push_str(" J")
+    decimal_word(mut out,bend.offset.y,1000)
+}
+
+fn arc_fixture(clockwise: bool) -> Vec<Stroke> {
+    let curve = Vec.new<Stroke>()
+    let a = XY { x:20.0,y:10.0 }
+    for n in 1..25u64 {
+        let theta = std.f64.HALF_PI*n.to_f64()/24.0
+        let (sn,cs) = std.f64.sin_cos(if clockwise { -theta } else { theta })
+        let b = XY { x:10.0+(cs*10000.0).round()/1000.0,y:10.0+(sn*10000.0).round()/1000.0 }
+        curve.push(Stroke { a,b,kind:.Wall })
+        a = b
+    }
+    move curve
+}
+
+test "fit controls the full chord, preserves winding and rejects gaps" {
+    for cw in [true,false] {
+        let edges = arc_fixture(cw)
+        let .Some(bend) = fit_bend(edges,0.012) else { assert false; return }
+        assert (bend.sweep<0.0)==cw && (bend.radius-10.0).abs()<0.002
+        assert bend.error_mm<0.006 && bend.error_mm>0.004
+        assert dist(arc_point(edges[0].a,bend,1.0),edges[23].b)<0.00002
+        assert fit_bend(edges,0.001).is_none()
+        edges[6].kind = .Inner
+        assert fit_bend(edges,0.012).is_none()
+        edges[6].kind = .Wall
+        edges[5].b.x += 0.02
+        assert fit_bend(edges,0.012).is_none()
+    }
+    let corner = Vec.new<Stroke>()
+    let a = XY { x:1.0,y:0.0 }
+    for k in 1..5u64 {
+        let (sn,cs) = std.f64.sin_cos(k.to_f64()*std.f64.PI/8.0)
+        let b = XY { x:cs,y:sn }
+        corner.push(Stroke { a,b,kind:.Wall })
+        a = b
+    }
+    assert fit_bend(corner,0.012).is_none()
+}
+
+test "emitted G2 and G3 match original XY segments and relative E" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        for cw in [true,false] {
+            let raw = arc_fixture(cw)
+            let .Some(arc) = fit_bend(raw,0.012) else { assert false; return }
+            let job = to_job(arguments(["slice","examples/coupon.stl"])?,"slice","balanced")?
+            let d = workspace_for(job.mesh,arguments(["studio",job.mesh.clone()])?)?
+            let start = raw[0].a
+            let road = Stroke { a:start,b:raw[23].b,kind:.Wall,arc:1 }
+            let layer = Layer { part:0,lines:[road],arcs:[arc],angle:0.0,lost:false }
+            let program = std.bytes.Bytes.new()
+            let stats = Stats {}
+            let pos = XY { x:0.0,y:0.0 }
+            emit(mut program,mut stats,mut pos,PlateLayer { objects:[move layer] },0,job,d.plan,MachineScripts {})
+            let text = program.to_str()?
+            assert text.contains(if cw { "G2 X" } else { "G3 X" })
+            let commands = text.trim().split("\n")
+            let words = commands[commands.len()-1].split(" ")
+            let cx = start.x+std.num.parse_f64(words[3][1..])?
+            let cy = start.y+std.num.parse_f64(words[4][1..])?
+            let center = XY { x:cx,y:cy }
+            let radius = dist(center,start)
+            let target = XY { x:std.num.parse_f64(words[1][1..])?,y:std.num.parse_f64(words[2][1..])?+2.0 }
+            assert dist(target,road.b)<1e-6 && (dist(center,target)-radius).abs()<0.00002
+            for edge in raw {
+                for j in 0..=20u64 {
+                    let f = j.to_f64()/20.0
+                    let p = XY { x:edge.a.x*(1.0-f)+edge.b.x*f,y:edge.a.y*(1.0-f)+edge.b.y*f }
+                    assert (dist(p,center)-radius).abs()<=0.012
+                }
+            }
+            let expected = 10.0*std.f64.HALF_PI*(0.2*0.3+std.f64.PI*0.01)*0.98/(std.f64.PI*0.875*0.875)
+            assert (std.num.parse_f64(words[5][1..])?-expected).abs()<0.00005
+            assert stats.arc_moves==1 && stats.moves_saved==23
+        }
+    }
+}

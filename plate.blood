@@ -1,0 +1,440 @@
+namespace engineering_slicer
+
+// Instances and undo history are independent of the immutable triangle arrays.
+@derive(std.Json)
+struct Piece {
+    filament:u64 = 1, keep_center:bool = false
+    source: u64, name: str, turns: u64 = 0, scale: f64 = 1.0
+    dx: f64 = 0.0, dy: f64 = 0.0, axis: i64 = -2
+    walls: u64 = 0, density: f64 = -1.0
+}
+struct Board { assets: Vec<Mesh>, items: Vec<Piece> }
+@derive(std.Json)
+struct Placement {
+    cleanup:Vec<Cleanup> = []
+    label_id: u64
+    arrange_shift:XY = XY {x:0.0,y:0.0}
+    brim_min:XY = XY {x:0.0,y:0.0}, brim_max:XY = XY {x:0.0,y:0.0}
+    brim_extent:f64 = 0.0, brim_skipped:bool = false
+    repaired_bottom: u64 = 0, empty_top:u64 = 0
+    item: Piece, axis: i64, size: V, angle: f64, layers: u64 = 0, trimmed: u64 = 0, translation: V, center_x: f64, center_y: f64
+}
+
+fn leaf_name(path: str) -> str {
+    let names = path.split("/")
+    names[names.len()-1].clone()
+}
+fn single_board(path: str, move mesh: Mesh) -> Board {
+    Board { assets: [move mesh], items: [Piece { source: 0, name: leaf_name(path) }] }
+}
+fn origin3() -> V { V { x: 0.0,y: 0.0,z: 0.0 } }
+fn linear_part(v: V, item: Piece, axis: i64) -> V {
+    let q = rotate(v,axis)
+    for _ in 0..item.turns { q = V { x: -q.y, y: q.x, z: q.z } }
+    V { x: q.x*item.scale, y: q.y*item.scale, z: q.z*item.scale }
+}
+fn locate(v: V,p: Placement) -> V {
+    let q = linear_part(v,p.item,p.axis)
+    V { x: q.x+p.translation.x, y: q.y+p.translation.y,z: q.z+p.translation.z }
+}
+
+fn margin_mm(job: Job) -> f64 {
+    let manual = if (job.brim_type=="anchor" || job.brim_type=="tabs") { job.brim_object_gap+job.brim_width+0.4 } else if job.brim_type=="outer_only" { job.brim_object_gap+job.brim_width+0.1 } else { 0.0f64 }
+    let skirt = if job.skirts == 0 { 0.0f64 } else { job.skirt_distance+job.first_width*job.skirts.to_f64() }
+    (manual+skirt).max(3.0)
+}
+
+fn in_bounds(job: Job,x: f64,y: f64,w: f64,h: f64) -> bool {
+    let m = margin_mm(job)
+    if x-m < -1e-7 || y-m < -1e-7 || x+w+m > job.bed+1e-7 || y+h+m > job.bed+1e-7 { return false }
+    if job.machine=="x1c" && y-job.skirts.to_f64()*job.first_width-(if job.skirts>0 { job.skirt_distance } else { 0.0 })<2.0 { return false }
+    let cutter_x = if job.machine == "x1c" { 18.0 } else { 20.0 }
+    let cutter_y = if job.machine == "x1c" { 28.0 } else { 30.0 }
+    !job.body_only || x-m >= cutter_x || y-m >= cutter_y
+}
+
+fn check_item(p: Piece, count: u64) needs { std.sys.Stdio } fails { std.Malformed } {
+    if p.source >= count || p.walls > 16 || !(p.density == -1.0 || (p.density >= 0.0 && p.density <= 1.0))
+        || p.axis < -2 || p.axis > 5 || p.turns > 3 || !(p.scale >= 0.05 && p.scale <= 10.0)
+        || !(p.dx.abs() <= 500.0 && p.dy.abs() <= 500.0) || p.name.len() > 512 || p.name.is_empty() {
+        reject("Invalid part or transform")?
+    }
+}
+
+// Use the same clearance for a drag preview and the final plate plan.
+fn too_close(job:Job,part:Placement,other:Placement,x:f64,y:f64) -> bool {
+    // Studio serializes translations through float. Preserve a 2 mm gap.
+    let epsilon=if part.item.keep_center && other.item.keep_center {0.0001} else {1e-6}
+    let space=if job.skirts==0 && !among(["outer_only","anchor","tabs"],job.brim_type) {2.0} else {2.0*margin_mm(job)+2.0}
+    (other.center_x-x).abs()<0.5*(part.size.x+other.size.x)+space-epsilon &&
+        (other.center_y-y).abs()<0.5*(part.size.y+other.size.y)+space-epsilon
+}
+
+// Evaluate rows with different column counts. Center each row separately,
+// then apply user offsets without silently undoing any requested movement.
+fn position(mut parts: Vec<Placement>, job: Job) needs { std.sys.Stdio } fails { std.Malformed } {
+    let gap = 2.0*margin_mm(job)+2.0
+    let best = Vec.new<XY>()
+    let cost = 1e15
+    for columns in 1..=parts.len() {
+        let trial = Vec.new<XY>()
+        let height: f64 = 0.0
+        let width: f64 = 0.0
+        let k = 0u64
+        while k < parts.len() {
+            let end = std.num.min(k+columns,parts.len())
+            let w: f64 = 0.0
+            let h: f64 = 0.0
+            for i in k..end {
+                w += parts[i].size.x
+                if i != k { w += gap }
+                h = h.max(parts[i].size.y)
+            }
+            if k > 0 { height += gap }
+            let x = (job.bed-w)*0.5
+            for i in k..end {
+                trial.push(XY { x: x+parts[i].size.x*0.5,y: height+h*0.5 })
+                x += parts[i].size.x+gap
+            }
+            height += h
+            width = width.max(w)
+            k = end
+        }
+        let score = width.max(height)+0.25*(width+height)
+        if score >= cost { continue }
+        let ok = true
+        for i in 0..trial.len() {
+            trial[i].y += (job.bed-height)*0.5
+            let sz = parts[i].size
+            if !in_bounds(job,trial[i].x-sz.x*0.5,trial[i].y-sz.y*0.5,sz.x,sz.y) { ok = false; break }
+        }
+        if ok { cost = score; best = move trial }
+    }
+    if best.is_empty() { reject("Could not arrange all parts. Try fewer copies, a smaller scale or a rotation.")? }
+    for i in 0..parts.len() {
+        let x = (if parts[i].item.keep_center { parts[i].center_x } else { best[i].x })+parts[i].item.dx
+        let y = (if parts[i].item.keep_center { parts[i].center_y } else { best[i].y })+parts[i].item.dy
+        let sz = parts[i].size
+        if !in_bounds(job,x-sz.x*0.5,y-sz.y*0.5,sz.x,sz.y) { reject("Part ${i+1} is outside the printable area")? }
+        for k in 0..i {
+            if too_close(job,parts[i],parts[k],x,y) {
+                reject("Parts ${k+1} and ${i+1} are too close")?
+            }
+        }
+        parts[i].center_x = x
+        parts[i].center_y = y
+        parts[i].translation.x += x
+        parts[i].translation.y += y
+    }
+}
+
+fn arrange(assets: Vec<Mesh>,items: Vec<Piece>,job: Job) -> Plan needs { std.sys.Stdio } fails { std.Malformed } {
+    arrange_poses(assets,items,job,[])?
+}
+
+// Pass the six unscaled evaluations only for repeated placements of
+// one immutable mesh. Bed limits and instance transforms still apply.
+fn arrange_poses(assets:Vec<Mesh>,items:Vec<Piece>,job:Job,poses:[Pose]) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+    if items.is_empty() || items.len() > 64 { reject("A plate takes 1 to 64 parts")? }
+    check_intent(job,items)?
+    if !(job.edge_allowance_mm>=0.0 && job.edge_allowance_mm<=0.05) || (!job.tapered_edges && job.edge_allowance_mm>0.0) {reject("Taper edge allowance must be 0 to 0.05 mm per side with recovery enabled")?}
+    if !valid_slot_gap(job.slot_gap_mm,job.brim_type) {reject("Slot clearance requires slotted landings and a 0.06 to 0.11 mm gap")?}
+    if !(job.tab_margin_mm>=0.0 && job.tab_margin_mm<=0.060) || (job.tab_margin_mm>0.0 && !job.fixed_tabs) {
+        reject("Tab margin requires fixed support roots and a combined margin of 0 to 0.060 mm")?
+    }
+    if job.fit_root_tabs && (!job.fixed_tabs || job.root_target_mm==0) {
+        reject("Select fixed tabs and a root length target before fitting supports to tab paths.")?
+    }
+    if job.root_target_mm!=0 && (job.root_target_mm<4 || job.root_target_mm>12 || items.len()!=1 || items[0].filament!=1 || !root_setting(job)) {
+        reject("Choose one experimental X1C SuperTack part on slot 1 with 0.20 mm Classic layers, Strand supports, no skirt and either no brim or fixed tabs to extend roots.")?
+    }
+    if job.fixed_tabs && (!job.experimental || job.brim_type!="tabs" || job.build_plate!="supertack" ||
+        job.support_base!="strand" || job.sample_layers!=0 || !job.fixed_layers) {
+        reject("Fixed tabs need full experimental SuperTack slicing with Strand supports, fixed layers and zero-gap tabs")?
+    }
+    if job.tapered_edges && (!job.experimental || job.machine!="x1c" || job.build_plate!="supertack" ||
+        items.len()!=1 || items[0].filament!=1 || !job.classic_walls || !job.fixed_layers ||
+        job.initial_height!=0.20 || (job.layer!=0.20 && job.layer!=0.12) || job.outer_width!=0.42 ||
+        job.gap_speed<=0.0 || job.sample_layers!=0 || job.counterbore_hole_bridging!="none" ||
+        !job.roundness_holes.is_empty() || !job.roof_pins.is_empty() || !job.intent.features.is_empty() ||
+        !job.zones.is_empty() || !among(["standard","strand"],job.support_base)) {
+        reject("Taper recovery needs one experimental X1C Classic SuperTack part on spool 1 with 0.42 mm outer walls, 0.20 or 0.12 mm layers, gap fill and Standard or Strand support settings")?
+    }
+    require_finish_route(job)?
+    if !job.pin_routes.is_empty() && (items.len()!=1 || items[0].scale!=1.0 || items[0].filament!=1 ||
+        !job.experimental || job.machine!="x1c" || job.build_plate!="supertack" || !job.fixed_layers ||
+        (job.layer!=0.12 && job.layer!=0.20) || job.sample_layers!=0 || !job.support || job.support_base!="strand" ||
+        !job.roundness_holes.is_empty() || !job.roof_pins.is_empty() || job.counterbore_hole_bridging!="none" ||
+        job.intent.review.required || !job.intent.features.is_empty() || !job.zones.is_empty()) {
+        reject("Pin routes require one unscaled experimental X1C SuperTack part, Strand support and no other local features")?
+    }
+    if !job.roundness_holes.is_empty() && (items.len()!=1 || !job.experimental || job.machine!="x1c" ||
+        job.build_plate!="supertack" || job.sample_layers!=0 || job.counterbore_hole_bridging!="none" ||
+        job.intent.review.required || !job.intent.features.is_empty() || !job.fixed_layers ||
+        (job.layer!=0.12 && job.layer!=0.20) || job.support_base!="standard") {
+        reject("Select a single upright experimental SuperTack part at 0.12 or 0.20 mm with standard support settings for roundness compensation")?
+    }
+    if job.preserve_support && (!job.support || items.len()!=1 || job.support_route!="local" || job.support_base!="standard" ||
+        !job.experimental || job.machine!="x1c" || (job.counterbore_hole_bridging=="none" && !named_seats(job.intent))) {
+        reject_input("Keep other supports requires one X1C counterbore experiment with standard support and local routing.")?
+    }
+    if (job.bridge_backing || job.auto_backing) && (job.counterbore_hole_bridging=="none" && !named_seats(job.intent) || !job.experimental || job.machine!="x1c") {
+        reject_input("Select an experimental X1C counterbore bridge before enabling bridge backing.")?
+    }
+    let fine=fine_strand(job)
+    if fine && (job.build_plate!="supertack" || !job.fixed_layers || !job.roof_pins.is_empty() || job.record_roofs) {
+        reject("Fine Strand needs fixed SuperTack layers without roof pins or pin recording")?
+    }
+    let wide_support=job.nozzle_mm==0.6 && job.experimental && job.machine=="x1c" && job.build_plate=="supertack" &&
+        job.layer==0.3 && job.initial_height==0.3 && job.width==0.62 && job.first_width==0.62 &&
+        items.len()==1 && items[0].filament==1 && job.support && job.roof_pins.is_empty()
+    if job.support_base=="release" && !wide_support {reject("Release requires the offline 0.6 mm X1C study with supports.")?}
+    if (!job.roof_pins.is_empty() || (job.record_roofs && !wide_support) || job.reach_limit_mm2>=0.0 || job.min_near_mm2>=0.0) && (items.len()!=1 || !job.support || !job.experimental || job.machine!="x1c" ||
+        items[0].filament!=1 || (job.layer!=0.2 && !fine) || job.initial_height!=0.2) {
+        reject("Overhang reach limit needs a single experimental X1C part on spool 1 with supports at 0.20 mm or fine Strand at 0.12 mm")?
+    }
+    if !roof_pins_valid(job.roof_pins) || (!job.roof_pins.is_empty() && job.roof_pins[0].surface!="standard" && job.support_base!="canopy") {
+        reject("Use one protected Canopy roof for ring or concealed tips.")?
+    }
+    for pin in job.roof_pins {
+        let part=items[0]
+        if pin.rotation!=0 && (job.support_base!="canopy" || part.turns*90!=pin.rotation || part.keep_center ||
+            part.dx!=0.0 || part.dy!=0.0 || job.bed!=256.0) {
+            reject("Turn a protected roof with the matching centered Canopy part. Use the edits and roof_pins from orient together.")?
+        }
+    }
+    if job.support_base=="hybrid" && job.width!=0.42 {reject("Hybrid supports use 0.42 mm lines")?}
+    if job.support_base=="canopy" && job.width!=0.42 {reject("Canopy supports use 0.42 mm lines")?}
+    if job.support_base=="strand" && job.width!=0.42 {reject("Strand supports use 0.42 mm lines")?}
+    if job.support_base=="fold" && job.width!=0.42 {reject("Fold supports use 0.42 mm lines")?}
+    if contact_brim(job.brim_type) && (!job.experimental || !job.support || !rib_base(job.support_base) ||
+        job.nozzle_mm!=0.4 || job.layer!=0.20 || job.machine!="x1c" || !job.stock_pla || job.seam_position!="aligned" ||
+        job.tapered_edges || job.auto_backing || job.outer_width!=0.42 || job.inner_width>0.50 || job.print_in_clockwise) {
+        reject("Contact landings require 0.4 mm X1C PLA, aligned seams, Ribs or Slim ribs and standard 0.20 mm walls. Disable tapered edges and automatic backing.")?
+    }
+    if job.support_base=="edge_ribs" && !edge_process(job) {
+        reject("Edge ribs require 0.4 mm X1C PLA, two or more 0.42/0.45 mm walls, 0.20 mm layers and auto or no brim.")?
+    }
+    if job.support_base=="slim_ribs" && wide_support {reject("Slim ribs use the 0.4 mm X1C process.")?}
+    if rib_base(job.support_base) && ((!wide_support && (job.width!=0.42 || job.nozzle_mm!=0.4 || job.layer!=0.2)) ||
+        !job.fixed_layers || job.build_plate!="supertack" || !among(["auto_brim","no_brim","landings","slotted_landings"],job.brim_type)) {
+        reject("Ribs require a fixed SuperTack job with auto, no brim, landings or slotted landings at 0.20 mm, or the 0.6 mm offline study.")?
+    }
+    if job.support_base!="standard" && job.support_base!="release" && !(wide_support && job.support_base=="ribs") && (!job.experimental || job.machine!="x1c" || !job.classic_walls ||
+        !job.support || items.len()!=1 || items[0].filament!=1 || job.first_width!=0.5 || job.initial_height!=0.2 ||
+        (job.layer!=0.2 && !fine) || job.skirts!=0 || !among(["tabs","no_brim","auto_brim","landings","slotted_landings"],job.brim_type)) {
+        reject("Support pad needs one experimental X1C Classic part on spool 1, support enabled, 0.50 mm first lines, 0.20 mm layers (or 0.12 mm Strand on SuperTack), no skirt and Auto, Tabs or no brim")?
+    }
+    if job.base_detail=="retain" && (!job.experimental || job.machine!="x1c" || !job.classic_walls ||
+        items.len()!=1 || items[0].filament!=1 || job.first_width!=0.5 || job.initial_height!=0.2 ||
+        job.walls<2 || job.gap_speed==0.0) {
+        reject("Retain base detail requires one experimental X1C Classic part on spool 1, two or more walls, gap fill, 0.50 mm first lines and a 0.20 mm first layer")?
+    }
+    if (job.brim_type=="anchor" || job.brim_type=="tabs") {
+        if job.brim_type=="tabs" && job.brim_object_gap!=0.0 {reject("Tabs require zero brim gap. Use --brim-object-gap 0.")?}
+        if !job.experimental || job.machine!="x1c" || !job.classic_walls || items.len()!=1 || items[0].filament!=1 || job.skirts!=0 {
+            reject("Anchor or tabs require one experimental X1C Classic part on spool 1 without skirts")?
+        }
+        if job.first_width!=0.5 || job.initial_height!=0.2 || job.brim_width<1.0 {
+            reject("Anchor or tabs need a 0.50 mm first line, 0.20 mm first layer and at least 1 mm of brim width")?
+        }
+    }
+    let distributed=job.seam_position=="distributed"
+    if distributed && (!job.experimental || job.machine!="x1c" || !job.classic_walls ||
+       job.load.len()!=3 || length(V{x:job.load[0],y:job.load[1],z:job.load[2]})<1e-8) {
+        reject("Choose a model load and experimental X1C Classic walls for distributed seams")?
+    }
+    let count = 0u64
+    let skipped = 0u64
+    let parts = Vec.new<Placement>()
+    let options = Vec.new<Pose>()
+    let highest: f64 = 0.0
+    let area: f64 = 0.0
+    let over: f64 = 0.0
+    let fraction: f64 = 0.0
+    let angle: f64 = 0.0
+    let left = job.bed
+    let front = job.bed
+    let right: f64 = 0.0
+    let back: f64 = 0.0
+    // A fresh Studio CLI mesh import constructs a destination model and
+    // a reader model, each with a wipe tower. A new source also needs an
+    // object (config, layer profile) and volume (config, five facet maps).
+    // A duplicate only allocates another ModelInstance. Assign in import
+    // order so travel order and per-layer parallelism cannot change labels.
+    let sources = Set.new<u64>()
+    let label_id = 0u64
+    for item in items {
+        check_item(item,assets.len())?
+        if sources.insert(item.source) {
+            let models_and_towers = 4u64
+            let object_and_settings = 3u64
+            let volume_and_annotations = 7u64
+            label_id += models_and_towers+object_and_settings+volume_and_annotations
+        }
+        label_id += 1
+        count += assets[item.source].faces.len()
+        if count > 4000000 { reject("Plate exceeds four million triangles")? }
+        skipped += assets[item.source].skipped
+        let axis = if item.axis == -2 { job.orientation } else { item.axis }
+        let best = 1e15
+        let chosen = 0u64
+        options.clear()
+        for j in 0..6u64 {
+            let pose = if items.len()==1 && poses.len()==6 {poses[j]} else {evaluate(assets[item.source],job,j.to_i64())}
+            let v = pose.size
+            let s = item.scale
+            let flip = item.turns%2 == 1
+            let sz = V { x: (if flip { v.y } else { v.x })*s, y: (if flip { v.x } else { v.y })*s, z: v.z*s }
+            pose.size = sz
+            pose.contact_mm2 *= s*s
+            pose.overhang_mm2 *= s*s
+            pose.angle += 90.0*item.turns.to_f64()
+            pose.fits = in_bounds(job,(job.bed-sz.x)*0.5,(job.bed-sz.y)*0.5,sz.x,sz.y) && sz.z <= job.height && sz.z >= 0.08
+            if pose.fits && (axis == -1 || axis == pose.axis) && pose.score < best { best = pose.score; chosen = j }
+            options.push(pose)
+        }
+        if best == 1e15 { reject("No permitted orientation fits this build volume")? }
+        let pose = options[chosen]
+        if !job.intent.features.is_empty() && job.intent.up!=up_axis(chosen) {
+            reject("The selected up axis changes the feature plane. Review the intent in the new pose.")?
+        }
+        if distributed && (pose.load_z_fraction>=0.999999 || item.filament!=1) {
+            reject("Distributed seams require a single spool and a load with an in-plane component. Change the orientation or load.")?
+        }
+        let a = linear_part(assets[item.source].lo,item,pose.axis)
+        let b = linear_part(assets[item.source].hi,item,pose.axis)
+        let shift = V { x: -0.5*(a.x+b.x),y: -0.5*(a.y+b.y),z: -a.z.min(b.z) }
+        // Studio build transforms are baked into the imported mesh. Rotate
+        // and scale around its original XY center, independent of the pose.
+        let cx = (assets[item.source].lo.x+assets[item.source].hi.x)*0.5
+        let cy = (assets[item.source].lo.y+assets[item.source].hi.y)*0.5
+        parts.push(Placement { cleanup:assets[item.source].cleanup.clone(),label_id,item: item.clone(), axis: pose.axis, size: pose.size, angle: pose.angle, translation: shift, center_x: cx, center_y: cy })
+        highest = highest.max(pose.size.z)
+        area += pose.contact_mm2
+        over += pose.overhang_mm2
+        fraction = fraction.max(pose.load_z_fraction)
+        if parts.len() == 1 { angle = pose.angle }
+    }
+    position(mut parts,job)?
+    for p in parts {
+        left = left.min(p.center_x-0.5*p.size.x)
+        right = right.max(p.center_x+0.5*p.size.x)
+        front = front.min(p.center_y-0.5*p.size.y)
+        back = back.max(p.center_y+0.5*p.size.y)
+    }
+    let selected = options[parts[0].axis.to_u64()]
+    if parts.len() > 1 {
+        options.clear()
+        selected = Pose { axis: 0, origin: origin3(), size: V { x:right-left,y:back-front,z:highest },fits:true,
+            angle, score: 0.0, contact_mm2: area, overhang_mm2: over, load_z_fraction: fraction }
+    }
+    let result = layer_plan(job,selected,move options,count,skipped)?
+    // All instances share the printer's Z grid. Each ends independently
+    // at the last layer for which the mid-plane intersects that instance.
+    for p in mut parts {
+        if p.size.z <= 0.5*result.first { reject("A part is thinner than the first layer sampling plane")? }
+        p.layers = 1
+        while p.layers < result.layers && layer_z(result,p.layers)-0.5*result.step < p.size.z {
+            p.layers += 1
+        }
+    }
+    limit_bottom(job,parts,mut result)?
+    if job.sample_layers>0 {parts[0].layers=result.layers}
+    result.tools = schedule_tools(parts,result.layers,job)?
+    if job.support_cap>0 && (job.support_cap<5 || job.support_cap>150 || result.tools.preview_only || !job.experimental || job.machine!="x1c" || job.nozzle_mm!=0.4) {
+        reject_input("The support feed cap requires an experimental single-spool 0.4 mm X1C job.")?
+    }
+    if job.limit_flow && (result.tools.preview_only || job.machine!="x1c" || job.flow!=12.0) {
+        reject_input("Flow limiting requires single-spool X1C with the Generic PLA 12 mm³/s profile.")?
+    }
+    if job.limit_wipes && (result.tools.preview_only || job.machine!="x1c") {reject("Wipe limiting requires a single-spool X1C job.")?}
+    if job.finish.speed>0 && (result.tools.preview_only || !job.experimental || job.machine!="x1c" || job.finish.end>result.layers) {
+        reject("Choose finish layers on the current single-spool experimental X1C plate")?
+    }
+    if job.support_route=="short" && (result.tools.preview_only || !job.experimental || job.machine!="x1c" || !job.support) {
+        reject("Short routing requires a single-spool experimental X1C job with supports")?
+    }
+    result.parts = move parts
+    result.center = XY { x: (left+right)*0.5,y:(front+back)*0.5 }
+    move result
+}
+
+fn open_board(input: str,o: Options,root: str) -> Board needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.json.Bad, zip.Error, std.sys.IoError } {
+    let board = checked_board(input,std.sys.Fs.read(input)?,flag(o,"cancel_opposed",false)?)?
+    let n = integer(o,"copies",1,1,64)?
+    let extras = std.json.decode<Vec<str>>(opt(o,"add","[]"))?
+    if n*board.items.len()+extras.len() > 64 { reject("Too many parts")? }
+    let initial = board.items.len()
+    if n>1 || !extras.is_empty() { for item in mut board.items { item.keep_center=false } }
+    for _ in 1..n {
+        for k in 0..initial {
+            let piece = board.items[k].clone()
+            piece.dx = 0.0
+            piece.dy = 0.0
+            board.items.push(move piece)
+        }
+    }
+    for file in extras {
+        let path = scoped(root,file)?
+        board.items.push(Piece { source: board.assets.len(), name: leaf_name(path) })
+        board.assets.push(load_model(path)?)
+    }
+    if o.data.contains("filament_ids") {
+        let ids = std.json.decode<Vec<u64>>(opt(o,"filament_ids","[]"))?
+        if ids.len()!=board.items.len() { reject("Assign one filament slot per instance, including copies and added models")? }
+        for i in 0..ids.len() { board.items[i].filament = ids[i] }
+    }
+    let edits = std.json.decode<Vec<Edit>>(opt(o,"edits","[]"))?
+    for e in edits {
+        if e.part < 1 || e.part > board.items.len() || e.rotate%90 != 0 || e.rotate > 270 { reject("Use a valid part number and a quarter-turn rotation")? }
+        let i = e.part-1
+        board.items[i].turns = e.rotate/90
+        board.items[i].scale = e.scale
+        board.items[i].dx = e.x
+        board.items[i].dy = e.y
+    }
+    for r in std.json.decode<Vec<ProcessOverride>>(opt(o,"overrides","[]"))? {
+        if r.part < 1 || r.part > board.items.len() { reject("Unknown part in process override")? }
+        board.items[r.part-1].walls = r.walls
+        board.items[r.part-1].density = r.density
+    }
+    move board
+}
+
+@derive(std.Json)
+struct Edit { part: u64, rotate: u64, scale: f64, x: f64, y: f64 }
+
+@derive(std.Json)
+struct ProcessOverride { part:u64, walls:u64, density:f64 }
+
+fn process_for(job: Job,p: Piece) -> Job {
+    let j = job.clone()
+    if p.walls > 0 { j.walls = p.walls }
+    if p.density >= 0.0 { j.density = p.density }
+    move j
+}
+
+fn check_brims(plan:Plan,job:Job) needs { std.sys.Stdio } fails { std.Malformed } {
+    for i in 0..plan.parts.len() {
+        let p = plan.parts[i]
+        if p.brim_extent<=0.0 { continue }
+        let skirt = if job.skirts==0 { 0.0f64 } else { job.skirt_distance+job.first_width*job.skirts.to_f64() }
+        let w = 0.5*p.size.x+p.brim_extent+skirt
+        let h = 0.5*p.size.y+p.brim_extent+skirt
+        let x = p.center_x-w
+        let y = p.center_y-h
+        if x<0.0 || y<0.0 || x+2.0*w>job.bed || y+2.0*h>job.bed ||
+           (job.machine=="x1c" && (y<2.0 || (x<18.0 && y<28.0))) {
+            reject("Brim reaches outside the printable area. Move the part or reduce the brim width.")?
+        }
+        for k in 0..plan.parts.len() {
+            if k==i { continue }
+            let q = plan.parts[k]
+            let m = q.brim_extent+skirt
+            if (p.center_x-q.center_x).abs()<w+0.5*q.size.x+m && (p.center_y-q.center_y).abs()<h+0.5*q.size.y+m {
+                reject("Brim overlaps another part's clearance. Increase the spacing.")?
+            }
+        }
+    }
+}

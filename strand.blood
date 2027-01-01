@@ -1,0 +1,318 @@
+namespace engineering_slicer
+
+// An interval describes printable centerline positions along one fixed
+// lane, in microns. The reachable set grows from the bed. A second pass
+// traces just the spans needed by overhangs back down to their roots.
+@derive(Copy)
+struct StrandSpan { lo:i64, hi:i64 }
+struct StrandSlice { rows:Vec<Vec<StrandSpan>> = [] }
+
+@derive(Copy)
+struct LaneGrid {cross:bool=false,round:bool=false,origin:i64=6000,pitch:i64=2000,count:u64=122}
+
+fn lane_x(g:LaneGrid,k:u64) -> i64 {g.origin+g.pitch*k.to_i64()}
+fn lane_start(g:LaneGrid,x:i64) -> u64 {
+    std.num.min(g.count,((std.num.max(0i64,x-g.origin)+g.pitch-1)/g.pitch).to_u64())
+}
+fn strand_x(k:u64) -> i64 {lane_x(LaneGrid{},k)}
+fn strand_start(x:i64) -> u64 {lane_start(LaneGrid{},x)}
+fn strand_slice() -> StrandSlice {lane_slice(LaneGrid{})}
+fn lane_slice(g:LaneGrid) -> StrandSlice {
+    let rows=Vec.new<Vec<StrandSpan>>()
+    for _ in 0..g.count {rows.push([])}
+    StrandSlice{rows:move rows}
+}
+
+fn strand_add(mut row:Vec<StrandSpan>,a:i64,b:i64,join:i64) {
+    if b<=a {return}
+    let lo=a
+    let hi=b
+    while !row.is_empty() && row[row.len()-1].hi+join>=lo {
+        let last=row[row.len()-1]
+        lo=std.num.min(lo,last.lo)
+        hi=std.num.max(hi,last.hi)
+        row.truncate(row.len()-1)
+    }
+    row.push(StrandSpan{lo,hi})
+}
+
+fn strand_sort(mut row:Vec<StrandSpan>) {
+    if row.len()<2 {return}
+    row.sort_by {a,b => a.lo.cmp(b.lo)}
+    let merged=Vec.new<StrandSpan>()
+    for r in row {strand_add(mut merged,r.lo,r.hi,0)}
+    row=move merged
+}
+
+// Half-open intersections exclude solid interiors. Sweep the entire
+// segment through a square clearance band to catch thin obstructions,
+// holes, and edges parallel to the lane even when they miss its center.
+fn strand_barriers(paths:Vec<i64>,pad:i64,side:i64) -> StrandSlice {
+    lane_barriers(LaneGrid{},paths,pad,side)
+}
+
+fn strand_field(sections:[Section],i:u64,side:i64) -> StrandSlice {
+    lane_field(LaneGrid{},sections,i,side)
+}
+
+// Intersect a vertical lane with a round clearance envelope. The
+// vertical extrema occur on the normal-offset edge or an endpoint disk.
+// Round both bounds outwards, keeping the underlying clearance radius.
+fn lane_capsule(a:Point,b:Point,x:i64,pad:i64,slope:f64,tangent:f64) -> StrandSpan {
+    let rr=(pad*pad).to_f64()
+    if a.x==b.x {
+        let d=(x-a.x).to_f64()
+        let reach=(rr-d*d).max(0.0).sqrt().ceil().to_i64()
+        return StrandSpan{lo:std.num.min(a.y,b.y)-reach,hi:std.num.max(a.y,b.y)+reach}
+    }
+    let left=(a.x-x).to_f64()
+    let right=(b.x-x).to_f64()
+    let dx0=(-tangent).clamp(left,right)
+    let dx1=tangent.clamp(left,right)
+    let lo=(dx0-left)*slope-(rr-dx0*dx0).max(0.0).sqrt()
+    let hi=(dx1-left)*slope+(rr-dx1*dx1).max(0.0).sqrt()
+    StrandSpan{lo:a.y+lo.floor().to_i64(),hi:a.y+hi.ceil().to_i64()}
+}
+
+fn lane_barriers(g:LaneGrid,paths:Vec<i64>,pad:i64,side:i64) -> StrandSlice {
+    let closed=lane_slice(g)
+    let hits=Vec.new<Vec<i64>>()
+    for _ in 0..g.count {hits.push([])}
+    let dx=pad+side.abs()*300
+    let shift=side*300
+    for edge in edges(paths) {
+        let e=if g.cross {Edge{a:Point{x:edge.a.y,y:edge.a.x},b:Point{x:edge.b.y,y:edge.b.x}}} else {edge}
+        let a=if e.a.x<e.b.x {e.a} else {e.b}
+        let b=if e.a.x<e.b.x {e.b} else {e.a}
+        let slope=if a.x==b.x {0.0} else {(b.y-a.y).to_f64()/(b.x-a.x).to_f64()}
+        let tangent=if g.round {pad.to_f64()*slope/(1.0+slope*slope).sqrt()} else {0.0}
+        for k in lane_start(g,a.x-dx-shift)..lane_start(g,b.x+dx+1-shift) {
+            let x=lane_x(g,k)+shift
+            if g.round {
+                closed.rows[k].push(lane_capsule(a,b,x,pad,slope,tangent))
+            } else {
+                let y0=a.y+((std.num.max(x-dx,a.x)-a.x).to_f64()*slope).round().to_i64()
+                let y1=b.y-((b.x-std.num.min(x+dx,b.x)).to_f64()*slope).round().to_i64()
+                closed.rows[k].push(StrandSpan{lo:std.num.min(y0,y1)-pad,hi:std.num.max(y0,y1)+pad})
+            }
+            if x>=a.x && x<b.x {hits[k].push(a.y+((x-a.x).to_f64()*slope).round().to_i64())}
+        }
+    }
+    for k in 0..g.count {
+        hits[k].sort()
+        if hits[k].len()%2!=0 {closed.rows[k].push(StrandSpan{lo:0,hi:256000})}
+        for j in 0..hits[k].len()/2 {
+            closed.rows[k].push(StrandSpan{lo:hits[k][2*j],hi:hits[k][2*j+1]})
+        }
+        strand_sort(mut closed.rows[k])
+    }
+    move closed
+}
+
+fn lane_field(g:LaneGrid,sections:[Section],i:u64,side:i64) -> StrandSlice {
+    let blocked=lane_barriers(g,sections[i].paths,if i==0 {672i64} else {632i64},side)
+    // A lateral approach to a shelf may run beneath another detail.
+    // Leave a full empty layer under the next section, even mid-span.
+    if i+1<sections.len() && sections[i+1].paths!=sections[i].paths {
+        let next=lane_barriers(g,sections[i+1].paths,if i==0 {252i64} else {212i64},side)
+        for k in 0..g.count {
+            for b in next.rows[k] {blocked.rows[k].push(b)}
+            strand_sort(mut blocked.rows[k])
+        }
+    }
+    move blocked
+}
+
+fn strand_grow(lower:Vec<StrandSpan>,barriers:Vec<StrandSpan>,start:i64) -> Vec<StrandSpan> {
+    lane_grow(lower,barriers,start,200)
+}
+
+fn lane_grow(lower:Vec<StrandSpan>,barriers:Vec<StrandSpan>,start:i64,advance:i64) -> Vec<StrandSpan> {
+    let expanded=Vec.new<StrandSpan>()
+    for r in lower {
+        strand_add(mut expanded,std.num.max(start,r.lo-advance),std.num.min(248250i64,r.hi+advance),0)
+    }
+    let open=Vec.new<StrandSpan>()
+    let j=0u64
+    for r in expanded {
+        let lo=r.lo
+        while j<barriers.len() && barriers[j].hi<=lo {j+=1}
+        let k=j
+        while k<barriers.len() && barriers[k].lo<r.hi {
+            let b=barriers[k]
+            if b.lo-lo>=800 {open.push(StrandSpan{lo,hi:b.lo})}
+            lo=std.num.max(lo,b.hi)
+            k+=1
+        }
+        if r.hi-lo>=800 {open.push(StrandSpan{lo,hi:r.hi})}
+    }
+    move open
+}
+
+fn strand_trace(open:Vec<StrandSpan>,needs_above:Vec<StrandSpan>) -> Vec<StrandSpan> {
+    let result=Vec.new<StrandSpan>()
+    for span in open {
+        let local=Vec.new<StrandSpan>()
+        for r in needs_above {
+            if r.lo>=span.hi+200 {break}
+            if r.hi<=span.lo-200 {continue}
+            let lo=std.num.max(span.lo,r.lo+185)
+            let hi=std.num.min(span.hi,r.hi-185)
+            if hi-lo<3400 {
+                let mid=(hi+lo)/2
+                lo=std.num.max(span.lo,std.num.min(span.hi-3400,mid-1700))
+                hi=std.num.min(span.hi,lo+3400)
+            }
+            strand_add(mut local,lo,hi,550)
+        }
+        for r in local {result.push(r)}
+    }
+    move result
+}
+
+struct StrandSides {left:StrandSlice,right:StrandSlice}
+
+// Overhang requests and their layer indices depend on the part alone.
+// The rail tracer consumes a private working copy for each trial.
+fn strand_requests(sections:[Section],checks:Vec<Clearance>,fine:bool) -> Supports {
+    let result=Supports{masks:[],overhangs:[]}
+    let unused=FoldField{top:[],stop:[]}
+    let gap=if fine {2u64} else {1u64}
+    for i in 0..sections.len() {
+        result.masks.push([])
+        result.folds.push([])
+        if !checks[i].need.is_empty() {result.overhangs.push(i)}
+        if fine && i<gap {result.low_targets.push(fold_scan(checks[i].need,mut unused,false))}
+        if i+gap<sections.len() {result.targets.push(fold_scan(checks[i+gap].need,mut unused,false))}
+        else {result.targets.push([])}
+    }
+    move result
+}
+
+fn strand_supports(sections:[Section],checks:Vec<Clearance>,job:Job,axes:Vec<PinAudit>) -> Supports needs {std.tasks.Tasks} {
+    let fine=fine_strand(job)
+    let result=strand_requests(sections,checks,fine)
+    let fields=std.tasks.par_map_dynamic(sections,3) { s => strand_room(sections,s.index,0,fine) }
+    trace_strands(sections,job,axes,move result,move fields,[])
+}
+
+fn trace_strands(sections:[Section],job:Job,axes:Vec<PinAudit>,move result:Supports,move fields:Vec<StrandSlice>,sides:Vec<StrandSides>) -> Supports {
+    if !axes.is_empty() {
+        for i in 0..fields.len() {reserve_lanes(mut fields[i],axes,i,job.layer,0)}
+    }
+    // Reserve the requested tab width at the bed before tracing any
+    // roots. The tabs themselves still check every resulting stroke.
+    if job.brim_type=="tabs" && !job.fixed_tabs && !sections.is_empty() {
+        let reserved=strand_barriers(sections[0].paths,micron(job.brim_width)+772,0)
+        for k in 0..122u64 {
+            for span in reserved.rows[k] {fields[0].rows[k].push(span)}
+            strand_sort(mut fields[0].rows[k])
+        }
+    }
+    for i in 0..sections.len() {
+        for k in 0..122u64 {
+            let start=if strand_x(k)<18500 {30500i64} else {22500i64}
+            let next=if i==0 {
+                strand_grow([StrandSpan{lo:start,hi:248250}],fields[i].rows[k],start)
+            } else {strand_grow(fields[i-1].rows[k],fields[i].rows[k],start)}
+            fields[i].rows[k]=move next
+        }
+    }
+    let tab_space=if job.root_target_mm!=0 && !job.fit_root_tabs && job.fixed_tabs && !sections.is_empty() {
+        strand_barriers(sections[0].paths,micron(job.brim_width)+772,0)
+    } else {StrandSlice{}}
+    result.root_study.target_mm=job.root_target_mm
+    let upper=strand_slice()
+    let actual=Vec.new<StrandSlice>()
+    for _ in sections {actual.push(strand_slice())}
+    let z=sections.len()
+    while z>0 {
+        z-=1
+        for target in result.targets[z] {
+            let y=target.row.to_i64()*250+125
+            for k in strand_start(micron(target.left)-1250)..strand_start(micron(target.right)+1251) {
+                upper.rows[k].push(StrandSpan{lo:y-650,hi:y+650})
+            }
+        }
+        for k in 0..122u64 {
+            if upper.rows[k].is_empty() {continue}
+            strand_sort(mut upper.rows[k])
+            let rails=strand_trace(fields[z].rows[k],upper.rows[k])
+            let x=strand_x(k).to_f64()*0.001
+            for j in 0..rails.len() {
+                let r=rails[j]
+                if z==0 && job.root_target_mm!=0 {
+                    let target=job.root_target_mm.to_i64()*1000
+                    // The path fit needs original roots until the tab strokes are known.
+                    r=if job.fit_root_tabs {r} else if tab_space.rows.is_empty() {root_span(fields[z].rows[k],[],rails,j,target)}
+                        else {root_span(fields[z].rows[k],tab_space.rows[k],rails,j,target)}
+                    record_root(mut result.root_study,rails[j],r)
+                }
+                let a=XY{x,y:r.lo.to_f64()*0.001}
+                let b=XY{x,y:r.hi.to_f64()*0.001}
+                result.folds[z].push(WallMark{a,b})
+            }
+            // Keep the original geometry for the tip generator so added
+            // material cannot create a new support branch on layer two.
+            actual[z].rows[k]=rails.clone()
+            upper.rows[k]=move rails
+        }
+    }
+    strand_tips(sections,actual,mut result,fine_strand(job),axes,job.layer,sides)
+    move result
+}
+
+// Each lateral tip starts on a stem and may take one more step once a
+// tip exists below it. Require the whole span to be clear and supported.
+fn strand_tips(sections:[Section],actual:Vec<StrandSlice>,mut result:Supports,fine:bool,axes:Vec<PinAudit>,step:f64,sides:Vec<StrandSides>) {
+    for side in [-1i64,1i64] {
+        let previous=strand_slice()
+        for i in 1..sections.len() {
+            let wants=strand_slice()
+            if !result.targets[i].is_empty() || (i+1<sections.len() && !result.targets[i+1].is_empty()) {
+                for j in i..std.num.min(i+2,sections.len()) {
+                    for t in result.targets[j] {
+                        let y=t.row.to_i64()*250+125
+                        for k in strand_start(micron(t.left)-620-side*600)..strand_start(micron(t.right)+621-side*600) {
+                            wants.rows[k].push(StrandSpan{lo:y-650,hi:y+650})
+                        }
+                    }
+                }
+                let room=if sides.is_empty() {strand_room(sections,i,side,fine)}
+                    else if side<0 {sides[i].left.clone()} else {sides[i].right.clone()}
+                reserve_lanes(mut room,axes,i,step,side)
+                for k in 0..122u64 {
+                    if wants.rows[k].is_empty() {continue}
+                    strand_sort(mut wants.rows[k])
+                    let start=if strand_x(k)+side*600<18500 || strand_x(k)<18500 {30500i64} else {22500i64}
+                    let free=strand_grow([StrandSpan{lo:start,hi:248250}],room.rows[k],start)
+                    let tips=Vec.new<StrandSpan>()
+                    for q in free {
+                        for a in actual[i].rows[k] {
+                            for b in actual[i-1].rows[k] {
+                                let lo=std.num.max(q.lo,std.num.max(a.lo,b.lo))
+                                let hi=std.num.min(q.hi,std.num.min(a.hi,b.hi))
+                                if hi-lo<800 {continue}
+                                for t in wants.rows[k] {
+                                    let y0=std.num.max(lo,t.lo)
+                                    let y1=std.num.min(hi,t.hi)
+                                    if y1-y0>=800 {strand_add(mut tips,y0,y1,0)}
+                                }
+                            }
+                        }
+                    }
+                    for tip in tips {
+                        let reach=320i64
+                        for lower in previous.rows[k] {
+                            if lower.lo<=tip.lo+185 && lower.hi>=tip.hi-185 {reach=600;break}
+                        }
+                        let x=(strand_x(k)+side*reach).to_f64()*0.001
+                        result.folds[i].push(WallMark{a:XY{x,y:tip.lo.to_f64()*0.001},b:XY{x,y:tip.hi.to_f64()*0.001}})
+                    }
+                    wants.rows[k]=move tips
+                }
+            }
+            previous=move wants
+        }
+    }
+}

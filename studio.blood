@@ -1,0 +1,569 @@
+namespace engineering_slicer
+
+struct Revision { change_script:str = "", studio_config:str = "", items: Vec<Piece>, job: Job, active: u64 }
+
+struct Desk {
+    choice:StudioChoice=StudioChoice{}
+    bore_centers:Vec<XY> = []
+    round_scan:HoleReview=HoleReview{}
+    sides:SideCatalog=SideCatalog{}
+    detail:DetailReport=DetailReport{}
+    feed_check:FinishGuard=FinishGuard{}
+    tilt:TiltReview=TiltReview{}
+    pin_sample:PinSample=PinSample{}
+    pin_tune:PinTune=PinTune{}
+    sample:Specimen=Specimen{}
+    finish:FinishReview=FinishReview{}
+    spans:SpanReview=SpanReview{}
+    bed_review:BedReview=BedReview{}
+    saved_audit:FinalAudit=FinalAudit{}, saved_name:str=""
+    setup:Preflight=Preflight{}
+    wall_overlay:Vec<WallTrace>=[], show_reference:bool=false
+    project_check:ProjectCheck=ProjectCheck{},wall_svg:str=""
+    tuning:LocalReport=LocalReport{}
+    proposals:Vec<WallOption> = []
+    catalog:Intent=Intent{}, reviewing:bool=false
+    orientations:OrientationReport=OrientationReport{}, gauge_sha256:str=""
+    change_script:str = "", colour:Vec<ColourCheck> = []
+    studio_config:str = ""
+    verification: str = "", compare_byte:u64=0, difference:ExtrusionDelta = ExtrusionDelta {}
+    shading: str = "type", show_seams: bool = false, show_travel: bool = false, show_retract: bool = false
+    undo: Vec<Revision> = [], redo: Vec<Revision> = [], inspector: bool = false
+    board: Board, active: u64 = 0, plan: Plan, job: Job, camera: Camera, model: str, machine: str
+    layers: Vec<PlateLayer>, stats: Stats, current: u64 = 0, preview: bool = false
+    advanced: bool = false, quit: bool = false, status: str = "Ready",  spool: std.bytes.Bytes
+}
+
+fn workspace_for(path: str, opts: Options) -> Desk needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, zip.Error } {
+    scoped_desk(path,opts,"")?
+}
+
+fn scoped_desk(path:str,opts:Options,root:str) -> Desk needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let o = job_options(opts,root,path)?
+    o.data.insert("model",path.clone())
+    if !o.data.contains("machine") { o.data.insert("machine","x1c") }
+    let board = open_board(path,o,root)?
+    if board.items.len()==1 && opts.data.contains("orientation") {board.items[0].axis= -2}
+    for m in board.assets { validate(m)? }
+    let job = to_job(o,"slice",preset_for(o))?
+    let plan = arrange(board.assets,board.items,job)?
+    compact_request(mut board,mut plan,job,o,"studio")?
+
+    Desk { change_script:o.change_script.clone(),studio_config:o.studio_config.clone(), board: move board, plan: move plan, job: move job, camera: Camera {}, model: path.clone(),
+        machine: opt(o,"machine","x1c"), layers: [], stats: Stats {}, spool: std.bytes.Bytes.new() }
+}
+
+fn slice_plate(mut d: Desk) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let scan=BoreScan{}
+    slice_with_bores(mut d,mut scan)?
+}
+
+fn slice_with_bores(mut d:Desk,mut scan:BoreScan) needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed} {
+    let job = d.job.clone()
+    job.mode = "measure"
+    // The preview is held in memory. The caller never needs write access
+    // to the model directory or to the app bundle.
+    job.output = ""
+    let plan = arrange(d.board.assets,d.board.items,job)?
+    plan.tools.compact=d.plan.tools.compact.clone()
+    let sections = sections_for(d.board,job,mut plan)?
+    if scan.requested && job.machine=="x1c" && !plan.tools.preview_only {observe_bores(mut scan,sections)}
+    let mut_stats = Timing {}
+    let layers = Vec.new<PlateLayer>()
+    let spool = std.bytes.Bytes.new()
+    // Preview uses the same constraints as export when planning. Keep
+    // rejected paths available only for inspection in the editor.
+    job.record_roofs=true
+    let cached=slice_support(d.board,job,plan,sections)?
+    if d.detail.passed && d.detail.bridge.status=="adjusted" {cached.bridge=d.detail.bridge.choice}
+    let issue=WallIssue{}
+    let stats=run_supported(job,plan,sections,cached,mut issue,mut mut_stats,mut layers,mut spool,true,MachineScripts {},true)?
+    let slot=stats.canopy.oblique
+    if !slot.split.is_empty() {
+        let id=roof_find(stats.support_reach,slot.layer)
+        if id<stats.support_reach.roofs.len() {
+            for arm in slot.split {
+                stats.support_reach.roofs[id].focus.push(XY{x:arm.a.x,y:arm.a.y-2.0})
+                stats.support_reach.roofs[id].focus.push(XY{x:arm.b.x,y:arm.b.y-2.0})
+            }
+        }
+    }
+    d.colour.clear()
+    d.feed_check=FinishGuard{}
+    d.verification = ""
+    d.compare_byte=0
+    d.project_check=ProjectCheck{}
+    clear_wall_overlay(mut d)
+    d.wall_svg=""
+    d.pin_sample=PinSample{}
+    d.pin_tune=PinTune{}
+    d.difference = ExtrusionDelta {}
+    if plan.tools.preview_only {
+        spool.clear()
+        d.shading = "filament"
+    } else if d.shading=="filament" { d.shading = "type" }
+    d.spool = move spool
+    if stats.bore_seams.starts>0 {d.show_seams=true}
+    d.stats = move stats
+    d.plan = move plan
+    d.layers = move layers
+    d.current = d.layers.len()/2
+    for p in d.plan.parts { d.current = std.num.min(d.current,p.layers/2) }
+    d.preview = true
+    d.status = if d.stats.brim_loops>0 { "Slice complete · ${d.stats.brim_loops} brim loops" } else { "Slice complete" }
+    for p in d.plan.parts { if p.repaired_bottom>0 { d.status = "Thin bottom layers repaired. Inspect contact area." } }
+    for p in d.plan.parts { if p.empty_top>0 { d.status = "Narrow tip has no printable wall. Inspect the last layer." } }
+    for p in d.plan.parts { if p.brim_skipped { d.status = "Auto brim skipped. Inspect contact outline and supports." } }
+    if d.stats.support_access.indirect_moves>0 {
+        d.current=d.stats.support_access.first_indirect_layer-1
+        d.status="Inspect indirect support access in pink."
+    }
+    if d.stats.support_access.enclosed_moves>0 {
+        d.current=d.stats.support_access.first_layer-1
+        d.status="Inspect enclosed support in red."
+    }
+    if d.stats.tabs.bands>0 {
+        d.current=0
+        d.status="Inspect the tabs and projected contact on layers 1 and 2."
+    }
+    if d.stats.anchor_brim.loops>0 {
+        d.current=0
+        d.status="Inspect anchor and support contact on layer 1."
+    }
+    for p in d.plan.parts { if p.trimmed > 0 { d.status = "Some thin tip layers were omitted" } }
+    for roof in d.stats.support_reach.roofs {
+        if roof.lost_samples>0 {
+            d.current=roof.pin.layer-1
+            d.status="Coverage lost on protected roof ${roof.pin.layer}."
+            break
+        }
+    }
+    if pull_blocked(d.job,d.stats.support_reach.pull) {d.status="Ring exit clearance unproven. Inspect protected roofs."}
+    let changed=roof_stale(d.job.roof_pins,d.stats.support_reach)
+    if changed>0 {d.status="Protected roof $changed changed. Check the model and pose."}
+}
+
+fn change_setting(mut d: Desk,row: i64,delta: i64) needs { std.sys.Stdio } fails { std.Malformed } {
+    let job = d.job.clone()
+    let machine = d.machine.clone()
+    match row {
+        0 => {
+            let printers = ["p1s","x1c","a1","a1-mini","p1p"]
+            let j = 0u64
+            for i in 0..5u64 { if printers[i] == machine { j = i } }
+            machine = printers[((j.to_i64()+5+delta)%5).to_u64()].clone()
+            job.bed = if machine == "a1-mini" { 180.0 } else { 256.0 }
+            job.height = if machine == "a1-mini" { 180.0 } else { 250.0 }
+            job.machine = machine.clone()
+            if machine!="x1c" {job.finish=WallLimit{};job.finish_opening=""}
+            job.arc_fitting = machine=="x1c"
+            job.body_only = true
+        }
+        51 => {
+            if job.brim_type!="slotted_landings" {return}
+            job.slot_gap_mm=((job.slot_gap_mm.max(0.06)*100.0).round()+delta.to_f64()).clamp(6.0,11.0)/100.0
+            if job.slot_gap_mm==0.06 {job.slot_gap_mm=0.0}
+        }
+        50 => {
+            if job.brim_type=="slotted_landings" {job.brim_type="landings"}
+            else if job.brim_type=="landings" {job.brim_type="slotted_landings"}
+            else {return}
+        }
+        49 => {
+            if contact_brim(job.brim_type) {job.brim_type="auto_brim"}
+            else if job.support && job.support_base!="edge_ribs" && rib_base(job.support_base) && job.layer==0.2 && job.experimental && job.brim_type=="auto_brim" {
+                job.brim_type="landings"
+            } else {return}
+        }
+        48 => {
+            if !job.fixed_tabs || job.root_target_mm==0 || !root_setting(job) {return}
+            job.fit_root_tabs= !job.fit_root_tabs
+        }
+        47 => {
+            if !root_setting(job) {return}
+            job.root_target_mm=if job.root_target_mm==0 && delta>0 {4u64} else if job.root_target_mm<=4 && delta<0 {0u64}
+                else {std.num.max(0i64,std.num.min(12i64,job.root_target_mm.to_i64()+delta)).to_u64()}
+        }
+        46 => {
+            if !job.fixed_tabs {return}
+            job.tab_margin_mm=((job.tab_margin_mm*100.0).round()+delta.to_f64()).clamp(0.0,6.0)/100.0
+        }
+        45 => {
+            if job.brim_type!="tabs" || job.support_base!="strand" || job.build_plate!="supertack" {return}
+            job.fixed_tabs= !job.fixed_tabs
+        }
+        44 => {
+            if !job.tapered_edges {return}
+            job.edge_allowance_mm=((job.edge_allowance_mm*40.0).round()+delta.to_f64()).clamp(0.0,2.0)/40.0
+        }
+        43 => {
+            if machine!="x1c" || job.build_plate!="supertack" || d.plan.tools.preview_only || d.plan.parts.len()!=1 {return}
+            job.experimental=true
+            job.tapered_edges= !job.tapered_edges
+            job.edge_allowance_mm=0.0
+        }
+        42 => {
+            if !fine_support_ready(d) {return}
+            job.experimental=true
+            job.support=true
+            job.support_base="strand"
+            job.layer=0.12
+            job.top=std.num.max(job.top,5)
+            job.bottom=std.num.max(job.bottom,5)
+        }
+        41 => {
+            if machine!="x1c" || d.plan.tools.preview_only || job.build_plate!="supertack" ||
+               !job.classic_walls || job.support || !job.fixed_layers || job.initial_height!=0.20 {return}
+            job.experimental=true
+            job.layer=0.12
+            job.top=std.num.max(job.top,5)
+            job.bottom=std.num.max(job.bottom,5)
+        }
+        27 => {
+            if machine!="x1c" {return}
+            job.build_plate=if job.build_plate=="supertack" {"textured-pei"} else {"supertack"}
+            job.bed_temp=plate_heat(job.build_plate)
+        }
+        28 => {
+            if d.plan.tools.preview_only || machine!="x1c" {return}
+            // Preserve the current pose, plate and wall settings. Undo
+            // restores the complete previous process and imported header.
+            job.experimental=true
+            job.strength=true
+            job.load=[1.0,0.0,0.0]
+            job.pattern="staggered"
+            job.angles.clear()
+            job.collar=2.0
+            job.ties=2.0
+        }
+        29 => {
+            if !job.experimental {return}
+            job.load=if job.load[0]==1.0 {[0.0,1.0,0.0]} else {[1.0,0.0,0.0]}
+        }
+        32 => {
+            if !job.experimental || d.plan.tools.preview_only || machine!="x1c" {return}
+            if job.seam_position=="distributed" {job.seam_position="aligned"}
+            else {
+                if job.load[0]==0.0 && job.load[1]==0.0 && job.load[2]==0.0 {
+                    d.status="Choose a model load before distributing bore starts."
+                    return
+                }
+                job.seam_position="distributed"
+            }
+        }
+        30 => {if job.experimental {job.collar=(job.collar+0.5*delta.to_f64()).clamp(0.0,20.0)}}
+        31 => {if job.experimental {job.ties=(job.ties+0.5*delta.to_f64()).clamp(0.0,15.0)}}
+        1 => {
+            job.layer = ((job.layer*100.0).round()+delta.to_f64()*2.0).clamp(8.0,30.0)/100.0
+            if d.machine != "x1c" { job.initial_height = job.layer }
+        }
+        2 => job.walls = std.num.clamp(job.walls.to_i64()+delta,1,12).to_u64(),
+        3 => job.density = ((job.density*100.0).round()+delta.to_f64()*5.0).clamp(0.0,100.0)/100.0,
+        4 => job.pattern = if job.experimental && job.pattern=="zig-zag" {"staggered"} else if job.experimental && job.pattern=="staggered" {"graded"} else if job.pattern == "grid" { "cubic" } else if job.pattern == "cubic" { "zig-zag" } else { "grid" },
+        5 => {
+            job.support= !job.support
+            if job.support && job.layer==0.12 && job.experimental && fine_support_ready(d) {job.support_base="strand"}
+        }
+        6 => job.orientation = (job.orientation+8+delta)%7-1,
+        7 => job.top = std.num.clamp(job.top.to_i64()+delta,0,30).to_u64(),
+        8 => job.bottom = std.num.clamp(job.bottom.to_i64()+delta,0,30).to_u64(),
+        9 => job.speed = (job.speed+delta.to_f64()*5.0).clamp(5.0,600.0),
+        10 => job.skirts = std.num.clamp(job.skirts.to_i64()+delta,0,10).to_u64(),
+        13 => {
+            if job.seam_position=="distributed" {job.seam_position="source"}
+            let modes = ["aligned","back","nearest","random","source"]
+            for i in 0..5u64 {
+                if job.seam_position==modes[i] { job.seam_position = modes[(i+1)%5].clone(); break }
+            }
+        }
+        15 => job.foot_compensation = ((job.foot_compensation*100.0).round()+delta.to_f64()).clamp(0.0,100.0)/100.0,
+        14 => job.seam_gap = (job.seam_gap+delta.to_f64()*5.0).clamp(0.0,100.0),
+        16 => job.print_in_clockwise = !job.print_in_clockwise,
+        35 => {
+            if machine!="x1c" || d.plan.tools.preview_only || d.plan.parts.len()!=1 {return}
+            job.experimental=true
+            job.brim_type="tabs"
+            job.brim_object_gap=0.0
+            job.brim_width=5.0
+            job.tab_overlap_mm2=0.0
+        }
+        40 => {
+            if delta<0 {job.min_near_mm2= -1.0}
+            else {
+                if !d.preview || !d.stats.support_reach.checked || d.stats.support_reach.layers==0 ||
+                    job.min_near_mm2>=0.0 || machine!="x1c" || !job.experimental || !job.support {return}
+                job.min_near_mm2=(d.stats.support_reach.near_mm2*100.0).floor()*0.01
+            }
+        }
+        39 => {
+            if delta<0 {job.reach_limit_mm2= -1.0}
+            else {
+                if !d.preview || !d.stats.support_reach.checked || d.stats.support_reach.layers==0 ||
+                    job.reach_limit_mm2>=0.0 || machine!="x1c" || !job.experimental || !job.support {return}
+                job.reach_limit_mm2=(d.stats.support_reach.far_mm2*100.0).ceil()*0.01
+            }
+        }
+        38 => {
+            if machine!="x1c" || d.plan.tools.preview_only || !job.support || d.plan.parts.len()!=1 {return}
+            job.experimental=true
+            if job.layer==0.12 {
+                if job.support_base=="strand" || !fine_support_ready(d) {return}
+                job.support_base="strand"
+            } else {job.support_base=if job.support_base=="standard" {"pad"} else if job.support_base=="pad" {"column"} else if job.support_base=="column" {"fold"} else if job.support_base=="fold" {"hybrid"} else if job.support_base=="hybrid" {"strand"} else if job.support_base=="strand" {"canopy"}
+                else if job.support_base=="canopy" && job.build_plate=="supertack" && job.sample_layers==0 &&
+                    job.fixed_layers && job.width==0.42 && among(["no_brim","auto_brim"],job.brim_type) {"ribs"} else if job.support_base=="ribs" {"slim_ribs"}
+                else if job.support_base=="slim_ribs" && edge_process(job) {"edge_ribs"} else {"standard"}}
+        }
+        37 => {
+            if machine!="x1c" || d.plan.tools.preview_only || d.plan.parts.len()!=1 {return}
+            job.experimental=true
+            job.base_detail=if job.base_detail=="retain" {"standard"} else {"retain"}
+        }
+        36 => {
+            if !job.experimental || job.brim_type!="tabs" {return}
+            job.tab_overlap_mm2=((job.tab_overlap_mm2*10.0).round()+delta.to_f64()).clamp(0.0,5.0)/10.0
+        }
+        34 => {
+            if machine!="x1c" || d.plan.tools.preview_only || !job.support {return}
+            job.experimental=true
+            job.support_route=if job.support_route=="short" {"local"} else {"short"}
+        }
+        33 => {
+            if machine!="x1c" || d.plan.tools.preview_only {return}
+            job.experimental=true
+            job.brim_type="anchor"
+            job.brim_object_gap=0.0
+            job.brim_width=5.0
+        }
+        17 => job.brim_type = if job.experimental && machine=="x1c" && job.brim_type=="auto_brim" {"anchor"} else if job.brim_type=="anchor" {"outer_only"} else if job.brim_type=="auto_brim" { "outer_only" } else if job.brim_type=="outer_only" { "no_brim" } else { "auto_brim" },
+        18 => job.brim_width = (job.brim_width+delta.to_f64()*0.5).clamp(0.0,30.0),
+        19 => job.brim_object_gap = ((job.brim_object_gap*100.0).round()+delta.to_f64()*5.0).clamp(0.0,300.0)/100.0,
+        20 => job.gap_speed = (job.gap_speed+delta.to_f64()*5.0).clamp(0.0,600.0),
+        26 => job.solid_line_width = ((job.solid_line_width*100.0).round()+delta.to_f64()).clamp(30.0,80.0)/100.0,
+        25 => job.filter_out_gap_fill = ((job.filter_out_gap_fill*10.0).round()+delta.to_f64()).clamp(0.0,10000.0)/10.0,
+        21 => job.detect_overhang_wall = !job.detect_overhang_wall,
+        22 => job.enable_overhang_speed = !job.enable_overhang_speed,
+        23 => job.overhang_totally_speed = (job.overhang_totally_speed+delta.to_f64()).clamp(1.0,600.0),
+        24 => job.smooth_speed_discontinuity_area = !job.smooth_speed_discontinuity_area,
+        11 => job.arc_fitting = !job.arc_fitting,
+        12 => job.arc_tolerance = ((job.arc_tolerance*1000.0).round()+delta.to_f64()).clamp(1.0,12.0)/1000.0,
+        _ => return
+    }
+    if contact_brim(job.brim_type) && (!job.support || !rib_base(job.support_base) || machine!="x1c") {job.brim_type="auto_brim"}
+    if job.brim_type!="tabs" {job.tab_overlap_mm2=0.0}
+    if !job.support || machine!="x1c" {job.support_route="local";job.support_base="standard"}
+    if job.brim_type=="anchor" || job.brim_type=="outer_only" {job.support_base="standard"}
+    if job.brim_type!="tabs" || job.support_base!="strand" || job.build_plate!="supertack" {job.fixed_tabs=false}
+    if job.brim_type!="slotted_landings" {job.slot_gap_mm=0.0}
+    if !job.fixed_tabs {job.tab_margin_mm=0.0}
+    if !root_setting(job) {job.root_target_mm=0}
+    if !job.fixed_tabs || job.root_target_mm==0 {job.fit_root_tabs=false}
+    let state = Revision { items: d.board.items.clone(), job: move job, active: d.active }
+    // Switching plates updates bed heat only. Keep the validated dual-slot script, never the old process header.
+    if row==27 && d.plan.tools.order.available {state.change_script=d.change_script.clone()}
+    apply_change(mut d,move state,"Settings changed",false)?
+    d.advanced = row==51 || row==50 || row==49 || row==48 || row==47 || row==46 || row==45 || row==44 || row==43 || row==38 || row==39 || row==40 || (row >= 7 && row<27) || row==33 || row==35 || row==36 || row==37
+}
+
+fn snapshot(d: Desk) -> Revision {
+    Revision { change_script:d.change_script.clone(),studio_config:d.studio_config.clone(), items: d.board.items.clone(), job: d.job.clone(), active: d.active }
+}
+
+fn remember(mut stack: Vec<Revision>,move value: Revision) {
+    if stack.len() >= 48 {
+        for i in 1..stack.len() { stack[i-1] = stack[i].clone() }
+        stack.truncate(stack.len()-1)
+    }
+    stack.push(move value)
+}
+
+fn activate(mut d: Desk,move state: Revision,move plan: Plan,message: str,inspect: bool) {
+    d.change_script = move state.change_script
+    d.studio_config = move state.studio_config
+    d.job = move state.job
+    d.machine = d.job.machine.clone()
+    d.board.items = move state.items
+    d.active = state.active
+    d.plan = move plan
+    d.tuning=LocalReport{}
+    d.proposals.clear()
+    d.catalog=Intent{}
+    d.reviewing=false
+    d.orientations=OrientationReport{}
+    d.gauge_sha256=""
+    d.tilt=TiltReview{}
+    d.sample=Specimen{}
+    d.sides=SideCatalog{}
+    d.round_scan=HoleReview{}
+    d.detail=DetailReport{}
+    d.layers.clear()
+    d.spool.clear()
+    d.colour.clear()
+    d.feed_check=FinishGuard{}
+    d.verification = ""
+    d.compare_byte=0
+    d.project_check=ProjectCheck{}
+    clear_wall_overlay(mut d)
+    d.wall_svg=""
+    d.pin_sample=PinSample{}
+    d.pin_tune=PinTune{}
+    d.difference = ExtrusionDelta {}
+    d.stats = Stats {}
+    d.preview = false
+    d.advanced = false
+    d.inspector = inspect
+    d.status = message.clone()
+}
+
+fn apply_change(mut d: Desk,move state: Revision,message: str,inspect: bool) needs { std.sys.Stdio } fails { std.Malformed } {
+    if d.job.intent.review.confirmed {state.job.intent.review.confirmed=false}
+    if state.job.counterbore_hole_bridging=="none" && !named_seats(state.job.intent) {state.job.bridge_backing=false;state.job.auto_backing=false;state.job.preserve_support=false}
+    if !state.job.support {state.job.preserve_support=false}
+    // Plan first. A failed edit must preserve both the last slice and history.
+    let plan = arrange(d.board.assets,state.items,state.job)?
+    if !plan.tools.order.available {state.job.ams_order="studio";state.job.ams_fit_tower=false}
+    let prior = snapshot(d)
+    remember(mut d.undo,move prior)
+    d.redo.clear()
+    activate(mut d,move state,move plan,message,inspect)
+}
+
+fn history(mut d: Desk,back: bool) needs { std.sys.Stdio } fails { std.Malformed } {
+    if (back && d.undo.is_empty()) || (!back && d.redo.is_empty()) { return }
+    let state = if back { d.undo[d.undo.len()-1].clone() } else { d.redo[d.redo.len()-1].clone() }
+    let plan = arrange(d.board.assets,state.items,state.job)?
+    if !plan.tools.order.available {state.job.ams_order="studio";state.job.ams_fit_tower=false}
+    let prior = snapshot(d)
+    if back {
+        d.undo.truncate(d.undo.len()-1)
+        remember(mut d.redo,move prior)
+    } else {
+        d.redo.truncate(d.redo.len()-1)
+        remember(mut d.undo,move prior)
+    }
+    activate(mut d,move state,move plan,if back { "Undone" } else { "Redone" },false)
+}
+
+fn edit_plate(mut d: Desk,op: str) needs { std.sys.Stdio } fails { std.Malformed } {
+    if op.starts_with("select") {
+        let idx = std.num.parse_u64(op[6..]) ?? d.active
+        if idx < d.board.items.len() { d.active = idx; d.inspector = true }
+        return
+    }
+    if op == "close" { d.inspector = false; return }
+    if op == "undo" || op == "redo" { history(mut d,op == "undo")?; return }
+    let state = snapshot(d)
+    let i = state.active
+    let message = "Part updated"
+    match op {
+        "filament1" | "filament2" => {
+            let slot = if op=="filament1" { 1u64 } else { 2u64 }
+            if state.items[i].filament==slot { return }
+            state.items[i].filament = slot
+            message = "Part ${i+1} · Filament $slot"
+        }
+        "duplicate" => {
+            for item in mut state.items { item.keep_center = false }
+            let p = state.items[i].clone()
+            p.dx = 0.0
+            p.dy = 0.0
+            state.active = state.items.len()
+            state.items.push(move p)
+            message = "Copy added"
+        }
+        "remove" => {
+            if state.items.len() < 2 { return }
+            for j in i+1..state.items.len() { state.items[j-1] = state.items[j].clone() }
+            state.items.truncate(state.items.len()-1)
+            state.active = std.num.min(i,state.items.len()-1)
+            message = "Part removed"
+        }
+        "arrange" => {
+            for p in mut state.items { p.keep_center = false; p.dx = 0.0; p.dy = 0.0 }
+            message = "Plate arranged"
+        }
+        "reset" => {
+            let p = state.items[i].clone()
+            state.items[i] = Piece { source:p.source, name:p.name.clone() }
+        }
+        "inherit" => {
+            state.items[i].walls = 0
+            state.items[i].density = -1.0
+        }
+        "turn" => state.items[i].turns = (state.items[i].turns+1)%4,
+        "orient" => state.items[i].axis = (state.items[i].axis+3)%8-2,
+        "larger" => state.items[i].scale = ((state.items[i].scale*100.0).round()+5.0)/100.0,
+        "smaller" => state.items[i].scale = ((state.items[i].scale*100.0).round()-5.0)/100.0,
+        "east" => state.items[i].dx += 1.0,
+        "west" => state.items[i].dx -= 1.0,
+        "north" => state.items[i].dy += 1.0,
+        "south" => state.items[i].dy -= 1.0,
+        _ => return
+    }
+    apply_change(mut d,move state,message,op != "remove" && op != "arrange")?
+}
+
+fn preview_body(d:Desk,scripts:MachineScripts,mut stats:Stats) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.Malformed } {
+    if d.plan.tools.preview_only { reject("Two-colour model preview cannot be packaged")? }
+    if !d.preview || d.layers.len()!=d.plan.layers { reject("Slice this plate before packaging")? }
+    let body = std.bytes.Bytes.with_capacity(d.spool.len())
+    let pos = XY { x:0.0,y:0.0 }
+    for i in 0..d.layers.len() {
+        let offset=body.len()
+        let start_xy=pos
+        emit(mut body,mut stats,mut pos,d.layers[i],i,d.job,d.plan,scripts)
+        if i==0 && contact_brim(d.job.brim_type) {
+            slot_readback(body.view_of()[offset..],d.stats.landings,d.job,true)?
+            check_landings(body.view_of()[offset..],d.layers[i].objects[0],d.stats.landings)?
+        }
+        if d.job.fixed_tabs && i<2 {
+            if i==0 {
+                let count=check_linear_grid(body.view_of()[offset..],d.layers[i].objects[0].lines,1,false,d.job.layer,.Brim,"Brim")?
+                if count==0 || count!=d.stats.tabs.fixed.connected {reject("Fixed tab changed since Preview.")?}
+            }
+            if !fine_strand(d.job) {check_support_grid(body.view_of()[offset..],d.layers[i].objects[0].lines,i+1,d.layers[i].previous_kind==.Support,d.job.layer)?}
+        }
+        if !d.plan.counterbores.is_empty() {check_passage_layer(body.view_of()[offset..],d.layers[i],i,d.job,d.plan,start_xy,mut stats.passage_checks)?}
+        if fine_strand(d.job) {
+            let n=check_support_grid(body.view_of()[offset..],d.layers[i].objects[0].lines,i+1,d.layers[i].previous_kind==.Support,d.job.layer)?
+            stats.strand.verified_deposits+=n
+            if n>0 {stats.strand.verified_planes+=1}
+        }
+    }
+    if fine_strand(d.job) {
+        check_fine_totals(d.stats.strand)?
+        if stats.strand.verified_deposits!=d.stats.strand.lines || stats.strand.verified_planes!=d.stats.strand.layers {
+            reject("Fine supports changed since Preview.")?
+        }
+    }
+    verify_backing(d.job,stats.passage_checks)?
+    if !d.plan.counterbores.is_empty() {finish_passages(d.plan,stats.passage_checks,false)?}
+    if stats.strokes!=d.stats.strokes || stats.filament_mm!=d.stats.filament_mm { reject("Preview changed. Slice again.")? }
+    stats.grams_pla = stats.volume_mm3*0.00124
+    stats.motion_minutes = stats.seconds/60.0
+    move body
+}
+
+fn preview_archive(d: Desk,scripts: MachineScripts) -> Vec<u8> needs { std.sys.Stdio,std.tasks.Tasks } fails { std.Malformed,zip.Error } {
+    let stats = Stats {}
+    check_reach(d.job,d.stats.support_reach)?
+    let body = preview_body(d,scripts,mut stats)?
+    let payload=plate_archive(d.board,d.plan,d.job,scripts,body,mut stats,d.studio_config)?
+    if !d.gauge_sha256.is_empty() && hex_digest(std.crypto.sha256(checked_plate(payload.clone())?))!=d.gauge_sha256 {
+        reject("Program differs from the orientation comparison. Review the orientations again.")?
+    }
+    let expected=if d.detail.goal.full_part {d.detail.full_sha256.clone()} else {d.detail.trial_sha256.clone()}
+    if d.detail.passed && hex_digest(std.crypto.sha256(checked_plate(payload.clone())?))!=expected {
+        reject("The test program changed. Compare the full slice again.")?
+    }
+    move payload
+}
+
+fn preview_estimate(d:Desk) -> (Schedule,f64,MotionAudit,u64,u64) needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.Malformed,std.sys.IoError,std.json.Bad } {
+    let scripts = x1c_scripts()?
+    let stats = Stats {}
+    let body = preview_body(d,scripts,mut stats)?
+    let schedule=estimate_program(d.plan,d.job,scripts,body,mut stats)?
+    // Machine wipes change the departure point of the next travel.
+    (move schedule,stats.travel_mm,move stats.x1c_motion,stats.flow_limited_moves,stats.support_limited_moves)
+}

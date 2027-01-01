@@ -1,0 +1,79 @@
+namespace engineering_slicer
+
+test "support feed cap keeps stricter local limits and ignores travel and model walls" {
+    let a=XY{x:123.0,y:125.0}
+    let b=XY{x:123.0,y:128.0}
+    let lines:Vec<Stroke>=[Stroke{a,b,kind:.Support},Stroke{a,b,kind:.Support,crossing_cap:20},
+        Stroke{a,b,kind:.Support,dry:true},Stroke{a,b,kind:.Wall},Stroke{a,b,kind:.Support,crossing_cap:40}]
+    bind_support_feed(mut lines,0)
+    assert lines[0].crossing_cap==0 && lines[4].crossing_cap==40
+    bind_support_feed(mut lines,30)
+    assert lines[0].crossing_cap==30 && lines[1].crossing_cap==20 && lines[4].crossing_cap==30
+    assert lines[2].crossing_cap==0 && lines[3].crossing_cap==0
+}
+
+test "support feed replay follows modal roles and rejects excessive or missing deposits" {
+    provide {std.sys.Host} {
+        let src="; CHANGE_LAYER\nG1 X100 Y100 Z.2 F18000\n; FEATURE: support\nG1 F1200\nG1 X101 E.1\nG1 X101.1 E-.1 F2400\n; CHANGE_LAYER\nG1 Z.4\nG1 F1800\nG1 X102 E.1\n; FEATURE: Outer wall\nG1 X104 E.1 F12000\n"
+        let a=audit_spool(src,2,3)?.support_feed
+        assert a.checked==2 && a.first_peak_mm_s==20.0 && a.peak_mm_s==30.0 && a.peak_layer==2
+        assert a.above_30==0 && a.above_150==0
+        verify_support_feed(30,2,a)?
+        let wrong:Option<()>=try verify_support_feed(30,3,a)
+        assert wrong.is_none()
+        let b=audit_spool(src.replace("G1 F1800\n","G1 F9001\n"),2,3)?.support_feed
+        assert b.above_30==1 && b.above_150==1 && b.above_30_mm>0.89 && b.above_30_mm<0.91
+        let high:Option<()>=try verify_support_feed(150,2,b)
+        assert high.is_none()
+        verify_support_feed(0,2,b)?
+    }
+}
+
+test "support feed cap requires opt in and stays out of Studio comparisons" {
+    provide {std.sys.Host} {
+        let o=arguments(["package","examples/ledge.obj","--plate","supertack","--support","--support-cap","30"])?
+        let missing:Option<Job>=try to_job(o,"package","balanced")
+        assert missing.is_none()
+        o.data.insert("experimental","true")
+        assert to_job(o,"package","balanced")?.support_cap==30
+        for bad in ["4","151","-1","20.5"] {
+            o.data.insert("support_cap",bad.clone())
+            let invalid:Option<Job>=try to_job(o,"package","balanced")
+            assert invalid.is_none()
+        }
+        o.data.insert("support_cap","0")
+        assert to_job(o,"package","balanced")?.support_cap==0
+        o.data.insert("support_cap","60")
+        o.data.insert("reference","other.3mf")
+        let mixed:Option<Job>=try to_job(o,"package","balanced")
+        assert mixed.is_none()
+    }
+}
+
+test "support feed cap survives Prepare undo and project reload and matches package replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--experimental","--orientation","z","--support","--support-route","short","--limit-wipes","true"])?)?
+        assert tools_list().contains("support_cap")
+        command(mut d,"support-cap-30")?
+        assert d.job.support_cap==30
+        command(mut d,"support-cap-off")?
+        assert d.job.support_cap==0
+        history(mut d,true)?
+        assert d.job.support_cap==30
+        let restored=saved_job(model_archive(d.board,d.plan,d.job)?,true)?
+        assert restored.experimental && restored.support_cap==30
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            command(mut d,"slice")?
+            assert d.stats.x1c_motion.support_feed.checked>0 && d.stats.support_limited_moves>0
+            assert d.stats.x1c_motion.support_feed.peak_mm_s==30.0
+            let code=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+            let o=arguments(["package",path.clone(),"--plate","supertack","--experimental","--orientation","z","--support","--support-route","short","--limit-wipes","true","--support-cap","30"])?
+            let bytes=Vec.new<u8>()
+            let run=execute_job("package",o,"",true,mut bytes)?
+            assert run.stats.support_limited_moves==d.stats.support_limited_moves
+            assert run.stats.x1c_motion.support_feed.checked==run.stats.support_deposits
+            assert checked_plate(move bytes)?==code
+        }
+    }
+}

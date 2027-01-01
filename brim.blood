@@ -1,0 +1,496 @@
+namespace engineering_slicer
+
+// Studio's auto brim uses the second moments of the contact region about
+// its centroid, including the negative contribution of holes. Translate
+// before accumulating so a small island far from (0,0) retains precision.
+@derive(Copy)
+struct Contact { area:f64,ix:f64,iy:f64,w:f64,h:f64 }
+
+fn contact_shape(paths:Vec<i64>) -> Contact {
+    let base = point(paths,1)
+    let lo = base
+    let hi = base
+    let area = 0.0f64
+    let sx = 0.0f64
+    let sy = 0.0f64
+    let ix = 0.0f64
+    let iy = 0.0f64
+    let i = 0u64
+    while i<paths.len() {
+        let end = i+1+2*paths[i].to_u64()
+        let a = point(paths,end-2)
+        i+=1
+        while i<end {
+            let b = point(paths,i)
+            lo.x=lo.x.min(b.x)
+            lo.y=lo.y.min(b.y)
+            hi.x=hi.x.max(b.x)
+            hi.y=hi.y.max(b.y)
+            let x = a.x-base.x
+            let y = a.y-base.y
+            let u = b.x-base.x
+            let v = b.y-base.y
+            let cross = x*v-y*u
+            area+=cross*0.5
+            sx+=cross*(x+u)/6.0
+            sy+=cross*(y+v)/6.0
+            ix+=cross*(y*y+y*v+v*v)/12.0
+            iy+=cross*(x*x+x*u+u*u)/12.0
+            a=b
+            i+=2
+        }
+    }
+    if area>0.0 { ix-=sy*sy/area; iy-=sx*sx/area }
+    Contact { area,ix,iy,w:hi.x-lo.x,h:hi.y-lo.y }
+}
+
+fn brim_pitch(job:Job) -> f64 {
+    let spacing = job.first_width.to_f32()-job.initial_height.to_f32()*(1.0-std.f64.PI/4.0).to_f32()
+    (spacing.to_f64()/0.00001).floor()
+}
+
+fn brim_count(job:Job,shape:Contact,height:f64) -> u64 {
+    if job.brim_type=="no_brim" || shape.area<=0.0 { return 0 }
+    let pitch = brim_pitch(job)*0.00001
+    let width = job.brim_width
+    if (job.brim_type=="anchor" || job.brim_type=="tabs") { return (width/pitch).floor().to_u64() }
+    if job.brim_type=="auto_brim" || contact_brim(job.brim_type) {
+        if shape.ix<=0.0 || shape.iy<=0.0 { return 0 }
+        let speed = job.inner_speed.max(job.outer_speed).max(job.speed).max(job.solid_speed).max(job.top_speed).max(job.support_speed)
+        let limit = 1.5*(shape.w*shape.w+shape.h*shape.h).sqrt()
+        let stress = (shape.h/shape.ix).max(shape.w/shape.iy)*height*height/1920.0
+        width = (stress*speed).min(18.0).min(limit)
+        if width<5.0 && width<limit { return 0 }
+        width = width.min(shape.w.max(shape.h))
+    }
+    2*(width/(2.0*pitch)).floor().to_u64()
+}
+
+// Recut contact and narrow channel outlines in the model's 10 nm coordinate frame.
+// The ordinary micron section still owns mesh validation and topology.
+// ModelVolume translates by the float center of the imported mesh.
+// PrintObject keeps the double center for the instance offset.
+fn brim_vertex(v:V,p:Placement,origin:XY) -> V {
+    let x = (((v.x-p.translation.x).to_f32()-(p.center_x-p.translation.x).to_f32())*100000.0f32+((p.center_x-origin.x)*100000.0).to_f32()).to_f64()
+    let y = (((v.y-p.translation.y).to_f32()-(p.center_y-p.translation.y).to_f32())*100000.0f32+((p.center_y-origin.y)*100000.0).to_f32()).to_f64()
+    V {x:x*0.001,y:y*0.001,z:((v.z-0.5*p.size.z).to_f32()+(0.5*p.size.z).to_f32()).to_f64()}
+}
+
+fn brim_contour(idx:Index,index:u64,p:Placement) -> Vec<XY> {
+    projection_contour(idx,index,p,[])
+}
+
+fn model_section(idx:Index,index:u64,p:Placement) -> Section {
+    let origin = solid_origin(p)
+    let faces = Vec.new<Tri>()
+    let solids=Vec.new<u32>()
+    let bin = Bin {index,z:idx.bins[index].z.to_f32().to_f64(),faces:[]}
+    for id in idx.bins[index].faces {
+        if !idx.solids.is_empty() {solids.push(idx.solids[id.to_u64()])}
+        let tri = idx.faces[id.to_u64()]
+        bin.faces.push(faces.len().to_u32())
+        faces.push(Tri {a:brim_vertex(tri.a,p,origin),b:brim_vertex(tri.b,p,origin),c:brim_vertex(tri.c,p,origin)})
+    }
+    if !solids.is_empty() {return solid_section(faces,bin,solids,true)}
+    section_graph(faces,bin,true)
+}
+
+// An upper layer may already contain another object island. For shell
+// projection keep the unique exterior over the receiving slice. A hole
+// or a second exterior over that slice needs a multi-contour operation.
+fn projection_contour(idx:Index,index:u64,p:Placement,receiver:Vec<XY>) -> Vec<XY> {
+    let cut=model_section(idx,index,p)
+    if !cut.valid { return [] }
+    let out = Vec.new<XY>()
+    let start = 0u64
+    while start<cut.paths.len() {
+        let n = cut.paths[start].to_u64()
+        let area = 0.0f64
+        let last = start+2*n-1
+        for i in 0..n {
+            let k = start+1+2*i
+            area+=cut.paths[last].to_f64()*cut.paths[k+1].to_f64()-cut.paths[last+1].to_f64()*cut.paths[k].to_f64()
+            last=k
+        }
+        if !receiver.is_empty() {
+            let polygon=Vec.new<i64>()
+            for i in start..start+2*n+1 {polygon.push(cut.paths[i])}
+            if combine_grid(polygon,integer_ring(receiver),.Intersection,true).is_empty() {
+                start+=2*n+1
+                continue
+            }
+            if area<=0.0 {return []}
+        }
+        if area>0.0 {
+            if !out.is_empty() { return [] }
+            for i in 0..n {
+                let k = start+1+2*i
+                out.push(XY {x:cut.paths[k].to_f64(),y:cut.paths[k+1].to_f64()})
+            }
+        }
+        start+=2*n+1
+    }
+    brim_reduce(out,1e-7,false)
+}
+
+// Keep Clipper-style round joins in integer model coordinates. A closed
+// Douglas-Peucker pass uses the same start vertex on both ends.
+fn brim_reduce(ring:Vec<XY>,tol:f64,inside:bool) -> Vec<XY> {
+    reduce_ring(ring,tol,inside,tol==1250.0)
+}
+
+fn reduce_ring(ring:Vec<XY>,tol:f64,inside:bool,offset_path:bool) -> Vec<XY> {
+    if ring.len()<3 { return [] }
+    let start = 0u64
+    for i in 1..ring.len() {
+        if ring[i].y<ring[start].y || (ring[i].y==ring[start].y && ring[i].x>ring[start].x) { start=i }
+    }
+    // Clipper's BuildResult2 walks Pts->Prev from the final scanline.
+    // Holes have the opposite winding to the exterior.
+    if offset_path { start=(start+if inside { ring.len()-1 } else { 1u64 })%ring.len() }
+    simplify_ring_from(ring,tol,start)
+}
+
+fn simplify_ring_from(ring:Vec<XY>,tol:f64,start:u64) -> Vec<XY> {
+    let trail = Vec.with_capacity<Stroke>(ring.len())
+    for i in 0..ring.len() {
+        trail.push(Stroke {a:ring[(start+i)%ring.len()],b:ring[(start+i+1)%ring.len()],kind:.Core})
+    }
+    simplify_trail(mut trail,0,tol)
+    if trail.len()<3 { return [] }
+    let out = Vec.with_capacity<XY>(trail.len())
+    for edge in trail { out.push(edge.a) }
+    move out
+}
+
+fn brim_convex(ring:Vec<XY>) -> bool {
+    if ring.len()<3 { return false }
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i+1)%ring.len()]
+        let c = ring[(i+2)%ring.len()]
+        if (b.x-a.x)*(c.y-b.y)<=(b.y-a.y)*(c.x-b.x) { return false }
+    }
+    true
+}
+
+fn brim_miter(ring:Vec<XY>,delta:f64) -> Vec<XY> {
+    corner_offset(ring,delta,false)
+}
+
+fn corner_offset(ring:Vec<XY>,delta:f64,square:bool) -> Vec<XY> {
+    let out = Vec.new<XY>()
+    let n = ring.len()
+    for i in 0..n {
+        let p = ring[i]
+        let u = normal(ring[(i+n-1)%n],p)
+        let v = normal(p,ring[(i+1)%n])
+        let r = 1.0+u.x*v.x+u.y*v.y
+        if !square && r>=2.0/9.0 {
+            out.push(XY {x:(p.x+delta*(u.x+v.x)/r).round(),y:(p.y+delta*(u.y+v.y)/r).round()})
+        } else {
+            let angle = 0.25*std.f64.atan2(u.x*v.y-u.y*v.x,r-1.0)
+            let (s,c) = std.f64.sin_cos(angle)
+            let t = s/c
+            out.push(XY {x:(p.x+delta*(u.x-u.y*t)).round(),y:(p.y+delta*(u.y+u.x*t)).round()})
+            out.push(XY {x:(p.x+delta*(v.x+v.y*t)).round(),y:(p.y+delta*(v.y-v.x*t)).round()})
+        }
+    }
+    move out
+}
+
+fn brim_grow(ring:Vec<XY>,delta:f64) -> Vec<XY> {
+    round_offset(ring,delta,1250.0)
+}
+
+fn round_offset(ring:Vec<XY>,delta:f64,tolerance:f64) -> Vec<XY> {
+    round_contour(ring,delta,tolerance,false)
+}
+
+// A clipped wave starts on an open polyline. Its end caps turn 180°
+// from the adjacent edge. Later expansions follow a closed boundary.
+fn round_contour(ring:Vec<XY>,delta:f64,tolerance:f64,open:bool) -> Vec<XY> {
+    if delta<0.5 { return ring.clone() }
+    let c = 1.0-(tolerance/delta).min(0.25)
+    let step = 2.0*std.f64.atan2((1.0-c*c).sqrt(),c)
+    let (sine,cosine) = std.f64.sin_cos(step)
+    let out = Vec.new<XY>()
+    let n = ring.len()
+    for i in 0..n {
+        let p = ring[i]
+        let u = normal(ring[(i+n-1)%n],p)
+        let v = normal(p,ring[(i+1)%n])
+        if open && i==0 { u=XY{x:-v.x,y:-v.y} }
+        if open && i+1==n { v=XY{x:-u.x,y:-u.y} }
+        let turn = std.f64.atan2(u.x*v.y-u.y*v.x,u.x*v.x+u.y*v.y)
+        let angle = if open { turn.abs() } else { turn }
+        let steps = (angle/step).round().max(1.0).to_u64()
+        for _ in 0..steps {
+            out.push(XY {x:(p.x+delta*u.x).round(),y:(p.y+delta*u.y).round()})
+            u=XY {x:u.x*cosine-u.y*sine,y:u.x*sine+u.y*cosine}
+        }
+        out.push(XY {x:(p.x+delta*v.x).round(),y:(p.y+delta*v.y).round()})
+    }
+    move out
+}
+
+// Intersect consecutive translated supporting lines. When an edge
+// collapses the adjacent lines become neighbors on the next pass.
+@derive(Copy)
+struct BrimEdge { base:XY,dir:XY }
+
+fn brim_inset(ring:Vec<XY>,delta:f64) -> Vec<XY> {
+    let edges = Vec.with_capacity<BrimEdge>(ring.len())
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i+1)%ring.len()]
+        let u = normal(a,b)
+        let base = XY {x:(a.x-delta*u.x).round(),y:(a.y-delta*u.y).round()}
+        edges.push(BrimEdge {base,dir:XY {x:b.x-a.x,y:b.y-a.y}})
+    }
+    let out = Vec.with_capacity<XY>(ring.len())
+    while edges.len()>=3 {
+        let n = edges.len()
+        out.truncate(0)
+        for i in 0..n {
+            let a = edges[(i+n-1)%n]
+            let b = edges[i]
+            let cross = a.dir.x*b.dir.y-a.dir.y*b.dir.x
+            if (cross*delta).abs()<dist(a.dir,XY{x:0.0,y:0.0})*dist(b.dir,XY{x:0.0,y:0.0}) && a.dir.x*b.dir.x+a.dir.y*b.dir.y>0.0 {
+                out.push(XY {x:a.base.x+a.dir.x,y:a.base.y+a.dir.y})
+                continue
+            }
+            if cross<=0.0 { return [] }
+            let t = ((b.base.x-a.base.x)*b.dir.y-(b.base.y-a.base.y)*b.dir.x)/cross
+            out.push(XY {x:(a.base.x+t*a.dir.x).round(),y:(a.base.y+t*a.dir.y).round()})
+        }
+        let write = 0u64
+        for i in 0..n {
+            let a = out[i]
+            let b = out[(i+1)%n]
+            let edge = edges[i]
+            if (b.x-a.x)*edge.dir.x+(b.y-a.y)*edge.dir.y>0.0 {
+                edges[write]=edge
+                write+=1
+            }
+        }
+        if write==n { return move out }
+        edges.truncate(write)
+    }
+    []
+}
+
+// Closing the no-brim area may move its vertices by a few lattice
+// units. The hole is the union of this exclusion and the original gap.
+// For two corresponding convex contours only exposed vertices survive
+// the subsequent 1250-unit simplification.
+fn exposed(ring:Vec<XY>,i:u64,q:XY) -> bool {
+    let p = ring[i]
+    let a = ring[(i+ring.len()-1)%ring.len()]
+    let b = ring[(i+1)%ring.len()]
+    let x = q.x-p.x
+    let y = q.y-p.y
+    (p.x-a.x)*y<(p.y-a.y)*x || (b.x-p.x)*y<(b.y-p.y)*x
+}
+
+fn brim_hole(inner:Vec<XY>,pitch:f64) -> Vec<XY> {
+    let keepout = brim_inset(brim_miter(inner,pitch),pitch)
+    if !brim_convex(keepout) || keepout.len()!=inner.len() { return inner.clone() }
+    let hole = Vec.new<XY>()
+    for i in 0..inner.len() {
+        let a = inner[i]
+        let b = keepout[i]
+        let next = inner[(i+1)%inner.len()]
+        let end = keepout[(i+1)%inner.len()]
+        let same_edge = (next.x-a.x)*(b.y-a.y)==(next.y-a.y)*(b.x-a.x) &&
+                        (next.x-a.x)*(end.y-a.y)==(next.y-a.y)*(end.x-a.x)
+        // When the next edges coincide the clipping contour supplies
+        // the vertex where the two paths join.
+        if same_edge || !exposed(keepout,i,a) { hole.push(b) }
+        else if !exposed(inner,i,b) { hole.push(a) }
+        else {
+            if dist(next,a)<dist(next,b) { hole.push(b);hole.push(a) }
+            else { hole.push(a);hole.push(b) }
+        }
+    }
+    move hole
+}
+
+fn brim_rings(contour:Vec<XY>,count:u64,pitch:f64,gap:f64,origin:XY) -> Vec<Vec<XY>> {
+    if count==0 || !brim_convex(contour) { return [] }
+    let inner = brim_grow(contour,gap)
+    let outer = brim_grow(inner,count.to_f64()*pitch)
+    // The area is moved to the plate before the two-sided offsets.
+    // Clipper rounds halves away from zero, so this also determines how
+    // half-pitch offsets on the left and bottom edges are quantized.
+    let x = (origin.x*100000.0).round()
+    let y = (origin.y*100000.0).round()
+    for p in mut inner { p.x+=x;p.y+=y }
+    for p in mut outer { p.x+=x;p.y+=y }
+    inner=brim_hole(inner,pitch)
+    outer=brim_inset(brim_reduce(outer,1250.0,false),pitch*0.5)
+    inner=brim_grow(brim_reduce(inner,1250.0,true),pitch*0.5)
+    let wide = (1.3f32*pitch.to_f32()).to_f64()
+    let narrow = (0.3f32*pitch.to_f32()).to_f64()
+    let rings = Vec.new<Vec<XY>>()
+    let inside = Vec.new<Vec<XY>>()
+    for i in 0..count/2 {
+        outer=brim_reduce(outer,1250.0,false)
+        inner=brim_reduce(inner,1250.0,true)
+        if !brim_convex(outer) || !brim_convex(inner) { return [] }
+        rings.push(outer.clone())
+        inside.push(inner.clone())
+        if i+1==count/2 { break }
+        outer=brim_grow(brim_reduce(brim_inset(outer,wide),1250.0,false),narrow)
+        inner=brim_inset(brim_reduce(brim_grow(inner,wide),1250.0,true),narrow)
+    }
+    for i in 0..inside.len() { rings.push(inside[inside.len()-1-i].clone()) }
+    for ring in mut rings {
+        for p in mut ring { p.x-=x;p.y-=y }
+    }
+    move rings
+}
+
+// Project each entry onto the closed loop, then clip the tail along the
+// original segments. Splitting a segment adds an extra move when the
+// return leg extends beyond the seam gap.
+fn brim_trace(mut lines:Vec<Stroke>,ring:Vec<XY>,at:XY,from:XY,gap:f64) -> XY {
+    let n = ring.len()
+    let start = 0u64
+    let nearest = 1e30
+    let entry = from
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i+1)%n]
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let t = (((from.x-a.x)*dx+(from.y-a.y)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0)
+        let q = XY { x:(a.x+t*dx).floor(),y:(a.y+t*dy).floor() }
+        let d = dist(from,q)
+        if d<nearest { nearest=d;entry=q;start=i }
+    }
+    let begin = lines.len()
+    let prev = entry
+    for i in 0..=n {
+        let q = if i==n { entry } else { ring[(start+1+i)%n] }
+        if dist(prev,q)>=1.0 { lines.push(Stroke {a:prev,b:q,kind:.Brim,seam:lines.len()==begin}) }
+        prev=q
+    }
+    let left = gap
+    while left>0.0 && lines.len()>begin+1 {
+        let k = lines.len()-1
+        let edge = lines[k]
+        let d = dist(edge.a,edge.b)
+        if d>left {
+            let t = left/d
+            lines[k].b = XY {x:(edge.b.x+(edge.a.x-edge.b.x)*t).floor(),
+                             y:(edge.b.y+(edge.a.y-edge.b.y)*t).floor()}
+            break
+        }
+        lines.truncate(k)
+        left-=d
+    }
+    let end = lines[lines.len()-1].b
+    for j in begin..lines.len() {
+        lines[j].a=brim_point(at,lines[j].a)
+        lines[j].b=brim_point(at,lines[j].b)
+    }
+    end
+}
+
+fn brim_point(at:XY,p:XY) -> XY {
+    // The plate translation is applied in scaled coordinates before
+    // unscaling. At half-micron ties the order affects the decimal word.
+    XY { x:((at.x*100000.0).round()+p.x)*0.00001,y:((at.y*100000.0).round()+p.y)*0.00001 }
+}
+
+fn close_surface(raw:Vec<XY>) -> Vec<XY> {
+    let seed = foot_reduce(raw,0.0)
+    short_edges(mut seed,4900.0)
+    let grown = foot_wall(seed,-4900.0)
+    // ClipperOffset filters short edges on each pass. The expansion
+    // can introduce a new sliver between nearly coincident joins.
+    short_edges(mut grown,4900.0)
+    let closed = foot_wall(grown,4900.0)
+    foot_reduce(simplify_ring_from(closed,250.0,0),0.0)
+}
+
+fn closed_contour(idx:Index,index:u64,p:Placement) -> Vec<XY> {
+    let raw = brim_contour(idx,index,p)
+    let contour = brim_reduce(raw,250.0,false)
+    if raw.len()>4 && raw.len()<=256 && brim_convex(contour) {
+        // Closing precedes Douglas-Peucker. Start the closed simplifier at
+        // the first point after the final scanline, then remove vertices
+        // made exactly collinear by the simplification.
+        let reduced=close_surface(raw)
+        if slope_convex(reduced) { return move reduced }
+    }
+    if brim_convex(contour) {
+        let grown = brim_miter(raw,4900.0)
+        let closed = brim_reduce(brim_inset(grown,4900.0),250.0,false)
+        if brim_convex(closed) { contour=move closed }
+    }
+    move contour
+}
+
+fn prepare_contact(mut first:Section,idx:Index,job:Job,mut p:Placement,single:bool) needs { std.sys.Stdio } fails { std.Malformed } {
+    if first.paths.is_empty() { return }
+    if contact_brim(job.brim_type) {
+        p.brim_extent=3.8
+        p.brim_min=XY{x:p.center_x-p.size.x*0.5-3.8,y:p.center_y-p.size.y*0.5-3.8}
+        p.brim_max=XY{x:p.center_x+p.size.x*0.5+3.8,y:p.center_y+p.size.y*0.5+3.8}
+    }
+    let count = if job.brim_type=="no_brim" { 0u64 } else { brim_count(job,contact_shape(first.paths),p.size.z) }
+    let skew = job.machine=="x1c" && job.classic_walls && !job.experimental && first.paths.len()==9 && fill_box(first.paths,0.0) is .None
+    if count==0 && p.repaired_bottom==0 && !skew { return }
+    let contour = closed_contour(idx,p.repaired_bottom,p)
+    let origin = motion_origin(p,single)
+    if single && p.item.dx==0.0 && p.item.dy==0.0 && job.machine=="x1c" {
+        let shift = hull_offset(idx.faces,p)
+        p.arrange_shift=shift
+        origin.x+=shift.x
+        origin.y+=shift.y
+    }
+    if skew && p.repaired_bottom==0 && foot_eligible(first.paths,job) {
+        first.foot=tapered_contact(contour,job,origin)
+    }
+    if job.classic_walls && p.repaired_bottom>0 && first.paths.len()==1+2*first.paths[0].to_u64() && brim_convex(contour) {
+        let wall = brim_inset(contour,(job.first_width.to_f32().to_f64()/0.00001*0.5).floor())
+        if brim_convex(wall) {
+            first.gap=channel_gap(wall,job,origin,job.first_width,job.first_width,job.initial_height)
+            for v in wall { first.contact_wall.push(brim_point(origin,v)) }
+        }
+    }
+    if count==0 { return }
+    let pitch = brim_pitch(job)
+    let gap = (job.brim_object_gap*100000.0).round()
+    if (job.brim_type=="anchor" || job.brim_type=="tabs") {
+        // Conservative bounds before the emitted wall and fitted arcs are known.
+        let m=job.brim_object_gap+job.brim_width+0.4
+        p.brim_extent=m
+        p.brim_min=XY{x:p.center_x-p.size.x*0.5-m,y:p.center_y-p.size.y*0.5-m}
+        p.brim_max=XY{x:p.center_x+p.size.x*0.5+m,y:p.center_y+p.size.y*0.5+m}
+        return
+    }
+    let rings = if job.support { Vec.new<Vec<XY>>() } else { brim_rings(contour,count,pitch,gap,origin) }
+    if rings.len()!=count {
+        if job.brim_type=="outer_only" { reject("Outer brim requires a single convex contact outline without supports")? }
+        p.brim_skipped=true
+        return
+    }
+    p.brim_extent = (gap+pitch*count.to_f64())*0.00001+0.5*(job.first_width-pitch*0.00001)
+    let limit = (gap+pitch*count.to_f64())*0.00001
+    let lo = brim_point(origin,contour[0])
+    let hi = lo
+    for q in contour {
+        let v = brim_point(origin,q)
+        lo.x=lo.x.min(v.x);lo.y=lo.y.min(v.y)
+        hi.x=hi.x.max(v.x);hi.y=hi.y.max(v.y)
+    }
+    p.brim_min=XY { x:lo.x-limit,y:lo.y-limit }
+    p.brim_max=XY { x:hi.x+limit,y:hi.y+limit }
+    let pos = XY { x:-origin.x*100000.0,y:((if job.machine=="x1c" { 2.0f64 } else { 0.0f64 })-origin.y)*100000.0 }
+    for ring in rings {
+        pos=brim_trace(mut first.brim,ring,origin,pos,job.seam_gap*400.0)
+    }
+}

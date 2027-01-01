@@ -1,0 +1,66 @@
+namespace engineering_slicer
+
+// Reconstruct commanded volume from relative E, modal F and path length.
+// This report is specific to the single-spool X1C Generic PLA workflow.
+// Extrusion ratio is already included in E. The result describes a request
+// at the programmed speed, without estimating firmware acceleration.
+@derive(std.Json)
+struct FlowAudit {
+    limit_mm3_s:f64=12.0, checked:u64=0, arcs:u64=0
+    peak_mm3_s:f64=0.0, peak_layer:u64=0, peak_deposit:u64=0, peak_arc:bool=false
+    above_nominal:u64=0, beyond_rounding:u64=0
+    first_excess_layer:u64=0, first_excess_deposit:u64=0, first_excess_mm3_s:f64=0.0
+}
+
+// motion_words preserves the printer predictor's f32 ABI. For a 2 µm
+// closing line, subtracting two plate coordinates directly in that form
+// can noticeably change the apparent rate. Recover the decimal word only
+// when parsing it back would give the same value.
+fn flow_word(v:f64,scale:f64) -> f64 {
+    let word=(v*scale).round()/scale
+    if word.to_f32().to_f64()==v {word} else {v}
+}
+
+fn flow_span(p:XY,q:XY) -> f64 {
+    let dx=flow_word(q.x,1000.0)-flow_word(p.x,1000.0)
+    let dy=flow_word(q.y,1000.0)-flow_word(p.y,1000.0)
+    (dx*dx+dy*dy).sqrt()
+}
+
+fn record_flow(mut flow:FlowAudit,layer:u64,feed:f32,e:f32,length:f64,arc:bool,slack:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(length>0.0 && feed>0.0 && e>0.0) {reject("Invalid X1C extrusion distance on layer $layer")?}
+    let area=std.f64.PI*0.875*0.875
+    let amount=flow_word(e.to_f64(),100000.0)
+    let speed=flow_word(feed.to_f64(),1000.0)
+    let rate=area*amount*speed/(60.0*length)
+    flow.checked+=1
+    if arc {flow.arcs+=1}
+    if rate>flow.peak_mm3_s {
+        flow.peak_mm3_s=rate
+        flow.peak_layer=layer
+        flow.peak_deposit=flow.checked
+        flow.peak_arc=arc
+    }
+    if rate<=flow.limit_mm3_s {return}
+    flow.above_nominal+=1
+    // Round-to-nearest E uses five decimals, F up to three. Include float
+    // parsing error. Only reject if even the smaller amount, lower feed
+    // and longer plausible path exceed the profile limit together.
+    let low_e=(amount-0.000005-amount*0.0000001).max(0.0)
+    let low_f=(speed-0.0005-speed*0.0000001).max(0.0)
+    let low=area*low_e*low_f/(60.0*(length+slack))
+    if low>flow.limit_mm3_s+0.00001 {
+        flow.beyond_rounding+=1
+        if flow.first_excess_deposit==0 {
+            flow.first_excess_layer=layer
+            flow.first_excess_deposit=flow.checked
+            flow.first_excess_mm3_s=low
+        }
+    }
+}
+
+fn require_flow(flow:FlowAudit) needs {std.sys.Stdio} fails {std.Malformed} {
+    if flow.beyond_rounding>0 {
+        reject_input("X1C extrusion flow exceeds 12 mm³/s after rounding at layer ${flow.first_excess_layer}, deposit ${flow.first_excess_deposit}. Check the filament amount and feed.")?
+    }
+}

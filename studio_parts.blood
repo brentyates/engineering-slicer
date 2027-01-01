@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct StudioMember {
+    source_plate:u64=0, item:u64=0, object_id:u64=0, instance_id:u64=std.u64.MAX
+    name:str="", source_slot:u64=0, unsupported_assignment:bool=false
+}
+@derive(std.Json)
+struct StudioIndex {
+    plates:u64=0, items:Vec<StudioMember> = [], source_sha256:str=""
+    pose:str="saved", selected:bool=false, source_plate:u64=0, item:u64=0
+    positive_shells:u64=0, triangles:u64=0, size_mm:V=origin3(), saved:bool=false, saved_sha256:str=""
+    note:str="Listing does not validate geometry. Geometry only. One item in its source pose, centered for X1C 0.4 mm PLA on SuperTack, slot 1. No Studio settings or G-code. Run check-project after saving."
+}
+struct StudioChoice { path:str="", bytes:Vec<u8> = [], index:StudioIndex=StudioIndex{} }
+
+fn studio_index(archive:zip.Archive,bytes:[u8]) -> StudioIndex needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if archive.find(project_metadata()).is_some() {reject("Use Open for saved Engineering Slicer projects.")?}
+    let index=StudioIndex{}
+    let _=studio_assignments(archive,mut index,true)?
+    if index.items.is_empty() {reject("No Studio plate members")?}
+    index.source_sha256=hex_digest(std.crypto.sha256(bytes))
+    move index
+}
+
+// Studio's root build matrix maps model-space basis vectors to its
+// first three rows. Remove the rotation only. Preserve per-axis scale
+// and leave the entire child transform stack untouched. Reject shear,
+// reflection and a singular frame instead of inventing a model pose.
+fn model_axes(m:Vec<f64>) -> Vec<f64> needs {std.sys.Stdio} fails {std.Malformed} {
+    if m.is_empty() {return []}
+    if m.len()!=12 {reject_input("Invalid Studio placement matrix.")?}
+    let x=V{x:m[0],y:m[1],z:m[2]}
+    let y=V{x:m[3],y:m[4],z:m[5]}
+    let z=V{x:m[6],y:m[7],z:m[8]}
+    let sx=length(x)
+    let sy=length(y)
+    let sz=length(z)
+    if !(sx>0.0 && sy>0.0 && sz>0.0 && tilt_dot(cross(x,y),z)>0.0 &&
+         tilt_dot(x,y).abs()<=1e-8*sx*sy && tilt_dot(x,z).abs()<=1e-8*sx*sz &&
+         tilt_dot(y,z).abs()<=1e-8*sy*sz) {
+        reject_input("Model axes need an unmirrored, orthogonal placement. Try the saved pose.")?
+    }
+    [sx,0.0,0.0,0.0,sy,0.0,0.0,0.0,sz,0.0,0.0,0.0]
+}
+
+// Studio records instance_id as a zero-based occurrence of the root object.
+// Refuse to guess its ordinal when the model reader skipped a disabled item.
+fn member_mesh(model:Assembly,row:StudioMember,model_pose:bool) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    if row.unsupported_assignment || model.skipped {reject("Use printable, unpainted geometry without modifiers or mixed volumes.")?}
+    let n=0u64
+    for node in model.build {
+        if node.key!="3D/3dmodel.model#${row.object_id}" {continue}
+        if n==row.instance_id {
+            let local=node.clone()
+            // Remove the virtual plate translation before f32 conversion.
+            if !local.matrix.is_empty() {
+                local.matrix[9]=0.0
+                local.matrix[10]=0.0
+                local.matrix[11]=0.0
+            }
+            if model_pose {local.matrix=model_axes(local.matrix)?}
+            let count=0u64
+            let stack=Vec.new<Vec<f64>>()
+            let b=header()
+            flatten(model,local,mut stack,mut b,mut count)?
+            let mesh=finish_mesh(mut b)?
+            let issue=facet_issue(mesh.faces)
+            if issue.starts_with("Duplicate directed edge") {
+                split_member(mut mesh,model,local)?
+            } else if !issue.is_empty() {reject_input(issue)?}
+            return move mesh
+        }
+        n+=1
+    }
+    reject("Missing Studio build instance")?
+    fail std.Malformed{at:0}
+}
+
+fn member_desk(archive:zip.Archive,row:StudioMember) -> Desk needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    member_in_pose(archive,row,false)?
+}
+
+fn member_in_pose(archive:zip.Archive,row:StudioMember,model_pose:bool) -> Desk needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    let mesh=member_mesh(assembly_mode(archive,true)?,row,model_pose)?
+    let path=if row.name.is_empty() {"Object ${row.object_id}"} else {row.name.clone()}
+    let board=single_board(path,move mesh)
+    let o=Options{data:Map.new<str,str>()}
+    o.data.insert("model",path.clone())
+    o.data.insert("machine","x1c")
+    o.data.insert("orientation","z")
+    o.data.insert("plate","supertack")
+    o.data.insert("limit_flow","true")
+    o.data.insert("limit_wipes","true")
+    let job=to_job(o,"slice","balanced")?
+    let plan=arrange(board.assets,board.items,job)?
+    let count=board.assets[0].shell_ends.len()
+    let shells=if count>0 {" $count closed solids combined per layer. Inspect seams, gaps and fit."} else {""}
+    let pose=if model_pose {" Model axes. Check the bed face."} else {""}
+    Desk{board:move board,plan:move plan,job:move job,camera:Camera{},model:path.clone(),machine:"x1c",
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new(),
+        status:"Plate ${row.source_plate} · item ${row.item} centered.$pose Studio slot ${row.source_slot} → PLA slot 1. Review the 0.4 mm SuperTack settings.$shells"}
+}
+
+fn parts_command(o:Options,root:str) -> StudioIndex needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,zip.Error,std.json.Bad,std.sys.IoError} {
+    for k in o.data.keys_view() {
+        if !among(["model","source_plate","item","output","source_sha256","pose"],k) {reject_input("Expected a Studio project and optional source_plate, item, pose, source_sha256 and output.")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    let raw=std.sys.Fs.read(path)?
+    if raw.len()>200000084 {reject_input("Input exceeds 200 MB")?}
+    let archive=zip.Archive.from_bytes(raw)?
+    let index=studio_index(archive,raw)?
+    if opt(o,"source_sha256",index.source_sha256)!=index.source_sha256 {reject_input("Studio project changed. Review the list again.")?}
+    let plate=integer(o,"source_plate",0,1,1024)?
+    let item=integer(o,"item",0,1,1024)?
+    index.pose=opt(o,"pose","saved")
+    if !among(["saved","model"],index.pose) {reject_input("Choose pose saved or model.")?}
+    if plate==0 && item==0 && !o.data.contains("output") && !o.data.contains("pose") {return move index}
+    let selected=StudioMember{}
+    for row in index.items {
+        if row.source_plate==plate && row.item==item {selected=row.clone()}
+    }
+    if selected.item==0 {reject_input("Select a listed --source-plate and --item pair.")?}
+    let d=member_in_pose(archive,selected,index.pose=="model")?
+    if index.pose=="model" {
+        index.note="Root rotation removed. Scale and component transforms retained. X1C 0.4 mm PLA on SuperTack, slot 1. Inspect the bed face and run check-project."
+    }
+    index.selected=true
+    index.source_plate=plate
+    index.item=item
+    index.positive_shells=d.board.assets[0].shell_ends.len()
+    index.triangles=d.board.assets[0].faces.len()+d.board.assets[0].fine.len()
+    index.size_mm=d.plan.parts[0].size
+    if o.data.contains("output") {
+        let dest=scoped(root,opt(o,"output",""))?
+        if !dest.ends_with(".3mf") || dest.ends_with(".gcode.3mf") || std.sys.Fs.exists(dest)? {
+            reject_input("Choose a new editable .3mf project.")?
+        }
+        let bytes=model_archive(d.board,d.plan,d.job)?
+        if std.sys.Fs.exists(dest)? {reject_input("Choose a new file.")?}
+        std.sys.Fs.write_atomic(dest,bytes)?
+        index.saved_sha256=hex_digest(std.crypto.sha256(std.sys.Fs.read(dest)?))
+        if index.saved_sha256!=hex_digest(std.crypto.sha256(bytes)) {reject_input("Saved file verification failed.")?}
+        index.saved=true
+    }
+    move index
+}

@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+test "specimen cap produces a closed lower ledge with exact volume and unchanged base" {
+    provide {std.sys.Host} {
+        let mesh=load_model("examples/ledge.obj")?
+        let sample=specimen_form(mesh,"height_mm=3.25")?
+        let clip=read_mesh(sample.stl)?
+        assert paired_source(clip) && clip.lo.z==mesh.lo.z && clip.hi.z==3.25
+        assert sample.report.checked && sample.report.caps==1 && sample.report.cut_edges>=4
+        assert (sample.report.cap_mm2-240.0).abs()<1e-5
+        assert (sample.report.volume_mm3-780.0).abs()<1e-5 && (sample.report.source_mm3-12096.0).abs()<1e-5
+        assert sample.stl==specimen(mesh,3.25)?.stl
+        let upper=specimen(mesh,33.0)?
+        assert (upper.report.cap_mm2-1104.0).abs()<1e-5
+        assert (upper.report.volume_mm3-8784.0).abs()<1e-5
+    }
+}
+
+test "specimen refuses open topology, height outside the part and cuts on vertices" {
+    provide {std.sys.Host} {
+        let mesh=load_model("examples/ledge.obj")?
+        for s in ["height_mm=0.1","height_mm=-2","height_mm=32","height_mm=36","height_mm=40","height_mm=2&b=3","height=1"] {
+            let bad:Option<Specimen>=try specimen_form(mesh,s)
+            assert bad.is_none()
+        }
+        let _=mesh.faces.remove(0)?
+        let open:Option<Specimen>=try specimen(mesh,2.6)
+        assert open.is_none()
+    }
+}
+
+fn lid_pt(x:f64,y:f64) -> V {V{x,y,z:2.6}}
+
+test "specimen lid checks crossings, winding, holes and concavity" {
+    provide {std.sys.Host} {
+        let a=lid_pt(0.0,0.0)
+        let b=lid_pt(4.0,0.0)
+        let c=lid_pt(4.0,4.0)
+        let d=lid_pt(0.0,4.0)
+        let notch=lid_pt(2.0,1.0)
+        let bytes=header()
+        let budget=2000u64
+        let area=close_lid(mut bytes,[a,b,c,notch,d],mut budget)?
+        assert area==10.0 && bytes.len()==234
+        let reversed:Option<f64>=try close_lid(mut bytes,[d,c,b,a],mut budget)
+        assert reversed.is_none()
+        let nested:Option<()>=try check_lids([[a,b,c,d],[lid_pt(1.0,1.0),lid_pt(1.0,2.0),lid_pt(2.0,1.0)]])
+        let cross:Option<()>=try check_lids([[a,c,b,d]])
+        assert nested.is_none() && cross.is_none()
+    }
+}
+
+test "specimen backing must continue through the supporting wall to the base" {
+    let p=XY{x:0.0,y:0.0}
+    let q=XY{x:1.0,y:0.0}
+    let close=WallTrace{marks:[WallMark{a:p,b:q}]}
+    let mid=WallTrace{marks:[WallMark{a:XY{x:0.0,y:0.4},b:XY{x:1.0,y:0.4}}]}
+    let remote=WallTrace{marks:[WallMark{a:XY{x:0.0,y:0.801},b:XY{x:1.0,y:0.801}}]}
+    assert trace_bridge_end(p,WallTrace{},close,mid,true)
+    assert !trace_bridge_end(p,WallTrace{},close,remote,true)
+    assert bed_at(p,mid) && !trace_bridge_end(p,mid,remote,remote,false)
+    assert trace_bridge_end(p,mid,mid,mid,false)
+    let r=BedBridge{layer:2}
+    trace_bridge_pass(mut r,p,q,mid,remote,remote)
+    assert r.traced_neither==1 && r.longest_untraced_mm==1.0
+}
+
+test "specimen bridge tracing honors layer order and a supported intermediate projection" {
+    let wall=WallTrace{marks:[WallMark{a:XY{x:10.3,y:10.0},b:XY{x:10.3,y:12.0}}]}
+    let base=WallTrace{marks:[WallMark{a:XY{x:10.65,y:10.0},b:XY{x:10.65,y:12.0}}]}
+    let p=XY{x:10.0,y:11.0}
+    assert !bed_at(p,base)
+    assert trace_bridge_end(p,wall,base,base,false)
+    assert !trace_bridge_end(p,WallTrace{},base,base,false)
+    let r=BedBridge{layer:2}
+    trace_bridge_pass(mut r,p,XY{x:12.0,y:11.0},wall,base,base)
+    assert r.traced_one==1 && r.untraced_start.x==12.0
+    trace_bridge_pass(mut r,p,XY{x:10.0,y:12.0},wall,base,base)
+    assert r.traced_both==1
+}
+
+test "specimen comparison registers the base once and rejects missing roles or heights" {
+    provide {std.sys.Host} {
+        let a=SupportScene{}
+        let b=SupportScene{}
+        let src=bed_example()
+        let _=bed_paths(src,mut a)?
+        let _=bed_paths(src.replace("X10","X30").replace("X20","X40").replace("X22","X42"),mut b)?
+        let same=compare_bed(a.bed_layers,b.bed_layers)?
+        assert same.within && same.shift.x==20.0 && same.walls.len()==3
+        let _=bed_paths(src.replace("X22 E.3","X22.2 E.3"),mut b)?
+        let gap=compare_bed(a.bed_layers,b.bed_layers)?
+        assert !gap.within && gap.model[0].within && gap.bridges[1].max_mm>0.199
+        let _=bed_paths(src.replace("Bridge","Inner wall"),mut b)?
+        let role=compare_bed(a.bed_layers,b.bed_layers)?
+        assert !role.within && role.bridges[1].missing && role.model[1].within
+        b.bed_layers[1].z=0.4
+        let bad:Option<BedMatch>=try compare_bed(a.bed_layers,b.bed_layers)
+        assert bad.is_none()
+    }
+}
+
+test "specimen tool and project state keep the sample separate from the original" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/ledge.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack"])?)?
+        d.sample=specimen_form(d.board.assets[0],"height_mm=2.6")?
+        assert d.plan.layers==180
+        command(mut d,"up41")?
+        assert d.sample.stl.is_empty() && d.plan.layers==299
+        assert tools_list().contains("specimen") && tools_list().contains("bed_reference")
+    }
+}

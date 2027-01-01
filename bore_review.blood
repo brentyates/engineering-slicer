@@ -1,0 +1,146 @@
+namespace engineering_slicer
+
+// One zone per constant-radius run. A through shaft and its recess share
+// an axis but have independent minima. Keep positions out of the report.
+@derive(std.Json)
+struct BoreZone {
+    part:u64, axis:u64, first:u64, last:u64, section_mm:f64
+    measured:bool=false, wall_layers:u64=0, opening_mm:f64=0.0
+    tight_layer:u64=0, role:str="", attention:bool=false
+    model_opening_mm:f64=0.0, model_layer:u64=0, model_role:str=""
+}
+
+@derive(std.Json)
+struct BoreReview {
+    checked:bool=false, partial:bool=false, attention:bool=false
+    zones:Vec<BoreZone> = []
+    note:str="No vertical round sections measured. Physical fit untested."
+}
+
+struct BoreProbe {
+    center:XY, radius:f64, section:f64, zone:BoreZone
+    gap:f64=1e9, model_gap:f64=1e9, wall_layer:u64=0
+}
+struct BoreScan {
+    requested:bool=false, partial:bool=false
+    probes:Vec<BoreProbe> = []
+}
+
+fn observe_bores(mut scan:BoreScan,parts:Vec<Vec<Section>>) {
+    for j in 0..parts.len() {
+        let begin=scan.probes.len()
+        let axes=0u64
+        for i in 0..parts[j].len() {
+            let paths=parts[j][i].paths
+            let at=0u64
+            while at<paths.len() {
+                let here=at
+                at+=1+2*paths[at].to_u64()
+                let .Some(b)=ring_bore(paths,here) else {continue}
+                let center=XY{x:b.x,y:b.y}
+                let chosen=scan.probes.len()
+                let axis=0u64
+                for k in begin..scan.probes.len() {
+                    let p=scan.probes[k]
+                    if dist(p.center,center)>0.025 {continue}
+                    axis=p.zone.axis
+                    center=p.center
+                    if p.zone.last==i && (p.radius-b.radius).abs()<=0.025 {chosen=k;break}
+                }
+                // A single plane cannot establish a vertical run. Do not
+                // spend the region budget on transient round contours.
+                if chosen==scan.probes.len() && (i+1>=parts[j].len() || bore_at(parts[j][i+1].paths,center,b.radius,0.025).is_none()) {continue}
+                let gap=void_radius(paths,center)
+                if gap<b.radius*0.97-0.05 {continue}
+                let size=2.0*gap
+                if chosen<scan.probes.len() {
+                    let old=scan.probes[chosen].section
+                    scan.probes[chosen].section=old.min(size)
+                    scan.probes[chosen].zone.last=i+1
+                    continue
+                }
+                if scan.probes.len()>=64 {scan.partial=true;return}
+                if axis==0 {axes+=1;axis=axes}
+                scan.probes.push(BoreProbe{center,radius:b.radius,section:size,
+                    zone:BoreZone{part:j+1,axis,first:i+1,last:i+1,section_mm:0.0}})
+            }
+        }
+    }
+}
+
+// Called by the checked X1C reader on positive XY extrusion only. Section
+// coordinates use the slicer's plate frame, 2 mm above machine Y.
+fn bore_deposit(mut scan:BoreScan,layer:u64,a:XY,b:XY,op:u8,w:MotionWords,width:f64,wall:bool,model:bool,role:str) {
+    let offset=if op==49 {XY{x:0.0,y:0.0}} else {XY{x:arc_component(w.i.to_f64()),y:arc_component(w.j.to_f64())}}
+    let origin=XY{x:a.x+offset.x,y:a.y+offset.y}
+    let error=if op==49 {0.0f64} else {(dist(a,origin)-dist(b,origin)).abs()}
+    for p in mut scan.probes {
+        if layer<p.zone.first || layer>p.zone.last || p.zone.last==p.zone.first {continue}
+        let c=XY{x:p.center.x,y:p.center.y-2.0}
+        // Cull straight moves only. Near-full circles can have adjacent endpoints.
+        let reach=p.radius+width+0.6
+        if op==49 && (c.x<a.x.min(b.x)-reach || c.x>a.x.max(b.x)+reach ||
+                      c.y<a.y.min(b.y)-reach || c.y>a.y.max(b.y)+reach) {continue}
+        let d=shaft_distance(c,a,b,offset,op==50)
+        if wall && p.wall_layer!=layer && (d-p.radius).abs()<=width+0.3 {
+            p.zone.wall_layers+=1
+            p.wall_layer=layer
+        }
+        let gap=(d-error)*2.0-width
+        // A removable path can hide a second obstruction in the model.
+        // Keep separate minima using the reader's existing role classification.
+        if model && gap<p.model_gap {
+            p.model_gap=gap
+            p.zone.model_layer=layer
+            p.zone.model_role=role.clone()
+        }
+        if gap<p.gap {
+            p.gap=gap
+            p.zone.tight_layer=layer
+            p.zone.role=role.clone()
+        }
+    }
+}
+
+fn finish_bores(scan:BoreScan) -> BoreReview {
+    let r=BoreReview{partial:scan.partial,attention:scan.partial}
+    for p in scan.probes {
+        if p.zone.last==p.zone.first {continue}
+        let z=p.zone.clone()
+        z.section_mm=lower_mm(p.section)
+        z.measured=z.wall_layers==z.last-z.first+1 && z.tight_layer!=0 && z.model_layer!=0
+        if z.measured {
+            z.opening_mm=lower_mm(p.gap.min(p.section))
+            z.model_opening_mm=lower_mm(p.model_gap.min(p.section))
+        }
+        z.attention= !z.measured || z.section_mm-z.opening_mm>0.050001
+        if z.attention {r.attention=true}
+        r.zones.push(move z)
+    }
+    r.checked= !r.zones.is_empty()
+    if r.checked {r.note="Opening includes every deposited path. Model only excludes support, brim and skirt. Both use nominal bead widths. Review missing wall evidence or more than 0.05 mm diameter loss. No shrinkage, sag or physical fit prediction."}
+    if r.partial {r.note.push(" Review incomplete at the 64 region limit.")}
+    move r
+}
+
+fn focus_bore(mut d:Desk,number:u64) {
+    let r=d.project_check
+    if !d.preview || !r.exact || !r.replay_checked || !r.bores.checked ||
+       d.bore_centers.len()!=r.bores.zones.len() || number==0 || number>d.bore_centers.len() {return}
+    let z=r.bores.zones[number-1]
+    if !z.measured || z.tight_layer==0 || z.tight_layer>d.layers.len() {return}
+    d.current=z.tight_layer-1
+    d.camera=Camera{bore:number}
+    d.shading="type"
+    d.status="Part ${z.part} · Axis ${z.axis} · Layer ${z.tight_layer} · Opening Ø${mm3dp(z.opening_mm)} mm · ${safe(z.role)}. Use Fit for the whole part."
+}
+
+fn bore_view(d:Desk,cam:Viewport) -> Viewport {
+    let n=d.camera.bore
+    let r=d.project_check
+    if n==0 || !r.exact || !r.replay_checked || n>d.bore_centers.len() || n>r.bores.zones.len() {return cam}
+    let center=d.bore_centers[n-1]
+    let scale=480.0/(r.bores.zones[n-1].section_mm*0.5+2.0)*d.camera.zoom
+    Viewport{cx:720.0-(center.x-cam.half)*scale,cy:540.0+(center.y-cam.half)*scale,
+        scale,s:0.0,c:1.0,st:1.0,ct:0.0,half:cam.half}
+}

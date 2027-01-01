@@ -1,0 +1,225 @@
+namespace engineering_slicer
+
+// Walk the final timed bytes independently of the assembler. This checks
+// ownership and deposits. It cannot verify firmware state or clearances.
+fn verify_dual(plan:Plan,job:Job,layers:Vec<PlateLayer>,text:str) -> Rehearsal needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=Rehearsal {executable_sha256:hex_digest(std.crypto.sha256(text)),executable_bytes:text.len()}
+    let scope=object_stream(plan,layers)?
+    r.leveling=leveling_audit(plan,job,text)?
+    let loaded=0u64
+    let requested=0u64
+    let layer=0u64
+    let visit=0u64
+    let expected=Vec.new<TowerStep>()
+    let step=0u64
+    let feed=0.0f64
+    let model=false
+    let tower=false
+    let changing=false
+    let flush=false
+    let pulse=0u64
+    let purge_rows=Vec.new<str>()
+    let reading_purge=false
+    let verified_purges=0u64
+    let returning=false
+    let return_rows=Vec.new<str>()
+    let checked_returns=0u64
+    let move_id=0u64
+    let notices=0u64
+    let remaining_notices=0u64
+    let saw_change=false
+    let saw_wipe=false
+    let ending=false
+    let limit=plan.tools.changes.len()
+    if limit==0 || limit!=plan.tools.tower.layers {reject("Bad AMS tower layer count")?}
+    let patterns=tower_patterns(job,plan.tools.tower,plan.tools.changes)
+    let z=0.0f64
+    let at=XY{x:0.0,y:0.0}
+    for raw in text.lines() {
+        let row=raw.trim()
+        if row.starts_with("M73 P") {r.progress_updates+=1;continue}
+        if returning && !row.starts_with("; CP_TOOLCHANGE_WIPE ") && !row.is_empty() {
+            if return_rows.len()>=32 {reject("Oversized AMS tower return")?}
+            return_rows.push(row.clone())
+        }
+        if row=="; FilamentChangeGCodeStart" {
+            if reading_purge || !changing || saw_change || verified_purges!=r.changes || verified_purges>=limit {
+                reject("Unexpected AMS purge script start")?
+            }
+            purge_rows.truncate(0)
+            reading_purge=true
+        } else if row=="; FilamentChangeGCodeEnd" {
+            if !reading_purge || !changing || !saw_change || r.changes!=verified_purges+1 || requested!=0 {
+                reject("Out of order AMS purge script end")?
+            }
+            let _mm=verify_purge(purge_rows,plan.tools.changes[verified_purges],limit-r.changes)?
+            if layer==0 || returning || (at.x-165.0).abs()>0.00004 || (at.y-256.0).abs()>0.00004 ||
+                (z-layer_z(plan,layer-1)-3.0).abs()>0.00004 || feed!=3000.0 {
+                reject("AMS return must start at the raised chute exit")?
+            }
+            return_rows.truncate(0)
+            returning=true
+            verified_purges+=1
+            reading_purge=false
+        } else if reading_purge {collect_purge(mut purge_rows,row)}
+        observe_object(mut scope,mut r.object_audit,layers,row)?
+        if tower && row!="; WIPE_TOWER_END" && !row.starts_with(";") && !row.is_empty() && !row.starts_with("M204 S") &&
+           !row.starts_with("G1 ") && !row.starts_with("G2 ") && !row.starts_with("G3 ") && row!="G1" {
+            reject("Unexpected command in AMS tower at layer $layer")?
+        }
+        if row=="; CHANGE_LAYER" || row=="; MACHINE_END_GCODE_START" || row.starts_with("; OBJECT_ID: ") || row=="; FEATURE: Prime tower" {
+            if model && move_id!=layers[layer-1].objects[visit-1].lines.len() {reject("Incomplete AMS model path at layer $layer")?}
+            model=false
+        }
+        if row=="; MACHINE_END_GCODE_START" {ending=true;continue}
+        if ending {continue}
+        if row=="; CHANGE_LAYER" {
+            if loaded==0 || requested!=0 || tower || changing || layer>=layers.len() ||
+               (layer>0 && visit!=layers[layer-1].objects.len()) {reject("Bad AMS layer boundary")?}
+            layer+=1
+            visit=0
+        } else if row.starts_with("M73 L") {
+            notices+=1
+            if notices!=layer || row!="M73 L$layer" {reject("Bad AMS layer number")?}
+        } else if row.starts_with("M73 E") {
+            if !changing || r.changes!=remaining_notices+1 || row!="M73 E${limit-r.changes}" {reject("Bad remaining AMS count")?}
+            remaining_notices+=1
+        } else if row.starts_with("M620 S") {
+            if requested!=0 || (!changing && loaded!=0) {reject("Unexpected AMS request")?}
+            requested=if loaded==0 {plan.tools.order.selected_slot} else {3-loaded}
+            if !row.starts_with("M620 S${requested-1}A") {reject("Wrong AMS request")?}
+        } else if row=="T0" || row=="T1" {
+            let slot=if row=="T0" {1u64} else {2u64}
+            if requested!=slot || loaded==slot {reject("Wrong AMS tool")?}
+            if loaded==0 {
+                if layer!=0 {reject("Missing initial AMS selection")?}
+                r.first_slot=slot
+            } else {
+                if !changing || saw_change || r.changes>=limit {reject("Unexpected AMS tool")?}
+                let swap=plan.tools.changes[r.changes]
+                if swap.previous!=loaded || swap.next!=slot || swap.layer!=layer {reject("AMS change out of order")?}
+                r.changes+=1
+                saw_change=true
+            }
+            loaded=slot
+        } else if row.starts_with("M621 S") {
+            if requested==0 || requested!=loaded || row!="M621 S${loaded-1}A" {reject("Unconfirmed AMS selection")?}
+            requested=0
+        } else if row=="; CP TOOLCHANGE START" {
+            if changing || tower || layer==0 || r.changes>=limit {reject("Unexpected change boundary")?}
+            changing=true
+            saw_change=false
+            saw_wipe=false
+            pulse=0
+        } else if row=="; FLUSH_START" {
+            if !reading_purge || !changing || !saw_change || saw_wipe || flush || r.changes==0 {reject("Unexpected AMS flush")?}
+            flush=true
+            pulse+=1
+        } else if row=="; FLUSH_END" {
+            if !flush {reject("Unpaired AMS flush")?}
+            r.flush_sections+=1
+            flush=false
+        } else if row=="; CP TOOLCHANGE END" {
+            // The pinned profile adds a final nozzle prime in its own FLUSH block.
+            if !changing || !saw_change || !saw_wipe || tower || flush || requested!=0 || r.changes==0 ||
+               reading_purge || verified_purges!=r.changes || pulse!=plan.tools.changes[r.changes-1].pulses+1 {reject("Incomplete AMS change on layer $layer")?}
+            changing=false
+        } else if row=="; WIPE_TOWER_START" {
+            if tower || layer==0 || layer>plan.tools.tower.layers {reject("Unexpected AMS tower")?}
+            if !changing {
+                if loaded!=plan.tools.tower.shell_slot || r.tower_shells+1!=layer {reject("Wrong tower shell slot")?}
+                let course=patterns.courses[tower_pattern(patterns,layer-1)]
+                expected=tower_steps(job,plan.tools.tower,course,layer-1,false)
+                step=0
+                r.tower_shells+=1
+                tower=true
+            }
+        } else if row.starts_with("; CP_TOOLCHANGE_WIPE ") {
+            if !changing || !saw_change || saw_wipe || flush || requested!=0 || r.changes!=layer || r.tower_wipes+1!=layer {reject("Wrong AMS wipe")?}
+            let course=patterns.courses[tower_pattern(patterns,layer-1)]
+            if !returning || checked_returns+1!=layer {reject("Missing AMS tower return")?}
+            let _trace=verify_return(return_rows,plan,job,layer-1)?
+            returning=false
+            checked_returns+=1
+            if loaded!=plan.tools.changes[layer-1].next {reject("Wrong tower wipe slot")?}
+            expected=tower_steps(job,plan.tools.tower,course,layer-1,true)
+            step=0
+            r.tower_wipes+=1
+            saw_wipe=true
+            tower=true
+        } else if row=="; WIPE_TOWER_END" {
+            if !tower {reject("Missing AMS tower opening")?}
+            if step!=expected.len() || step==0 {reject("Incomplete AMS tower path on layer $layer")?}
+            tower=false
+        } else if row.starts_with("; OBJECT_ID: ") {
+            if layer==0 || tower || changing || visit>=layers[layer-1].objects.len() {reject("Unexpected AMS model visit")?}
+            let part=plan.parts[layers[layer-1].objects[visit].part]
+            if loaded!=part.item.filament || row!="; OBJECT_ID: ${part.label_id}" {reject("Model assigned to wrong AMS slot")?}
+            visit+=1
+            move_id=0
+            r.visits+=1
+            model=true
+        } else if layer>0 && (row.starts_with("G1 ") || (tower && row=="G1") || row.starts_with("G2 ") || row.starts_with("G3 ")) {
+            let words=motion_words(row[2..])
+            let from=at
+            if words.has_z {z=words.z.to_f64()}
+            if words.has_x {at.x=words.x.to_f64()}
+            if words.has_y {at.y=words.y.to_f64()}
+            if words.has_f {feed=words.f.to_f64()}
+            if tower {
+                if (z-layer_z(plan,layer-1)).abs()>0.00004 {reject("Incorrect tower Z")?}
+                if step>=expected.len() || !tower_matches(expected[step],words,row,from,at,feed) {
+                    reject("AMS tower mismatch on layer $layer, step ${step+1}, feed $feed, from ${from.x} ${from.y} · $row")?
+                }
+                record_tower_step(mut r.tower_audit,expected[step],words,loaded,plan.tools.tower)
+                r.tower_moves=r.tower_audit.deposits
+                step+=1
+                continue
+            }
+            if !words.has_x && !words.has_y {continue}
+            if !model || words.e<0.0 {continue}
+            let obj=layers[layer-1].objects[visit-1]
+            if move_id>=obj.lines.len() {if words.has_e {reject("Extra model extrusion")?};continue}
+            let line=obj.lines[move_id]
+            if !words.has_e && !line.dry {continue}
+            // Shared tower approach moves can follow the model close.
+            // Only a matched model path (including a dry segment) needs
+            // the visit's mask. Extra extrusions were rejected above.
+            if scope.active==0 || scope.layer_open {reject("AMS model path outside object group at layer $layer, move $move_id")?}
+            if (z-layer_z(plan,layer-1)).abs()>0.0006 || (at.x-line.b.x).abs()>0.0006 ||
+               (at.y+2.0-line.b.y).abs()>0.0006 || (from.x-line.a.x).abs()>0.0016 ||
+               (from.y+2.0-line.a.y).abs()>0.0016 || line.dry==words.has_e {
+                reject("AMS model endpoint mismatch at layer $layer, move $move_id")?
+            }
+            move_id+=1
+            if line.dry {continue}
+            let length=dist(line.a,line.b)
+            if line.arc!=0 {
+                let arc=obj.arcs[line.arc.to_u64()-1]
+                if !words.has_i || !words.has_j || (words.i.to_f64()-arc.offset.x).abs()>0.0006 ||
+                   (words.j.to_f64()-arc.offset.y).abs()>0.0006 || (arc.sweep<0.0)!=row.starts_with("G2 ") ||
+                   row.starts_with("G1 ") {reject("AMS model arc mismatch")?}
+                length=arc.radius*arc.sweep.abs()
+            } else if !row.starts_with("G1 ") {reject("Unexpected AMS model arc")?}
+            let rate=wall_rate(job,line,layer-1,layer_h(plan,layer-1),plan.parts[obj.part].layers,obj.solid_width)
+            let amount=length*rate.area/(std.f64.PI*0.875*0.875)
+            if (amount-words.e.to_f64()).abs()>0.000006 {reject("AMS extrusion mismatch")?}
+            r.model_moves+=1
+        }
+    }
+    if !ending || layer!=layers.len() || layer==0 || notices!=layer || visit!=layers[layer-1].objects.len() ||
+       remaining_notices!=limit || returning || checked_returns!=limit || verified_purges!=limit || reading_purge || r.changes!=limit || r.tower_wipes!=limit || r.tower_shells!=limit || r.tower_moves!=plan.tools.tower.moves ||
+       requested!=0 || tower || changing || flush || r.model_moves==0 || !text.starts_with("M73 P0 R") ||
+       !text.ends_with("M73 P100 R0\n") {reject("Incomplete AMS rehearsal on layer $layer · ${r.changes} changes, ${r.tower_moves} of ${plan.tools.tower.moves} tower moves")?}
+    if !tower_inside(r.tower_audit.footprint) {reject("Replayed tower outside X1C rehearsal area")?}
+    if scope.active!=0 || scope.next!=0 || scope.waiting || scope.remaining!=0 || !scope.approach ||
+       r.object_audit.layer_groups!=layer || r.object_audit.object_groups!=r.visits {reject("Incomplete X1C object groups")?}
+    r.object_audit.instances=plan.parts.len()
+    r.object_audit.checked=true
+    r.tower_audit.checked=true
+    r.tower_audit.refined_bounds= !tower_inside(tower_estimate(job,plan.tools.tower))
+    r.final_slot=loaded
+    r.layers=layer
+    r.assembled=true
+    move r
+}

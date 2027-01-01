@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+fn row_fixture() -> SideCatalog {
+    let c=SideCatalog{checked:true,step_mm:0.20}
+    // Token order differs from physical order. The middle two pins start
+    // deeper in the part and must not distort the pitch.
+    for i in 0..4u64 {
+        let x=if i==0 {0.0} else if i==1 {24.0} else if i==2 {12.0} else {36.0}
+        let y=if i==1 || i==2 {2.0} else {0.0}
+        c.openings.push(SideRun{id:"Y${i+1}-abc",label:"Y${i+1}",gauge_mm:2.0,diameter_mm:2.0,
+            start:V{x,y,z:3.0},end:V{x,y:y+5.0,z:3.0},high_mm:4.0,through_mm:4.4})
+    }
+    move c
+}
+
+fn row_form() -> str {
+    "group=pins&d-Y1-abc=1.5&g-Y1-abc=0.1&d-Y2-abc=1.5&g-Y2-abc=0.1&d-Y3-abc=1.5&g-Y3-abc=0.1&d-Y4-abc=1.5&g-Y4-abc=0.1"
+}
+
+test "rigid row recovers physical order, accumulated error and identical CLI and form goals" {
+    provide {std.sys.Host} {
+        let c=row_fixture()
+        let o=joint_options("${row_form()}&pitch_mm=12.1",c)?
+        let g=detail_goal(o,c)?
+        assert g.row.observed_pitch_mm==12.0 && g.row.pins.len()==4
+        assert g.row.pins[0].slot==1 && g.row.pins[1].slot==3 && g.row.pins[2].slot==2 && g.row.pins[3].slot==4
+        let pins=request_pins(g)
+        assert (pins[0].opening.start.x+0.15).abs()<1e-9 && pins[0].opening.gauge_mm==1.7
+        assert pins[1].opening.gauge_mm==1.9 && pins[1].opening.start.y==2.0
+        assert pins[0].margin_mm.abs()<1e-9 && g.pins[0].opening.gauge_mm==2.0
+        let specs=parse_pin_specs(opt(o,"pins",""))?
+        let reverse:Vec<PinSpec> = [specs[3].clone(),specs[1].clone(),specs[2].clone(),specs[0].clone()]
+        let args=arguments(["test-detail","sample.3mf","--pins",std.json.encode(reverse),"--pitch-mm","12.1"])?
+        assert std.json.encode(detail_goal(args,c)?)==std.json.encode(g)
+        let plain=detail_goal(joint_options("${row_form()}&pitch_mm=",c)?,c)?
+        assert plain.row.pins.is_empty() && request_pins(plain)[0].opening.gauge_mm==2.0
+    }
+}
+
+test "rigid row respects scan planes and the worse endpoint on skewed axes" {
+    provide {std.sys.Host} {
+        let c=row_fixture()
+        c.openings[0].end.z+=0.2
+        c.openings[3].end.z-=0.2
+        let g=detail_goal(joint_options("${row_form()}&pitch_mm=12",c)?,c)?
+        assert g.row.pins[0].shift_mm>0.09
+        for p in g.row.pins {
+            assert length(cross(sub(p.end,p.start),g.row.axis))<1e-8
+            assert p.start.y==c.openings[p.slot-1].start.y && p.end.y==c.openings[p.slot-1].end.y
+        }
+        let a=g.row.pins[0].start
+        let b=g.row.pins[2].start
+        assert (length(cross(sub(b,a),g.row.axis))-12.0).abs()<1e-8
+        let t=g.pins[0]
+        let q=fit_row_pin(t,V{x:0.0,y:1.0,z:0.0},t.opening.start,1,false)?
+        assert (q.shift_mm-0.20).abs()<1e-8 && q.gauge_mm<=1.602
+    }
+}
+
+test "rigid row refuses unsupported declarations and overlapping hardware" {
+    provide {std.sys.Host} {
+        let c=row_fixture()
+        for raw in ["0","-1","NaN","401","1.49"] {
+            let o=joint_options("${row_form()}&pitch_mm=$raw",c)?
+            let bad:Option<DetailGoal>=try detail_goal(o,c)
+            assert bad.is_none()
+        }
+        let height=arguments(["test-detail","a.stl","--through-mm","3","--pitch-mm","12"])?
+        let bad:Option<DetailGoal>=try detail_goal(height,c)
+        assert bad.is_none()
+        let same=joint_options("${row_form()}&pitch_mm=12",c)?
+        c.openings[1].label="X2"
+        let mixed:Option<DetailGoal>=try detail_goal(same,c)
+        assert mixed.is_none()
+        c.openings[1].label="Y2"
+        c.openings[1].start=c.openings[2].start
+        c.openings[1].end=c.openings[2].end
+        let ambiguous:Option<DetailGoal>=try detail_goal(same,c)
+        assert ambiguous.is_none()
+    }
+}
+
+test "rigid row blocks independently passing holes before motion" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let c=row_fixture()
+        let g=detail_goal(joint_options("${row_form()}&pitch_mm=12.101",c)?,c)?
+        assert g.pins[0].margin_mm>0.0 && g.row.pins[0].margin_mm<0.0
+        let file="examples/ledge.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack","--orientation","z"])?)?
+        let r=detail_search(d.board,d.job,MachineScripts{},g)?
+        assert r.report.reason=="pitch_conflict" && !r.report.checked && r.archive.is_empty()
+    }
+}
+
+test "rigid row Cab connector uses the fitted axes and gates the package" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_GRID_CONNECTOR") else {return}
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--experimental","--plate","supertack"])?)?
+        d.sides=side_catalog(d)?
+        let body="group=pins&layer_choice=fine"
+        for t in d.sides.openings {
+            if t.through_mm<9.0 {body.push("&d-${t.id}=1.4&g-${t.id}=0.05")}
+        }
+        detail_form(mut d,"${body}&pitch_mm=12.20",x1c_scripts()?)?
+        assert !d.preview && d.detail.reason=="pitch_conflict" && d.detail.selected_layer_mm==0.0
+        detail_form(mut d,"${body}&pitch_mm=12.00",x1c_scripts()?)?
+        assert d.preview && d.detail.passed && d.detail.selected_layer_mm==0.20
+        assert d.detail.chosen.command_count==9172 && d.detail.chosen.pins.len()==4
+        let row=d.detail.goal.row
+        assert (row.observed_pitch_mm-12.0).abs()<0.002
+        for i in 0..4u64 {
+            let q=row.pins[i]
+            let p=d.detail.reference_pins[i]
+            assert p.opening==q.opening && p.fits && d.detail.chosen.pins[i].fits
+            assert length(sub(p.start,pin_machine_point(d.plan.parts[0],q.start)))<1e-7
+        }
+        history(mut d,true)?
+        assert !d.preview && !d.detail.passed && d.job.layer==0.12
+    }
+}

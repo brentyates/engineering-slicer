@@ -1,0 +1,833 @@
+namespace engineering_slicer
+
+@derive(Copy, std.Json)
+struct XY { x: f64, y: f64 }
+@derive(Copy, Eq)
+enum Kind { Overhang, Gap, Brim, Skirt, Tip, Inner, Wall, Skin, Bridge, Floating, Core, Tie, Collar, Local, Support, Top }
+@derive(Copy)
+struct Stroke { crossing_cap:u8=0, pin_diameter:f64=0.0, grade:u8=0, indirect:bool=false, enclosed:bool=false, intent_id:u8=0, spans_path:bool=false, wall_depth:u8 = 0, bore_angle:u16 = 0, speed_block:bool = false, thick_bridge:bool = false, spiral_lift:bool = false, fixed_speed:bool = false, speed:f64 = 0.0, a: XY, b: XY, kind: Kind, width:f32 = 0.0f32, arc: u32 = 0, seam: bool = false, dry: bool = false, internal_travel:bool = false, wipe:u32 = 0 }
+struct PlateLayer { decisions:Vec<BackingDecision> = [], objects: Vec<Layer>, previous_kind:Kind = .Skirt, previous_width:f64 = 0.0, cooling_feed:u64 = 0 }
+struct Layer { wall_check:WallCheck=WallCheck{}, edge_gap:EdgeGap=EdgeGap{}, folded_walls:u64=0, skin_repair:SkinRepair=SkinRepair{},bridge_repair:SkinRepair=SkinRepair{},trimmed_corners:u64=0, retained_base:bool=false, solid_core:bool=false, fine_inset:bool=false, support_route:SupportRoute=SupportRoute{}, intent_failed:bool=false, part:u64, wipes:Vec<WallWipe> = [], lines: Vec<Stroke>, arcs: Vec<Bend>, angle: f64, lost: bool, solid_width:f64 = 0.0 }
+
+fn point(p: Vec<i64>, i: u64) -> XY {
+    XY { x: p[i].to_f64()*0.001, y: p[i+1].to_f64()*0.001 }
+}
+
+fn dist(a: XY, b: XY) -> f64 {
+    let x = a.x-b.x
+    let y = a.y-b.y
+    (x*x+y*y).sqrt()
+}
+
+fn perimeter(mut lines: Vec<Stroke>, p: Vec<i64>, k: Kind,mut arcs: Vec<Bend>,tol: f64) {
+    let i = 0u64
+    while i < p.len() {
+        let stop = i+1+2*p[i].to_u64()
+        let first = lines.len()
+        let a = point(p,stop-2)
+        i += 1
+        while i < stop {
+            let b = point(p,i)
+            if dist(a,b) > 0.0009 { lines.push(Stroke { a,b,kind: k }) }
+            a = b
+            i += 2
+        }
+        if k==.Wall || k==.Inner {
+            if lines.len()>first { lines[first].seam = true }
+        } else if tol>0.0 {
+            let stop = compact_ring(mut lines,mut arcs,first,lines.len(),first,tol)
+            lines.truncate(stop)
+        }
+    }
+}
+
+// The clipping grid is 1 µm. On orthogonal contours both adjacent edge
+// normals are exact, so the fractional part of each offset can be restored
+// before computing the deposited volume. XY is rounded only at serialization.
+fn refine_wall(mut lines: Vec<Stroke>,begin: u64,residual: f64) {
+    if residual.abs()<1e-9 { return }
+    let start = begin
+    while start<lines.len() {
+        let end = start+1
+        while end<lines.len() && !lines[end].seam { end += 1 }
+        let valid = true
+        for k in start..end {
+            let a = lines[k].a
+            let b = lines[k].b
+            if (a.x!=b.x && a.y!=b.y) || dist(a,b)<=0.003 { valid = false; break }
+        }
+        if valid {
+            let last = lines[end-1]
+            let u = normal(last.a,last.b)
+            for k in start..end {
+                let a = lines[k].a
+                let v = normal(a,if k+1==end { last.b } else { lines[k].b })
+                let vertex = XY { x:a.x-residual*(u.x+v.x),y:a.y-residual*(u.y+v.y) }
+                lines[k].a = vertex
+                let prev = if k==start { end-1 } else { k-1 }
+                lines[prev].b = vertex
+                u = v
+            }
+        }
+        start = end
+    }
+}
+
+// Rotate into scan coordinates. Bin each edge only into rows it crosses.
+// Half-open intervals count a vertex once. Pair crossings with even-odd parity.
+fn project(p: XY, c: f64, s: f64) -> XY {
+    XY { x: p.x*c+p.y*s, y: p.y*c-p.x*s }
+}
+
+fn hatch(mut lines: Vec<Stroke>, p: Vec<i64>, angle: f64, pitch: f64, kind: Kind) {
+    shifted_hatch(mut lines,p,angle,pitch,kind,0.0,kind == .Skin || kind == .Bridge)
+}
+fn shifted_hatch(mut lines: Vec<Stroke>, p: Vec<i64>, angle: f64, pitch: f64, kind: Kind, shift: f64, connect: bool) {
+    hatch_grid(mut lines,p,angle,pitch,kind,shift,connect,false)
+}
+
+fn hatch_grid(mut lines:Vec<Stroke>,p:Vec<i64>,angle:f64,pitch:f64,kind:Kind,shift:f64,connect:bool,locked:bool) {
+    hatch_rows(mut lines,p,angle,pitch,kind,shift,connect,locked,false)
+}
+
+fn hatch_rows(mut lines:Vec<Stroke>,p:Vec<i64>,angle:f64,pitch:f64,kind:Kind,shift:f64,connect:bool,locked:bool,deferred:bool) {
+    if p.is_empty() { return }
+    let (s,c) = std.f64.sin_cos(angle*std.f64.PI/180.0)
+    let rows = Vec.new<Vec<i64>>()
+    let low: f64 = 1e6
+    let high: f64 = -1e6
+    let i = 0u64
+    while i < p.len() {
+        let stop = i+1+2*p[i].to_u64()
+        i += 1
+        while i < stop {
+            let y = project(point(p,i),c,s).y
+            low = low.min(y)
+            high = high.max(y)
+            i += 2
+        }
+    }
+    let n = ((high-low)/pitch).floor().to_u64()+1
+    let centered = if locked {0.0} else {(high+low-(n-1).to_f64()*pitch)*0.5}
+    let base = low+std.f64.rem_euclid(centered+shift-low,pitch)
+    if base > high { return }
+    let count = ((high-base)/pitch).floor().to_u64()+1
+    for _ in 0..count { rows.push([]) }
+    i = 0
+    while i < p.len() {
+        let stop = i+1+2*p[i].to_u64()
+        let prev = project(point(p,stop-2),c,s)
+        i += 1
+        while i < stop {
+            let cur = project(point(p,i),c,s)
+            let a = if prev.y < cur.y { prev } else { cur }
+            let b = if prev.y < cur.y { cur } else { prev }
+            let start = ((a.y-base)/pitch).ceil().max(0.0).to_u64()
+            let end = std.num.min(count,((b.y-base)/pitch).ceil().max(0.0).to_u64())
+            for j in start..end {
+                let y = base + j.to_f64()*pitch
+                // Sort by signed coordinate, retaining the boundary edge for safe links.
+                let x = micron(a.x+(b.x-a.x)*(y-a.y)/(b.y-a.y))
+                rows[j].push(x*4294967296+i.to_i64())
+            }
+            prev = cur
+            i += 2
+        }
+    }
+    let begin = lines.len()
+    let reverse = false
+    let previous = -1i64
+    for j in 0..count {
+        let y = base + j.to_f64()*pitch
+        rows[j].sort()
+        let n = rows[j].len()
+        assert n%2 == 0
+        for pair in 0..(n/2) {
+            let k = if reverse { n-2-pair*2 } else { pair*2 }
+            let low_hit = rows[j][k]
+            let high_hit = rows[j][k+1]
+            let x0 = (low_hit >> 32).to_f64()*0.001
+            let x1 = (high_hit >> 32).to_f64()*0.001
+            if x1-x0 < 0.15 { continue }
+            let a = project(XY { x: x0, y },c,-s)
+            let b = project(XY { x: x1, y },c,-s)
+            if connect {
+                let start_edge = (if reverse { high_hit } else { low_hit })&4294967295
+                if previous == start_edge {
+                    let from = lines[lines.len()-1].b
+                    let to = if reverse { b } else { a }
+                    if dist(from,to) <= 1.8*pitch {
+                        lines.push(Stroke { a: from,b: to,kind })
+                    }
+                }
+                previous = (if reverse { low_hit } else { high_hit })&4294967295
+            }
+            if reverse { lines.push(Stroke { a: b, b: a, kind }) }
+            else { lines.push(Stroke { a, b, kind }) }
+        }
+        reverse = !reverse
+    }
+    if !connect && !deferred { route(mut lines,begin) }
+}
+
+// Limit search to a sliding window so routing cost stays linear in stroke count.
+fn route(mut lines: Vec<Stroke>, begin: u64) {
+    for i in std.num.max(1u64,begin)..lines.len() {
+        let pos = lines[i-1].b
+        let best = i
+        let flip = false
+        let nearest: f64 = 1e12
+        for j in i..std.num.min(lines.len(),i+24) {
+            let a = lines[j].a
+            let b = lines[j].b
+            let da = (a.x-pos.x)*(a.x-pos.x)+(a.y-pos.y)*(a.y-pos.y)
+            let db = (b.x-pos.x)*(b.x-pos.x)+(b.y-pos.y)*(b.y-pos.y)
+            if da < nearest || db < nearest {
+                best = j
+                nearest = da.min(db)
+                flip = db < da
+            }
+            if nearest < 0.25 { break }
+        }
+        let pick = lines[best]
+        lines[best] = lines[i]
+        lines[i] = if flip { Stroke { a: pick.b, b: pick.a, kind: pick.kind } } else { pick }
+    }
+}
+
+fn disk(zone: Zone, bed: f64) -> Vec<i64> {
+    let p: Vec<i64> = [96]
+    for j in 0..96u64 {
+        let (s,c) = std.f64.sin_cos(j.to_f64()*std.f64.TAU/96.0)
+        p.push(micron(bed*0.5+zone.x+c*zone.radius))
+        p.push(micron(bed*0.5+zone.y+s*zone.radius))
+    }
+    move p
+}
+
+// Contour normalization assigns negative winding on voids. Reverse to make them positive masks.
+fn bores(p: Vec<i64>) -> Vec<i64> {
+    let result = Vec.new<i64>()
+    let i = 0u64
+    while i < p.len() {
+        let n = p[i].to_u64()
+        let end = i+1+2*n
+        let area = 0i64
+        let a = end-2
+        for k in 0..n {
+            let b = i+1+k*2
+            area += p[a]*p[b+1]-p[b]*p[a+1]
+            a = b
+        }
+        if area < 0 {
+            result.push(n.to_i64())
+            for k in 0..n {
+                result.push(p[end-2-k*2])
+                result.push(p[end-1-k*2])
+            }
+        }
+        i = end
+    }
+    move result
+}
+
+fn direction(job: Job, base: f64, i: u64) -> f64 {
+    if !job.angles.is_empty() { return job.angles[i%job.angles.len()] }
+    if job.strength {
+        let cycle = [0.0f64,45.0,0.0,-45.0,0.0,90.0]
+        return base+cycle[i%6]
+    }
+    if i%2 == 0 || job.pattern == "grid" || job.pattern == "cubic" { job.direction } else { job.direction-90.0 }
+}
+
+// Solid material wherever the current fill would be exposed within skin depth.
+fn interior(sections: Vec<Section>, fill: Vec<i64>, i: u64, job: Job,mut retried:bool,mut solid_core:bool) -> Vec<i64> {
+    if i < job.bottom || i+job.top >= sections.len() { return [] }
+    let core = fill.clone()
+    let check=job.machine=="x1c" && job.classic_walls
+    let area=if check {skin_area_mm2(fill)} else {0.0f64}
+    for j in (i-job.bottom)..=(i+job.top) {
+        if sections[j].paths==sections[i].paths || core==sections[j].paths {continue}
+        if core.is_empty() || sections[j].paths.is_empty() {return []}
+        let open=false
+        core=combine_checked(core,sections[j].paths,.Intersection,false,mut open)
+        if check {
+            let next=skin_area_mm2(core)
+            if open || next<0.0 || next>area+0.01+area.abs()*0.00001 {
+                // A partial walk may drop a hole. If a fine-grid split cannot
+                // be verified, keep the original fill as skin, holes intact.
+                let bad=false
+                let retry=recovered_interior(sections,fill,i,job,mut bad)
+                if bad {solid_core=true;return []}
+                retried=true
+                return move retry
+            }
+            area=next
+        }
+    }
+    move core
+}
+
+fn plate_layer(jobs: Vec<Job>,plan: Plan,sections: Vec<Vec<Section>>,supports: Vec<Supports>,i: u64,targets:BackingMask) -> PlateLayer {
+    let objects = Vec.with_capacity<Layer>(plan.parts.len())
+    if plan.tools.preview_only {
+        let first = plan.tools.first_slot[i]
+        for slot in [first,3-first] {
+            for k in 0..plan.parts.len() {
+                if plan.parts[k].item.filament==slot && i<plan.parts[k].layers {
+                    objects.push(generate_cached(jobs[k],plan,k,sections[k],supports[k].masks[i],i,supports[k].hybrid.view_of(),targets))
+                }
+            }
+        }
+        return PlateLayer { objects: move objects }
+    }
+    // Reverse the visit order on alternate layers to avoid a full plate
+    // traverse between the end of one layer and the beginning of the next.
+    for n in 0..plan.parts.len() {
+        let k = if i%2 == 0 { n } else { plan.parts.len()-1-n }
+        if i < plan.parts[k].layers {
+            objects.push(generate_cached(jobs[k],plan,k,sections[k],supports[k].masks[i],i,supports[k].hybrid.view_of(),targets))
+        }
+    }
+    for obj in mut objects {
+        let job=jobs[obj.part]
+        if !job.experimental && job.machine=="x1c" {
+            let gap=edge_gap(sections[obj.part][i].paths,obj,job,i,plan.parts[obj.part].layers)
+            obj.edge_gap=gap
+        }
+        if job.nozzle_mm==0.6 && i>0 {
+            // Account for exterior time first, then slow the other moves for cooling.
+            for line in mut obj.lines {
+                if line.kind==.Wall || line.kind==.Overhang {line.fixed_speed=true}
+            }
+        }
+        if !supports[obj.part].folds.is_empty() {
+            let lines=Vec.new<Stroke>()
+            for m in supports[obj.part].folds[i] {lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+            for s in obj.lines {lines.push(s)}
+            obj.lines=move lines
+        }
+        if job.experimental && job.support_route=="short" && job.machine=="x1c" && job.support && !(i==0 && (job.brim_type=="anchor" || (job.support_base!="standard" && !rib_base(job.support_base) && job.support_base!="hybrid" && job.support_base!="strand" && job.support_base!="canopy"))) {
+            obj.support_route=route_support(mut obj.lines,rib_base(job.support_base) || job.support_base=="fold" || job.support_base=="strand" || job.support_base=="canopy")
+        }
+    }
+    PlateLayer { objects: move objects }
+}
+
+fn generate(job: Job, plan: Plan, part: u64, sections: Vec<Section>, support: Vec<i64>, i: u64) -> Layer {
+    generate_cached(job,plan,part,sections,support,i,[],BackingMask{})
+}
+
+fn generate_cached(job: Job, plan: Plan, part: u64, sections: Vec<Section>, support: Vec<i64>, i: u64,hybrid:[HybridLayer],targets:BackingMask) -> Layer {
+    let layer=generate_normal(job,plan,part,sections,support,i,hybrid,targets,true)
+    if job.experimental && sections[i].combined && (layer.wall_check.rebuilt || layer.folded_walls>0) &&
+       !fill_contained(layer.lines,sections[i].paths) {
+        layer=generate_normal(job,plan,part,sections,support,i,hybrid,targets,false)
+        layer.wall_check.unresolved=true
+    }
+    for seat in sections[i].seats {bridge_seat(mut layer.lines,seat,i)}
+    move layer
+}
+
+// Both feature review and slicing start from this exact compensated
+// contour. Keep thin-wall recovery and first-layer rules here.
+fn first_shell(job:Job,plan:Plan,part:u64,sections:Vec<Section>,i:u64,retained_base:bool,mut inset:f64,mut fine_inset:bool,mut trimmed_corners:u64,allow:bool,mut check:WallCheck) -> Vec<i64> {
+    let verify=allow && sections[i].combined && check_wall_folds(job,sections[i],i)
+    let open=false
+    let shell=if verify {combine_checked(offset_boundary(sections[i].paths,-inset),[],.Positive,false,mut open)}
+        else {offset(sections[i].paths,-inset)}
+    if shell.is_empty() && i>0 && i+1<sections.len() && job.experimental && job.machine=="x1c" && job.classic_walls && plan.parts.len()==1 && !plan.tools.preview_only {
+        shell=fine_wall(sections[i].paths,inset)
+        fine_inset= !shell.is_empty()
+    }
+    let checked_inset=job.nozzle_mm==0.6 || ((job.layer==0.12 || fine_plane(plan.band,i)) && (!job.support || plan.band.blocks>0 || fine_strand(job)))
+    if i>0 && job.experimental && checked_inset && job.machine=="x1c" && job.classic_walls &&
+       job.fixed_layers && !plan.tools.preview_only && !fine_inset {
+        trimmed_corners=trim_fine_corners(mut shell,sections[i].paths,inset)
+    }
+    if !retained_base && i==0 && plan.parts[part].repaired_bottom==0 && job.foot_compensation>0.0 && foot_eligible(sections[i].paths,job) {
+        let reduced = offset(sections[i].paths,-inset-job.foot_compensation)
+        if !reduced.is_empty() {
+            shell = move reduced
+            inset += job.foot_compensation
+        }
+    }
+    if verify && open {check.unresolved=true}
+    if verify && !shell.is_empty() {
+        check.folded=remove_folded_walls(mut shell,sections[i].paths,inset,mut check.marks)
+        repair_wall(mut shell,sections[i].paths,inset,job.experimental,mut check)
+    }
+    move shell
+}
+
+fn check_wall_folds(job:Job,s:Section,i:u64) -> bool {
+    job.machine=="x1c" && job.classic_walls && (!job.experimental || s.combined) && i>0 && s.contact_wall.is_empty()
+}
+
+fn wall_spacing(k:u64,outer:f64,inner:f64,correction:f64) -> f64 {
+    if k==1 { 0.5*(outer+inner)-correction } else { inner-correction }
+}
+
+fn generate_normal(job: Job, plan: Plan, part: u64, sections: Vec<Section>, support: Vec<i64>, i: u64,hybrid:[HybridLayer],targets:BackingMask,allow:bool) -> Layer {
+    let lines = Vec.new<Stroke>()
+    let arcs = Vec.new<Bend>()
+    let wipes = Vec.new<WallWipe>()
+    let tol = if job.arc_fitting && job.machine=="x1c" { job.arc_tolerance } else { 0.0 }
+    let w = if i == 0 { job.first_width } else if i+1==sections.len() && job.top>0 { job.width } else { job.solid_line_width }
+    let outer = if i == 0 { w } else { job.outer_width }
+    let inner = if i == 0 { w } else { job.inner_width }
+    let correction = (1.0-std.f64.PI/4.0)*layer_h(plan,i)
+    let pitch = w-correction
+    if i == 0 {
+        for k in 0..job.skirts {
+            let space = plan.parts[part].brim_extent+job.skirt_distance+(k.to_f64()+0.5)*w
+            perimeter(mut lines,offset(sections[i].paths,space),.Skirt,mut arcs,tol)
+        }
+        for edge in sections[i].brim { lines.push(edge) }
+    }
+    let angle = direction(job,plan.parts[part].angle,i)
+    let skin_angle = if i%2 == 0 { 45.0 } else { -45.0 }
+    if !hybrid.is_empty() && (i>0 || !hybrid[0].rails.is_empty()) {
+        perimeter(mut lines,hybrid[i].inset,.Support,mut arcs,tol)
+        let begin=lines.len()
+        for s in hybrid[i].rails {lines.push(s)}
+        route(mut lines,begin)
+    } else if !support.is_empty() {
+        let support_width=if i==0 { job.first_width } else { job.width }
+        let first=lines.len()
+        let inset = if job.preserve_support {offset(sections[i].ordinary_support,-0.5*support_width)} else {offset(support,-0.5*support_width)}
+        perimeter(mut lines,inset,.Support,mut arcs,if i==0 && job.brim_type=="anchor" {0.0} else {tol})
+        hatch_grid(mut lines,offset(inset,-support_width),90.0,support_width*4.0,.Support,0.0,false,i>0 && job.support_base=="column")
+        if job.preserve_support {omit_bolt_support(mut lines,first,plan.counterbores,i)}
+    }
+    if sections[i].foot is .Some(foot) {
+        if foot_strokes(foot,job,mut lines,mut arcs) {
+            return Layer { part,wipes:move wipes,lines:move lines,arcs:move arcs,angle,lost:false }
+        }
+    }
+    let walls = Vec.new<Vec<i64>>()
+    let inset = 0.5*outer
+    let fine_inset=false
+    let trimmed_corners=0u64
+    let retained_base=i==0 && sections[i].retained_base
+    let wall_check=WallCheck{}
+    let shell=first_shell(job,plan,part,sections,i,retained_base,mut inset,mut fine_inset,mut trimmed_corners,allow,mut wall_check)
+    let check_folds=allow && check_wall_folds(job,sections[i],i)
+    let depth=inset
+    let folded_walls=if sections[i].combined {wall_check.folded} else if check_folds {remove_folded_walls(mut shell,sections[i].paths,depth,mut wall_check.marks)} else {0u64}
+    let remainders = Vec.new<f64>()
+    let residue = inset-micron(inset).to_f64()*0.001
+    let lattice = job.machine=="x1c" && !job.experimental && fill_box(sections[i].paths,0.0).is_some()
+    if lattice { residue += ((outer.to_f32().to_f64()/0.00001*0.5).floor()*0.00001-outer*0.5) }
+    let delta = XY { x:0.0,y:0.0 }
+    if lattice {
+        if fill_box(sections[i].paths,0.0) is .Some(box) {
+            let (placed,_) = placed_fill(box,plan,part)
+            delta = XY { x:placed.x-box.x,y:placed.y-box.y }
+        }
+    }
+    let lost = shell.is_empty()
+    if lost && job.fixed_layers && i > 0 && i+3 >= sections.len() && layer_h(plan,i) <= 0.2 {
+        let thin = offset(sections[i].paths,-0.5*tip_width(job))
+        if !thin.is_empty() {
+            perimeter(mut lines,thin,.Tip,mut arcs,0.0)
+            lost = false
+        }
+    }
+    let top = job.single_top && i+1 == sections.len() && job.top > 0
+    let channel = Channel {}
+    if !sections[i].gap.is_empty() {
+        channel=Channel { walls:1,gap:sections[i].gap.clone() }
+    } else if lattice && job.classic_walls && !lost {
+        if fill_box(sections[i].paths,0.0) is .Some(raw_box) {
+            let box = raw_box
+            box.x+=delta.x
+            box.y+=delta.y
+            channel=straight_channel(box,job,outer,inner,layer_h(plan,i),inset-outer*0.5,top)
+            shifted_channel(mut channel,sections[i].slope,job,outer,inner,layer_h(plan,i),inset-outer*0.5)
+        }
+    }
+    let loops = if channel.walls>0 { channel.walls } else if top { 1u64 } else { job.walls }
+    for k in 0..loops {
+        if k>0 {
+            let step = wall_spacing(k,outer,inner,correction)
+            if job.experimental && job.machine=="x1c" && job.classic_walls {
+                let failed=false
+                shell=inner_inset(shell,step,mut fine_inset,mut failed)
+                if failed {return Layer{part,lines:[],arcs:[],angle,lost:true,fine_inset:true}}
+            } else {
+                shell=offset(shell,-step)
+            }
+            depth+=step
+            if check_folds {folded_walls+=remove_folded_walls(mut shell,sections[i].paths,depth,mut wall_check.marks)}
+            let shift = if lattice { (step*100000.0).floor()*0.00001 } else { step }
+            residue += shift-micron(step).to_f64()*0.001
+        }
+        remainders.push(residue)
+        if shell.is_empty() { break }
+        walls.push(shell.clone())
+    }
+    if !job.intent.features.is_empty() {
+        if !reinforce_holes(mut walls,mut remainders,mut shell,job,plan.parts[part],i,loops,inset,outer,inner,correction) {
+            return Layer {part,lines:[],arcs:[],angle,lost:false,intent_failed:true}
+        }
+    }
+    let pocket=false
+    let inset_fill=Vec.new<i64>()
+    if sections[i].recess is .Some(lead) {
+        if channel.walls==0 && walls.len()==2 {
+            let origin=motion_origin(plan.parts[part],plan.parts.len()==1)
+            origin.x+=plan.parts[part].arrange_shift.x
+            origin.y+=plan.parts[part].arrange_shift.y
+            inset_fill=recess_walls(mut lines,mut arcs,mut wipes,sections,i,job,origin,layer_h(plan,i),lead,mut pocket)
+        }
+    }
+    if inset_fill.is_empty() && !slope_walls(mut lines,mut arcs,mut wipes,sections,job,i,walls.len(),plan.parts[part],plan.parts.len()==1,layer_h(plan,i),mut pocket) {
+        let inner_first = job.inner_first && !(i==0 && job.brim_type=="outer_only" && job.brim_width>0.0)
+        let starts = Vec.new<u64>()
+        for k in 0..walls.len() {
+            let j = if inner_first { walls.len()-k-1 } else { k }
+            let start = lines.len()
+            starts.push(start)
+            if j==0 && !sections[i].contact_wall.is_empty() {
+                let vertices = sections[i].contact_wall.view_of()
+                for v in 0..vertices.len() {
+                    lines.push(Stroke { a:vertices[v],b:vertices[(v+1)%vertices.len()],kind:.Wall,seam:v==0 })
+                }
+                continue
+            }
+            perimeter(mut lines,walls[j],if j == 0 { .Wall } else { .Inner },mut arcs,tol)
+            if j>=loops {tag_bolt(mut lines,start,job.intent,plan.parts[part],i)}
+            refine_wall(mut lines,start,remainders[j])
+            if delta.x!=0.0 || delta.y!=0.0 {
+                for k in start..lines.len() {
+                    lines[k].a.x+=delta.x
+                    lines[k].a.y+=delta.y
+                    lines[k].b.x+=delta.x
+                    lines[k].b.y+=delta.y
+                }
+            }
+        }
+        if job.machine=="x1c" && job.classic_walls && !lattice {
+            nest_walls(mut lines,starts,solid_origin(plan.parts[part]),inner_first)
+        }
+        if job.seam_position!="nearest" {
+            finish_walls(mut lines,mut arcs,mut wipes,job,i,part,XY { x:0.0,y:0.0 },motion_origin(plan.parts[part],plan.parts.len()==1),channel_seam(sections,i,plan.parts[part].repaired_bottom),sections[i].bores,plan.parts[part].angle)
+        }
+    }
+    let solid_width = 0.0f64
+    if pocket || channel.walls>0 {
+        append_channel(mut lines,channel.gap)
+        return Layer { part,wipes:move wipes,lines:move lines,arcs:move arcs,angle,lost,solid_width,fine_inset,trimmed_corners,wall_check:move wall_check,folded_walls,retained_base }
+    }
+    let solid_core=false
+    let check_skin=job.experimental && job.machine=="x1c"
+    let skin_repair=SkinRepair{layer:i+1,part:part+1}
+    let bridge_repair=SkinRepair{layer:i+1,part:part+1,bridge_split:true}
+    let recovered=false
+    let failed=false
+    let fill = if !inset_fill.is_empty() {move inset_fill}
+        else if check_skin && job.classic_walls {fill_inset(shell,0.40*w,mut recovered,mut failed)}
+        else {offset(shell,-0.40*w)}
+    if failed {return Layer{part,lines:[],arcs:[],angle,lost:true,fine_inset:true}}
+    if !fill.is_empty() {
+        let core = if recovered {recovered_interior(sections,fill,i,job,mut failed)} else {interior(sections,fill,i,job,mut recovered,mut solid_core)}
+        if failed {return Layer{part,lines:[],arcs:[],angle,lost:true,fine_inset:true}}
+        if recovered {fine_inset=true}
+        if !sections[i].landings.is_empty() && !core.is_empty() && loops>0 && walls.len()==loops {
+            core=recess_core(core,sections[i].landings,outer,inner,loops,correction,pitch)
+        }
+        if job.bridge_backing && i+1<sections.len() && !sections[i+1].seats.is_empty() {
+            back_shoulders(mut core,sections[i+1].seats.view_of(),i+1,part,0.48)
+        } else if !targets.seats.is_empty() {
+            back_shoulders(mut core,targets.seats.view_of(),i+1,part,targets.extra)
+        }
+        let skin = skin_remainder(fill,core,check_skin || recovered,mut skin_repair)
+        let flat = job.machine=="x1c" && !job.experimental && job.direction==45.0 && loops>0 && walls.len()==loops
+        let top_surface = i>0 && i+1==sections.len() && job.top>0
+        let margin = if flat && !skin.is_empty() { solid_inset(outer,inner,pitch,correction,loops,inset-outer*0.5,top_surface) } else { 0.0 }
+        // Internal bridges span sparse infill at the start of a flat roof.
+        // External spans are limited to regions unsupported by the prior slice.
+        if i > job.bottom && i+job.top == sections.len() && job.top > 0 && job.density < 1.0 && (sections[i-1].paths == sections[i].paths || diff(fill,sections[i-1].paths).is_empty()) {
+            if flat && !skin.is_empty() && skin==fill {
+                if fill_box(sections[i].paths,0.0) is .Some(box) {
+                    let (placed,origin) = placed_fill(box,plan,part)
+                    let bridge = if job.pattern=="grid" && job.density>0.0 && i>job.bottom+1 && sections[i].paths==sections[i-1].paths {
+                        grid_bridge(placed,origin,job.sparse_width-correction,job.density,margin)
+                    } else { 0.0f32 }
+                    let fitted = solid_rect(mut lines,placed,margin,0.45,i%2==1,.Bridge,false,origin,false,bridge)
+                    if fitted>0.0 { solid_width = adjusted_width(0.4,layer_h(plan,i),fitted,true) }
+                }
+            }
+            if solid_width==0.0 { hatch(mut lines,skin,skin_angle,wide_bridge_pitch(job,layer_h(plan,i)),.Bridge) }
+        } else {
+            if i > 0 && sections[i-1].paths != sections[i].paths {
+                let unsupported = diff(skin,sections[i-1].paths)
+                // The reserved window now contains the two ledges or film.
+                // Only the small central opening remains below the round wall.
+                if !sections[i-1].seats.is_empty() {subtract_windows(mut unsupported,sections[i-1].seats)}
+                if !unsupported.is_empty() {
+                    hatch(mut lines,unsupported,0.0,wide_bridge_pitch(job,layer_h(plan,i)),.Bridge)
+                    skin = skin_remainder(skin,unsupported,check_skin || recovered || solid_core,mut bridge_repair)
+                }
+            }
+            if flat && !skin.is_empty() && skin==fill {
+                if fill_box(sections[i].paths,0.0) is .Some(box) {
+                    let (placed,origin) = placed_fill(box,plan,part)
+                    let start = lines.len()
+                    let fitted = solid_rect(mut lines,placed,margin,pitch,i%2==1,.Skin,top_surface,origin,top_surface || i==0 || (i+2==sections.len() && job.top>=2),0.0)
+                    if fitted>0.0 && top_surface && job.classic_walls && job.monotonic_line {
+                        finish_surface(mut lines,mut arcs,mut wipes,start,placed,origin,margin,pitch,layer_h(plan,i),job)
+                    }
+                    if fitted>0.0 { solid_width = if top_surface { w } else { adjusted_width(w,layer_h(plan,i),fitted,false) } }
+                }
+            }
+            if solid_width==0.0 && flat && !top_surface && loops==2 && job.classic_walls && !plan.tools.preview_only &&
+               !sections[i].bores.is_empty() && !skin.is_empty() && core.is_empty() &&
+               (skin==fill || (diff(fill,skin).is_empty() && diff(skin,fill).is_empty())) {
+                let fitted=drilled_solid(mut lines,sections[i],plan,part,margin,inset-outer*0.5,outer,pitch,i%2==1)
+                if fitted>0.0 {solid_width=adjusted_width(w,layer_h(plan,i),fitted,false)}
+            }
+            if solid_width==0.0 { hatch(mut lines,skin,skin_angle,pitch,.Skin) }
+        }
+        if !job.intent.paths.is_empty() {place_load_paths(mut lines,mut core,shell,job.intent,plan.parts[part],pitch,i)}
+        if (job.collar > 0.0 || job.ties > 0.0) && !core.is_empty() {
+            let holes = bores(sections[i].paths)
+            if !holes.is_empty() {
+                let clearance = pitch*job.walls.to_f64()
+                if job.ties > 0.0 {
+                    let bands = tie_mask(holes,job.ties,clearance,plan.parts[part].angle)
+                    hatch(mut lines,inside(core,bands),plan.parts[part].angle,pitch,.Tie)
+                    core = diff(core,bands)
+                }
+                if job.collar > 0.0 {
+                    let mask = offset(holes,job.collar+clearance)
+                    hatch(mut lines,inside(core,mask),angle,pitch,.Collar)
+                    core = diff(core,mask)
+                }
+            }
+        }
+        let z = layer_z(plan,i)-0.5*layer_h(plan,i)
+        for zone in job.zones {
+            if z >= zone.z0 && z < zone.z1 && !core.is_empty() {
+                let mask = disk(zone,job.bed)
+                hatch(mut lines,inside(core,mask),zone.angle,pitch/zone.density,.Local)
+                core = diff(core,mask)
+            }
+        }
+        if job.density > 0.0 {
+            let spacing = (if i == 0 { w } else { job.sparse_width } - correction)/job.density
+            if job.pattern == "grid" {
+                let linked = false
+                if flat && i>0 && loops==2 && job.classic_walls && angle==45.0 && !plan.tools.preview_only &&
+                   !sections[i].bores.is_empty() && !core.is_empty() && (core==fill || (diff(fill,core).is_empty() && diff(core,fill).is_empty())) {
+                    // Clipping against adjacent layers can rotate the starting vertex of a through-hole.
+                    let sparse=job.sparse_width-correction
+                    let inset=solid_inset(outer,inner,pitch,correction,loops,0.0,false)+(sparse*50000.0).floor()
+                    let roof=perforated_roof(mut lines,mut arcs,mut wipes,sections,i,plan,part,job,pitch,correction,tol)
+                    if roof>0.0 {
+                        solid_width=roof
+                        linked=true
+                    } else {
+                        linked=perforated_grid(mut lines,mut arcs,sections[i].paths,sections[i].bores,plan,part,inset,outer,sparse,job.density,i%2==1,tol)
+                    }
+                }
+                if job.machine=="x1c" && !job.experimental && i>0 && core==fill && walls.len()==loops {
+                    let wall_pitch = (if loops==1 { outer } else { inner })-correction
+                    let overlap = 0.15*(wall_pitch+pitch)*0.5
+                    let sparse = job.sparse_width-correction
+                    let tolerance = if job.arc_fitting { 0.04f64 } else { job.arc_tolerance }
+                    let edge = (wall_pitch+sparse)*0.5-overlap+residue
+                    if flat && job.roof_shell && job.single_top && i>job.bottom && job.top>0 &&
+                       i+job.top+1==sections.len() && job.density<1.0 && loops>=2 && angle==45.0 &&
+                       (layer_h(plan,i)-0.2).abs()<1e-6 && !lines.is_empty() {
+                        if fill_box(sections[i].paths,0.0) is .Some(box) {
+                            let straight = true
+                            for k in i-1..sections.len() {
+                                if sections[k].paths!=sections[i].paths { straight = false; break }
+                            }
+                            if straight {
+                                let outside = solid_inset(outer,inner,pitch,correction,loops,0.0,true)
+                                let inside_edge = solid_inset(outer,inner,pitch,correction,loops,0.0,false)+(pitch*100000.0).floor()+10.0
+                                let (placed,origin) = placed_fill(box,plan,part)
+                                solid_width = roof_grid(mut lines,placed,origin,outside,inside_edge,inner,sparse,job.density,job.seam_gap*0.004,i%2==1,tolerance,job.roof_path=="cooled")
+                                linked = solid_width>0.0
+                            }
+                        }
+                    }
+                    if !linked && flat && angle==45.0 {
+                        if fill_box(sections[i].paths,0.0) is .Some(box) {
+                            let (placed,origin) = placed_fill(box,plan,part)
+                            let inset = (solid_inset(outer,inner,pitch,correction,loops,0.0,false)+(sparse*50000.0).floor())*0.00001
+                            if placed.w.min(placed.h)>2.0*inset+sparse {
+                                let grid_box = InfillBox { x:placed.x+inset,y:placed.y+inset,w:placed.w-2.0*inset,h:placed.h-2.0*inset }
+                                let ends = Vec.new<XY>()
+                                diagonal_chords(mut ends,grid_box,sparse,job.density,origin)
+                                let runs=Vec.new<Stroke>()
+                                if grid_trails(mut runs,grid_box,sparse,i%2==1,ends,.Some(origin),tolerance) {
+                                    let center=solid_inset(outer,inner,pitch,correction,loops,0.0,true)*0.00001-wall_pitch*0.5
+                                    linked=route_grid(mut lines,runs,[],placed,center,wall_pitch+correction)
+                                }
+                            }
+                        }
+                    }
+                    if !linked {
+                        if fill_box(shell,edge) is .Some(box) {
+                            linked = connected_grid(mut lines,box,angle,sparse,job.density,i%2==1)
+                        }
+                    }
+                }
+                if !linked {
+                    for j in 0..2u64 { hatch(mut lines,core,angle+j.to_f64()*90.0,2.0*spacing,.Core) }
+                }
+            } else if job.pattern == "cubic" {
+                let delta = layer_z(plan,i)*0.5f64.sqrt()
+                for j in 0..3u64 {
+                    shifted_hatch(mut lines,core,angle+j.to_f64()*60.0,3.0*spacing,.Core,if j == 1 { -delta } else { delta },false)
+                }
+            } else if job.pattern=="graded" && job.experimental {
+                graded_contours(mut lines,core,if i==0 {w-correction} else {job.sparse_width-correction},spacing,angle,i)
+            } else if job.pattern=="staggered" {
+                // A complete angle cycle repeats half a pitch off the
+                // previous one. Keep the skins and wall Z grid unchanged.
+                shifted_hatch(mut lines,core,angle,spacing,.Core,stagger_shift(job,i,spacing),true)
+            } else { shifted_hatch(mut lines,core,angle,spacing,.Core,0.0,job.pattern == "zig-zag") }
+        }
+    }
+    Layer { part, wipes:move wipes, lines: move lines, arcs: move arcs, angle, lost, solid_width, solid_core, fine_inset, trimmed_corners,wall_check:move wall_check,folded_walls,skin_repair,bridge_repair }
+}
+
+// Carry overhangs downwards, with a one-layer release gap and XY clearance.
+struct Supports { root_study:RootStudy=RootStudy{}, low_targets:Vec<Vec<RoofStrip>> = [], canopy:CanopyReport=CanopyReport{}, hybrid:Vec<HybridLayer> = [], report:HybridReport=HybridReport{}, folds:Vec<Vec<WallMark>> = [], targets:Vec<Vec<RoofStrip>> = [], masks: Vec<Vec<i64>>, overhangs: Vec<u64> }
+struct Clearance { source:Vec<RoofStrip> = [], need: Vec<i64>, keepout: Vec<i64> }
+
+fn clearance(sections: [Section], job: Job, step: f64, i: u64) -> Clearance {
+    let need = Vec.new<i64>()
+    let keepout = Vec.new<i64>()
+    if i+1 < sections.len() && sections[i+1].paths != sections[i].paths {
+        need = diff(sections[i+1].paths,offset(sections[i].paths,step))
+    }
+    if job.support && !need.is_empty() {
+        // Restore the full overhang after thresholding as in Studio's
+        // automatic normal supports. Clipping to the model above prevents
+        // the dilation from growing into neighboring voids.
+        let restored=diff(inside(offset(need,step),sections[i+1].paths),sections[i].paths)
+        if !restored.is_empty() {need=move restored}
+        keepout = offset(sections[i].paths,job.width)
+    }
+    if !sections[i].seats.is_empty() {subtract_windows(mut need,sections[i].seats)}
+    Clearance { need: move need, keepout: move keepout }
+}
+
+fn pillars(sections: [Section], job: Job, step: f64) -> Supports needs { std.tasks.Tasks } {
+    routed_pillars(sections,job,step,[])
+}
+
+fn routed_pillars(sections:[Section],job:Job,step:f64,axes:Vec<PinAudit>) -> Supports needs {std.tasks.Tasks} {
+    let masks = Vec.new<Vec<i64>>()
+    for _ in sections { masks.push([]) }
+    let carry = Vec.new<i64>()
+    let overhangs = Vec.new<u64>()
+    let checks = std.tasks.par_map_dynamic(sections,2) { s => clearance(sections,job,step,s.index) }
+    if job.support && rib_base(job.support_base) {return support_ribs(sections,checks,job)}
+    if job.support && job.support_base=="canopy" {
+        for p in job.roof_pins {
+            if p.rotation!=0 && p.layer<=sections.len() {
+                checks[p.layer-2].source=source_roof(sections,job,step,p)
+            }
+        }
+        return canopy_supports(sections,checks,job)
+    }
+    if job.support && job.support_base=="strand" {
+        for request in job.pin_routes {
+            if request.support_extra_mm>0.0 {
+                return strand_supports(sections,checks,job,support_reservations(axes,job.pin_routes))
+            }
+        }
+        return strand_supports(sections,checks,job,axes)
+    }
+    if job.support && job.support_base=="fold" {return folded_supports(sections,checks)}
+    let j = sections.len()-1
+    while j > 0 {
+        let i = j-1
+        if !checks[i].need.is_empty() { overhangs.push(i) }
+        if job.support {
+            // The overhang at j+1 leaves layer j free. Enforce XY
+            // clearance where support actually prints, on layer i.
+            // Trimming against j's keepout early fragments steep slopes
+            // into separated strips too narrow for a single bead.
+            let added = !checks[j].need.is_empty()
+            let fine=job.support_base=="column"
+            if added {
+                carry=if fine {union_of(carry,support_grid(checks[j].need))} else {union_of(carry,checks[j].need)}
+            }
+            if !carry.is_empty() {
+                if !checks[i].keepout.is_empty() {
+                    carry=if fine {diff(carry,support_grid(checks[i].keepout))} else {diff(carry,checks[i].keepout)}
+                } else if added || sections[i].paths != sections[j].paths {
+                    let block=offset(sections[i].paths,job.width)
+                    carry=if fine {diff(carry,support_grid(block))} else {diff(carry,block)}
+                }
+                masks[i] = if fine {support_rounded(carry)} else if job.support_base=="release" && i>0 && sections[i-1].paths!=sections[i].paths {
+                    wide_release(carry,sections[i-1].paths)
+                } else {carry.clone()}
+            }
+        }
+        j = i
+    }
+    let result=Supports{masks:move masks,overhangs}
+    if job.experimental && job.support && job.machine=="x1c" {
+        let unused=FoldField{top:[],stop:[]}
+        for i in 0..checks.len() {
+            if i+1<checks.len() {result.targets.push(fold_scan(checks[i+1].need,mut unused,false))}
+            else {result.targets.push([])}
+        }
+    }
+    if job.support_base=="hybrid" {
+        let stack=std.tasks.par_map_dynamic(sections,2) { s =>
+            if s.index==0 {HybridLayer{}} else {hybrid_layer(result.masks[s.index],result.targets[s.index])}
+        }
+        result.report=hybrid_branch(mut stack)
+        if stack.len()>1 && result.targets[0].is_empty() && result.masks[0]==result.masks[1] {
+            let base=hybrid_foot(result.masks[0],stack[1].rails,mut result.report)
+            stack[0]=move base
+        }
+        result.hybrid=move stack
+    }
+    move result
+}
+
+test "axis changes rotate the original load into the print plane" {
+    let force = V { x: 0.0, y: 0.0, z: 1.0 }
+    assert rotate(force,2).x == -1.0
+    assert rotate(force,2).z == 0.0
+    assert rotate(force,3).x == 1.0
+}
+
+test "annulus scan lines stay outside the void" {
+    let polygons: Vec<i64> = [4,0,0,20000,0,20000,20000,0,20000,
+                              4,5000,5000,5000,15000,15000,15000,15000,5000]
+    let lines = Vec.new<Stroke>()
+    hatch(mut lines,polygons,0.0,0.45,.Core)
+    assert lines.len() > 50
+    for line in lines {
+        if line.a.y > 5.0 && line.a.y < 15.0 {
+            assert line.a.x.max(line.b.x) <= 5.0 || line.a.x.min(line.b.x) >= 15.0
+        }
+    }
+}
+
+fn append_channel(mut lines:Vec<Stroke>,gap:Vec<Stroke>) {
+    if !gap.is_empty() && !lines.is_empty() {
+        let pos = lines[lines.len()-1].b
+        let n = gap.len()
+        if dist(pos,gap[0].a)<=dist(pos,gap[n-1].b) {
+            for line in gap { lines.push(line) }
+        } else {
+            for j in 0..n {
+                let line = gap[n-1-j]
+                lines.push(Stroke { a:line.b,b:line.a,kind:.Gap,width:line.width })
+            }
+        }
+    }
+}

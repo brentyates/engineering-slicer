@@ -1,0 +1,336 @@
+namespace engineering_slicer
+
+// A medial vertex owns three ribs, one towards each contact. The
+// intervening edges join another vertex or end at a polygon corner.
+@derive(Copy)
+struct RibFlow {
+    width:f64=0.0, shift:f64=0.0, inner:f64=0.0,
+    up:f64=0.0, down:f64=0.0, snapped:bool=false
+}
+
+fn rib_has(q:RibVertex,i:u64) -> bool {
+    q.a==i || q.b==i || q.c==i
+}
+
+fn rib_link(a:RibVertex,b:RibVertex) -> bool {
+    let first=rib_has(b,a.a)
+    let second=rib_has(b,a.b)
+    (first && second) || ((first || second) && rib_has(b,a.c))
+}
+
+fn rib_order(nodes:Vec<RibVertex>) -> Vec<u64> {
+    let order=Vec.new<u64>()
+    for i in 0..nodes.len() {
+        order.push(i)
+        let j=i
+        while j>0 && nodes[order[j-1]].radius>nodes[i].radius {
+            order[j]=order[j-1]
+            j-=1
+        }
+        order[j]=i
+    }
+    move order
+}
+
+fn rib_lerp(peak:f64,low:f64,t:f64) -> f64 {
+    (t*peak+((1.0-t).to_f32()*low.to_f32()).to_f64()).floor()
+}
+
+// SkeletalTrapezoidation::propagateBeadingsDownward. Each edge
+// contributes its integer length. A merge starts a new source with
+// independent, truncated width and toolpath position.
+fn rib_downhill(peak:RibFlow,low:RibFlow,step:f64) -> RibFlow {
+    let total=(peak.down+step+low.up).min(40000.0)
+    if low.width==0.0 || low.up>=total {
+        let next=peak
+        next.down+=step
+        return next
+    }
+    let t=(low.up.to_f32()/total.to_f32()).to_f64()
+    RibFlow{width:rib_lerp(peak.width,low.width,t),shift:rib_lerp(peak.shift,low.shift,t),inner:peak.inner}
+}
+
+fn rib_flows(nodes:Vec<RibVertex>,arcs:Vec<Vec<RibArc>>,pitch:f64,h:f64) -> Vec<RibFlow> {
+    let n=nodes.len()
+    if arcs.len()!=n {return []}
+    let minimum=bead_minimum(pitch,h)
+    let flows=Vec.new<RibFlow>()
+    let order=rib_order(nodes)
+    let (cap,unused)=std.f64.sin_cos(std.f64.PI/36.0)
+    let links=0u64
+    for i in 0..n {
+        let a=nodes[i]
+        let center=false
+        let maximum=true
+        for arc in arcs[i] {
+            let j=arc.to
+            let b=nodes[j]
+            if j>i {links+=1}
+            if b.radius>a.radius {maximum=false}
+            if (b.radius-a.radius).abs()<cap*dist(a.center,b.center).floor() {center=true}
+        }
+        let r=a.radius
+        let f=RibFlow{}
+        if center || maximum {
+            if r<minimum {f.width=(2.0*r).max(34000.0);f.shift=r}
+            else if r<pitch+minimum*0.5 {f.width=r;f.shift=(r*0.5).floor()}
+            else if r<pitch+minimum {f.width=pitch;f.shift=(pitch*0.5).floor()}
+            else if r<2.0*pitch {f.width=pitch;f.shift=(pitch*0.5).floor();f.inner=r-pitch}
+            else {return []}
+        }
+        flows.push(f)
+    }
+    if links+1!=n {return []}
+    // A noncentral uphill stretch between two known two-bead regions
+    // still takes its local radii (filterNoncentralRegions).
+    for i in order {
+        if flows[i].width==0.0 || flows[i].width!=nodes[i].radius {continue}
+        let trail=Vec.new<u64>()
+        let current=i
+        while true {
+            let next=n
+            for arc in arcs[current] {
+                if nodes[arc.to].radius<=nodes[current].radius {continue}
+                if next!=n {next=n;break}
+                next=arc.to
+            }
+            if next==n {break}
+            let r=nodes[next].radius
+            if flows[next].width!=0.0 {
+                if flows[next].width==r {
+                    for k in trail {
+                        let local=nodes[k].radius
+                        flows[k]=RibFlow{width:local,shift:(0.5*local).floor()}
+                    }
+                }
+                break
+            }
+            trail.push(next)
+            current=next
+        }
+    }
+    for i in order {
+        let a=nodes[i]
+        if flows[i].width==0.0 {continue}
+        for arc in arcs[i] {
+            let j=arc.to
+            if flows[j].width>0.0 || nodes[j].radius<=a.radius {continue}
+            let f=flows[i]
+            f.up+=dist(a.center,nodes[j].center).floor()
+            flows[j]=f
+        }
+    }
+    order.reverse()
+    for i in order {
+        let a=nodes[i]
+        let peak=flows[i]
+        for arc in arcs[i] {
+            let j=arc.to
+            let b=nodes[j]
+            if b.radius>=a.radius {continue}
+            let f=flows[j]
+            if f.width>0.0 && f.up==0.0 {continue}
+            let step=dist(a.center,b.center).floor()
+            flows[j]=rib_downhill(peak,f,step)
+        }
+    }
+    // generateJunctions snaps an offset that falls within 0.005 mm
+    // of the peak to the centerline. Keep the propagated bead width.
+    for i in 0..n {
+        let delta=nodes[i].radius-flows[i].shift
+        if delta>0.0 && delta<500.0 {
+            flows[i].shift=nodes[i].radius
+            flows[i].snapped=true
+        }
+    }
+    move flows
+}
+
+// Order the closest sites clockwise. A reflex point lies immediately
+// before the outgoing segment in polygon order.
+fn rib_position(id:u64,n:u64) -> u64 {
+    if id<n {2*id+1} else {2*(id-n)}
+}
+
+fn next_contact(v:RibVertex,site:u64,n:u64) -> u64 {
+    if v.c==v.a {return if site==v.a {v.b} else {v.a}}
+    let left=if v.a==site {v.b} else {v.a}
+    let right=if v.c==site {v.b} else {v.c}
+    let pos=rib_position(site,n)+2*n
+    if (pos-rib_position(left,n))%(2*n)<(pos-rib_position(right,n))%(2*n) {left} else {right}
+}
+
+fn rib_boundary(p:Vec<XY>,a:u64,b:u64) -> Option<XY> {
+    let n=p.len()
+    if a>=n {return .Some(p[a-n])}
+    if b>=n {return .Some(p[b-n])}
+    if a==(b+1)%n {return .Some(p[a])}
+    .None
+}
+
+fn rib_loop(p:Vec<XY>,nodes:Vec<RibVertex>,arcs:Vec<Vec<RibArc>>,flows:Vec<RibFlow>,pitch:f64,inner:bool) -> Vec<BeadPoint> {
+    let n=nodes.len()
+    if n==0 || n!=arcs.len() || n!=flows.len() {return []}
+    let offsets=Vec.new<f64>()
+    let start=n
+    let count=0u64
+    for i in 0..n {
+        let f=flows[i]
+        let offset=if inner {pitch+(f.inner*0.5).floor()} else {f.shift}
+        let active=if inner {f.inner>0.0} else {f.width>0.0}
+        // A snapped pair of contacts still belongs to its loop. Both
+        // project onto the center but the rib beyond may be distinct.
+        if active && (offset<nodes[i].radius || (!inner && f.snapped)) {
+            offsets.push(offset)
+            if nodes[i].a!=nodes[i].c {start=i}
+            count+=if nodes[i].a==nodes[i].c {2} else {3}
+        } else {offsets.push(0.0)}
+    }
+    if start==n {return []}
+    let path=Vec.new<BeadPoint>()
+    let i=start
+    let first=nodes[i].a
+    let site=first
+    let previous=n
+    for k in 0..count {
+        let v=nodes[i]
+        let width=if inner {flows[i].inner} else {flows[i].width}
+        let next=next_contact(v,site,p.len())
+        let foot=rib_foot(rib_site(p,site),v.center)
+        path.push(BeadPoint{at:bead_joint(v.center,foot,v.radius,0.0,offsets[i]),width})
+        let neighbor=n
+        for arc in arcs[i] {
+            let j=arc.to
+            if v.a==v.c && j==previous {continue}
+            if (arc.a==site && arc.b==next) || (arc.b==site && arc.a==next) {
+                if neighbor!=n {return []}
+                neighbor=j
+            }
+        }
+        previous=i
+        if neighbor<n && offsets[neighbor]>0.0 {
+            i=neighbor
+        } else {
+            let point=v.center
+            let w=width
+            if neighbor==n {
+                let .Some(q)=rib_boundary(p,site,next) else {return []}
+                point=bead_joint(v.center,q,v.radius,0.0,offsets[i])
+            } else {
+                let other=nodes[neighbor]
+                if other.radius<=offsets[i] && (inner || flows[neighbor].shift!=other.radius) {
+                    point=bead_joint(v.center,other.center,v.radius,other.radius,offsets[i])
+                } else if !inner && flows[neighbor].shift==other.radius {
+                    point=other.center
+                    w=flows[neighbor].width
+                } else {return []}
+            }
+            path.push(BeadPoint{at:point,width:w})
+            site=next
+        }
+        if i==start && site==first && k+1!=count {return []}
+    }
+    if i!=start || site!=first {return []}
+    move path
+}
+
+// Start the outer loop at the end of the first one-bead branch. The
+// next loop starts at the nearest junction to the clipped endpoint.
+fn rib_spans(raw:Vec<BeadPoint>,at:XY) -> Vec<GapSpan> {
+    if raw.len()<3 {return []}
+    let first=0u64
+    for k in 1..raw.len() {
+        if bead_dist2(raw[k].at,at)<bead_dist2(raw[first].at,at) {first=k}
+    }
+    let line=Vec.new<BeadPoint>()
+    for k in 0..=raw.len() {
+        let point=raw[(first+k)%raw.len()]
+        // The adjacent segment and point cells can project their
+        // common contact to opposite sides of an integer coordinate.
+        if !line.is_empty() && bead_dist2(line[line.len()-1].at,point.at)<=5.0 {line.truncate(line.len()-1)}
+        line.push(point)
+    }
+    if line.len()<4 {return []}
+    // The seam can fall inside a cluster of coincident contacts.
+    // Close on the retained point before clipping the loop end.
+    let last=line.len()-1
+    if bead_dist2(line[0].at,line[last].at)<=5.0 {line[last]=line[0]}
+    band_spans(reduce_junctions(line,false))
+}
+
+struct BranchPaths {
+    arm:Vec<GapSpan>,side:Vec<BeadPoint>,outer:Vec<GapSpan>,inner:Vec<GapSpan>
+}
+
+// Two open arms, a continuous two-bead band and one four-bead
+// maximum. Reject additional forks and disconnected islands.
+fn branch_paths(p:Vec<XY>,pitch:f64,h:f64) -> Option<BranchPaths> {
+    let nodes=medial_vertices(p)
+    if nodes.is_empty() {return .None}
+    let arcs=rib_graph(p,mut nodes)
+    let flows=rib_flows(nodes,arcs,pitch,h)
+    if flows.is_empty() {return .None}
+    let arms=rib_arms(nodes,arcs,flows)
+    if arms.len()!=2 {return .None}
+    let first=if arms[0][0].at.x<arms[1][0].at.x {0u64} else {1u64}
+    let along=reduce_junctions(arms[first],false)
+    let side=reduce_junctions(arms[1-first],false)
+    if side.len()!=4 || along.len()<3 {return .None}
+    for k in 1..along.len() {
+        if along[k].at.x<=along[k-1].at.x {return .None}
+    }
+    // One speed transition. Reject a second width group on this arm.
+    let low=side[0].width
+    let high=low
+    for point in side {low=low.min(point.width);high=high.max(point.width)}
+    if high-low>5000.0 {return .None}
+    let arm=band_spans(along)
+    if arm.is_empty() {return .None}
+    let fork=along[0].at
+    let turn=side[0].at
+    let rim=rib_loop(p,nodes,arcs,flows,pitch,false)
+    let outer=rib_spans(rim,fork)
+    if outer.is_empty() || bead_dist2(outer[0].a,fork)>1.0 {return .None}
+    let contact=false
+    for span in outer {
+        if bead_dist2(span.a,turn)<=1.0 {contact=true;break}
+    }
+    if !contact {return .None}
+    let core=rib_loop(p,nodes,arcs,flows,pitch,true)
+    let inner=rib_spans(core,outer[outer.len()-1].b)
+    if inner.is_empty() {return .None}
+    .Some(BranchPaths{arm:move arm,side:move side,outer:move outer,inner:move inner})
+}
+
+// One-bead arms join a two-bead outline where a propagated offset
+// reaches the centerline. Follow each attached chain to its free tip.
+fn rib_arms(nodes:Vec<RibVertex>,arcs:Vec<Vec<RibArc>>,flows:Vec<RibFlow>) -> Vec<Vec<BeadPoint>> {
+    let n=nodes.len()
+    let arms=Vec.new<Vec<BeadPoint>>()
+    if flows.len()!=n || arcs.len()!=n {return []}
+    for i in 0..n {
+        if flows[i].shift>=nodes[i].radius {continue}
+        for edge in arcs[i] {
+            let j=edge.to
+            if flows[j].shift!=nodes[j].radius {continue}
+            let last=i
+            let path=Vec.new<BeadPoint>()
+            while j<n {
+                if path.len()>=n {return []}
+                path.push(BeadPoint{at:nodes[j].center,width:flows[j].width})
+                let next=n
+                for arc in arcs[j] {
+                    let k=arc.to
+                    if k==last || flows[k].shift>nodes[k].radius {continue}
+                    if flows[k].shift!=nodes[k].radius || next!=n {return []}
+                    next=k
+                }
+                last=j
+                j=next
+            }
+            if path.len()<2 {return []}
+            arms.push(move path)
+        }
+    }
+    move arms
+}

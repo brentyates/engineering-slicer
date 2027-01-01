@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+// Only cancel coincident, oppositely wound binary STL triangles. Keep
+// each surviving record (including normal, attributes and order) intact.
+@derive(Copy,Eq,Hash)
+struct FacetKey { a:u64,b:u64,c:u64 }
+
+@derive(std.Json)
+struct OpposedPair { first:u64,second:u64 }
+
+@derive(std.Json)
+struct Cleanup {
+    from_project:bool=false
+    source_sha256:str="",result_sha256:str="",geometry_sha256:str=""
+    examples:Vec<OpposedPair> = []
+    input_triangles:u64, output_triangles:u64=0, opposed_pairs:u64=0
+    source_mm3:f64=0.0, result_mm3:f64=0.0
+}
+
+fn facet_key(t:Tri,mut ids:Map<Key,u64>) -> FacetKey {
+    let v=[0u64,0u64,0u64]
+    let i=0u64
+    for p in [t.a,t.b,t.c] {
+        let k=source_key(p)
+        if ids.lookup(k) is .Some(id) {v[i]=id}
+        else {v[i]=ids.len();ids.insert(k,v[i])}
+        i+=1
+    }
+    let start=0u64
+    for j in 1..3u64 {if v[j]<v[start] {start=j}}
+    FacetKey{a:v[start],b:v[(start+1)%3],c:v[(start+2)%3]}
+}
+
+fn facet_volume(t:Tri) -> f64 {
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    (t.a.x*n.x+t.a.y*n.y+t.a.z*n.z)/6.0
+}
+
+fn checked_cleanup(bytes:[u8],mut out:std.bytes.Bytes) -> (Cleanup,Mesh) needs {std.sys.Stdio} fails {std.Malformed} {
+    let original=read_mesh(bytes)?
+    let count=(bytes.len()-84)/50
+    let result=Cleanup{input_triangles:count}
+    let ids=Map.with_capacity<Key,u64>(count/2+8)
+    let bounds=joint_box(original.faces[0])
+    let seen=Map.with_capacity<FacetKey,u64>(count)
+    let drop=Set.new<u64>()
+    for i in 0..count {
+        let at=96+i*50
+        let t=Tri{a:vertex(bytes,at),b:vertex(bytes,at+12),c:vertex(bytes,at+24)}
+        bounds=joint_union(bounds,joint_box(t))
+        result.source_mm3+=facet_volume(t)
+        let key=facet_key(t,mut ids)
+        if key.a==key.b || key.b==key.c || key.c==key.a {reject("Degenerate triangle at record ${i+1}")?}
+        if seen.contains(key) {reject("Same-winding duplicate at record ${i+1}. Inspect the mesh.")?}
+        seen.insert(key,i)
+        if seen.lookup(FacetKey{a:key.a,b:key.c,c:key.b}) is .Some(j) {
+            let _a=drop.insert(i)
+            let _b=drop.insert(j)
+            result.opposed_pairs+=1
+            if result.examples.len()<12 {result.examples.push(OpposedPair{first:j+1,second:i+1})}
+        }
+    }
+    if result.opposed_pairs==0 {reject("No exact opposite face pairs found. No output written.")?}
+    result.output_triangles=count-drop.len()
+    out.push_bytes(bytes[..80])
+    out.push_u32_le(result.output_triangles.to_u32())
+    let retained=JointBox{lo:V{x:1e9,y:1e9,z:1e9},hi:V{x: -1e9,y: -1e9,z: -1e9}}
+    for i in 0..count {
+        if drop.contains(i) {continue}
+        let at=84+i*50
+        out.push_bytes(bytes[at..at+50])
+        let kept=Tri{a:vertex(bytes,at+12),b:vertex(bytes,at+24),c:vertex(bytes,at+36)}
+        retained=joint_union(retained,joint_box(kept))
+        result.result_mm3+=facet_volume(kept)
+    }
+    let repaired=read_mesh(out)?
+    validate(repaired)?
+    if length(sub(bounds.lo,retained.lo))!=0.0 || length(sub(bounds.hi,retained.hi))!=0.0 ||
+       !paired_source(repaired) || length(sub(original.lo,repaired.lo))!=0.0 ||
+       length(sub(original.hi,repaired.hi))!=0.0 || (result.result_mm3-result.source_mm3).abs()>0.000001 {
+        reject("Cancellation failed exact edge pairing, extent or signed volume checks. No output written.")?
+    }
+    result.source_sha256=hex_digest(std.crypto.sha256(bytes))
+    result.result_sha256=hex_digest(std.crypto.sha256(out))
+    result.geometry_sha256=mesh_digest(repaired)
+    (move result,move repaired)
+}
+
+fn cancel_opposed(bytes:[u8],mut out:std.bytes.Bytes) -> Cleanup needs {std.sys.Stdio} fails {std.Malformed} {
+    let (result,_mesh)=checked_cleanup(bytes,mut out)?
+    move result
+}
+
+fn clean_copy(o:Options,root:str) -> Cleanup needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    for k in o.data.keys_view() {if k!="model" && k!="output" && k!="dry_run" {reject("Use clean MODEL.stl -o NEW.stl")?}}
+    let path=scoped(root,opt(o,"model",""))?
+    if flag(o,"dry_run",false)? {
+        if o.data.contains("output") {reject("Use either dry_run or a new output path.")?}
+        let trial=std.bytes.Bytes.new()
+        return cancel_opposed(std.sys.Fs.read(path)?,mut trial)?
+    }
+    let dest=scoped(root,opt(o,"output",""))?
+    if !(dest.ends_with(".stl") || dest.ends_with(".STL")) || std.sys.Fs.exists(dest)? {
+        reject("Choose a new .stl path. Existing files are never overwritten.")?
+    }
+    let out=std.bytes.Bytes.new()
+    let result=cancel_opposed(std.sys.Fs.read(path)?,mut out)?
+    std.sys.Fs.write_atomic(dest,out)?
+    move result
+}

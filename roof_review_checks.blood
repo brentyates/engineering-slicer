@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+test "Hole review agrees with final slicing on both wall directions and both layer heights" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for f in ["examples/bore-y.obj","examples/recess-x.obj","examples/aligned-y.obj"] {
+            for step in ["0.20","0.12"] {
+                let o=arguments(["review-holes",f.clone(),"--experimental","--plate","supertack","--orientation","z","--layer",step.clone()])?
+                let review=review_holes_command(o,"")?
+                let scan=side_command(o,"")?
+                assert std.json.encode(review.catalog)==std.json.encode(scan)
+                assert !review.ready.is_empty() && review.blocked.is_empty()
+                assert review.ready.len()==scan.openings.len()
+                assert review.checked_layers>0 && review.checked_layers<60
+                let ids=Vec.new<str>()
+                for r in review.ready {ids.push(r.id.clone())}
+                o.data.insert("roundness_holes",std.json.encode(ids))
+                let final=execute("plan",o,"")?
+                assert std.json.encode(review.ready)==std.json.encode(final.plan.hole_roofs)
+            }
+        }
+        assert tools_list().contains("review_holes")
+    }
+}
+
+test "Hole review blocks invalid geometry before edits and still reports its original ID" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for f in ["examples/bore-thin.obj","examples/aligned-tight.obj","examples/recess-thin.obj"] {
+            let d=workspace_for(f,arguments(["studio",f.clone(),"--experimental","--orientation","z","--plate","supertack"])?)?
+            let original=std.json.encode(d.job)
+            command(mut d,"round-scan")?
+            assert d.round_scan.ready.is_empty() && !d.round_scan.blocked.is_empty()
+            let issue=d.round_scan.blocked[0].clone()
+            if f=="examples/bore-thin.obj" {assert d.round_scan.checked_layers==0 && issue.reason.contains("peak")}
+            if f=="examples/aligned-tight.obj" {assert issue.layer==60 && issue.reason.contains("clear mouth")}
+            if f=="examples/recess-thin.obj" {assert issue.layer>0 && issue.reason.contains("ambiguous")}
+            command(mut d,"round-hole-${issue.id}")?
+            assert d.status.contains(issue.reason) && d.undo.is_empty() && std.json.encode(d.job)==original
+        }
+    }
+}
+
+test "Hole review is local to the plate and never persists on a replacement mesh" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/bore-y.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--experimental","--orientation","z","--plate","supertack"])?)?
+        command(mut d,"round-scan")?
+        let id=d.round_scan.ready[0].id.clone()
+        let op="round-hole-$id"
+        command(mut d,op)?
+        assert d.job.roundness_holes.len()==1 && d.round_scan.catalog.checked
+        command(mut d,"round-clear")?
+        assert d.job.roundness_holes.is_empty() && d.round_scan.catalog.checked
+        command(mut d,op)?
+        history(mut d,true)?
+        assert !d.round_scan.catalog.checked && d.job.roundness_holes.is_empty()
+        history(mut d,false)?
+        assert !d.round_scan.catalog.checked && d.job.roundness_holes.len()==1
+        command(mut d,"round-scan")?
+        let form=Upload{name:"bore-x.obj",bytes:std.sys.Fs.read("examples/bore-x.obj")?.clone()}
+        load_document(mut d,form.clone(),false,false,false)?
+        assert d.job.roundness_holes.is_empty() && !d.round_scan.catalog.checked
+        let stale:Option<()> = try command(mut d,op)
+        assert stale.is_none() && d.job.roundness_holes.is_empty()
+        command(mut d,"round-scan")?
+        assert d.round_scan.ready[0].label=="X1"
+    }
+}
+
+test "Hole review discards cached geometry before final slicing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/aligned-x.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--experimental","--orientation","z","--plate","supertack"])?)?
+        command(mut d,"round-scan")?
+        let stored=std.json.encode(d.round_scan)
+        let a=d.round_scan.ready[0].id.clone()
+        let b=d.round_scan.ready[1].id.clone()
+        command(mut d,"round-hole-$a")?
+        command(mut d,"round-hole-$b")?
+        assert d.job.roundness_holes.len()==2 && std.json.encode(d.round_scan)==stored
+        d.round_scan.ready[0].peak_z_mm=999.0
+        d.round_scan.catalog.openings.clear()
+        slice_plate(mut d)?
+        assert d.plan.hole_roofs.len()==2 && d.plan.hole_roofs[0].peak_z_mm<15.0
+        assert d.plan.hole_roofs[0].changed_layers==14
+    }
+}

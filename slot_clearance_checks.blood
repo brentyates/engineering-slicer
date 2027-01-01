@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+test "contact landings slot gap controls only the chosen first layer strokes" {
+    provide {std.sys.Host} {
+        let opts=arguments(["plan","examples/ledge.obj","--experimental","--plate","supertack","--support","--support-base","slim_ribs","--brim-type","slotted_landings","--slot-gap-mm","0.11"])?
+        let job=to_job(opts,"plan","balanced")?
+        let a=XY{x:128.56,y:124.96}
+        let b=XY{x:128.56,y:128.16}
+        let c=XY{x:127.0,y:128.0}
+        let d=XY{x:130.0,y:128.0}
+        let floor=Layer{part:0,lines:[],arcs:[],angle:0.0,lost:false}
+        for m in [test_slot_rib(128.0),test_slot_rib(129.12)] {floor.lines.push(Stroke{a:m.a,b:m.b,kind:.Support})}
+        let roof=Layer{part:0,lines:[Stroke{a:c,b:d,kind:.Wall,seam:true}],arcs:[],angle:0.0,lost:false}
+        let t=LandingTab{handle:a,tip:b,bed_clearance_mm:0.56,upper_clearance_mm:0.56}
+        let plain=LandingTab{handle:XY{x:124.0,y:124.96},tip:XY{x:124.0,y:128.16},bed_clearance_mm:2.0,upper_clearance_mm:1.0}
+        let report=LandingTabs{checked:true,slotted:1,tabs:[plain,t]}
+        let prior=0.0f64
+        for n in 6..=11u64 {
+            job.slot_gap_mm=n.to_f64()/100.0
+            size_slots(mut report,floor,roof,job)?
+            let layer=floor.clone()
+            place_landings(mut layer,report)
+            assert (report.slot_gap_mm-job.slot_gap_mm).abs()<1e-7
+            assert micron(report.slot_width_mm)==620-20*n.to_i64()
+            assert path_width(layer.lines[0],0.44)==0.0
+            let wide=wall_rate(job,layer.lines[0],0,0.2,2,0.44)
+            let thin=wall_rate(job,layer.lines[1],0,0.2,2,0.44)
+            assert thin.feed==wide.feed && (n==6 || thin.area<prior)
+            assert (n==6 && thin.area==wide.area) || (n>6 && thin.area<wide.area)
+            assert stroke_width(job,.Support,0,2,0.44)==0.50
+            prior=thin.area
+        }
+        let near=test_slot_rib(128.45)
+        floor.lines.push(Stroke{a:near.a,b:near.b,kind:.Support})
+        let collision:Option<()>=try size_slots(mut report,floor,roof,job)
+        assert collision.is_none()
+        floor.lines.truncate(2)
+        roof.lines[0].a.y=129.0
+        roof.lines[0].b.y=129.0
+        let missed:Option<()>=try size_slots(mut report,floor,roof,job)
+        assert missed.is_none()
+    }
+}
+
+test "contact landings slot readback rejects incorrect flow or annotations" {
+    provide {std.sys.Host} {
+        let opts=arguments(["plan","examples/ledge.obj","--experimental","--plate","supertack","--support","--support-base","slim_ribs","--brim-type","slotted_landings","--slot-gap-mm","0.11"])?
+        let job=to_job(opts,"plan","balanced")?
+        let a=XY{x:128.56,y:124.96}
+        let b=XY{x:128.56,y:128.16}
+        let t=LandingTab{handle:a,tip:b,bed_clearance_mm:0.56,upper_clearance_mm:0.56}
+        let report=LandingTabs{checked:true,slotted:1,slot_width_mm:0.4,tabs:[t]}
+        let rate=wall_rate(job,Stroke{a,b,kind:.Brim,width:0.4f32},0,0.20,2,0.0)
+        let bead=3.2*rate.area/(std.f64.PI*0.875*0.875)
+        let words=std.bytes.Bytes.new()
+        decimal_word(mut words,bead,100000)
+        let text=std.text.from_utf8_slice(words.view_of())?
+        let code="; FEATURE: Brim\n; LINE_WIDTH: 0.4\nG1 E.8 F1800\nG1 X128.56 Y126.16 E$text\nG1 X128.56 Y124.16 E-.76\n"
+        assert slot_readback(code,report,job,true)?==1
+        for invalid in [code.replace("0.4","0.5"),code.replace("E$text","E0.12"),code.replace("E$text","E0"),code.replace("E$text","E$text E$text"),code.replace("; FEATURE: Brim","; FEATURE: support")] {
+            let changed:Option<u64>=try slot_readback(invalid,report,job,true)
+            assert changed.is_none()
+        }
+    }
+}
+
+test "contact landings gap validation and reversible UI through project metadata" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/ledge.obj"
+        let opts=arguments(["studio",p.clone(),"--experimental","--plate","supertack","--orientation","z","--support","--support-base","slim_ribs","--brim-type","slotted_landings"])?
+        let d=workspace_for(p,opts)?
+        assert d.job.slot_gap_mm==0.0
+        for _ in 0..6u64 {command(mut d,"up51")?}
+        assert d.job.slot_gap_mm==0.11
+        let o=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        assert to_job(o,"plan","balanced")?.slot_gap_mm==0.11
+        slice_plate(mut d)?
+        assert !preview_archive(d,replay_fixture())?.is_empty()
+        command(mut d,"dn51")?
+        assert d.job.slot_gap_mm==0.10
+        command(mut d,"up50")?
+        assert d.job.slot_gap_mm==0.0 && d.job.brim_type=="landings"
+        for g in ["0.05","0.105","0.12","-1"] {
+            opts.data.insert("slot_gap_mm",g.clone())
+            let bad:Option<Job>=try to_job(opts,"plan","balanced")
+            assert bad.is_none()
+        }
+        opts.data.insert("slot_gap_mm","0.10")
+        opts.data.insert("brim_type","landings")
+        let plain:Option<Job>=try to_job(opts,"plan","balanced")
+        assert plain.is_none()
+    }
+}
+
+test "slot door replay compares both real preview exports against the CLI" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_SLOT_DOORS") else {return}
+        let scripts=x1c_scripts()?
+        for name in ["doorL","doorR"] {
+            let file="$root/$name.3mf"
+            let o=arguments(["package",file.clone(),"--experimental","--plate","supertack"])?
+            let d=workspace_for(file,o)?
+            assert d.job.brim_type=="slotted_landings" && d.job.slot_gap_mm==0.0
+            for _ in 0..5u64 {command(mut d,"up51")?}
+            slice_plate(mut d)?
+            assert d.plan.layers==847 && d.stats.landings.verified_slots==2
+            assert (d.stats.landings.slot_gap_mm-0.11).abs()<0.00001
+            let bytes=Vec.new<u8>()
+            o.data.insert("slot_gap_mm","0.11")
+            let result=execute_job("package",o,"",true,mut bytes)?
+            assert result.stats.landings.verified_slots==2
+            assert checked_plate(bytes)?==checked_plate(preview_archive(d,scripts)?)?
+            let k=d.stats.landings.tabs.len()-1
+            d.layers[0].objects[0].lines[k].width=0.50f32
+            let stale:Option<Vec<u8>>=try preview_archive(d,scripts)
+            assert stale.is_none()
+        }
+    }
+}

@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+test "fine support reserves two layers on both sides of a shelf" {
+    let cap=Section{index:0,valid:true,paths:[4,108000,40000,112000,40000,112000,60000,108000,60000]}
+    let e=Section{index:0,valid:true,paths:[]}
+    let s=[cap.clone(),e.clone(),e.clone(),e.clone(),e.clone(),e.clone(),cap.clone()]
+    assert strand_room(s,2,0,false).rows[52].is_empty()
+    assert strand_room(s,2,0,true).rows[52][0].lo==39788
+    assert strand_room(s,3,0,true).rows[52].is_empty()
+    assert strand_room(s,4,0,true).rows[52][0].hi==60212
+    assert strand_room([e.clone(),e,cap],0,0,true).rows[52][0].hi==60252
+}
+
+test "fine support clearance catches interior, thin crossings and edge contact" {
+    let a=XY{x:110.0,y:40.0}
+    let b=XY{x:110.0,y:60.0}
+    assert !strand_clear_section(a,b,[4,109000,39000,111000,39000,111000,61000,109000,61000],0.21)
+    assert !strand_clear_section(a,b,[4,109000,50100,111000,50100,111000,50101,109000,50101],0.21)
+    let near:Vec<i64>=[4,110210,40000,111000,40000,111000,60000,110210,60000]
+    assert strand_clear_section(a,b,near,0.21)
+    assert !strand_clear_section(a,b,near,0.211)
+    assert !strand_clear_section(a,b,near,0.63)
+}
+
+test "fine support rejects shifted, curved, absent and extra deposits" {
+    provide {std.sys.Host} {
+        let line=Stroke{a:XY{x:110.0,y:40.0},b:XY{x:110.0,y:60.0},kind:.Support}
+        let src="G1 X110 Y38 Z.32\n; FEATURE: support\nG1 Y58 E.2\n"
+        let code=std.bytes.Bytes.new()
+        code.push_str(src)
+        assert check_support_grid(code.view_of(),[line.clone()],2,false,0.12)?==1
+        for wrong in [src.replace(".32",".4"),src.replace("Y38","Y38.001"),src.replace("Y58","Y58.001"),
+           src.replace("G1 Y58","G2 Y58"),src.replace("E.2","E0"),"${src}G1 Y60 E.2\n"] {
+            let other=std.bytes.Bytes.new()
+            other.push_str(wrong)
+            let bad:Option<u64>=try check_support_grid(other.view_of(),[line.clone()],2,false,0.12)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "fine support angle search uses the chosen final layer center" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let m=load_model("examples/coupon.stl")?
+        let old=tilt_form(m,"plane=zx&degrees=0&min_tip_mm=0.08")?
+        assert old.report.found
+        let f=tilt_form(m,"plane=zx&degrees=0&min_tip_mm=0.08&layer=0.12")?
+        assert !f.report.found && (f.report.axial[0].tip_depth_mm-0.06).abs()<1e-6
+        for fields in ["layer=0.16","layer=0.12&min_tip_mm=0.17"] {
+            let bad:Option<TiltReview>=try tilt_form(m,fields)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "fine support preview switches explicitly, persists process and undoes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/ledge.obj"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--orientation","z","--plate","supertack","--support"])?)?
+        assert !fine_strand(d.job)
+        command(mut d,"up42")?
+        assert fine_strand(d.job) && d.job.top>=5 && d.job.bottom>=5
+        let o=arguments(["plan",p.clone(),"--experimental"])?
+        project_settings(mut o,d.job)?
+        let restored=to_job(o,"plan","balanced")?
+        assert fine_strand(restored)
+        history(mut d,true)?
+        assert d.job.support && d.job.layer==0.2 && !d.job.experimental
+    }
+}
+
+test "fine support ledge verifies actual output and preserves reach limits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/ledge.obj"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--orientation","z","--plate","supertack","--support","--support-route","short","--brim-type","no_brim","--experimental"])?)?
+        command(mut d,"up42")?
+        slice_plate(mut d)?
+        let t=d.stats.strand
+        check_fine_totals(t)?
+        assert t.verified_deposits==5616 && t.verified_planes==264
+        assert d.stats.last_support_layer==264
+        let r=d.stats.support_reach
+        assert r.requested_mm2==864.0 && r.near_mm2==852.0 && r.far_mm2==0.0 && r.below_gap_mm2==0.0
+        let scripts=replay_fixture()
+        let bytes=preview_archive(d,scripts)?
+        let report=read_x1c(move bytes,scripts,false,"")?
+        assert report.x1c_audit.scheduled_layers==299
+        d.job.min_near_mm2=853.0
+        assert reach_blocked(d.job,r)
+    }
+}

@@ -1,0 +1,95 @@
+namespace engineering_slicer
+
+test "Object masks use eight little endian bytes and reject ambiguous padding" {
+    provide {std.sys.Host} {
+        assert object_bitmap(0)=="AAAAAAAAAAA="
+        assert object_bitmap(1)=="AQAAAAAAAAA="
+        assert object_bitmap(3)=="AwAAAAAAAAA="
+        assert object_bitmap(1u64<<63)=="AAAAAAAAAIA="
+        let full=0u64
+        let sample=0u64
+        for i in 0..64u64 {
+            let bit=1u64<<i
+            full|=bit
+            if i%9==0 {sample|=bit}
+            assert decode_bitmap(object_bitmap(bit))?==bit
+            assert decode_bitmap(object_bitmap(full))?==full
+        }
+        assert object_bitmap(sample)=="AQIECBAgQIA="
+        assert object_bitmap(full)=="//////////8="
+        for bad in ["AQAAAAAAAAA","AQAAAAAAAAAA","AQAAAA!AAAA=","AAAAAAAAAIB=","AQAAAAAAAAA=="] {
+            let parsed:Option<u64>=try decode_bitmap(bad)
+            assert parsed.is_none()
+        }
+    }
+}
+
+test "Dual diagnostics split progress, model deposits, tower and object commands" {
+    provide {std.sys.Host} {
+        let body="M73 P0 R3\nM639 AwAAAAAAAAA=\n; CHANGE_LAYER\nM73 L1\n; OBJECT_ID: 9\nM624 AQAAAAAAAAA=\n; FEATURE: Inner wall\nG1 X1 E.42\nM625\n; FEATURE: Prime tower\nG1 X1 E.6\n; OBJECT_ID: 22\nM624 AgAAAAAAAAA=\nG1 X2 E.32\nM625\n"
+        let ref="; EXECUTABLE_BLOCK_START\n${body}; EXECUTABLE_BLOCK_END\n"
+        let r=Rehearsal{}
+        compare_rehearsal(mut r,body.replace("P0","P2"),ref)?
+        assert r.comparison.object_sequence_equal && r.comparison.same_deposition_visits==2 && !r.comparison.exact
+        assert r.comparison.first_instruction_without_progress==0 && r.comparison.startup_without_progress
+        let tower=Rehearsal{}
+        compare_rehearsal(mut tower,body.replace("E.6","E.5"),ref)?
+        assert tower.comparison.first_instruction_without_progress>0 && tower.comparison.same_deposition_visits==2
+        let mask=Rehearsal{}
+        compare_rehearsal(mut mask,body.replace("AQAAAA","AgAAAA"),ref)?
+        assert !mask.comparison.object_sequence_equal && mask.comparison.same_deposition_visits==2
+        let changed=Rehearsal{}
+        compare_rehearsal(mut changed,body.replace("E.32","E.33"),ref)?
+        let c=changed.comparison
+        assert c.first_changed_visit==2 && c.same_deposition_visits==1
+        assert c.first_model_difference.layer==1 && c.first_model_difference.index==1
+        assert c.first_model_difference.actual_move=="G1 X2 E.33" && c.reference_instruction=="G1 X2 E.32"
+        clear_ams_comparison(mut changed)
+        assert !changed.reference_checked && changed.comparison.actual_visits==0
+    }
+}
+
+test "Two-color reference command sequence and damaged object scope replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let dir=std.path.join(pack,"pinned05")
+        let model=std.path.join(dir,"20mm_cube.obj")
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--add",std.path.join(dir,"cube_with_hole.obj"),
+            "--filament-ids","[1,2]","--load-settings",std.path.join(dir,"two-1/settings.json")])?)?
+        slice_plate(mut d)?
+        let program=build_rehearsal(d.plan,d.job,d.layers,d.change_script,x1c_scripts()?)?
+        let b=std.bytes.Bytes.new()
+        insert_progress(mut b,program,predict_tools(program,true))
+        let text=b.to_str()?
+        let r=verify_dual(d.plan,d.job,d.layers,text)?
+        assert r.object_audit.checked && r.object_audit.instances==2 && r.object_audit.first_finish_layer==50
+        assert r.object_audit.remaining_updates==3 && r.object_audit.layer_groups==100 && r.object_audit.object_groups==150
+        compare_rehearsal(mut r,text,std.sys.Fs.read_text(std.path.join(dir,"two-1/plate_1.gcode"))?)?
+        assert r.comparison.object_sequence_equal && r.comparison.object_events==503
+        assert r.comparison.reference_visits==150 && r.comparison.actual_visits==150
+        for bad in [text.replace("M624 AQAAAAAAAAA=","M624 AgAAAAAAAAA="),text.replace("M625\n",""),
+            text.replace("M639 AQAAAAAAAAA=","M639 AwAAAAAAAAA="),text.replace("M639 AAAAAAAAAAA=",""),
+            text.replace("M624 AwAAAAAAAAA=","M624 AQAAAAAAAAA="),text.replace("G1 Z1 F30000","G1 Z.4 F30000"),
+            text.replace("G1 Z.6 F30000","G1 Z.4 F30000"),text.replace("; CP TOOLCHANGE START","M624 AQAAAAAAAAA=\n; CP TOOLCHANGE START")] {
+            assert bad!=text
+            let rejected:Option<Rehearsal>=try verify_dual(d.plan,d.job,d.layers,bad)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "Repeated lights finish together even when automatic order starts with the roof" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_AMS_CAB") else {return}
+        let path=std.path.join(root,"Roof-1-Studio-order.3mf")
+        let run=execute("plan",arguments(["plan",path,"--load-settings",std.path.join(pack,"pinned05/two-1/settings.json"),
+            "--plate","supertack","--ams-order","auto","--ams-rehearsal","true"])?,"")?
+        let a=run.stats.ams.object_audit
+        assert a.checked && a.instances==3 && a.layer_groups==165 && a.object_groups==169
+        assert a.first_finish_layer==2 && a.remaining_updates==3 && run.stats.ams.first_slot==2
+        assert remaining_ids(run.plan,2).contains("M639 BAAAAAAAAAA=")
+    }
+}

@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+fn edit_intent(mut d:Desk,op:str) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if d.preview || d.machine!="x1c" || d.plan.parts.len()!=1 || d.plan.tools.preview_only {return}
+    let active= !d.job.intent.features.is_empty()
+    if op=="scan" && !active {
+        let report=find_features(d.board,d.job,d.plan)?
+        d.catalog=move report.intent
+        d.proposals=move report.wall_options
+        d.reviewing=true
+        d.status="Found ${d.catalog.features.len()} round bores. Assign their purpose."
+        return
+    }
+    let state=snapshot(d)
+    let design=if active {d.job.intent.clone()} else {d.catalog.clone()}
+    let changed=false
+    if op=="clear" && active {
+        state.job.intent=Intent{review:d.job.intent.review.clone()}
+        apply_change(mut d,move state,"Intent cleared. Experimental mode remains on.",false)?
+        return
+    }
+    if !active && op.starts_with("fit") {
+        for k in 0..d.proposals.len() {
+            if op!="fit$k" {continue}
+            let f=d.proposals[k].feature.clone()
+            let id=feature_id(design,f.name)
+            if id>=design.features.len() {return}
+            design.features[id]=move f
+            changed=true
+            break
+        }
+    }
+    else if (op=="x" || op=="y") && design.features.is_empty() {
+        let p=d.plan.parts[0]
+        let x=if p.item.turns%2==0 {p.size.x} else {p.size.y}
+        let y=if p.item.turns%2==0 {p.size.y} else {p.size.x}
+        let dx=if op=="x" {x*0.4/p.item.scale} else {0.0}
+        let dy=if op=="y" {y*0.4/p.item.scale} else {0.0}
+        design.up=up_axis(p.axis.to_u64())
+        design.features=[Feature{name:"A",role:"anchor",x: -dx,y: -dy},Feature{name:"B",role:"anchor",x:dx,y:dy}]
+        design.paths=[LoadPath{from:"A",to:"B"}]
+        changed=true
+    } else if op=="unlink" && active {
+        design.paths.clear()
+        changed=true
+    } else if op=="link" && active && design.paths.is_empty() {
+        let ends=Vec.new<str>()
+        for f in design.features {if f.role=="bolt" || f.role=="anchor" {ends.push(f.name.clone())}}
+        if ends.len()!=2 {return}
+        design.paths.push(LoadPath{from:ends[0].clone(),to:ends[1].clone()})
+        changed=true
+    } else {
+        for i in 0..design.features.len() {
+            let f=design.features[i].clone()
+            if f.role=="anchor" {continue}
+            let n=if f.walls==0 {4u64} else {f.walls}
+            let base=f.diameter*d.board.items[0].scale
+            let drill=f.drill_mm.max(base)
+            if op=="open$i" || op=="film$i" || op=="plain$i" {
+                let h=head_track(design,i,d.board.items[0].scale,d.plan.parts[0].layers)
+                if h>=design.features.len() {return}
+                if op=="plain$i" {f.bridge="none";f.min_passage_mm=0.0;f.min_head_mm=0.0;f.min_head_depth_mm=0.0}
+                else {
+                    if f.role=="cosmetic" || design.features[h].role=="cosmetic" {d.status="Change the cosmetic role before assigning a bolt pair.";return}
+                    if d.job.counterbore_hole_bridging!="none" {d.status="Turn off plate-wide bridging before selecting a pair.";return}
+                    f.role="bolt"
+                    if f.walls==0 {f.walls=4}
+                    design.features[h].role="bolt"
+                    if design.features[h].walls==0 {design.features[h].walls=4}
+                    f.bridge=if op=="open$i" {"partiallybridge"} else {"sacrificiallayer"}
+                }
+            }
+            else if op=="bolt$i" {f.role="bolt";f.walls=if f.first_layer>0 && f.walls==0 {3u64} else {n}}
+            else if op=="cosmetic$i" {
+                for k in 0..design.features.len() {
+                    if design.features[k].bridge!="none" && (k==i || head_track(design,k,d.board.items[0].scale,d.plan.parts[0].layers)==i) {d.status="Turn off the bolt pair bridge before changing its role.";return}
+                }
+                for path in design.paths {
+                    if path.from==f.name || path.to==f.name {d.status="Remove the load path before changing this role.";return}
+                }
+                f.role="cosmetic";f.walls=0;f.drill_mm=0.0
+            }
+            else if f.role!="bolt" {continue}
+            else if f.bridge!="none" && op=="gaugeoff$i" {f.min_passage_mm=0.0}
+            else if f.bridge!="none" && op=="gaugeon$i" {f.min_passage_mm=base.floor().min(7.0)}
+            else if f.bridge!="none" && f.min_passage_mm>0.0 && op=="gaugeup$i" {f.min_passage_mm=((f.min_passage_mm*10.0).round()+1.0).min(70.0)/10.0}
+            else if f.bridge!="none" && f.min_passage_mm>0.0 && op=="gaugedown$i" {f.min_passage_mm=((f.min_passage_mm*10.0).round()-1.0).max(1.0)/10.0}
+            else if op=="less$i" && n>1 {f.walls=n-1}
+            else if op=="more$i" && n<16 {f.walls=n+1}
+            else if f.first_layer==0 && op=="larger$i" {f.drill_mm=drill+0.25}
+            else if f.first_layer==0 && op=="smaller$i" {f.drill_mm=(drill-0.25).max(base)}
+            else {continue}
+            design.features[i]=move f
+            changed=true
+            break
+        }
+    }
+    if !changed {return}
+    state.job.experimental=true
+    state.job.collar=0.0
+    state.job.ties=0.0
+    state.job.orientation=d.plan.parts[0].axis
+    design.review=d.job.intent.review.clone()
+    state.job.intent=move design
+    state.studio_config=""
+    apply_change(mut d,move state,"Intent updated. Slice to inspect local changes.",false)?
+}

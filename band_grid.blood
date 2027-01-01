@@ -1,0 +1,152 @@
+namespace engineering_slicer
+
+// FillGrid with one crossing per family. Offset once before rotating
+// both sweeps, preserving the model origin and rounding each scan hit.
+fn grid_intervals(field:Vec<XY>,spacing:f64,density:f64,split:bool) -> Vec<XY> {
+    field_chords(field,spacing,density,split,false)
+}
+
+fn field_chords(field:Vec<XY>,spacing:f64,density:f64,split:bool,multiple:bool) -> Vec<XY> {
+    sweep_chords(field,[],spacing,density,split,multiple)
+}
+
+fn sweep_chords(field:Vec<XY>,source:Vec<XY>,spacing:f64,density:f64,split:bool,multiple:bool) -> Vec<XY> {
+    if field.len()<3 || density<=0.0 || density>=1.0 {return []}
+    let step=(2.0*spacing/density).floor()
+    if step<1.0 {return []}
+    let ends=Vec.new<XY>()
+    let quarter=(std.f64.PI*0.25).to_f32()
+    for angle in [quarter*3.0f32,quarter*5.0f32] {
+        let (s,c)=std.f64.sin_cos(angle.to_f64())
+        let frame=SolidFrame{center:XY{x:0.0,y:0.0},s,c}
+        let ring=Vec.new<XY>()
+        let lo:f64=1e30
+        let hi:f64= -1e30
+        for p in field {
+            let q=rotate_solid(frame,p.x,p.y)
+            lo=lo.min(q.x)
+            hi=hi.max(q.x)
+            ring.push(q)
+        }
+        let margin=if split || multiple {0.0} else {(spacing*0.5).floor()+10.0}
+        // make_fill_lines tests the margin on the source surface
+        // before clipping a sweep against the inset polygon.
+        if !source.is_empty() {
+            let left=1e30f64
+            let right= -1e30f64
+            for p in source {
+                let q=rotate_solid(frame,p.x,p.y)
+                left=left.min(q.x)
+                right=right.max(q.x)
+            }
+            lo=lo.max(left+spacing.floor()+10.0)
+            hi=hi.min(right-spacing.floor()-10.0)
+        }
+        let u=((lo+margin)/step).ceil()*step
+        if u>hi-margin && (split || multiple) {continue}
+        if !multiple && (u>hi-margin || u+step<=hi-margin) {return []}
+        while u<=hi-margin {
+            let hits=scan_crossings(ring,u)
+            if split || multiple {
+                if hits.len()<2 || hits.len()%2!=0 || ends.len()+hits.len()>64 {return []}
+                if !multiple && (hits.len()>4 || !ends.is_empty()) {return []}
+                for j in 1..hits.len() {
+                    let p=hits[j]
+                    let i=j
+                    while i>0 && hits[i-1].y<p.y {hits[i]=hits[i-1];i-=1}
+                    hits[i]=p
+                }
+            } else if hits.len()!=2 || dist(hits[0],hits[1])<spacing {return []}
+            for q in hits {
+                let world=solid_point(frame,u,q.y)
+                ends.push(XY{x:(world.x*100000.0).round(),y:(world.y*100000.0).round()})
+            }
+            u+=step
+        }
+    }
+    move ends
+}
+
+fn band_edge(p:XY,field:Vec<XY>) -> u64 {
+    let best=4.0
+    let edge=field.len()
+    for i in 0..field.len() {
+        let d=segment_distance_sq(p,field[i],field[(i+1)%field.len()])
+        if d<best {best=d;edge=i}
+    }
+    edge
+}
+
+// Walk each adjacent perimeter interval. Connect the shortest one and
+// anchor the two remaining ends along the unused side of the contour.
+fn band_grid(field:Vec<XY>,spacing:f64,density:f64,odd:bool) -> Vec<XY> {
+    let ends=grid_intervals(field,spacing,density,false)
+    if ends.len()!=4 {return []}
+    let n=field.len()
+    let walks=grid_walks(field,ends)
+    if walks.len()!=4 {return []}
+    let behind:Vec<f64>=[0.0,0.0,0.0,0.0]
+    let best=2000000.0
+    let left=4u64
+    let right=4u64
+    for k in 0..4u64 {
+        let j=walks[k].to
+        let length=walks[k].length
+        behind[j]=length
+        if k/2!=j/2 && length<best {
+            left=k
+            right=j
+            best=length
+        }
+    }
+    if left==4 {return []}
+    let a=ends[left^1]
+    let b=ends[right^1]
+    let anchor=4.0*spacing
+    // FillBase::connect_infill takes the longer unused contour
+    // at each free end once the connecting interval has been consumed.
+    let start=field[if behind[left^1]>walks[left^1].length {walks[left^1].edge} else {(walks[left^1].edge+1)%n}]
+    let finish=field[if behind[right^1]>walks[right^1].length {walks[right^1].edge} else {(walks[right^1].edge+1)%n}]
+    if behind[left^1].max(walks[left^1].length)<anchor || behind[right^1].max(walks[right^1].length)<anchor {return []}
+    if dist(a,start)<anchor || dist(b,finish)<anchor {return []}
+    let path:Vec<XY>=[clip_crossing(a,start,anchor/dist(a,start)),a,ends[left]]
+    for q in walks[left].corners {path.push(q)}
+    path.push(ends[right])
+    path.push(b)
+    path.push(clip_crossing(b,finish,anchor/dist(b,finish)))
+    if (left>=2)!=odd {path.reverse()}
+    let points=Vec.new<XY>()
+    for q in path {points.push(XY{x:q.x*0.00001,y:q.y*0.00001})}
+    move points
+}
+
+// A single grid line can cross two material intervals at a reentrant
+// corner. Join the two near ends around that corner. When both free
+// ends share one short perimeter interval, reserve half a width for
+// the second hook and take the rest with the first hook.
+fn split_grid(field:Vec<XY>,spacing:f64,density:f64) -> Vec<XY> {
+    let q=grid_intervals(field,spacing,density,true)
+    if q.len()==2 && dist(q[0],q[1])<spacing {
+        for p in mut q {p.x*=0.00001;p.y*=0.00001}
+        return move q
+    }
+    if q.len()!=4 {return []}
+    let n=field.len()
+    let edge=Vec.new<u64>()
+    for point in q {
+        let i=band_edge(point,field)
+        if i>=n || edge.contains(i) {return []}
+        edge.push(i)
+    }
+    if (edge[2]+1)%n!=edge[1] || (edge[0]+1)%n!=edge[3] {return []}
+    let corner=field[edge[1]]
+    let tip=field[edge[3]]
+    let half=spacing*0.5
+    let d=dist(q[0],tip)
+    let reach=d+dist(q[3],tip)-half
+    if d<half || reach>=4.0*spacing || reach<half || dist(q[1],corner)+dist(corner,q[2])>=reach {return []}
+    let hook=clip_crossing(q[0],tip,half/d)
+    let path:Vec<XY>=[hook,q[0],q[1],corner,q[2],q[3],tip,hook]
+    for p in mut path {p.x*=0.00001;p.y*=0.00001}
+    move path
+}

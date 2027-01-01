@@ -1,0 +1,523 @@
+namespace engineering_slicer
+
+test "one micron corner does not disappear with its neighbors" {
+    let path = Vec.new<i64>()
+    append_ring(mut path,[Point { x: 0,y: 0 },Point { x: 10000,y: 0 },
+        Point { x: 10000,y: 1 },Point { x: 10000,y: 10000 },Point { x: 0,y: 10000 }])
+    assert path.len() == 9
+}
+
+test "deflated 3MF composes component and item transforms" {
+    provide { std.sys.Host } {
+        let archive = zip.Archive.new()
+        archive.put("3D/3dmodel.model",r#"<model unit="millimeter"><resources>
+<object id="1"><mesh><vertices>
+<vertex x="0" y="0" z="0"/><vertex x="3" y="0" z="0"/>
+<vertex x="0" y="4" z="0"/><vertex x="0" y="0" z="5"/></vertices>
+<triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/>
+<triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/></triangles></mesh></object>
+<object id="2"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 7 0 0"/></components></object>
+</resources><build><item objectid="2" transform="2 0 0 0 2 0 0 0 2 1 2 3"/><item objectid="1" printable="0"/></build></model>"#,.Deflated)?
+        let m = read_3mf(archive.to_bytes())?
+        validate(m)?
+        assert m.faces.len() == 4
+        assert m.lo.x == 15.0 && m.hi.x == 21.0 && m.hi.y == 10.0 && m.hi.z == 13.0
+    }
+}
+
+test "OBJ negative indices and oriented edge validation" {
+    provide { std.sys.Host } {
+        let mesh = read_text_mesh("v 0 0 0\nv 3 0 0\nv 0 4 0\nv 0 0 5\nf -4 -2 -3\nf 1 2 4\nf 2 3 4\nf 1 4 3\n",true)?
+        validate(mesh)?
+        assert mesh.faces.len() == 4
+    }
+}
+
+test "Studio and CLI emit identical body and honor settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(),"result.gcode")
+        let args: Vec<str> = ["slice","examples/coupon.stl","--load-settings","examples/baseline.json","--walls","3","-o",file.clone()]
+        let options = arguments(args)?
+        let d = workspace_for(args[1],options)?
+        slice_plate(mut d)?
+        let r = execute("slice",options,"")?
+        assert r.plan.layers == 40 && r.settings.walls == 3 && r.settings.top == 4
+        assert d.layers.len() == r.plan.layers && d.stats.strokes == r.stats.strokes
+        assert d.spool.to_str()? == std.sys.Fs.read_text(file)?
+        assert d.spool.to_str()?.contains("ENGINEERING SLICER TOOLPATH BODY ONLY")
+        assert r.stats.max_flow <= r.settings.flow+0.000001
+        assert r.stats.collar_mm == 0.0
+        command(mut d,"layer1")?
+        assert d.current == 0
+        command(mut d,"up2")?
+        assert d.job.walls == 4 && d.layers.is_empty() && d.spool.len() == 0 && !d.preview
+    }
+}
+
+test "MCP discovery, plan and error responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.path.resolve(".")?
+        let list = rpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,root)
+        let parsed = std.json.Value.parse(list)?
+        assert parsed.is_object() && list.contains("optimize") && list.contains("estimate")
+        let req = r#"{"jsonrpc":"2.0","id":"abc","method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/coupon.stl","machine":"a1-mini"}}}"#
+        let reply = rpc(req,root)
+        assert reply.contains(r#""isError":false"#) && reply.contains(r#""bed":180"#)
+        assert rpc(req.replace("examples/coupon","../coupon"),root).contains(r#""isError":true"#)
+        assert rpc(r#"{"method":"notifications/initialized"}"#,root).is_empty()
+    }
+}
+
+test "reinforcement is opt-in and adds ties, collars and a local zone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("coupon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = std.path.join(tmp.path(),"test.gcode")
+        let args: Vec<str> = ["slice","examples/coupon.stl","--experimental","--recipe","examples/reinforced.json","-o",file.clone()]
+        let r = execute("slice",arguments(args)?,"")?
+        assert r.stats.tie_mm > 0.0 && r.stats.collar_mm > 0.0 && r.stats.local_mm > 0.0
+        assert r.plan.selected.load_z_fraction < 0.01
+    }
+}
+
+test "stock X1 Carbon process and 3MF handoff" {
+    provide { std.sys.Host } {
+        let o = arguments(["plan","examples/coupon.stl"])?
+        let j = to_job(o,"plan","balanced")?
+        assert j.machine == "x1c" && j.body_only && j.bed == 256.0 && j.height == 250.0
+        assert j.walls == 2 && j.top == 5 && j.bottom == 3 && !j.support
+        assert j.density == 0.15 && j.pattern == "grid" && j.flow == 12.0
+        assert j.flow_ratio == 0.98 && j.nozzle_temp == 220 && j.sparse_width == 0.45
+        let m = load_model("examples/coupon.stl")?
+        let board = single_board("coupon.stl",move m)
+        let p = arrange(board.assets,board.items,j)?
+        let exported = read_3mf(model_archive(board,p,j)?)?
+        validate(exported)?
+        assert exported.faces.len() == board.assets[0].faces.len()
+        assert exported.lo.x == 88.0 && exported.hi.x == 168.0
+        assert exported.lo.y == 113.0 && exported.hi.y == 143.0
+        assert exported.lo.z == 0.0 && exported.hi.z == 8.0
+    }
+}
+
+test "X1C cutter exclusion and skirt clearance" {
+    provide { std.sys.Host } {
+        let j = to_job(arguments(["plan","examples/coupon.stl"])?,"plan","balanced")?
+        let m = Mesh { faces: [], skipped: 0, lo: V { x: 0.0, y: 0.0, z: 0.0 },
+            hi: V { x: 222.0, y: 206.0, z: 10.0 } }
+        assert !evaluate(m,j,0).fits
+        m.hi.x = 210.0
+        assert evaluate(m,j,0).fits
+        j.skirts = 10
+        assert !evaluate(m,j,0).fits
+    }
+}
+
+test "budget search excludes heavy candidates and reports selected output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("search")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest = std.path.join(tmp.path(),"optimized.gcode")
+        let o = arguments(["optimize","examples/coupon.stl","--experimental","--load","1","0","0","--max-grams","13","-o",dest.clone()])?
+        let r = execute("optimize",o,"")?
+        assert r.candidates.len() > 2
+        assert r.stats.grams_pla <= 13.0 && r.stats.grams_pla > 0.0
+        assert std.sys.Fs.exists(dest)?
+    }
+}
+
+test "MCP exports a 3MF under its workspace root" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("export")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.write_atomic(std.path.join(root,"part.stl"),std.sys.Fs.read("examples/coupon.stl")?)?
+        let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"export","arguments":{"model":"part.stl","output":"part.3mf"}}}"#
+        assert rpc(req,root).contains(r#""isError":false"#)
+        let m = load_model(std.path.join(root,"part.3mf"))?
+        assert m.faces.len() == 960
+        assert rpc(req,root).contains(r#""isError":true"#)
+    }
+}
+
+test "indexed rays match direct winding at boundaries" {
+    let z = Zone { x: 0.0, y: 0.0, radius: 22.0, z0: 0.0, z1: 5.0, density: 0.4, angle: 0.0 }
+    let idx = index_edges(edges(disk(z,256.0)))
+    assert !idx.rows.is_empty()
+    for e in idx.all {
+        for d in [-0.001f64,0.0,0.001] {
+            let y = e.a.y.to_f64()+d
+            for x in [105000.0f64,128000.0,149990.0] {
+                assert ray(idx,x,y) == winding(idx.all,x,y)
+            }
+        }
+    }
+}
+
+test "instances keep separate roofs and never join infill across objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = ["studio","examples/coupon.stl","--copies","2","--edits",r#"[{"part":2,"rotate":90,"scale":0.75,"x":1,"y":0}]"#]
+        let d = workspace_for(args[1],arguments(args)?)?
+        assert d.board.assets.len() == 1 && d.plan.parts.len() == 2
+        assert d.plan.parts[0].layers == 40 && d.plan.parts[1].layers == 30
+        slice_plate(mut d)?
+        assert d.layers[29].objects.len() == 2 && d.layers[30].objects.len() == 1
+        assert d.spool.to_str()?.split("; FEATURE: Top surface").len() == 3
+        assert d.spool.to_str()?.split("; FEATURE: Bridge").len() == 3
+        for layer in d.layers {
+            for obj in layer.objects {
+                let p = d.plan.parts[obj.part].clone()
+                for road in obj.lines {
+                    for v in [road.a,road.b] {
+                        assert (v.x-p.center_x).abs() <= 0.5*p.size.x+0.001
+                        assert (v.y-p.center_y).abs() <= 0.5*p.size.y+0.001
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "editing a plate is transactional across invalid moves and history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        edit_plate(mut d,"duplicate")?
+        edit_plate(mut d,"turn")?
+        edit_plate(mut d,"smaller")?
+        edit_plate(mut d,"east")?
+        assert d.active == 1 && d.board.items[1].turns == 1
+        assert d.board.items[1].scale == 0.95 && d.board.items[1].dx == 1.0
+        history(mut d,true)?
+        assert d.board.items[1].dx == 0.0
+        history(mut d,false)?
+        assert d.board.items[1].dx == 1.0
+        slice_plate(mut d)?
+        let bytes = d.spool.len()
+        let attempt = snapshot(d)
+        attempt.items[1].dx = -400.0
+        let bad = try apply_change(mut d,move attempt,"invalid",true)
+        assert !bad.is_ok()
+        assert d.undo.len() == 4 && d.spool.len() == bytes && d.preview
+        edit_plate(mut d,"remove")?
+        assert d.board.items.len() == 1 && d.spool.len() == 0
+        history(mut d,true)?
+        assert d.board.items.len() == 2 && d.active == 1
+        change_setting(mut d,2,1)?
+        assert d.redo.is_empty()
+    }
+}
+
+test "a saved project restores settings, exact motion, and only live resources" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(),"ready.3mf")
+        let args: Vec<str> = ["studio","examples/coupon.stl","--add","examples/coupon.stl","--walls","4","--density","0.33"]
+        let d = workspace_for(args[1],arguments(args)?)?
+        edit_plate(mut d,"remove")?
+        edit_plate(mut d,"duplicate")?
+        edit_plate(mut d,"turn")?
+        edit_plate(mut d,"east")?
+        slice_plate(mut d)?
+        let bytes = model_archive(d.board,d.plan,d.job)?
+        let zipfile = zip.Archive.from_bytes(bytes)?
+        let meta = project_info(zipfile)?
+        assert meta.settings.mesh.is_empty() && meta.settings.output.is_empty()
+        assert meta.items[0].source == 0 && meta.items[1].source == 0
+        let core = read_3mf(bytes)?
+        validate(core)?
+        assert core.faces.len() == 1920
+        std.sys.Fs.write_atomic(path,bytes)?
+        let restored = workspace_for(path,arguments(["studio",path.clone()])?)?
+        assert restored.board.assets.len() == 1 && restored.board.items.len() == 2
+        assert restored.job.walls == 4 && restored.job.density == 0.33
+        slice_plate(mut restored)?
+        assert restored.spool.to_str()? == d.spool.to_str()?
+        let override_job = execute("plan",arguments(["plan",path.clone(),"--walls","5"])?,"")?
+        assert override_job.settings.walls == 5
+    }
+}
+
+test "MCP plate controls use the same placement plan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.path.resolve(".")?
+        let request = r#"{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/coupon.stl","copies":2,"add":["examples/coupon.stl"],"edits":[{"part":2,"rotate":90,"scale":0.75,"x":0,"y":0}]}}}"#
+        let reply = rpc(request,root)
+        assert reply.contains(r#""isError":false"#) && reply.contains(r#""triangles":2880"#)
+        assert reply.contains(r#""turns":1"#)
+        let outside = request.replace("examples/coupon.stl\"]","../coupon.stl\"]")
+        assert rpc(outside,root).contains(r#""isError":true"#)
+    }
+}
+
+test "only the selected copy uses its wall count and infill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = ["studio","examples/coupon.stl","--copies","2","--overrides",r#"[{"part":2,"walls":4,"density":0}]"#]
+        let d = workspace_for(args[1],arguments(args)?)?
+        slice_plate(mut d)?
+        let objects = d.layers[20].objects.view_of()
+        assert objects.len() == 2
+        let inner = [0u64,0u64]
+        let core = [0u64,0u64]
+        for o in objects {
+            for road in o.lines {
+                if road.kind == .Inner { inner[o.part] += 1 }
+                if road.kind == .Core { core[o.part] += 1 }
+            }
+        }
+        assert inner[1] > inner[0] && core[0] > 0 && core[1] == 0
+        assert d.job.walls == 2 && d.job.density == 0.15
+        edit_plate(mut d,"select1")?
+        typed_transform(mut d,"x=1.25&y=-2&s=90&walls=5&density=42")?
+        assert d.board.items[1].scale == 0.9 && d.board.items[1].dx == 1.25
+        assert d.board.items[1].walls == 5 && d.board.items[1].density == 0.42
+        edit_plate(mut d,"inherit")?
+        assert d.board.items[1].walls == 0 && d.board.items[1].density == -1.0
+    }
+}
+
+test "X1C package rejects unfamiliar templates, missing plate, altered machine and reserved space" {
+    provide { std.sys.Host } {
+        let changed: Option<str> = try pinned_script("M400\n","85A74DE5C23214ACF765013B7EA3E64EAE6786B99C65E2A8C9BE69531A117690")
+        assert changed.is_none()
+        let o = arguments(["package","examples/coupon.stl"])?
+        let missing: Option<Job> = try to_job(o,"package","balanced")
+        assert missing.is_none()
+        o.data.insert("plate","textured-pei")
+        let job = to_job(o,"package","balanced")?
+        let d = workspace_for(job.mesh,o)?
+        let bounds = x1c_bounds(d.plan,job)?
+        assert bounds[0]==88.0 && bounds[1]==113.0 && bounds[2]==80.0 && bounds[3]==30.0
+        job.nozzle_temp = 240
+        let hot: Option<Vec<f64>> = try x1c_bounds(d.plan,job)
+        assert hot.is_none()
+        d.plan.center.y = 30.0
+        let collision: Option<Vec<f64>> = try x1c_bounds(d.plan,d.job)
+        assert collision.is_none()
+    }
+}
+
+test "offline sliced 3MF preserves paths, checksum, object links and editable process" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let o = arguments(["studio","examples/coupon.stl","--copies","2"])?
+        let d = workspace_for("examples/coupon.stl",o)?
+        slice_plate(mut d)?
+        // Inert markers exercise packaging even without Studio installed.
+        let simulated = replay_fixture()
+        simulated.start.push("\n; START TEST")
+        simulated.end.push("\n; END TEST")
+        simulated.change.push("\n; L{layer_num+1}/[total_layer_count]")
+        let bytes = preview_archive(d,simulated)?
+        let archive = zip.Archive.from_bytes(bytes)?
+        let code = archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?
+        let digest = archive.bytes("Metadata/plate_1.gcode.md5",zip.Options.default())?
+        assert std.text.from_utf8_slice(digest)? == hex_digest(std.crypto.md5(code))
+        let text = std.text.from_utf8_slice(code)?
+        assert text.contains("; L40/40") && text.contains("; END TEST")
+        assert text.contains("G1 Z.4 F30000\n") && text.contains("G1 Z.2\nG1 E.8 F1800")
+        assert text.contains("; total filament weight [g] : ${fixed2(d.stats.grams_pla)}\n")
+        let cfg = std.text.from_utf8_slice(archive.bytes("Metadata/model_settings.config",zip.Options.default())?)?
+        assert cfg.contains(r#"key="instance_id" value="1""#)
+        let info = std.text.from_utf8_slice(archive.bytes("Metadata/slice_info.config",zip.Options.default())?)?
+        let boxes = std.text.from_utf8_slice(archive.bytes("Metadata/plate_1.json",zip.Options.default())?)?
+        for label_id in [15u64,16] {
+            assert text.contains("; OBJECT_ID: $label_id\n")
+            assert cfg.contains("key=\"identify_id\" value=\"$label_id\"")
+            assert info.contains("identify_id=\"$label_id\"")
+            assert boxes.contains("\"id\":$label_id,")
+        }
+        let project = project_info(archive)?
+        assert project.items.len()==2 && project.settings.output.is_empty()
+        assert archive.find("Metadata/plate_1_small.png").is_some()
+    }
+}
+
+test "X1C installed profile yields identical UI, CLI and MCP packages" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let tmp = std.r#test.TempDir.with_prefix("plate")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            let model = std.path.join(root,"coupon.stl")
+            std.sys.Fs.write_atomic(model,std.sys.Fs.read("examples/coupon.stl")?)?
+            let path = std.path.join(root,"cli.gcode.3mf")
+            let o = arguments(["package",model.clone(),"--plate","textured-pei","-o",path.clone()])?
+            let r = execute("package",o,"")?
+            assert !r.settings.body_only && r.plan.layers==40
+            let desk = workspace_for(model,arguments(["studio",model.clone()])?)?
+            command(mut desk,"slice")?
+            assert desk.stats.estimated_total_seconds==r.stats.estimated_total_seconds
+            assert r.stats.estimated_prepare_seconds>260.0
+            assert r.stats.estimated_total_seconds>r.stats.estimated_prepare_seconds
+            assert desk.stats.estimated_filament_mm==r.stats.estimated_filament_mm
+            assert r.stats.estimated_grams_pla>r.stats.grams_pla
+            let quick = execute("estimate",arguments(["estimate",model.clone()])?,"")?
+            assert quick.settings.output.is_empty() && quick.parity=="unverified"
+            assert quick.stats.estimated_total_seconds==r.stats.estimated_total_seconds
+            assert quick.stats.estimated_grams_pla==r.stats.estimated_grams_pla
+            let a = preview_archive(desk,x1c_scripts()?)?
+            let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"package","arguments":{"model":"coupon.stl","plate":"textured-pei"}}}"#
+            let bench=req.replace("package","benchmark").replace(r#""plate":"#,r#""runs":2,"plate":"#)
+            let measured=rpc(bench,root)
+            let direct=verify_paths(path,path)?
+            assert measured.contains(r#""isError":false"#) && measured.contains(direct.plates[0].actual_sha256)
+            for bad in [r#""runs":1"#,r#""runs":26"#,r#""output":"bad.gcode.3mf""#,r#""reference":"bad.gcode""#,r#""preview":true"#] {
+                assert rpc(bench.replace(r#""runs":2"#,bad),root).contains(r#""isError":true"#)
+            }
+            assert rpc(bench.replace("coupon.stl","../coupon.stl"),root).contains(r#""isError":true"#)
+            assert !std.sys.Fs.exists(std.path.join(root,"bad.gcode.3mf"))?
+            let answer = rpc(req.replace("package","estimate"),root)
+            assert answer.contains(r#""isError":false"#) && answer.contains(std.json.encode(r.stats.estimated_total_seconds))
+            assert !std.sys.Fs.exists(std.path.join(root,"plate.gcode.3mf"))?
+            assert !std.sys.Fs.exists(std.path.join(root,"coupon.gcode"))?
+            assert rpc(req,root).contains(r#""isError":false"#)
+            let report = evidence(path,0.0)?
+            assert report.checksum_verified && report.start_marker && report.end_marker
+            assert report.layers==40 && report.layer_notifications==40 && report.extrusion_moves==r.stats.strokes
+            assert (report.path_filament_mm-r.stats.filament_mm).abs() < 0.01
+            assert std.sys.Fs.read(path)? == a
+            assert std.sys.Fs.read(std.path.join(root,"plate.gcode.3mf"))? == a
+        }
+    }
+}
+
+test "inspection excludes purge, wipe, unretract and end moves and counts arcs" {
+    provide { std.sys.Host } {
+        let code = "M83\nG1 X25 E10\n; MACHINE_START_GCODE_END\n; CHANGE_LAYER\n; Z_HEIGHT: 0.2\nM73 L1\nG1 E0.8\nG2 Y6 I2 J0 E.3\nG1 X12 E0.15; note\nG1 X9 E-.3\nG0 X1 ; E2\n; MACHINE_END_GCODE_START\nG1 X99 E10\n"
+        let result = inspect_program(code,0.0,false)?
+        assert result.start_marker && result.end_marker && result.layer_notifications==1
+        assert result.arc_moves==1 && result.extrusion_moves==2
+        assert (result.path_filament_mm-0.45).abs()<0.000001
+        let invalid: Option<Evidence> = try inspect_program(code.replace("M83","M82"),0.0,false)
+        assert invalid.is_none()
+        let tmp = std.r#test.TempDir.with_prefix("inspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let archive = zip.Archive.new()
+        archive.put("Metadata/plate_1.gcode",code,.Deflated)?
+        archive.put("Metadata/plate_1.gcode.md5","00000000000000000000000000000000",.Deflated)?
+        let path = std.path.join(root,"mismatch.gcode.3mf")
+        std.sys.Fs.write_atomic(path,archive.to_bytes())?
+        let bad: Option<Evidence> = try evidence(path,0.0)
+        assert bad.is_none()
+    }
+}
+
+test "X1C first layer compensates orthogonal outlines before spacing walls" {
+    provide { std.sys.Host } {
+        let d = workspace_for("examples/coupon.stl",arguments(["studio","examples/coupon.stl"])?)?
+        assert d.plan.center.y==128.0 && d.job.foot_compensation==0.15
+        let square = Section { paths:[4,118000,118000,138000,118000,138000,138000,118000,138000],index:0,valid:true }
+        let layer = generate(d.job,d.plan,0,[square.clone(),square.clone()],[],0)
+        let body = std.bytes.Bytes.new()
+        let stats = Stats {}
+        let cursor = XY { x:0.0,y:0.0 }
+        emit(mut body,mut stats,mut cursor,PlateLayer { objects:[move layer] },0,d.job,d.plan,MachineScripts { change:"; change" })
+        let text = body.to_str()?
+        assert text.contains("; FEATURE: Inner wall\n; LINE_WIDTH: 0.5\nG1 F3000\nM204 S500\nG1 X118.857 Y135.143 E.68108\nG1 X118.857 Y116.857 E.68108\nG1 X137.143 Y116.857 E.68108\nG1 X137.143 Y135.083 E.67884\n")
+        assert text.contains("; FEATURE: Outer wall\nG1 F3000\nM204 S500\nG1 X118.4 Y135.6 E.71513\nG1 X118.4 Y116.4 E.71513\nG1 X137.6 Y116.4 E.71513\nG1 X137.6 Y135.54 E.71289\n")
+        let opts = arguments(["plan","examples/coupon.stl"])?
+        set_profile(mut opts,r#"{"elefant_foot_compensation":"0"}"#)?
+        assert to_job(opts,"plan","balanced")?.foot_compensation==0.0
+    }
+}
+
+// Procedural geometry has the same local coordinates as the frozen OBJ.
+test "wall, sparse and complete layer streams match Studio on the 20 mm cube" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("walls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(),"upright.obj")
+        let cube = "v 0 0 0\nv 20 0 0\nv 20 20 0\nv 0 20 0\nv 0 0 20\nv 20 0 20\nv 20 20 20\nv 0 20 20\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+        std.sys.Fs.write_atomic(path,cube)?
+        let desk = workspace_for(path,arguments(["studio",path.clone()])?)?
+        slice_plate(mut desk)?
+        assert desk.layers.len()==100
+        let archive = zip.Archive.from_bytes(preview_archive(desk,replay_fixture())?)?
+        let program = std.text.from_utf8(archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?)?
+        let selected = std.bytes.Bytes.new()
+        let wall = false
+        let count = 0u64
+        let grid = std.bytes.Bytes.new()
+        let layer = 0u64
+        let sparse = false
+        for row in program.lines() {
+            if row=="; CHANGE_LAYER" { layer += 1 }
+            if row.starts_with("; FEATURE: ") { sparse = row=="; FEATURE: Sparse infill" }
+            if sparse && layer>=4 && layer<=94 && row.starts_with("G1 X") && row.contains(" E") && !row.contains(" E-") {
+                grid.push_str(row)
+                grid.push_byte(10)
+            }
+            if row.starts_with("; FEATURE: ") { wall = row=="; FEATURE: Inner wall" || row=="; FEATURE: Outer wall" }
+            if wall && row.starts_with("G1 X") && row.contains(" E") && !row.contains(" E-") {
+                selected.push_str(row)
+                selected.push_byte(10)
+                count += 1
+            }
+        }
+        assert hex_digest(std.crypto.sha256(grid))=="87B81FD67F92DB9F32954831C328EA8FE33BE44802EFCCB23F12B05725DBD465"
+        // These unmodified Studio blocks include every byte from one
+        // CHANGE_LAYER marker up to the next, including scripts and wipes.
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let full = zip.Archive.from_bytes(preview_archive(desk,x1c_scripts()?)?)?
+            let code = full.bytes("Metadata/plate_1.gcode",zip.Options.default())?
+            let spans = layer_spans(code.view_of())
+            assert spans.len()==100
+            let matched = std.bytes.Bytes.new()
+            for span in spans {
+                matched.push_bytes(code.view_of()[span.begin..span.end])
+            }
+            assert hex_digest(std.crypto.sha256(matched))=="87359F9CB257A8DF9B2F3EC51EFFDD147BDC239BFC2EAA1A0D226C6EC374D0B0"
+        }
+        assert count==796
+        assert hex_digest(std.crypto.sha256(selected))=="1C4F3B6B0F82F79BCC98001BB2D33A11E9A73DCF6A628BE55324115306D764C9"
+    }
+}
+
+test "the X1C cube reaches the same frozen G-code through Prepare CLI and MCP" {
+    provide { std.sys.Host,std.tasks.PoolTasks } {
+        if std.sys.Env.var("ENGINEERING_SLICER_ORACLE") is .Some(pack) {
+            if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+                let dir = std.path.join(pack,"pinned05")
+                let tmp = std.r#test.TempDir.with_prefix("x1c-cube")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let root = tmp.path()
+                let model = std.path.join(root,"test.obj")
+                let settings = std.path.join(root,"profile.json")
+                std.sys.Fs.write_atomic(model,std.sys.Fs.read(std.path.join(dir,"20mm_cube.obj"))?)?
+                std.sys.Fs.write_atomic(settings,std.sys.Fs.read(std.path.join(dir,"cube-1/settings.json"))?)?
+                // Neither the settings nor the model directory contains
+                // a reference program. Generate all three before reading it.
+                let desk = workspace_for(model,arguments(["studio",model.clone()])?)?
+                import_settings(mut desk,Upload{name:"profile.json",bytes:std.sys.Fs.read(settings)?})?
+                change_setting(mut desk,2,1)?
+                assert desk.studio_config.is_empty()
+                history(mut desk,true)?
+                assert !desk.studio_config.is_empty()
+                command(mut desk,"slice")?
+                assert desk.stats.has_roof_variant && desk.stats.floating_mm>71.0 && desk.stats.floating_mm<73.0
+                let ui = preview_archive(desk,x1c_scripts()?)?
+                let path = std.path.join(root,"cli.gcode.3mf")
+                let result = execute("package",arguments(["package",model.clone(),"--orientation","z","--plate","textured-pei","--load-settings",settings.clone(),"-o",path.clone()])?,"")?
+                assert result.parity=="unverified"
+                let req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"package","arguments":{"model":"test.obj","orientation":"z","plate":"textured-pei","load_settings":"profile.json"}}}"#
+                assert rpc(req,root).contains(r#""isError":false"#)
+                let reference = std.sys.Fs.read(std.path.join(dir,"cube-1/plate_1.gcode"))?
+                assert hex_digest(std.crypto.sha256(reference))=="400AEFF7E0B2BB427D492F7641FDAB5CAEF9DEBB75F166536E9D5236EAF94969"
+                for bytes in [move ui,std.sys.Fs.read(path)?,std.sys.Fs.read(std.path.join(root,"plate.gcode.3mf"))?] {
+                    let archive = zip.Archive.from_bytes(bytes)?
+                    assert archive.find("Metadata/engineering-slicer-generator.txt").is_some()
+                    assert archive.bytes("Metadata/plate_1.gcode",zip.Options.default())?==reference
+                }
+            }
+        }
+    }
+}
+
+fn fixture_file(name:str,content:str) -> Upload {
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_str(content)
+    Upload{name:name.clone(),bytes:std.bytes.Bytes.into_vec(move bytes)}
+}

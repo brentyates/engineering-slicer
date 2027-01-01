@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+fn test_cross_move() -> CrossMove {
+    CrossMove{layer:7,role:"Outer wall",a:XY{x:0.0,y:0.0},b:XY{x:2.0,y:0.0},width_mm:0.42,feed_mm_min:8820.0}
+}
+
+test "bore crossing measures contact over a gap and refuses a floating endpoint" {
+    let p=BandSlice{layer:6,z:1.2,model:WallTrace{},widths:[],walls:WallPlane{}}
+    let a=XY{x:0.0,y: -1.0}
+    let b=XY{x:0.0,y:1.0}
+    p.model.marks.push(WallMark{a,b})
+    p.widths.push(0.42)
+    let m=test_cross_move()
+    crossing_landings(mut m,p)
+    assert m.end_run_mm==0.0 && m.end_overlap_mm==0.0 && m.start_run_mm>0.35
+    assert m.longest_gap_mm>1.60
+    p.model.marks.push(WallMark{a:XY{x:2.0,y:a.y},b:XY{x:2.0,y:b.y}})
+    p.widths.push(0.42)
+    crossing_landings(mut m,p)
+    assert m.end_run_mm>=0.37 && m.start_run_mm<=0.40 && m.end_overlap_mm>=0.389
+    assert m.longest_gap_mm>1.20 && m.longest_gap_mm<1.26
+    p.model.marks.push(WallMark{a:m.a,b:m.b})
+    p.widths.push(0.4)
+    crossing_landings(mut m,p)
+    assert m.longest_gap_mm==0.0 && m.start_run_mm==2.0
+}
+
+fn test_crossing_pair() -> BoreCrossing {
+    let m=test_cross_move()
+    m.start_run_mm=0.30
+    m.end_run_mm=0.32
+    m.longest_gap_mm=1.32
+    m.begin=4
+    m.end=m.begin+"G1 X2 Y0 E.1\n".len()
+    let n=m.clone()
+    n.begin=m.end
+    n.end=n.begin+"G1 X3 Y0 E.2\n".len()
+    n.role="Inner wall"
+    let b=n.clone()
+    b.layer+=1
+    b.role="Bridge"
+    BoreCrossing{layer:7,speed_mm_s:30,moves:[m,n,b]}
+}
+
+test "bore crossing executable comparison permits only exact caps and restores" {
+    let c=test_crossing_pair()
+    let src="G90\nG1 X2 Y0 E.1\nG1 X3 Y0 E.2\nM83\n"
+    let dst="G90\nG1 F1800\nG1 X2 Y0 E.1\nG1 F8820\nG1 F1800\nG1 X3 Y0 E.2\nG1 F8820\nM83\n"
+    assert crossing_delta(src,dst,c)
+    for bad in [src.clone(),dst.replace("G90","G91"),dst.replace("X3","X4"),dst.replace("E.1","E.3"),
+        dst.replace("F8820","F8800"),dst.replace("F1800","F1820"),dst.replace("M83","M82"),"$dst; more\n"] {
+        assert !crossing_delta(src,bad,c)
+    }
+    c.moves[0].begin=std.u64.MAX
+    assert !crossing_delta(src,dst,c)
+}
+
+test "bore crossing rejects ambiguous roles short landings and existing slow walls" {
+    let c=test_crossing_pair()
+    assert crossing_guard(c).is_empty()
+    c.moves[2].end_run_mm=0.04
+    assert !crossing_guard(c).is_empty()
+    c.moves[2].end_run_mm=0.32
+    c.moves[1].feed_mm_min=1800.0
+    assert !crossing_guard(c).is_empty()
+    c.moves[1].feed_mm_min=8820.0
+    c.moves[0].role="Inner wall"
+    assert !crossing_guard(c).is_empty()
+    c.moves[0].role="Outer wall"
+    c.moves.truncate(2)
+    assert !crossing_guard(c).is_empty()
+}
+
+test "bore crossing demands a unique local roof and a bounded explicit original XY option" {
+    provide {std.sys.Host} {
+        let h=Bore{x:10.0,y:10.0,radius:1.0}
+        assert fits_roof(h,[RoofStrip{row:40,left:9.4,right:10.6}])
+        assert !fits_roof(h,[RoofStrip{row:40,left:9.4,right:11.6}]) && !fits_roof(h,[])
+        let o=arguments(["wall-sample","m.stl","--experimental","--x","44.644","--y","78","--z","162.6","--base-z","155.4"])?
+        assert wall_sample_options(o)?.crossing.speed_mm_s==0
+        for speed in ["9","0","61","true","30.5"] {
+            o.data.insert("crossing_speed",speed.clone())
+            let bad:Option<WallSample>=try wall_sample_options(o)
+            assert bad.is_none()
+        }
+        o.data.insert("crossing_speed","30")
+        let r=wall_sample_options(o)?
+        assert r.crossing.speed_mm_s==30
+        for key in ["centered","search_grid"] {
+            let both=o.clone()
+            both.data.insert(key.clone(),"true")
+            let bad:Option<WallSample>=try wall_sample_options(both)
+            assert bad.is_none()
+        }
+        let b=AutoReport{improved:true,extension:WallAnchor{layer:813,target:r.source}}
+        let prefix="review=${branch_report_id(b)}&base_z=155.4&radius=22.5&centered=false&trim_tip=false"
+        let value=sample_form("$prefix&crossing_speed=30&experimental=true",b)?
+        assert value.crossing.speed_mm_s==30 && tools_list().contains("crossing_speed")
+        let stale:Option<WallSample>=try sample_form("$prefix&crossing_speed=60&experimental=true",b)
+        assert stale.is_none()
+        assert sample_form("$prefix&crossing_speed=off&experimental=true",b)?.crossing.speed_mm_s==0
+    }
+}
+
+test "bore crossing preserves the two unserved roofs and all other commands on the cab pair" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(dir)=std.sys.Env.var("WALL_SAMPLE_CABS") else {return}
+        for right in [true,false] {
+            let k=if right {"R"} else {"L"}
+            let x=if right {"44.644"} else {"211.448"}
+            let y=if right {"78"} else {"77.484"}
+            let d=if right {"21.53"} else {"22.5"}
+            let o=arguments(["wall-sample","cab$k-fixed.stl","--experimental","--x",x,"--y",y,"--z","162.6",
+                "--base-z","155.4","--radius",d,"--crossing-speed","30"])?
+            if right {o.data.insert("trim_tip","true")}
+            let r=wall_sample(o,dir)?
+            assert r.crossing.verified && !r.improved && r.extension.layer==0
+            assert r.control_sha256!=r.trial_sha256 && r.trial_sha256.len()==64
+            assert r.control.empty_layers==2 && r.trial.empty_layers==2 && r.control.grams==r.trial.grams
+            assert r.crossing.layer==67 && r.crossing.moves.len()==4
+            assert r.crossing.moves[0].feed_mm_min==(if right {8118.0} else {8820.0})
+            assert micron(r.crossing.moves[1].longest_gap_mm)==1536 && r.crossing.moves[2].role=="Bridge"
+        }
+    }
+}

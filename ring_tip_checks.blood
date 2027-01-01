@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+test "ring support covers the whole chord and rejects broken loops, free roots and clearance loss" {
+    let c=XY{x:100.0,y:100.0}
+    let lines=ring_path(c,0.315)
+    let rail=WallMark{a:XY{x:98.0,y:100.0},b:XY{x:102.0,y:100.0}}
+    assert ring_lands(lines,[rail]) && !ring_lands(lines,[])
+    let left=WallMark{a:XY{x:98.0,y:100.0},b:XY{x:99.6,y:100.0}}
+    let right=WallMark{a:XY{x:100.4,y:100.0},b:XY{x:102.0,y:100.0}}
+    assert !ring_backed(rail,[left,right],6)
+    assert !ring_verified([[],lines.clone()],1)
+    assert ring_verified([[rail],lines.clone()],1)
+    assert !ring_verified([[rail],[rail]],1)
+    assert ring_trim(rail,c,0.315).is_none()
+    let .Some(short)=ring_trim(left,c,0.315) else {assert false;return}
+    assert short.b.x<99.27 && short.a.x==98.0
+    let other=lines.clone()
+    other[1].a.x+=0.001
+    assert !ring_lands(other,[rail])
+    lines.push(rail)
+    assert !ring_verified([[rail],lines],1)
+}
+
+test "ring support Cab protection fits actual roof and preserves all 25 sampled requirements" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_CAB_PINS") else {return}
+        for side in ["left","right"] {
+            let path="${root}/${side}.3mf"
+            let recipe="${root}/${side}-protect.json"
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--support-base","canopy","--recipe",recipe.clone()])?)?
+            d.job.roof_pins[0].surface="ring"
+            let stack=sections_for(d.board,d.job,mut d.plan)?
+            let sections=stack[0].view_of()[..d.plan.parts[0].layers]
+            let checks=std.tasks.par_map_dynamic(sections,2) {s => clearance(sections,d.job,d.plan.step,s.index)}
+            let g=canopy_grid(true,0,300)
+            let s=canopy_candidate(sections,checks,d.job,g,TipFit{})
+            let pin=d.job.roof_pins[0]
+            let before=canopy_score(s,g,0,d.job)
+            assert before.lost_samples==25 && before.empty_layers==1 && before.continuous
+            s.canopy.ring=fit_ring(mut s,sections,pin)
+            let after=canopy_score(s,g,0,d.job)
+            std.sys.Stdio.write_out("$side ${std.json.encode(s.canopy.ring)} ${std.json.encode(after)}\n")?
+            assert after.empty_layers==0 && after.lost_samples==0 && canopy_pass(after)
+            assert s.canopy.ring.first_layer>830 && s.canopy.ring.last_layer==860
+            assert ring_clear_on_export(s,sections,d.job)
+            let p=d.plan.parts[0]
+            let pull=assess_pull(d.board.assets[p.item.source],p,sections,s,d.job)
+            std.sys.Stdio.write_out("Exit $side ${std.json.encode(pull)}\n")?
+            assert pull.checked
+            assert pull.clear && pull.use_axis && pull.axis.margin_mm>0.38 && pull.axis.margin_mm<0.42
+            assert pull.vertical.margin_mm>0.15 && pull.vertical.margin_mm<0.18
+            assert pull.axis.dy_per_mm>0.069 && pull.axis.dy_per_mm<0.072
+            d.job.roof_pins[0].pull_mm=0.5
+            assert pull_blocked(d.job,assess_pull(d.board.assets[p.item.source],p,sections,s,d.job))
+            d.job.roof_pins[0].pull_mm= -1.0
+            d.job.roof_pins[0].surface="standard"
+            assert !ring_clear_on_export(s,sections,d.job)
+        }
+    }
+}
+
+test "ring support refuses a changed target or a tight passage and does not demote neighbors" {
+    let c=XY{x:100.0,y:100.0}
+    let roof:Vec<RoofStrip>=[RoofStrip{left:99.8,right:100.2,row:400}]
+    let pin=RoofPin{layer:5,surface:"ring",target_sha256:roof_signature(5,roof),bands:"2"}
+    let rail=WallMark{a:XY{x:98.0,y:100.0},b:XY{x:102.0,y:100.0}}
+    let s=Supports{folds:[[rail],[rail],[],[],[]],masks:[],overhangs:[],targets:[[],[],roof.clone(),[],[]]}
+    let paths:Vec<i64>=[4,95000,95000,105000,95000,105000,105000,95000,105000]
+    let sections=Vec.new<Section>()
+    for k in 0..5u64 {sections.push(Section{index:k,paths:paths.clone(),valid:true})}
+    for r in [0.92f64,0.96] {
+        for z in 2u64..4u64 {
+            let p=paths.clone()
+            p.push(64)
+            for j in 0..64u64 {
+                let angle=j.to_f64()*std.f64.PI/32.0
+                p.push(micron(c.x+r*std.f64.cos(angle)))
+                p.push(micron(c.y-r*std.f64.sin(angle)))
+            }
+            sections[z].paths=move p
+        }
+        let changed=pin.clone()
+        changed.target_sha256=""
+        assert fit_ring(mut s,sections,changed).first_layer==0 && s.folds[2].is_empty()
+        let ring=fit_ring(mut s,sections,pin)
+        if r<0.95 {assert ring.first_layer==0 && s.folds[2].is_empty()}
+        else {
+            assert ring.first_layer==3 && ring.segments==32 && ring.min_model_mm>=0.632
+            assert ring_verified(s.folds,2) && ring_bands(s.folds[2],roof,2)=="2"
+        }
+    }
+    assert ring_keeps("0120","1220") && !ring_keeps("12","21")
+    assert !ring_keeps("222","22") && !ring_keeps("","")
+}
+
+test "ring support consent and surface restrictions survive project save" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--support","--orientation","z","--support-base","canopy"])?)?
+        let p=RoofPin{layer:862,bands:"12",target_sha256:roof_signature(862,[])}
+        d.job.roof_pins.push(p.clone())
+        command(mut d,"ring-tips")?
+        assert ring_requested(d.job)
+        command(mut d,"pull-30")?
+        assert d.job.roof_pins[0].pull_mm==0.3 && pull_blocked(d.job,RingPull{})
+        let raw=model_archive(d.board,d.plan,d.job)?
+        let archive=zip.Archive.from_bytes(raw)?
+        let opts=arguments(["studio",path.clone(),"--experimental"])?
+        assert restore_process(mut opts,archive)?
+        assert ring_requested(to_job(opts,"slice",preset_for(opts))?)
+        let saved_job=to_job(opts,"slice",preset_for(opts))?
+        assert saved_job.roof_pins[0].pull_mm==0.3
+        command(mut d,"standard-tips")?
+        assert !ring_requested(d.job)
+        assert d.job.roof_pins[0].pull_mm== -1.0 && !pull_blocked(d.job,RingPull{})
+        p.pull_mm=0.1
+        assert !roof_pins_valid([p.clone()])
+        p.surface="ring"
+        p.pull_mm=1.1
+        assert !roof_pins_valid([p.clone()])
+        p.pull_mm= -0.1
+        assert !roof_pins_valid([p.clone()])
+        p.pull_mm=0.0
+        p.surface="ring"
+        assert roof_pins_valid([p.clone()]) && !roof_pins_valid([p.clone(),p.clone()])
+        p.bands="10"
+        assert !roof_pins_valid([p.clone()])
+        for _ in 0..63u64 {p.bands.push("2")}
+        assert !roof_pins_valid([p])
+    }
+}
+
+test "ring support experimental project import is explicit and preserves the active plate on failure" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let p="examples/counterbore.obj"
+        let source=workspace_for(p,arguments(["studio",p.clone(),"--orientation","z","--support","--plate","supertack"])?)?
+        command(mut source,"seat-open")?
+        let raw=model_archive(source.board,source.plan,source.job)?
+        let form=Upload{name:"open.3mf",bytes:raw.clone()}
+        let d=workspace_for(p,arguments(["studio",p.clone()])?)?
+        let denied:Option<()> = try load_document(mut d,form.clone(),false,false,false)
+        assert denied.is_none() && !d.job.experimental && d.model==p
+        load_document(mut d,form.clone(),false,false,true)?
+        assert d.job.experimental && d.job.counterbore_hole_bridging=="partiallybridge" && !d.job.strength
+        let bad:Option<()> = try load_document(mut d,form.clone(),true,false,true)
+        assert bad.is_none() && d.model=="open.3mf"
+    }
+}

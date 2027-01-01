@@ -1,0 +1,162 @@
+namespace engineering_slicer
+
+// Compare planned model beads against each section in the same plate space.
+// A different part, support or a travel to the missing edge cannot cover it.
+// Keep the worst gap per part-layer plus points on skipped loops.
+@derive(Copy)
+struct EdgeGap {
+    across:f64=0.0, checked:bool=false, side:u64=0, short_mm:f64=0.0
+    source_mm:f64=0.0, bead_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct OutlineLocation {
+    number:u64, part:u64, layer:u64, z_mm:f64, kind:str
+    point_mm:Option<XY>=.None, side:str="", short_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct OutlineCheck {
+    locations:Vec<OutlineLocation>=[]
+    checked:bool=false, attention:bool=false
+    part_layers:u64=0, missing_planes:u64=0, unmeasured:u64=0
+    folded_walls:u64=0, first_folded_layer:u64=0
+    limit_mm:f64=0.0, short_mm:f64=0.0
+    layer:u64=0, part:u64=0, z_mm:f64=0.0, side:str=""
+    source_mm:f64=0.0, bead_mm:f64=0.0
+}
+
+fn edge_gap(source:Vec<i64>,paths:Layer,job:Job,i:u64,layers:u64) -> EdgeGap {
+    let model=TowerBox{}
+    let beads=TowerBox{}
+    let j=0u64
+    while j<source.len() {
+        let end=j+1+2*source[j].to_u64()
+        j+=1
+        while j<end {tower_include(mut model,point(source,j),0.0);j+=2}
+    }
+    for line in paths.lines {
+        if line.dry || line.kind==.Skirt || line.kind==.Brim || line.kind==.Support {continue}
+        let pad=0.5*stroke_width(job,line.kind,i,layers,path_width(line,paths.solid_width))
+        if line.arc==0 {
+            if line.a.x==line.b.x && line.a.y==line.b.y {continue}
+            tower_include(mut beads,line.a,pad)
+            tower_include(mut beads,line.b,pad)
+        } else {
+            let arc=paths.arcs[line.arc.to_u64()-1]
+            tower_extent(mut beads,line.a,line.b,arc.offset,arc.sweep<0.0,pad)
+        }
+    }
+    if model.xmin>model.xmax || beads.xmin>beads.xmax {return EdgeGap{}}
+    let outer=[model.xmin,model.xmax,model.ymin,model.ymax]
+    let inner=[beads.xmin,beads.xmax,beads.ymin,beads.ymax]
+    let r=EdgeGap{checked:true}
+    for k in 0..4u64 {
+        let gap=if k%2==0 {inner[k]-outer[k]} else {outer[k]-inner[k]}
+        if gap>r.short_mm {
+            r=EdgeGap{checked:true,side:k,short_mm:gap,source_mm:outer[k],bead_mm:inner[k]}
+        }
+    }
+    // Keep one actual model vertex on the missing side for the layer view.
+    // Its projection onto the bead range need not be on an actual path.
+    if r.short_mm>job.nozzle_mm+0.000001 {
+        j=0
+        while j<source.len() {
+            let end=j+1+2*source[j].to_u64()
+            j+=1
+            while j<end {
+                let p=point(source,j)
+                if r.side<2 && p.x==r.source_mm {r.across=p.y;return r}
+                if r.side>=2 && p.y==r.source_mm {r.across=p.x;return r}
+                j+=2
+            }
+        }
+    }
+    r
+}
+
+fn record_outline(mut r:OutlineCheck,paths:Layer,i:u64,z:f64,limit:f64) {
+    let gap=paths.edge_gap
+    r.checked=true
+    r.limit_mm=limit
+    if paths.folded_walls>0 {
+        if r.folded_walls==0 {r.first_folded_layer=i+1}
+        r.folded_walls+=paths.folded_walls
+        r.attention=true
+    }
+    for p in paths.wall_check.marks {
+        r.locations.push(OutlineLocation{number:r.locations.len()+1,part:paths.part+1,layer:i+1,z_mm:z,kind:"skipped_loop",point_mm:.Some(p)})
+    }
+    if !gap.checked {
+        r.unmeasured+=1
+        r.attention=true
+        r.locations.push(OutlineLocation{number:r.locations.len()+1,part:paths.part+1,layer:i+1,z_mm:z,kind:"unmeasured"})
+        return
+    }
+    r.part_layers+=1
+    if gap.short_mm>limit+0.000001 {
+        r.missing_planes+=1
+        r.attention=true
+        let p=if gap.side<2 {XY{x:gap.source_mm,y:gap.across}} else {XY{x:gap.across,y:gap.source_mm}}
+        r.locations.push(OutlineLocation{number:r.locations.len()+1,part:paths.part+1,layer:i+1,z_mm:z,
+            kind:"missing_edge",point_mm:.Some(p),side:match gap.side {0=>"-X",1=>"+X",2=>"-Y",_=>"+Y"},short_mm:gap.short_mm})
+    }
+    if gap.short_mm>r.short_mm+0.000001 {
+        r.short_mm=gap.short_mm
+        r.side=match gap.side {0=>"-X",1=>"+X",2=>"-Y",_=>"+Y"}
+        r.layer=i+1
+        r.part=paths.part+1
+        r.z_mm=z
+        r.source_mm=gap.source_mm
+        r.bead_mm=gap.bead_mm
+    }
+}
+
+fn outline_reason(r:OutlineCheck) -> str {
+    if r.unmeasured>0 {return "incomplete outline check"}
+    if r.missing_planes>0 {return "model edge out of reach"}
+    if r.folded_walls>0 {return "skipped wall loops"}
+    ""
+}
+
+fn outline_summary(r:OutlineCheck) -> str {
+    let text=""
+    if r.missing_planes>0 {
+        text.push("Part ${r.part} · ${r.side} edge short by ${mm3dp(r.short_mm)} mm on layer ${r.layer} (Z ${mm3dp(r.z_mm)} mm). ")
+    }
+    if r.folded_walls>0 {text.push("Skipped ${r.folded_walls} wall loops starting on layer ${r.first_folded_layer}. ")}
+    if r.unmeasured>0 {text.push("Could not check ${r.unmeasured} part layers. ")}
+    text.trim().clone()
+}
+
+fn outline_marker(mut c:Canvas,d:Desk,cam:Viewport) {
+    let r=d.stats.outline
+    if !r.attention {return}
+    for obj in d.layers[d.current].objects {
+        for mark in obj.wall_check.marks {
+            let p=screen_point(cam,mark.x,mark.y)
+            let radius=if c.width==720 {6.0f64} else {12.0f64}
+            for sign in [-1.0f64,1.0f64] {
+                let a=XY{x:p.x-radius,y:p.y-sign*radius}
+                let b=XY{x:p.x+radius,y:p.y+sign*radius}
+                stroke(mut c,a,b,8.0,0x16242d)
+                stroke(mut c,a,b,4.0,0xff76b6)
+            }
+        }
+        let g=obj.edge_gap
+        if !g.checked || g.short_mm<=r.limit_mm+0.000001 {return}
+        let x=g.side<2
+        let a=if x {screen_point(cam,g.source_mm,g.across)} else {screen_point(cam,g.across,g.source_mm)}
+        let b=if x {screen_point(cam,g.bead_mm,g.across)} else {screen_point(cam,g.across,g.bead_mm)}
+        let n=(dist(a,b)/14.0).ceil().clamp(1.0,400.0).to_u64()
+        for k in 0..n {
+            let t=k.to_f64()/n.to_f64()
+            let u=(k.to_f64()+0.55)/n.to_f64()
+            let p=XY{x:a.x+t*(b.x-a.x),y:a.y+t*(b.y-a.y)}
+            let q=XY{x:a.x+u*(b.x-a.x),y:a.y+u*(b.y-a.y)}
+            stroke(mut c,p,q,4.0,0xff9636)
+        }
+        stroke(mut c,a,a,17.0,0x16242d)
+        stroke(mut c,a,a,11.0,0xff9636)
+    }
+}

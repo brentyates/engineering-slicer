@@ -1,0 +1,166 @@
+namespace engineering_slicer
+
+// Split disjoint counterclockwise fill islands. Reject holes instead of
+// treating them as extrudable areas. The tiny slivers left by coincident
+// boundary segments are smaller than the narrow-wall cleanup tolerance.
+fn fill_islands(parts:Vec<i64>) -> Vec<Vec<XY>> {
+    let islands=Vec.new<Vec<XY>>()
+    let i=0u64
+    while i<parts.len() {
+        let n=parts[i].to_u64()
+        i+=1
+        if n<3 || i+2*n>parts.len() {return []}
+        let p=Vec.with_capacity<XY>(n)
+        for _ in 0..n {
+            p.push(XY{x:parts[i].to_f64(),y:parts[i+1].to_f64()})
+            i+=2
+        }
+        let area=shell_area(p)
+        if area.abs()<1249.0*1249.0 {continue}
+        if area<0.0 {return []}
+        islands.push(move p)
+    }
+    move islands
+}
+
+struct InternalFill {
+    sparse:Vec<Vec<XY>>=[],solid:Vec<Vec<XY>>=[]
+}
+
+// PrintObject::bridge_over_infill removes the bridge, then expands the
+// remaining solid surfaces by a safety offset. Fill.cpp subtracts every
+// higher-priority group from the sparse regions with another offset.
+fn internal_regions(area:Vec<XY>,bridge:GridBridge,no_overlap:Vec<XY>,spacing:f64) -> InternalFill {
+    let bands=Vec.new<i64>()
+    for band in bridge.bands {for a in integer_ring(band) {bands.push(a)}}
+    let zone=integer_ring(bridge.zone)
+    let solid=combine_grid(bands,zone,.Difference,true)
+    let sparse=combine_grid(combine_grid(integer_ring(area),bands,.Difference,true),zone,.Difference,true)
+    let occupied=integer_ring(shell_offset(bridge.zone,-10.0))
+    let result=InternalFill{}
+    for part in fill_islands(solid) {
+        let surface=shell_offset(part,-10.0)
+        let outline=narrow_outline(surface,bridge.zone,no_overlap)
+        if outline.len()<3 {return InternalFill{}}
+        for a in integer_ring(shell_offset(surface,-10.0)) {occupied.push(a)}
+        result.solid.push(move outline)
+    }
+    let exclude=combine_grid(occupied,[],.Positive,true)
+    if exclude.is_empty() {return InternalFill{}}
+    for ring in fill_islands(combine_grid(sparse,exclude,.Difference,true)) {
+        let inset=(spacing*0.5).floor()
+        let path=ring.clone()
+        short_edges(mut path,inset)
+        let raw=offset_vertices(path,inset,false,3.0)
+        let pieces=fill_islands(combine_grid(integer_ring(raw),[],.Positive,true))
+        for field in pieces {
+            if shell_area(field)<0.01*spacing*spacing {continue}
+            result.sparse.push(field.clone())
+        }
+    }
+    move result
+}
+
+fn internal_scans(bridge:GridBridge) -> Vec<Stroke> {
+    let theta=bridge.heading.to_f32()+(std.f64.PI*0.5).to_f32()
+    let (s,c)=std.f64.sin_cos(theta.to_f64())
+    let frame=SolidFrame{center:XY{x:0.0,y:0.0},s,c}
+    parallel_bridge(bridge.zone,frame,45000.0,0.4,false,true)
+}
+
+fn order_internal(mut result:TowerWall,mut wipes:Vec<WallWipe>,regions:InternalFill,bridge:GridBridge,at:XY,origin:XY,job:Job,spacing:f64,pitch:f64,h:f64,odd:bool) -> bool {
+    let scans=internal_scans(bridge)
+    if scans.is_empty() || regions.sparse.is_empty() || regions.solid.is_empty() {return false}
+    let bridge_path:Vec<XY>=[scans[0].a]
+    for s in scans {bridge_path.push(s.b)}
+    let paths:Vec<Vec<XY>>=[move bridge_path]
+    for field in regions.sparse {
+        let path=band_grid(field,spacing,job.density,odd)
+        if path.is_empty() {path=split_grid(field,spacing,job.density)}
+        if path.is_empty() {return false}
+        paths.push(move path)
+    }
+    let shelves=Vec.new<TowerWall>()
+    for p in regions.solid {
+        let wall=TowerWall{}
+        if !shelf_paths(mut wall,mut wipes,p,origin,pitch,h,job) {return false}
+        shelves.push(move wall)
+    }
+    order_shelves(mut result,mut paths,mut shelves,at,job,scans[0].width)
+}
+
+fn order_shelves(mut result:TowerWall,mut paths:Vec<Vec<XY>>,mut shelves:Vec<TowerWall>,at:XY,job:Job,bridge_width:f32) -> bool {
+    let has_bridge=bridge_width>0.0f32
+    // Collections retain their internal order. Independent polylines
+    // may be reversed when their far endpoint is nearer to the nozzle.
+    let last=at
+    for _ in 0..paths.len()+shelves.len() {
+        let best=1e30f64
+        let next=0u64
+        let reverse=false
+        for i in 0..paths.len() {
+            let path=paths[i].view_of()
+            if path.is_empty() {continue}
+            let a=dist(last,path[0])
+            let b=if path.len()==2 {a} else {dist(last,path[path.len()-1])}
+            if a.min(b)<best {best=a.min(b);next=i;reverse=b<a}
+        }
+        for i in 0..shelves.len() {
+            if shelves[i].lines.is_empty() {continue}
+            let d=dist(last,shelves[i].lines[0].a)
+            if d<best {best=d;next=i+paths.len()}
+        }
+        if next<paths.len() {
+            let start=result.lines.len()
+            let width=if has_bridge && next==0 {bridge_width} else {job.sparse_width.to_f32()}
+            let tolerance=if (!has_bridge || next>0) && job.arc_fitting {0.04f64} else {job.arc_tolerance}
+            if !fit_bead_path(mut result,paths[next],width,has_bridge && next==0,reverse,job.arc_fitting,tolerance) {return false}
+            for j in start..result.lines.len() {
+                if has_bridge && next==0 {result.lines[j].thick_bridge=true} else {result.lines[j].kind=.Core}
+            }
+            paths[next].clear()
+        } else {
+            let idx=next-paths.len()
+            let base=result.arcs.len().to_u32()
+            for arc in shelves[idx].arcs {result.arcs.push(arc)}
+            for line in shelves[idx].lines {
+                let copy=line
+                if copy.arc>0 {copy.arc+=base}
+                result.lines.push(copy)
+            }
+            shelves[idx].lines.clear()
+        }
+        last=result.lines[result.lines.len()-1].b
+    }
+    true
+}
+
+fn shelf_bridge(sections:Vec<Section>,index:u64,job:Job,pitch:f64,h:f64,lower:Vec<XY>,spacing:f64) -> GridBridge {
+    let inside=shell_clip(lower,brim_miter(sections[index-2].slope,10.0),.Intersection)
+    let band=shell_band(inside,sections,index-1,job,pitch,h)
+    if band.sparse.is_empty() || band.solid.is_empty() {return GridBridge{}}
+    let rest=shell_clip(band.sparse,foot_wall(band.solid,-10.0),.Difference)
+    let grid=band_grid(foot_wall(rest,(spacing*0.5).floor()),spacing,job.density,index%2==0)
+    grid_projection(sections,index-1,job,h,pitch,lower,band.sparse,grid)
+}
+
+fn internal_pocket(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,mut wipes:Vec<WallWipe>,wall:Vec<XY>,area:Vec<XY>,no_overlap:Vec<XY>,sections:Vec<Section>,index:u64,job:Job,origin:XY,pitch:f64,h:f64) -> bool {
+    if index<=job.bottom+job.top || index+job.top>=sections.len() || !job.fixed_layers ||
+       sections[index+job.top].projection.is_empty() || job.pattern!="grid" || job.direction!=45.0 {return false}
+    let lower=projected_interior(sections[index-1].slope,[],job,pitch,h)
+    let spacing=(job.sparse_width.to_f32()-h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()).to_f64()*100000.0
+    let bridge=shelf_bridge(sections,index,job,pitch,h,lower,spacing)
+    if bridge.zone.is_empty() {
+        return suspended_pocket(mut lines,mut arcs,mut wipes,wall,area,no_overlap,sections,index,job,origin,pitch,h,spacing,lower)
+    }
+    let regions=internal_regions(area,bridge,no_overlap,spacing)
+    let at=lines[lines.len()-1].b
+    let start=XY{x:at.x-origin.x,y:at.y-origin.y}
+    let result=TowerWall{}
+    let saved=wipes.len()
+    if !order_internal(mut result,mut wipes,regions,bridge,start,origin,job,spacing,pitch,h,index%2==1) {
+        wipes.truncate(saved)
+        return false
+    }
+    append_pocket(mut lines,mut arcs,result,wall,origin,job)
+}

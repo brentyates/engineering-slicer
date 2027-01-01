@@ -1,0 +1,146 @@
+namespace engineering_slicer
+
+// Bisect two edges meeting at a convex corner. The opposite feature
+// may be a line segment or the point cell of a reflex corner.
+fn fork_corner(p:Vec<XY>,i:u64,j:u64,point:bool) -> FanRib {
+    let a=p[(i+p.len()-1)%p.len()]
+    let b=p[i]
+    let c=p[(i+1)%p.len()]
+    let u=p[j]
+    let v=p[(j+1)%p.len()]
+    let t=normal(a,b)
+    let h=normal(b,c)
+    let g=normal(u,v)
+    let den=1.0+t.x*h.x+t.y*h.y
+    let empty=FanRib{center:b,left:b,right:b,radius:0.0}
+    if den<0.000001 {return empty}
+    let x=(t.x+h.x)/den
+    let y=(t.y+h.y)/den
+    let r=0.0
+    if point {
+        let z=x*(b.x-u.x)+y*(b.y-u.y)
+        let disc=z*z-(x*x+y*y-1.0)*bead_dist2(b,u)
+        if z<=0.0 || disc<0.0 {return empty}
+        r=bead_dist2(b,u)/(z+disc.sqrt())
+    } else {
+        let d=1.0-x*g.x-y*g.y
+        if d<=0.000001 {return empty}
+        r=((u.x-b.x)*g.x+(u.y-b.y)*g.y)/d
+    }
+    let q=XY{x:(b.x-r*x).round(),y:(b.y-r*y).round()}
+    let foot=if point {u} else {bead_project(u,v,q)}
+    FanRib{center:q,left:b,right:foot,radius:dist(q,foot).floor()}
+}
+
+// The last rib to write the radius belongs to the cell starting
+// furthest right in the Voronoi sweep.
+fn band_radius(r:FanRib,a:XY,b:XY) -> f64 {
+    dist(r.center,bead_project(a,b,r.center)).floor()
+}
+
+// A two-bead loop with a single narrow arm. Follow the contact graph
+// through point and segment cells before simplifying either path.
+fn band_paths(p:Vec<XY>,pitch:f64,h:f64) -> Vec<Vec<GapSpan>> {
+    let nodes=medial_vertices(p)
+    if nodes.is_empty() {return []}
+    let minimum=bead_minimum(pitch,h)
+    // At a two-bead vertical end cap the two sloping projections can truncate
+    // short of the vertical tangent. Limit the radius to the nearer
+    // projected contact plus one lattice unit, as for the strip ends.
+    for v in mut nodes {
+        if v.radius<minimum || v.c>=p.len() {continue}
+        for id in [v.a,v.b,v.c] {
+            let a=p[id]
+            let b=p[(id+1)%p.len()]
+            if a.x==b.x && a.x>v.center.x && a.x-v.center.x==v.radius {
+                for site in [v.a,v.b,v.c] {
+                    let foot=rib_foot(rib_site(p,site),v.center)
+                    v.radius=v.radius.min(dist(v.center,foot).floor()+1.0)
+                }
+            }
+        }
+    }
+    let arcs=rib_graph(p,mut nodes)
+    let flows=rib_flows(nodes,arcs,pitch,h)
+    if flows.is_empty() {return []}
+    for node in nodes {
+        if node.radius<0.45*minimum || node.radius>=pitch+0.5*minimum {return []}
+    }
+    let arms=rib_arms(nodes,arcs,flows)
+    if arms.len()!=1 {return []}
+    let arm=arms[0].clone()
+    let tip=arm[arm.len()-1]
+    if tip.width>34000.0 {arm.reverse()}
+    // Simplification depends on traversal direction. The far anchor
+    // of a long span may be discarded when approached from the tip.
+    let along=band_spans(reduce_junctions(arm,false))
+    if along.is_empty() {return []}
+    let rim=rib_loop(p,nodes,arcs,flows,pitch,false)
+    let outer=rib_spans(rim,XY{x:0.0,y:0.0})
+    if outer.is_empty() {return []}
+    [move along,move outer]
+}
+
+// VariableWidth.cpp tests the running width range before subdividing.
+// On starting a new group the source resets both extrema to the start
+// width. A following turn can stay in that group even if the previous
+// span alone would otherwise be subdivided.
+fn band_spans(points:Vec<BeadPoint>) -> Vec<GapSpan> {
+    if points.len()<2 {return []}
+    let n=points.len()-1
+    let low=points[0].width
+    let high=low
+    let spans=Vec.new<GapSpan>()
+    for i in 0..n {
+        let a=points[i]
+        let b=points[i+1]
+        let d=dist(a.at,b.at)
+        if d<10.0 {return []}
+        if i+1==n {
+            if d<=6010.0 {return []}
+            b.at=clip_bead(b.at,a.at,6000.0/d)
+        }
+        let reset=(high-b.width).abs().max((low-b.width).abs())>5000.0
+        if reset {low=a.width;high=low}
+        if reset && (a.width-b.width).abs()>5000.0 {
+            let start=spans.len()
+            foot_split(mut spans,a.at,b.at,a.width,b.width)
+            for j in start..spans.len() {
+                let s=spans[j]
+                if (high-s.to).abs().max((low-s.to).abs())>5000.0 {
+                    spans[j].split=true
+                    low=s.from
+                    high=low
+                } else {
+                    low=low.min(s.from).min(s.to)
+                    high=high.max(s.from).max(s.to)
+                }
+            }
+        } else {
+            spans.push(GapSpan{a:a.at,b:b.at,from:a.width,to:b.width,split:reset})
+            if !reset {
+                low=low.min(a.width).min(b.width)
+                high=high.max(a.width).max(b.width)
+            }
+        }
+    }
+    move spans
+}
+
+// A change in line width starts another extrusion path. Retract
+// along the final path only, even when it is shorter than 2 mm.
+fn band_wipe(path:Vec<GapSpan>,origin:XY,tolerance:f64) -> Vec<XY> {
+    if path.is_empty() {return []}
+    let start=path.len()-1
+    while start>0 && !path[start].split {start-=1}
+    let run=Vec.new<Stroke>()
+    for i in start..path.len() {
+        run.push(Stroke{a:brim_point(origin,path[i].a),b:brim_point(origin,path[i].b),kind:.Skin})
+    }
+    simplify_trail(mut run,0,tolerance)
+    let points=wipe_points(run.view_of(),origin)
+    if points.is_empty() {
+        for i in 0..run.len() {points.push(run[run.len()-i-1].a)}
+    }
+    move points
+}

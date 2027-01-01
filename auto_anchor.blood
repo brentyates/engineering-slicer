@@ -1,0 +1,349 @@
+namespace engineering_slicer
+
+struct BranchSite {layer:u64,span:f64,points:Vec<WallTarget> = []}
+struct BranchScan {
+    capture_walls:bool=false,captured_marks:u64=0,traces:Vec<WallTrace>=[]
+    compare:bool=false,stations:Vec<WallStation> = []
+    bind_model:bool=false,model_digest:str=""
+    track:bool=false,rows:Vec<WallContact> = []
+    enabled:bool=false,collect:bool=false,first:u64=0,sites:Vec<BranchSite> = []
+    worst:WallContact=WallContact{},isolated:f64=0.0,planes:u64=0
+}
+
+// Keep at most one run per plane. Sample actual outer-wall segments,
+// never the midpoint of the chord, which can fall well outside a curve.
+fn collect_branch(mut scan:BranchScan,c:WallContact,plane:WallPlane) {
+    let r=c.longest
+    if c.layer<scan.first || c.role!="Outer wall" || r.length_mm<2.0 ||
+       (r.end.y-r.start.y).abs()<0.8*r.length_mm {return}
+    let site=BranchSite{layer:c.layer,span:r.length_mm}
+    let at=0.0f64
+    let next=r.length_mm/32.0
+    for j in r.first_mark..=r.last_mark {
+        let m=plane.trace.marks[j]
+        let a=if j==r.first_mark {r.start} else {m.a}
+        let b=if j==r.last_mark {r.end} else {m.b}
+        let len=dist(a,b)
+        if len<=0.0 {continue}
+        while next<at+len && site.points.len()<16 {
+            if plane.roles[j]==1 {
+                let p=reach_point(tower_between(a,b,(next-at)/len))
+                site.points.push(WallTarget{x:p.x,y:p.y,z:c.z_mm})
+            }
+            next+=r.length_mm/16.0
+        }
+        at+=len
+    }
+    if !site.points.is_empty() {scan.sites.push(move site)}
+}
+
+fn scan_branches(src:[u8],mut scan:BranchScan) needs {std.sys.Stdio} fails {std.Malformed} {
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.20}
+    let window=BandWindow{}
+    let report=scan_ranked(src,mut scene,mut window,mut scan)?
+    scan.worst=move report.walls.worst_isolated
+    scan.isolated=report.walls.contact_totals.isolated_mm
+    scan.planes=report.walls.planes
+    scan.sites.sort_by {a,b => if a.span==b.span {a.layer.cmp(b.layer)} else {b.span.cmp(a.span)}}
+}
+
+// Try positions nearest the middle of a reachable seed. This avoids
+// clipping a long tip just because the warning starts near one end.
+fn seed_distance(t:WallTarget,lines:Vec<WallMark>) -> f64 {
+    let best=1000.0f64
+    for seed in lines {
+        let x=micron(seed.a.x)
+        let dx=x-((x+1000)/2000)*2000
+        let y=micron(t.y+2.0)
+        if dx.abs()!=320 || (x+2*dx-micron(t.x)).abs()>175 ||
+           micron(seed.a.y)>=y || micron(seed.b.y)<=y {continue}
+        best=best.min(((seed.a.y+seed.b.y)*0.5-t.y-2.0).abs())
+    }
+    best
+}
+
+fn choose_branch(scan:BranchScan,sections:[Section],mut mask:Supports,mut prior:Vec<Vec<WallMark>>,mut attempts:u64) -> WallAnchor {
+    for site in scan.sites {
+        let n=site.layer
+        if n<6 || n>sections.len() || n>mask.folds.len() {continue}
+        let i=n-3
+        let points=site.points.clone()
+        let lines=mask.folds[i-1].clone()
+        points.sort_by {a,b => seed_distance(a,lines).cmp(seed_distance(b,lines))}
+        for t in points {
+            if seed_distance(t,mask.folds[i-1])>=1000.0 {break}
+            if attempts>=64 {return WallAnchor{}}
+            attempts+=1
+            prior.clear()
+            for j in i-3..=i+1 {prior.push(mask.folds[j].clone())}
+            let local=t
+            local.y+=2.0
+            let ramp=wall_ramp(local,sections,mut mask.folds,i)
+            if ramp.is_empty() {continue}
+            // A moved shoulder can break an existing branch above it.
+            let ok=true
+            for m in mask.folds[i] {
+                if !strand_backed(m,mask.folds[i-1]) {ok=false;break}
+            }
+            if ok {
+                return WallAnchor{target:t,layer:n,tip_z_mm:arc_component(t.z-0.40),ramp:machine_branches(ramp),
+                    note:"Three steps from an existing support, leaving a 0.20 mm vertical gap. Geometric proximity only."}
+            }
+            for j in 0..5u64 {mask.folds[i-3+j]=prior[j].clone()}
+        }
+    }
+    WallAnchor{}
+}
+
+@derive(std.Json)
+struct BranchSummary {
+    layers:u64=0,top_mm:f64=0.0,seconds:f64=0.0,grams:f64=0.0
+    source_sha256:str="",worst:WallContact=WallContact{},isolated_mm:f64=0.0
+    support_lines:u64=0,roots:u64=0,crowded_mm:f64=0.0,far_mm2:f64=0.0,empty_layers:u64=0
+    indirect:u64=0,enclosed:u64=0,access_checked:bool=false
+}
+
+fn branch_summary(r:MixedCase,s:BranchScan) -> BranchSummary {
+    BranchSummary{layers:r.layers,top_mm:r.top_mm,seconds:r.seconds,grams:r.grams,source_sha256:r.band.source_sha256.clone(),
+        worst:s.worst.clone(),isolated_mm:s.isolated,support_lines:r.strand.lines,roots:r.strand.bed_lines,
+        crowded_mm:r.strand.crowded_mm,far_mm2:r.reach.far_mm2,empty_layers:r.reach.empty_layers,
+        indirect:r.access.indirect_moves,enclosed:r.access.enclosed_moves,access_checked:r.access.checked && !r.access.unresolved}
+}
+
+@derive(std.Json)
+struct AutoReport {
+    coupon:BraceCoupon=BraceCoupon{}
+    braces:BraceReport=BraceReport{}
+    channel:ChannelCrop=ChannelCrop{}
+    detour:AccessDetour=AccessDetour{},access_tool:AccessTool=AccessTool{}
+    roof:FullRoof=FullRoof{}
+    model_sha256:str="",band:MixedGrid=MixedGrid{},elapsed_ms:f64=0.0
+    improved:bool=false,status:str="No reachable branch",candidates:u64=0,attempts:u64=0
+    baseline:BranchSummary=BranchSummary{},trial:BranchSummary=BranchSummary{},anchor:WallAnchor=WallAnchor{}
+    max_branches:u64=1,extension:WallAnchor=WallAnchor{}
+    replay:FinalAudit=FinalAudit{},archive_sha256:str="",output:str=""
+    note:str="Offline only. One upright X1C 0.4 mm PLA SuperTack part, five top and bottom layers. Searches the longest isolated run on each eligible plane, outer walls within the Y direction only. Tries up to 64 positions. The first reachable ramp and optional disjoint extension must pass replay and geometric checks. No strength, removal or print guarantee."
+}
+
+struct BranchReview {uncapped:Vec<u8> = [],sample:SampleReview=SampleReview{},report:AutoReport=AutoReport{},bytes:Vec<u8> = []}
+
+fn branch_better(a:BranchSummary,b:BranchSummary,change:WallAnchor) -> bool {
+    branch_global(a,b,2) && branch_local(change)
+}
+
+fn branch_global(a:BranchSummary,b:BranchSummary,added:u64) -> bool {
+    if a.layers!=b.layers || micron(a.top_mm)!=micron(b.top_mm) ||
+        a.roots!=b.roots || b.support_lines!=a.support_lines+added || b.crowded_mm>a.crowded_mm+0.001 ||
+        !a.access_checked || !b.access_checked || b.indirect>a.indirect || b.enclosed>a.enclosed ||
+        b.empty_layers>a.empty_layers || b.far_mm2>a.far_mm2+0.001 ||
+        b.worst.longest.length_mm>a.worst.longest.length_mm+0.001 || b.isolated_mm>a.isolated_mm-0.50 {return false}
+    true
+}
+
+fn branch_local(change:WallAnchor) -> bool {
+    if change.planes.len()!=4 {return false}
+    for plane in change.planes {
+        if plane.after.longest.length_mm>plane.before.longest.length_mm+0.001 ||
+           plane.after.total.isolated_mm>plane.before.total.isolated_mm+0.001 {return false}
+    }
+    let row=change.planes[3]
+    row.after.longest.length_mm<=row.before.longest.length_mm-0.50
+}
+
+fn auto_grid(o:Options) -> MixedGrid needs {std.sys.Stdio} fails {std.Malformed} {
+    if !o.data.contains("start_z") {
+        if o.data.contains("blocks") {reject("Supply the fine region start before choosing blocks")?}
+        return MixedGrid{}
+    }
+    let k=band_start(real(o,"start_z",0.0,0.2,245.0)?)?
+    MixedGrid{after:1+3*k,blocks:integer(o,"blocks",1,1,5)?}
+}
+
+fn branch_entry() -> str {"Metadata/engineering-slicer-branch.json"}
+
+fn review_branch(move mesh:Mesh,g:MixedGrid) -> BranchReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    review_pair(move mesh,g,1)?
+}
+
+fn branch_archive(move bytes:Vec<u8>,scripts:MachineScripts,trial:MixedCase,mut r:AutoReport,mut clean:std.bytes.Bytes) -> Vec<u8> needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let archive=zip.Archive.from_bytes_with(bytes,plate_zip_options())?
+    if r.coupon.source_layer>0 {archive.put("Metadata/engineering-slicer-coupon.json",std.json.encode(r.coupon),.Deflated)?}
+    if r.braces.verified {archive.put("Metadata/engineering-slicer-braces.json",std.json.encode(r.braces),.Deflated)?}
+    if r.channel.radius>0.0 {archive.put("Metadata/engineering-slicer-channel.json",std.json.encode(r.channel),.Deflated)?}
+    archive.put(branch_entry(),std.json.encode(r.anchor),.Deflated)?
+    if r.extension.layer>0 {archive.put("Metadata/engineering-slicer-extension.json",std.json.encode(r.extension),.Deflated)?}
+    if r.detour.verified {archive.put("Metadata/engineering-slicer-access.json",std.json.encode(r.detour),.Deflated)?}
+    if r.detour.verified && r.access_tool.diameter_mm>0.0 {
+        archive.put("Metadata/engineering-slicer-tool.json",std.json.encode(r.access_tool),.Deflated)?
+    }
+    let saved=archive.to_bytes()
+    let scene=SupportScene{}
+    let (proof,file)=read_x1c_program(saved.clone(),scripts,false,"",mut scene)?
+    let _=unwrap_schedule(file,"",mut clean,"supertack",trial.layers,trial.layers,0.20,r.band)?
+    if !proof.x1c_audit.checked || proof.x1c_audit.motion.deposited_moves!=trial.motion.deposited_moves ||
+       hex_digest(std.crypto.sha256(clean.view_of()))!=r.trial.source_sha256 {reject("Saved branch replay mismatch")?}
+    r.replay=move proof.x1c_audit
+    r.archive_sha256=hex_digest(std.crypto.sha256(saved.view_of()))
+    move saved
+}
+
+fn review_pair(move mesh:Mesh,g:MixedGrid,limit:u64) -> BranchReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    review_full(move mesh,g,limit,0,0.0,false,0.0)?
+}
+
+fn review_full(move mesh:Mesh,g:MixedGrid,limit:u64,speed:u64,z:f64,detour:bool,diameter:f64) -> BranchReview needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let clock=std.time.Timer.start()
+    if detour && speed>0 {reject("Review support access and bore speed separately")?}
+    validate(mesh)?
+    let r=AutoReport{max_branches:limit,model_sha256:mesh_digest(mesh),band:g}
+    r.detour.requested=detour
+    r.access_tool.diameter_mm=diameter
+    r.roof.target_z_mm=z
+    r.roof.crossing.speed_mm_s=speed
+    let board=single_board("part.stl",move mesh)
+    board.items[0].axis= -2
+    let options=arguments(["studio","part.stl","--machine","x1c","--experimental","--plate","supertack","--bottom","5",
+        "--orientation","z","--support","--support-base","strand","--support-route","short"])?
+    let job=to_job(options,"slice",preset_for(options))?
+    job.mode="measure"
+    job.output=""
+    let plan=arrange(board.assets,board.items,job)?
+    if g.blocks>0 {apply_band(mut plan,g)?}
+    let scripts=x1c_scripts()?
+    let sections=sections_for(board,job,mut plan)?
+    if plan.layers<6 || plan.empty_top!=0 {reject("Expected at least six occupied model layers and a full top")?}
+    let support=mixed_support(sections[0],plan,job)
+    let plain=if detour {support.masks[0].folds.clone()} else {Vec.new<Vec<WallMark>>()}
+    let scan=BranchScan{enabled:true,track:limit==2,collect:true,first:g.after+5*g.blocks+6}
+    let prior=Vec.new<Vec<WallMark>>()
+    let bytes=Vec.new<u8>()
+    let center=XY{x:128.0,y:126.0}
+    let last=g.after+g.blocks*5+1
+    let control=mixed_program(board,job,plan,sections,support,scripts,g,center,256.0,true,last,WallAnchor{},prior,false,mut bytes,mut scan)?
+    r.baseline=branch_summary(control,scan)
+    r.candidates=scan.sites.len()
+    let anchor=choose_branch(scan,sections[0].view_of(),mut support.masks[0],mut prior,mut r.attempts)
+    if anchor.layer==0 {
+        r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+        return BranchReview{report:move r}
+    }
+    if limit==2 {r.extension=follow_branch(scan,anchor.layer,sections[0].view_of(),mut support.masks[0],mut r.attempts)}
+    let paired=r.extension.layer>0
+    let next=BranchScan{enabled:true,track:paired || detour,bind_model:detour}
+    let trial=mixed_program(board,job,plan,sections,support,scripts,g,center,256.0,true,last,move anchor,prior,true,mut bytes,mut next)?
+    r.trial=branch_summary(trial,next)
+    r.anchor=trial.anchor.clone()
+    let ok=if paired {
+        pair_planes(scan,next,mut r.extension) && branch_local(r.anchor) && branch_global(r.baseline,r.trial,3)
+    } else {branch_better(r.baseline,r.trial,r.anchor)}
+    if !ok || scan.planes!=next.planes {
+        r.status="Branch held by whole-part checks"
+        r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+        return BranchReview{report:move r}
+    }
+    let clean=std.bytes.Bytes.new()
+    let saved=branch_archive(move bytes,scripts,trial,mut r,mut clean)?
+    if detour {
+        r.detour.control=r.trial.clone()
+        r.detour.control_sha256=r.archive_sha256.clone()
+        r.archive_sha256=""
+        let reason=plan_with_tool(plain,mut support,sections[0],plan,job,mut r.detour,mut r.access_tool)
+        if reason.is_empty() {
+            let verify=BranchScan{enabled:true,track:true,bind_model:true}
+            let final=Vec.new<u8>()
+            let routed=mixed_program(board,job,plan,sections,support,scripts,g,center,256.0,true,last,WallAnchor{},prior,true,mut final,mut verify)?
+            r.trial=branch_summary(routed,verify)
+            reason=check_detour(next,verify,r.trial,mut r.detour)
+            if reason.is_empty() {
+                r.detour.verified=true
+                let changed=std.bytes.Bytes.new()
+                let checked=branch_archive(move final,scripts,routed,mut r,mut changed)?
+                r.status="Fewer supports without a straight approach"
+                r.improved=true
+                r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+                return BranchReview{report:move r,bytes:move checked,uncapped:move saved}
+            }
+        }
+        r.detour.reason=move reason
+        r.status="Support reroute held"
+        r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+        return BranchReview{report:move r}
+    }
+    if speed>0 {
+        r.roof.candidates=full_candidates(sections[0],support.mixed_roofs,g)
+        let reason=inspect_roof(clean.view_of(),g,mut r.roof)?
+        if !reason.is_empty() {
+            r.roof.crossing.reason=move reason
+            r.archive_sha256=""
+            r.status="Bore crossing held"
+            r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+            return BranchReview{report:move r}
+        }
+        r.roof.control_sha256=r.archive_sha256.clone()
+        r.roof.control_source_sha256=r.trial.source_sha256.clone()
+        r.roof.control_seconds=r.trial.seconds
+        support.crossing=r.roof.crossing.clone()
+        let final_scan=BranchScan{enabled:true,track:paired}
+        let output=Vec.new<u8>()
+        let slower=mixed_program(board,job,plan,sections,support,scripts,g,center,256.0,true,last,WallAnchor{},prior,true,mut output,mut final_scan)?
+        let before=r.trial.clone()
+        r.trial=branch_summary(slower,final_scan)
+        let changed=std.bytes.Bytes.new()
+        let result=branch_archive(move output,scripts,slower,mut r,mut changed)?
+        before.seconds=r.trial.seconds
+        before.source_sha256=r.trial.source_sha256.clone()
+        if next.planes!=final_scan.planes || std.json.encode(before)!=std.json.encode(r.trial) ||
+           !crossing_delta(clean.view_of(),changed.view_of(),r.roof.crossing) {
+            reject("Crossing changed the verified branch outside the two expected feed pairs")?
+        }
+        r.roof.crossing.verified=true
+        r.status="Reduced isolation and verified bore feed changes"
+        r.improved=true
+        r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+        return BranchReview{report:move r,bytes:move result,uncapped:move saved}
+    }
+    r.status="Reduced isolation"
+    r.improved=true
+    r.elapsed_ms=clock.elapsed_ns().to_f64()/1e6
+    BranchReview{report:move r,bytes:move saved}
+}
+
+fn crossing_target(o:Options,speed:u64) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if speed==0 && o.data.contains("crossing_z") {reject("A crossing height requires a speed")?}
+    real(o,"crossing_z",0.0,0.2,250.0)?
+}
+
+fn auto_anchor(o:Options,root:str) -> AutoReport needs {std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    for key in o.data.keys_view() {
+        if !among(["model","experimental","start_z","blocks","max_branches","route_access","access_diameter_mm","crossing_speed","crossing_z","output","expect_sha256"],key) {reject("Unexpected auto-anchor option")?}
+    }
+    let path=opt(o,"model","")
+    if !flag(o,"experimental",false)? || !(path.ends_with(".stl") || path.ends_with(".STL")) {reject("Use --experimental and one upright STL")?}
+    let g=auto_grid(o)?
+    let limit=branch_limit(o)?
+    let dest=opt(o,"output","")
+    let write=o.data.contains("output")
+    if write!=o.data.contains("expect_sha256") {reject("Saving requires a new output and reviewed archive_sha256")?}
+    let output=""
+    let expected=""
+    if write {
+        expected=digest_option(opt(o,"expect_sha256",""))?
+        output=scoped(root,dest)?
+        if !dest.ends_with(".gcode.3mf") || std.sys.Fs.exists(output)? {reject("Choose a new .gcode.3mf output")?}
+    }
+    let speed=integer(o,"crossing_speed",0,10,60)?
+    let z=crossing_target(o,speed)?
+    let detour=flag(o,"route_access",false)?
+    let diameter=tool_size(o,detour)?
+    let result=review_full(load_model(scoped(root,path)?)?,g,limit,speed,z,detour,diameter)?
+    if write {
+        let control=!result.uncapped.is_empty() && ((result.report.roof.crossing.verified && expected==result.report.roof.control_sha256) ||
+            (result.report.detour.verified && expected==result.report.detour.control_sha256))
+        if !result.report.improved || (!control && result.report.archive_sha256!=expected) || std.sys.Fs.exists(output)? {
+            reject("No accepted matching archive. Review the automatic branch again")?
+        }
+        if control {std.sys.Fs.write_atomic(output,result.uncapped)?} else {std.sys.Fs.write_atomic(output,result.bytes)?}
+        result.report.output=dest.clone()
+    }
+    move result.report
+}

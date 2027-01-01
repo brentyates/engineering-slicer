@@ -1,0 +1,435 @@
+namespace engineering_slicer
+
+struct Options { serial_archive:bool=false, ams_profile:str="", reduce_infill_retraction:bool=true, change_script:str = "", data: Map<str,str>, studio_config:str = "" }
+
+fn opt(o: Options, k: str, fallback: str) -> str { o.data.get(k) ?? fallback.clone() }
+
+fn merge_json(mut o: Options, text: str) fails { std.json.Bad, std.Malformed } {
+    let c = std.json.Cursor.new(text)
+    loop {
+        let .Some(f) = c.next_field()? else { break }
+        let s = f.value.as_str() ?? std.text.from_utf8_slice(f.value.raw()?)?
+        o.data.insert(f.key_str()?,move s)
+    }
+}
+
+fn real(o: Options, k: str, fallback: f64, lo: f64, hi: f64) -> f64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let .Some(raw) = o.data.lookup(k) else { return fallback }
+    let x = std.num.parse_f64(raw)?
+    if !(x >= lo && x <= hi) { reject_input("$k must be between $lo and $hi")? }
+    x
+}
+
+fn integer(o: Options, k: str, fallback: u64, lo: u64, hi: u64) -> u64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let .Some(raw) = o.data.lookup(k) else { return fallback }
+    let x = std.num.parse_u64(raw) ?? std.u64.MAX
+    if x < lo || x > hi { reject_input("$k must be an integer between $lo and $hi")? }
+    x
+}
+
+fn flag(o: Options,k: str,fb: bool) -> bool needs { std.sys.Stdio } fails { std.Malformed } {
+    let .Some(raw) = o.data.lookup(k) else { return fb }
+    if raw == "true" || raw == "1" { return true }
+    if raw == "false" || raw == "0" { return false }
+    reject_input("Expected boolean for $k")?
+    false
+}
+
+fn arguments(args: Vec<str>) -> Options needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let o = Options { data: Map.new<str,str>() }
+    let flags = Map.new<str,str>()
+    let extra = Vec.new<str>()
+    let i = 1u64
+    if args[0] != "mcp" {
+        if args.len() < 2 { reject("Provide a model path")? }
+        flags.insert("model",args[1].clone())
+        i += 1
+    }
+    while i < args.len() {
+        let key = if args[i].starts_with("-o=") { "--output=${args[i][3..]}" } else { args[i].clone() }
+        i += 1
+        if key == "--add" && i < args.len() {
+            extra.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if key == "--recipe" && i < args.len() {
+            merge_json(mut o,std.sys.Fs.read_text(args[i])?)?
+            i += 1
+            continue
+        }
+        if key == "--load" || key == "--angles" {
+            let values = Vec.new<f64>()
+            while i < args.len() && !args[i].starts_with("--") && args[i] != "-o" {
+                values.push(std.num.parse_f64(args[i])?)
+                i += 1
+            }
+            flags.insert(key[2..].clone(),std.json.encode(values))
+            continue
+        }
+        if key == "--no-support" { flags.insert("support","false"); continue }
+        if (args[0]=="test-detail" && (key=="--bridge-fit" || key=="--full-part")) || key == "--compare-seams" || key == "--experimental" || key == "--force" || key == "--support" || (key == "--preview" && args[0]!="inspect") {
+            flags.insert(key[2..].clone().replace("-","_"),"true")
+            continue
+        }
+        if key != "-o" && !key.starts_with("--") { reject("Unexpected argument $key")? }
+        let name = if key == "-o" { "output" } else { key[2..].clone() }
+        if (try name.find("=")) is .Ok(at) {
+            flags.insert(name[..at].clone().replace("-","_"),name[at+1..].clone())
+        } else {
+            if i >= args.len() { reject("Missing value for $key")? }
+            flags.insert(name.replace("-","_"),args[i].clone())
+            i += 1
+        }
+    }
+    if !extra.is_empty() { flags.insert("add",std.json.encode(extra)) }
+    for k in flags.keys_view() { o.data.insert(k.clone(),flags.get(k) ?? "") }
+    o
+}
+
+fn first_setting(config:Options,key:str,fallback:str) -> str fails { std.json.Bad,std.Malformed } {
+    let value=opt(config,key,fallback)
+    if !value.starts_with("[") { return value }
+    let c=std.json.Cursor.new(value)
+    c.index(0)?.as_str()?
+}
+
+fn set_profile(mut options: Options, text: str) needs { std.sys.Stdio } fails { std.Malformed, std.json.Bad } {
+    let conf = Options { data: Map.new<str,str>() }
+    merge_json(mut conf,text)?
+    profile_palette(mut options,conf)?
+    if conf.data.contains("counterbore_hole_bridging") {options.data.insert("counterbore_hole_bridging",first_setting(conf,"counterbore_hole_bridging","none")?)}
+    if conf.data.contains("curr_bed_type") {
+        let plate=match opt(conf,"curr_bed_type","") {
+            "Supertack Plate" => "supertack",
+            "Textured PEI Plate" => "textured-pei",
+            _ => "unsupported"
+        }
+        options.data.insert("build_plate",plate.clone())
+        let key=if plate=="supertack" {"supertack_plate_temp"} else {"textured_plate_temp"}
+        for name in [key.clone(),"${key}_initial_layer"] {
+            if conf.data.contains(name) && first_setting(conf,name,"")?!="${plate_heat(plate)}" {
+                options.data.insert("stock_pla","false")
+            }
+        }
+    }
+    if first_setting(conf,"filament_type","PLA")?!="PLA" ||
+       first_setting(conf,"filament_settings_id","Generic PLA")?!="Generic PLA" ||
+       first_setting(conf,"nozzle_temperature_initial_layer","220")?!="220" ||
+       opt(conf,"printer_settings_id","Bambu Lab X1 Carbon 0.4 nozzle")!="Bambu Lab X1 Carbon 0.4 nozzle" {
+        options.data.insert("stock_pla","false")
+    }
+    options.ams_profile = ""
+    options.change_script = ""
+    if conf.data.contains("change_filament_gcode") && (std.json.decode<Vec<str>>(opt(conf,"filament_settings_id","[]")) ?? []).len()==2 {
+        options.change_script = change_template(conf) ?? ""
+        if !options.change_script.is_empty() && (dual_profile(conf) ?? false) {options.ams_profile=dual_preset()}
+    }
+    options.studio_config = resolved_config(conf) ?? ""
+    if conf.data.contains("reduce_infill_retraction_mode") || conf.data.contains("filament_metal_stickiness") {
+        let mode=opt(conf,"reduce_infill_retraction_mode","Auto")
+        let metal=first_setting(conf,"filament_metal_stickiness","None")?
+        options.reduce_infill_retraction=mode=="Enabled" || (mode=="Auto" && (metal=="None" || metal=="Low"))
+    }
+    options.data.insert("fixed_layers","true")
+    if opt(conf,"wall_generator","classic")!="classic" || flag(conf,"detect_thin_wall",false)? {
+        options.data.insert("classic_walls","false")
+    }
+    if conf.data.lookup("print_in_clockwise") is .Some(v) { options.data.insert("print_in_clockwise",v.clone()) }
+    if conf.data.lookup("seam_position") is .Some(v) { options.data.insert("seam_position",v.clone()) }
+    if conf.data.lookup("seam_gap") is .Some(v) { options.data.insert("seam_gap",if v.ends_with("%") { v[..v.len()-1].clone() } else { v.clone() }) }
+    if conf.data.lookup("enable_arc_fitting") is .Some(v) { options.data.insert("arc_fitting",v.clone()) }
+    if conf.data.lookup("resolution") is .Some(v) {
+        let resolution = std.num.parse_f64(v)?
+        if resolution>=0.001 { options.data.insert("arc_tolerance",std.json.encode(resolution.min(0.012))) }
+        else { options.data.insert("arc_fitting","false") }
+    }
+    let use_filament = first_setting(conf,"override_process_overhang_speed","0")?=="1"
+    let threshold=first_setting(conf,"overhang_threshold_participating_cooling","95%")?
+    let levels=["0%","10%","25%","50%","75%","95%"]
+    for n in 0..6u64 {
+        if threshold==levels[n] { options.data.insert("overhang_cooling",std.json.encode(n)) }
+    }
+    if conf.data.contains("filament_velocity_adaptation_factor") {
+        options.data.insert("velocity_factor",first_setting(conf,"filament_velocity_adaptation_factor","1")?)
+    }
+    for field in ["detect_overhang_wall","enable_overhang_speed","smooth_speed_discontinuity_area","overhang_1_4_speed","overhang_2_4_speed","overhang_3_4_speed","overhang_4_4_speed","overhang_totally_speed","smooth_coefficient"] {
+        let key = if use_filament && (field=="enable_overhang_speed" || field.starts_with("overhang_")) { "filament_$field" } else { field.clone() }
+        if conf.data.contains(key) { options.data.insert(field.clone(),first_setting(conf,key,"")?) }
+    }
+    let keys = ["layer_height","line_width","wall_loops","top_shell_layers","bottom_shell_layers","sparse_infill_density",
+        "sparse_infill_pattern","infill_direction","enable_support","printable_height","wall_sequence","initial_layer_print_height",
+        "filament_max_volumetric_speed","outer_wall_speed","inner_wall_speed","sparse_infill_speed","initial_layer_speed",
+        "outer_wall_line_width","inner_wall_line_width","initial_layer_line_width","filament_flow_ratio","nozzle_temperature","skirt_loops","skirt_distance","bridge_speed","sparse_infill_line_width","internal_solid_infill_line_width","internal_solid_infill_speed","top_surface_speed","initial_layer_infill_speed","elefant_foot_compensation","slow_down_layer_time","slow_down_min_speed","brim_type","brim_width","brim_object_gap","support_speed","gap_infill_speed"]
+    let fields = ["layer","width","walls","top","bottom","density","pattern","direction","support","height","wall_order",
+        "initial_height","flow","outer_speed","inner_speed","speed","initial_speed","outer_width","inner_width","first_width",
+        "flow_ratio","temperature","skirts","skirt_distance","bridge_speed","sparse_width","solid_line_width","solid_speed","top_speed","first_fill_speed","foot_compensation","cooling_seconds","minimum_speed","brim_type","brim_width","brim_object_gap","support_speed","gap_speed"]
+    for i in 0..keys.len() {
+        let .Some(value) = conf.data.lookup(keys[i]) else { continue }
+        let v = value.clone()
+        if v.starts_with("[") {
+            let c = std.json.Cursor.new(v)
+            let first = c.index(0)?.as_str()?
+            v = move first
+        }
+        if v.ends_with("%") {
+            let n = std.num.parse_f64(v[..v.len()-1])?
+            if fields[i] == "density" { v = std.json.encode(n/100.0) }
+            else { reject("Percentage width and speed overrides require a resolved profile")? }
+        }
+        if v == "0" && (fields[i].ends_with("width") || fields[i] == "flow" || fields[i] == "temperature") { continue }
+        options.data.insert(fields[i].clone(),move v)
+    }
+    if conf.data.lookup("slow_down_for_layer_cooling") is .Some(v) {
+        if v=="0" || v==r#"["0"]"# || v=="false" { options.data.insert("cooling_seconds","0") }
+    }
+    for key in ["travel_short_distance_acceleration","retraction_minimum_travel"] {
+        if conf.data.contains(key) { options.data.insert(key.clone(),first_setting(conf,key,"0")?) }
+    }
+    if conf.data.contains("top_surface_pattern") {
+        options.data.insert("monotonic_line",if first_setting(conf,"top_surface_pattern","")?=="monotonicline" { "true" } else { "false" })
+    }
+    if conf.data.contains("filter_out_gap_fill") {
+        options.data.insert("filter_out_gap_fill",first_setting(conf,"filter_out_gap_fill","0")?)
+    }
+    if conf.data.contains("vertical_shell_speed") {
+        options.data.insert("vertical_shell_speed",first_setting(conf,"vertical_shell_speed","80%")?)
+    }
+    options.data.insert("roof_shell","true")
+    for key in ["detect_narrow_internal_solid_infill","detect_floating_vertical_shell","ensure_vertical_shell_thickness"] {
+        if conf.data.lookup(key) is .Some(v) {
+            if v=="0" || v=="false" || v=="disabled" { options.data.insert("roof_shell","false") }
+        }
+    }
+    if conf.data.lookup("min_bead_width") is .Some(v) {
+        if v!="85%" { options.data.insert("roof_shell","false") }
+    }
+    // The projected top-wall calculation currently covers the
+    // stock 200% area threshold and unmodified thick bridge flow.
+    let project=opt(conf,"top_area_threshold","200%")=="200%" && opt(conf,"bridge_flow","1")=="1" &&
+        opt(conf,"ensure_vertical_shell_thickness","enabled")=="enabled"
+    if !project {options.data.insert("project_top","false")}
+    if conf.data.lookup("top_one_wall_type") is .Some(top) {
+        options.data.insert("project_top",if project && top=="all top" {"true"} else {"false"})
+        options.data.insert("single_top",if top == "all top" || top == "topmost" { "true" } else { "false" })
+    }
+    if conf.data.lookup("printable_area") is .Some(area) {
+        let pts = std.json.decode<Vec<str>>(area)?
+        let size: f64 = 0.0
+        for p in pts {
+            let coords = p.split("x")
+            if coords.len() == 2 { size = size.max(std.num.parse_f64(coords[0])?) }
+        }
+        if size > 0.0 { options.data.insert("bed",std.json.encode(size)) }
+    }
+}
+
+fn to_job(o: Options, mode: str, preset: str) -> Job needs { std.sys.Stdio } fails { std.Malformed, std.json.Bad } {
+    if (o.data.contains("sample_layers") || o.data.contains("sample_support")) && !among(["package","estimate"],mode) {reject("Use sample_layers with package or estimate. In Prepare use Bottom test.")?}
+    let profile = opt(o,"machine","x1c")
+    let stock = profile == "x1c" && !o.data.contains("fixed_layers")
+    let standard = stock && preset == "balanced"
+    let mini = profile == "a1-mini"
+    if !among(["marlin","p1s","p1p","a1","x1c","a1-mini"],profile) { reject_input("Unknown machine")? }
+    let experimental = flag(o,"experimental",false)?
+    let support_cap=integer(o,"support_cap",0,0,150)?
+    if support_cap>0 && (support_cap<5 || !experimental || profile!="x1c" || o.data.contains("reference") || mode=="compare") {
+        reject_input("Use support_cap 5 to 150 mm/s with --experimental on a separate single-spool X1C job. Zero disables it.")?
+    }
+    let limit_flow=flag(o,"limit_flow",false)?
+    if limit_flow && (profile!="x1c" || o.data.contains("reference") || mode=="compare") {
+        reject_input("Use limit_flow on a single-spool X1C job without a Studio reference.")?
+    }
+    let limit_wipes=flag(o,"limit_wipes",false)?
+    if limit_wipes && (profile!="x1c" || o.data.contains("reference") || mode=="compare") {reject_input("Wipe limiting requires a separate X1C job without a Studio reference.")?}
+    let backing=flag(o,"bridge_backing",false)?
+    let automatic=flag(o,"auto_backing",false)?
+    if automatic && backing {reject_input("Use only one backing mode. Set bridge_backing to false for auto_backing.")?}
+    if (automatic || backing) && (!experimental || profile!="x1c" || o.data.contains("reference") || mode=="compare") {
+        reject_input("Bridge backing needs an experimental X1C slice without a Studio reference.")?
+    }
+    let counterbore=opt(o,"counterbore_hole_bridging","none")
+    if !among(["none","partiallybridge","sacrificiallayer"],counterbore) {reject_input("Choose none, partiallybridge or sacrificiallayer for Bridge counterbore holes")?}
+    if counterbore!="none" && (!experimental || profile!="x1c" || o.data.contains("reference")) {reject_input("Bridge counterbore holes requires --experimental on X1C without a Studio reference")?}
+    let finish=wall_limit(o)?
+    if finish.radius_mm>0 && (o.data.contains("reference") || mode=="compare") {reject_input("Use the finish circle in a separate experiment without a Studio reference.")?}
+    if finish.speed>0 && (!experimental || profile!="x1c") {reject_input("Finish speed requires --experimental on X1C")?}
+    let intent=std.json.decode<Intent>(opt(o,"intent","{}"))?
+    let reviewed=intent.review.required
+    let default_support=if reviewed {intent.review.support!="off"} else {!standard}
+    let base_mode=opt(o,"base_detail","standard")
+    if base_mode!="standard" && base_mode!="retain" {reject_input("Expected --base-detail standard or retain")?}
+    if base_mode=="retain" && (!experimental || profile!="x1c") {reject_input("Retaining base detail requires --experimental on X1C")?}
+    let foundation=opt(o,"support_base","standard")
+    let release=foundation=="release" && opt(o,"process","")=="x1c-06-pla" && among(["slice","plan"],mode)
+    if !release && !among(["standard","pad","column","fold","hybrid","strand","canopy","ribs","slim_ribs","edge_ribs"],foundation) {reject_input("Choose standard, pad, column, fold, hybrid, strand, canopy, ribs, slim_ribs or edge_ribs support base")?}
+    if rib_base(foundation) && o.data.contains("reference") {reject_input("Use ribs as an independent experiment without a reference.")?}
+    if foundation!="standard" && (!experimental || profile!="x1c" || !flag(o,"support",default_support)?) {
+        reject_input("Support foundations require --experimental --support with X1C")?
+    }
+    let routing=opt(o,"support_route","local")
+    if !among(["local","short"],routing) {reject_input("Choose local or short for support routing")?}
+    if routing=="short" && (!experimental || profile!="x1c" || !flag(o,"support",default_support)?) {
+        reject_input("Short support routing requires experimental X1C supports")?
+    }
+    let named= reviewed || !intent.features.is_empty() || !intent.paths.is_empty()
+    let root_target_mm=integer(o,"root_target_mm",0,0,12)?
+    if root_target_mm>0 && (root_target_mm<4 || !experimental || o.data.contains("reference")) {
+        reject_input("Root target needs an experimental job without a Studio reference and 4 to 12 mm, or zero for off.")?
+    }
+    let fixed_tabs=flag(o,"fixed_tabs",false)?
+    let fit_root_tabs=flag(o,"fit_root_tabs",false)?
+    if fit_root_tabs && (!fixed_tabs || root_target_mm==0) {
+        reject_input("Fitting support roots to tab paths needs fixed tabs and an active root length target.")?
+    }
+    let tab_margin_mm=real(o,"tab_margin_mm",0.0,0.0,0.060)?
+    if tab_margin_mm>0.0 && !fixed_tabs {reject_input("Tab margin needs fixed_tabs enabled.")?}
+    if fixed_tabs && (!experimental || o.data.contains("reference")) {reject_input("Fixed tabs require an experiment without a Studio reference.")?}
+    let tapered_edges=flag(o,"tapered_edges",false)?
+    let edge_allowance_mm=real(o,"edge_allowance_mm",0.0,0.0,0.05)?
+    if !tapered_edges && edge_allowance_mm>0.0 {reject_input("Edge allowance needs tapered_edges enabled")?}
+    if tapered_edges && (!experimental || o.data.contains("reference")) {reject_input("Taper recovery requires an experiment without a Studio reference.")?}
+    let pin_routes=Vec.new<GaugeSpec>()
+    if o.data.contains("pin_routes") {pin_routes=parse_gauges(opt(o,"pin_routes",""))?}
+    if !pin_routes.is_empty() && (!experimental || o.data.contains("reference")) {reject_input("Pin routing requires a separate experimental job without a Studio reference.")?}
+    let roundness_holes=std.json.decode<Vec<str>>(opt(o,"roundness_holes","[]"))?
+    if roundness_holes.len()>32 || (!roundness_holes.is_empty() && (!experimental || o.data.contains("reference"))) {
+        reject_input("Select up to 32 roundness holes in a separate experimental job without a reference")?
+    }
+    let pose = opt(o,"orientation",if !roundness_holes.is_empty() {"z"} else if named {intent.up.clone()} else if o.data.contains("load_settings") || counterbore!="none" || (profile=="x1c" && !experimental) { "z" } else { "auto" })
+    let axis = match pose { "z" => 0i64, "-z" => 1, "x" => 2, "-x" => 3, "y" => 4, "-y" => 5, "auto" => -1, _ => -2 }
+    if axis == -2 { reject_input("Unknown orientation")? }
+    let load = std.json.decode<Vec<f64>>(opt(o,"load","[0,0,0]"))?
+    if load.len() != 3 { reject_input("Expected a three-axis load")? }
+    let force = V { x: load[0],y: load[1],z: load[2] }
+    if o.data.contains("load") && !(length(force) >= 1e-8 && length(force) < 1e8) { reject_input("Invalid load vector")? }
+    let angles = std.json.decode<Vec<f64>>(opt(o,"angles","[]"))?
+    if angles.len() > 64 { reject_input("Too many core angles")? }
+    for a in angles { if a.abs() > 360.0 { reject_input("Invalid core angle")? } }
+    let pins=std.json.decode<Vec<RoofPin>>(opt(o,"roof_pins","[]"))?
+    if !roof_pins_valid(pins) {reject_input("Expected up to 16 distinct roof pins with model layers, target signatures and bands from record_roofs. Choose standard, ring or concealed for surface. Concealed requires one Canopy pin on layer 4–258.")?}
+    let zones = std.json.decode<Vec<Zone>>(opt(o,"zones","[]"))?
+    if zones.len() > 32 { reject_input("Too many zones")? }
+    for z in zones {
+        if z.radius < 0.5 || z.radius > 500.0 || z.x.abs() > 500.0 || z.y.abs() > 500.0 || z.z0 < 0.0 || z.z1 <= z.z0 || z.density < 0.05 || z.density > 1.0 || z.angle.abs() > 360.0 { reject_input("Invalid zone")? }
+    }
+    let strength = preset == "strength" || preset == "targeted" || preset == "lean"
+    let custom = named || mode=="optimize" || strength || o.data.contains("load") || !angles.is_empty() || !zones.is_empty() ||
+        real(o,"collar",0.0,0.0,20.0)?>0.0 || real(o,"ties",0.0,0.0,15.0)?>0.0
+    if custom && !experimental { reject_input("Use --experimental to enable reinforcement or search. They are excluded from Studio parity.")? }
+    if experimental && mode=="compare" { reject_input("Experimental output is excluded from Studio parity.")? }
+    let fast = preset == "fast"
+    let detail = preset == "detail"
+    if !strength && !fast && !detail && preset != "balanced" { reject_input("Unknown preset")? }
+    let walls: u64 = if standard { 2 } else { match preset { "strength" => 4, "lean" | "fast" => 2, _ => 3 } }
+    let density: f64 = if standard { 0.15 } else { match preset { "strength" => 0.30, "lean" => 0.10, "targeted" => 0.15, "fast" => 0.12, _ => 0.20 } }
+    let layer = real(o,"layer",if fast { 0.28 } else if detail { 0.12 } else { 0.20 },0.08,0.30)?
+    let width = real(o,"width",if stock { 0.42 } else { 0.45 },0.3,0.8)?
+    let skin = integer(o,"skin",if strength { 5 } else if fast { 3 } else if detail { 6 } else { 4 },1,24)?
+    let pattern = opt(o,"pattern",if standard { "grid" } else { "zig-zag" })
+    if !among(["zig-zag","rectilinear","grid","line","cubic","staggered","graded"],pattern) { reject("Unsupported sparse infill pattern $pattern")? }
+    if pattern=="graded" && !experimental {reject_input("Graded infill requires --experimental")?}
+    if pattern=="staggered" && !experimental {reject_input("Staggered infill requires --experimental")?}
+    let order = opt(o,"wall_order","inner wall/outer wall")
+    if !among(["inner wall/outer wall","outer wall/inner wall"],order) { reject_input("Unsupported wall sequence")? }
+    let model = opt(o,"model","")
+    let output = opt(o,"output",std.path.with_extension(model,"gcode") ?? "output.gcode")
+    let imported=opt(o,"build_plate","")
+    let plate=opt(o,"plate",if imported.is_empty() {"textured-pei"} else {imported.clone()})
+    if mode=="package" || mode=="estimate" {
+        if !among(["textured-pei","supertack"],plate) {reject_input("Choose textured-pei or supertack for the X1C")?}
+        if !imported.is_empty() && imported!=plate {reject_input("Selected plate conflicts with the imported settings")?}
+    }
+    if mode == "estimate" {
+        if o.data.contains("output") || o.data.contains("preview") || o.data.contains("reference") || o.data.contains("force") {
+            reject_input("Estimate is read-only. Use package for outputs or comparison.")?
+        }
+        output = ""
+    } else if mode == "package" {
+        if !o.data.contains("plate") {reject_input("Confirm --plate supertack or --plate textured-pei for X1C export")?}
+        output = opt(o,"output","plate.gcode.3mf")
+        if !output.ends_with(".gcode.3mf") { reject_input("Expected .gcode.3mf output")? }
+    } else if mode == "export" {
+        output = opt(o,"output","plate.3mf")
+        if output.ends_with(".gcode.3mf") || !output.ends_with(".3mf") { reject_input("Expected .3mf output")? }
+    } else if !output.ends_with(".gcode") { reject_input("Expected .gcode output")? }
+    let wide = if stock && !o.data.contains("width") { 0.45 } else { width }
+    let standard_shells = standard && !o.data.contains("skin")
+    let bed = real(o,"bed",if mini { 180.0 } else { 256.0 },50.0,500.0)?
+    let height = real(o,"height",if mini { 180.0 } else if profile == "marlin" { 256.0 } else { 250.0 },10.0,500.0)?
+    if profile == "x1c" && (bed > 256.0 || height > 250.0) { reject_input("X1 Carbon profile exceeds the stock build volume")? }
+    let roof_path = opt(o,"roof_path","bridge")
+    if !among(["bridge","cooled"],roof_path) { reject_input("Use bridge or cooled for roof_path")? }
+    let solid = real(o,"solid_speed",if stock { 250.0 } else { 90.0 },5.0,600.0)?
+    let shell = opt(o,"vertical_shell_speed","80%")
+    let vertical_shell_speed = if shell.ends_with("%") { solid*std.num.parse_f64(shell[..shell.len()-1])?/100.0 } else { std.num.parse_f64(shell)? }
+    if !(vertical_shell_speed>0.0 && vertical_shell_speed<=600.0) { reject_input("Bad vertical shell speed")? }
+    let seam = opt(o,"seam_position",if profile=="x1c" { "aligned" } else { "source" })
+    if !among(["aligned","back","nearest","random","source","distributed"],seam) { reject_input("Unknown seam position")? }
+    if seam=="distributed" && (!experimental || profile!="x1c" || !o.data.contains("load")) {
+        reject_input("Distributed bore seams require --experimental, X1C and a model --load vector")?
+    }
+    let budget=real(o,"tab_overlap_mm2",0.0,0.0,0.5)?
+    if budget>0.0 && opt(o,"brim_type","")!="tabs" {reject_input("A tab overlap allowance only applies to experimental tabs")?}
+    let slot_gap_mm=real(o,"slot_gap_mm",0.0,0.0,0.11)?
+    let brim = opt(o,"brim_type",if standard { "auto_brim" } else { "no_brim" })
+    if !valid_slot_gap(slot_gap_mm,brim) || (slot_gap_mm>0.0 && (!experimental || o.data.contains("reference"))) {
+        reject_input("Use 0.06 to 0.11 mm in 0.01 mm steps for slot_gap_mm with experimental slotted_landings and no reference")?
+    }
+    if !among(["no_brim","auto_brim","outer_only","anchor","tabs","landings","slotted_landings"],brim) { reject_input("Use no_brim, auto_brim, outer_only or experimental anchor, tabs, landings or slotted_landings for brim_type")? }
+    Job {
+        counterbore_hole_bridging:move counterbore,palette:read_palette(o)?,ams_profile:o.ams_profile.clone(),ams_order:ams_order_option(o)?,ams_fit_tower:flag(o,"ams_fit_tower",false)?,
+        roof_pins:move pins,record_roofs:flag(o,"record_roofs",false)?,
+        min_near_mm2:real(o,"min_near_mm2",-1.0,0.0,1e9)?,
+        reach_limit_mm2:real(o,"reach_limit_mm2",-1.0,0.0,1e9)?,
+        sample_support:opt(o,"sample_support","local"),sample_layers:integer(o,"sample_layers",0,1,2000)?,support_base:foundation,base_detail:base_mode,tab_overlap_mm2:budget,brim_type:move brim,brim_width:real(o,"brim_width",5.0,0.0,30.0)?,brim_object_gap:real(o,"brim_object_gap",0.1,0.0,3.0)?,
+        velocity_factor:real(o,"velocity_factor",1.0,0.0,10.0)?,overhang_cooling:integer(o,"overhang_cooling",5,0,5)?,
+        detect_overhang_wall:flag(o,"detect_overhang_wall",true)?,
+        enable_overhang_speed:flag(o,"enable_overhang_speed",true)?,
+        smooth_speed_discontinuity_area:flag(o,"smooth_speed_discontinuity_area",true)?,
+        overhang_1_4_speed:real(o,"overhang_1_4_speed",0.0,0.0,600.0)?,
+        overhang_2_4_speed:real(o,"overhang_2_4_speed",50.0,0.0,600.0)?,
+        overhang_3_4_speed:real(o,"overhang_3_4_speed",30.0,0.0,600.0)?,
+        overhang_4_4_speed:real(o,"overhang_4_4_speed",10.0,0.0,600.0)?,
+        overhang_totally_speed:real(o,"overhang_totally_speed",10.0,0.0,600.0)?,
+        smooth_coefficient:real(o,"smooth_coefficient",150.0,0.0,10000.0)?,
+        travel_short_distance_acceleration:real(o,"travel_short_distance_acceleration",250.0,0.0,100000.0)?.round().to_u64(),
+        retraction_minimum_travel:real(o,"retraction_minimum_travel",1.0,0.0,1000.0)?,
+        monotonic_line:flag(o,"monotonic_line",true)?,
+        filter_out_gap_fill:real(o,"filter_out_gap_fill",0.0,0.0,1000.0)?,
+        gap_speed:real(o,"gap_speed",250.0,0.0,600.0)?,
+        support_speed:real(o,"support_speed",150.0,0.0,600.0)?,
+        cooling_seconds:real(o,"cooling_seconds",if stock { 8.0 } else { 0.0 },0.0,600.0)?, minimum_speed:real(o,"minimum_speed",20.0,0.1,500.0)?,
+        foot_compensation: real(o,"foot_compensation",if stock { 0.15 } else { 0.0 },0.0,1.0)?,
+        experimental, slot_gap_mm,tab_margin_mm,fixed_tabs,root_target_mm,fit_root_tabs,tapered_edges,edge_allowance_mm,pin_routes:move pin_routes, roundness_holes:move roundness_holes, preserve_support:flag(o,"preserve_support",false)?, limit_wipes, limit_flow, support_cap, bridge_backing:backing, auto_backing:automatic, finish, finish_opening:opt(o,"finish_opening",""), classic_walls:flag(o,"classic_walls",true)?, print_in_clockwise:flag(o,"print_in_clockwise",false)?, seam_position: move seam, seam_gap: real(o,"seam_gap",if profile=="x1c" { 15.0 } else { 0.0 },0.0,100.0)?,
+        arc_fitting: profile=="x1c" && flag(o,"arc_fitting",true)?,
+        arc_tolerance: real(o,"arc_tolerance",0.012,0.001,0.012)?,
+        machine: profile.clone(), mesh: move model, output: move output, mode: mode.clone(), body_only: profile != "marlin",
+        bed, height,
+        orientation: axis, load: move load, strength, layer, width, walls: integer(o,"walls",walls,1,16)?,
+        top: integer(o,"top",if standard_shells { 5 } else { skin },0,30)?, bottom: integer(o,"bottom",if standard_shells && experimental && layer==0.12 { 5 } else if standard_shells { 3 } else { skin },0,30)?,
+        density: real(o,"density",density,0.0,1.0)?, angles: move angles, zones: move zones, intent:move intent,
+        collar: real(o,"collar",if named {0.0} else if strength { (walls-1).to_f64() } else { 0.0 },0.0,20.0)?,
+        ties: real(o,"ties",if named {0.0} else if preset == "lean" { 1.0 } else if strength { 2.0 } else { 0.0 },0.0,15.0)?,
+        support_route:routing, support: flag(o,"support",default_support)?, speed: real(o,"speed",if standard { 270.0 } else if strength { 75.0 } else if fast { 125.0 } else { 90.0 },5.0,600.0)?,
+        flow: real(o,"flow",12.0,1.0,100.0)?, nozzle_temp: integer(o,"temperature",if stock { 220 } else { 215 },170,260)?, bed_temp: plate_heat(plate),build_plate:move plate,stock_pla:flag(o,"stock_pla",true)?,
+        solid_line_width:real(o,"solid_line_width",width,0.3,0.8)?,
+        sparse_width: real(o,"sparse_width",wide,0.30,0.8)?,
+        solid_speed:solid, roof_path:move roof_path, vertical_shell_speed,
+        top_speed: real(o,"top_speed",if stock { 200.0 } else { 60.0 },5.0,600.0)?,
+        first_fill_speed: real(o,"first_fill_speed",if stock { 105.0 } else { 25.0 },5.0,600.0)?,
+        project_top: flag(o,"project_top",standard)?, fixed_layers: flag(o,"fixed_layers",stock)?, single_top: flag(o,"single_top",standard)?, roof_shell: flag(o,"roof_shell",standard)?, bridge_speed: real(o,"bridge_speed",if stock { 50.0 } else { 25.0 },5.0,600.0)?,
+        inner_first: order.starts_with("inner"), pattern: move pattern, direction: real(o,"direction",45.0,-360.0,360.0)?,
+        initial_height: real(o,"initial_height",if stock { 0.20 } else { layer },0.08,0.32)?, first_width: real(o,"first_width",if stock && !o.data.contains("width") { 0.5 } else { width },0.3,0.8)?,
+        reduce_infill_retraction:o.reduce_infill_retraction,
+        outer_width: real(o,"outer_width",width,0.3,0.8)?, inner_width: real(o,"inner_width",wide,0.3,0.8)?,
+        outer_speed: real(o,"outer_speed",if stock { 200.0 } else { 60.0 },5.0,600.0)?, inner_speed: real(o,"inner_speed",if stock { 300.0 } else { 60.0 },5.0,600.0)?,
+        initial_speed: real(o,"initial_speed",if stock { 50.0 } else { 25.0 },5.0,200.0)?, flow_ratio: real(o,"flow_ratio",if stock { 0.98 } else { 1.0 },0.7,1.3)?,
+        skirts: integer(o,"skirts",0,0,10)?, skirt_distance: real(o,"skirt_distance",2.0,0.0,20.0)?
+    }
+}
+
+fn among(values: [str], key: str) -> bool {
+    for v in values { if v == key { return true } }
+    false
+}

@@ -1,0 +1,137 @@
+namespace engineering_slicer
+
+// Compact is a one-time edit to instance positions. Keep the instance
+// order so spool indices, labels and the object-to-model mapping survive.
+@derive(std.Json)
+struct CompactReport {
+    tried:u64=0, changed:bool=false, columns:u64=0
+    before_mm2:f64=0.0, after_mm2:f64=0.0, separation_mm:f64=2.0
+}
+
+struct CompactTrial { items:Vec<Piece> = [], report:CompactReport=CompactReport{} }
+
+fn compact_allowed(plan:Plan,job:Job) -> bool {
+    plan.tools.preview_only && plan.tools.order.available && plan.tools.tower.status=="preview" &&
+    job.machine=="x1c" && !job.experimental && !job.support && job.skirts==0 &&
+    (job.brim_type=="auto_brim" || job.brim_type=="no_brim") && job.bed==256.0
+}
+
+// Evaluate centered grids in board order, from the rear of the bed.
+// Keep the smaller first-layer rectangle, including the tower. Never
+// lengthen the larger model span or shrink the two mm placement gap.
+fn compact_layout(plan:Plan,job:Job) -> CompactTrial needs {std.sys.Stdio} fails {std.Malformed} {
+    if !compact_allowed(plan,job) {reject("Compact plate requires a two-slot X1C preview with a clear tower, no skirt and no support")?}
+    let result=CompactTrial{}
+    let t=plan.tools.tower
+    let reserve=tower_estimate(job,t)
+    let nominal=t.first_layer_box
+    if !tower_inside(nominal) || (!tower_inside(reserve) && !tower_inside(planned_tower_box(job,t,plan.tools.changes))) {
+        reject("Fit the tower before compacting the plate")?
+    }
+    let size=plan.selected.size
+    let old_x=plan.center.x-size.x*0.5
+    let old_y=plan.center.y-size.y*0.5
+    let before=((old_x+size.x).max(nominal.xmax)-old_x.min(nominal.xmin))*
+               ((old_y+size.y).max(nominal.ymax)-old_y.min(nominal.ymin))
+    result.report.before_mm2=before
+    result.report.after_mm2=before
+    let n=plan.parts.len()
+    let gap=result.report.separation_mm
+    let margin=margin_mm(job)
+    for cols in 1..=n {
+        result.report.tried+=1
+        let pts=Vec.with_capacity<XY>(n)
+        let width=0.0f64
+        let depth=0.0f64
+        let first=0u64
+        while first<n {
+            let end=std.num.min(n,first+cols)
+            let w=0.0f64
+            let h=0.0f64
+            for k in first..end {
+                let sz=plan.parts[k].size
+                if k>first {w+=gap}
+                w+=sz.x
+                h=h.max(sz.y)
+            }
+            if first>0 {depth+=gap}
+            let x=(job.bed-w)*0.5
+            for k in first..end {
+                let sz=plan.parts[k].size
+                pts.push(XY{x:x+sz.x*0.5,y:depth+h*0.5})
+                x+=sz.x+gap
+            }
+            width=width.max(w)
+            depth+=h
+            first=end
+        }
+        if width.max(depth)>size.x.max(size.y)+0.00001 {continue}
+        let lo=(job.bed-width)*0.5
+        let front=(job.bed-depth)*0.5
+        let back=front+depth
+        let area=((lo+width).max(nominal.xmax)-lo.min(nominal.xmin))*
+                 (back.max(nominal.ymax)-front.min(nominal.ymin))
+        if area>=result.report.after_mm2-0.00001 {continue}
+        let items=Vec.with_capacity<Piece>(n)
+        for i in 0..n {
+            let p=plan.parts[i]
+            let x=pts[i].x
+            let y=back-pts[i].y
+            let a=x-0.5*p.size.x
+            let b=y-0.5*p.size.y
+            if a<4.0 || b<22.0 || a+p.size.x>250.0 || b+p.size.y>249.0 ||
+               !in_bounds(job,a,b,p.size.x,p.size.y) {break}
+            if a-margin<reserve.xmax && a+p.size.x+margin>reserve.xmin &&
+               b-margin<reserve.ymax && b+p.size.y+margin>reserve.ymin {break}
+            let item=p.item.clone()
+            item.dx+=x-p.center_x
+            item.dy+=y-p.center_y
+            items.push(move item)
+        }
+        if items.len()!=n {continue}
+        result.items=move items
+        result.report.columns=cols
+        result.report.changed=true
+        result.report.after_mm2=area
+    }
+    move result
+}
+
+fn compact_request(mut board:Board,mut plan:Plan,job:Job,o:Options,mode:str) needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if !flag(o,"compact_plate",false)? {return}
+    if !among(["plan","export","studio"],mode) || o.data.contains("edits") {
+        reject("Use compact_plate on a plan, editable export or in Prepare, separately from manual edits")?
+    }
+    let trial=compact_layout(plan,job)?
+    if trial.report.changed {
+        let placed=arrange(board.assets,trial.items,job)?
+        if placed.tools.tower.status!="preview" {reject("Compact layout no longer clears the tower")?}
+        board.items=move trial.items
+        plan=move placed
+    }
+    plan.tools.compact=move trial.report
+}
+
+// The automatic brim is only known after the first section. Enforce
+// physical separation again for imported layouts and saved edits too.
+fn check_ams_brims(plan:Plan,job:Job) needs {std.sys.Stdio} fails {std.Malformed} {
+    let tower=tower_estimate(job,plan.tools.tower)
+    for i in 0..plan.parts.len() {
+        let a=plan.parts[i]
+        if a.brim_extent<=0.0 {continue}
+        let x=a.size.x*0.5+a.brim_extent
+        let y=a.size.y*0.5+a.brim_extent
+        if a.center_x+x>tower.xmin && a.center_x-x<tower.xmax &&
+           a.center_y+y>tower.ymin && a.center_y-y<tower.ymax {
+            reject("Move part ${i+1} clear of the prime tower. Its brim reaches the tower area.")?
+        }
+        for j in 0..plan.parts.len() {
+            if i==j {continue}
+            let b=plan.parts[j]
+            if (b.center_x-a.center_x).abs()<x+b.size.x*0.5+b.brim_extent &&
+               (b.center_y-a.center_y).abs()<y+b.size.y*0.5+b.brim_extent {
+                reject("Increase spacing between parts ${i+1} and ${j+1} to clear their brims.")?
+            }
+        }
+    }
+}

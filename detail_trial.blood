@@ -1,0 +1,271 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct DetailGoal {
+    layer_choice:str="current", row:RigidRow=RigidRow{}
+    pins:Vec<SideTarget> = []
+    bridge_fit:bool=false, full_part:bool=false
+    target:SideTarget=SideTarget{}
+    through_mm:f64=0.0, max_extra_layers:u64=6, max_minutes:f64=0.0, max_grams:f64=0.0
+}
+
+@derive(std.Json)
+struct DetailAttempt {
+    pins:Vec<PinAudit> = []
+    pin:PinAudit=PinAudit{}
+    layers:u64=0, height_mm:f64=0.0, status:str="plan"
+    seconds:f64=0.0, grams:f64=0.0, command_layers:u64=0, command_count:u64=0
+}
+
+@derive(std.Json)
+struct DetailReport {
+    missing_top_sections:u64=0
+    comparison:Vec<LayerOption> = []
+    source_layer_mm:f64=0.0, selected_layer_mm:f64=0.0, decision:str=""
+    control_pins:Vec<PinAudit> = [], reference_pins:Vec<PinAudit> = []
+    bridge:BridgeReview=BridgeReview{}
+    reference_pin:PinAudit=PinAudit{}
+    goal:DetailGoal=DetailGoal{}, checked:bool=false, passed:bool=false, reason:str=""
+    required_layers:u64=0, required_z_mm:f64=0.0, first_candidate:u64=0, top_layers:u64=0
+    reference_ms:f64=0.0, full_layers:u64=0, full_seconds:f64=0.0, full_grams:f64=0.0, full_sha256:str=""
+    support:str="", attempts:Vec<DetailAttempt> = [], chosen:DetailAttempt=DetailAttempt{}
+    matched_z_mm:f64=0.0, trial_sha256:str="", elapsed_ms:f64=0.0
+    note:str="Height from the bed, rounded up to the next layer when needed. First acceptable cut with the full top shell. Both packages replayed on success. Compares initial layer commands including fans and travel, excluding comments, progress time and percentage, startup and shutdown. Inspect clearance, cooling and removal independently. Hardware untested."
+}
+struct DetailResult {report:DetailReport=DetailReport{},archive:Vec<u8> = []}
+
+fn detail_layer(goal:DetailGoal,step:f64) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let z=goal.through_mm
+    if !(z>=0.001 && z<=245.0) || (step!=0.12 && step!=0.20) || goal.max_extra_layers>12 ||
+        (z*1000.0-(z*1000.0).round()).abs()>0.0000001 {
+        reject("Choose a detail height from 0.001 to 245 mm in whole microns and up to 12 extra layers")?
+    }
+    let target=(z*1000.0).round().to_u64()
+    let pitch=(step*1000.0).round().to_u64()
+    if target<=200 {return 1}
+    1+(target-200+pitch-1)/pitch
+}
+
+fn detail_z(n:u64,step:f64) -> f64 {
+    micron(x1c_z(n,step)).to_f64()/1000.0
+}
+
+// The STL closure routine rejects cuts through an exact source vertex.
+// Detect this common retry before generating any candidate motion.
+fn cut_on_vertex(mesh:Mesh,height:f64) -> bool {
+    let z=(mesh.lo.z+height).to_f32().to_f64()
+    for t in mesh.faces {if t.a.z==z || t.b.z==z || t.c.z==z {return true}}
+    for t in mesh.fine {if t.a.z==z || t.b.z==z || t.c.z==z {return true}}
+    false
+}
+
+fn detail_job(source:Job,n:u64) -> Job {
+    let sample=source.clone()
+    sample.mode="package"
+    sample.sample_layers=n
+    sample.sample_support=if full_projection(source) {"full"} else {"local"}
+    move sample
+}
+
+fn detail_archive(board:Board,job:Job,plan:Plan,sections:Vec<Vec<Section>>,cache:SupportPlan,scripts:MachineScripts,mut row:DetailAttempt) -> Vec<u8> needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    let timings=Timing{}
+    let spool=std.bytes.Bytes.new()
+    let layers=Vec.new<PlateLayer>()
+    let issue=WallIssue{}
+    let stats=run_supported(job,plan,sections,cache,mut issue,mut timings,mut layers,mut spool,true,scripts,false)?
+    row.status="package"
+    let bytes=plate_archive(board,plan,job,scripts,spool,mut stats,"")?
+    row.seconds=stats.estimated_total_seconds
+    row.grams=stats.estimated_grams_pla
+    move bytes
+}
+
+// Reuse the original section contours and support projection for the
+// entire bounded search. Recompute each short plate's own reach and air.
+fn detail_candidate(board:Board,source:Job,stack:Vec<Vec<Section>>,cache:SupportPlan,full:[u8],index:Vec<LayerSpan>,scripts:MachineScripts,
+    goal:DetailGoal,required:u64,mut row:DetailAttempt,mut hash:str) -> Vec<u8> needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let n=row.layers
+    let job=detail_job(source,n)
+    let plan=arrange(board.assets,board.items,job)?
+    let sections=sections_for(board,job,mut plan)?
+    let local=support_plan(job,plan,sections)
+    if job.sample_support=="full" {
+        row.status="projection"
+        check_shared_stack(sections,stack,n)?
+        if cache.masks[0].folds.len()<n {reject("Incomplete support cache")?}
+        for i in 0..n {local.masks[0].folds[i]=cache.masks[0].folds[i].clone()}
+    }
+    local.bridge=cache.bridge
+    row.status="toolpaths"
+    let bytes=detail_archive(board,job,plan,sections,local,scripts,mut row)?
+    row.status="replay"
+    let scene=SupportScene{}
+    let (trial,code)=read_x1c_program(bytes.clone(),scripts,false,"",mut scene)?
+    if !trial.x1c_audit.checked || trial.layers!=n || trial.x1c_audit.scheduled_layers!=n {return []}
+    row.status="motion"
+    let spans=deposit_ranges(code)?
+    let check=compare_indexed_deposits(full,code,index,spans,true)?
+    require_prefix(mut check,required)
+    row.command_layers=check.command_prefix_layers
+    row.command_count=check.command_prefix_count
+    if !deposit_pass(check) {return []}
+    let targets=request_pins(goal)
+    if !targets.is_empty() {
+        row.status="pin_audit"
+        let audited=joint_program(code,spans,plan,targets)?
+        row.pin=limiting_pin(audited)?
+        if targets.len()>1 {row.pins=move audited}
+        if !row.pin.fits {row.status="test_pin_conflict";return []}
+    }
+    if goal.max_minutes>0.0 && row.seconds>goal.max_minutes*60.0 {row.status="time_budget";return []}
+    if goal.max_grams>0.0 && row.grams>goal.max_grams {row.status="pla_budget";return []}
+    hash=trial.x1c_audit.program_sha256.clone()
+    row.status="verified"
+    move bytes
+}
+
+fn detail_at_layer(board:Board,source:Job,scripts:MachineScripts,goal:DetailGoal) -> DetailResult needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let timer=std.time.Timer.start()
+    let targets=request_pins(goal)
+    if (goal.bridge_fit || goal.full_part) && targets.is_empty() {reject("Local bridge fit and full part selection require a pin")?}
+    for target in targets {
+        if target.margin_mm< -1e-9 {
+            let reason=if goal.row.pitch_mm>0.0 {"pitch_conflict"} else {"insufficient_sampled_clearance"}
+            return DetailResult{report:DetailReport{goal:goal.clone(),reason}}
+        }
+    }
+    let required=detail_layer(goal,source.layer)?
+    if source.sample_layers!=0 || !source.experimental || source.machine!="x1c" || source.build_plate!="supertack" ||
+        !source.fixed_layers || board.items.len()!=1 || source.record_roofs || !source.roof_pins.is_empty() {
+        reject("Start from one full upright experimental X1C SuperTack project without pinned roofs")?
+    }
+    let job=source.clone()
+    job.mode="package"
+    let plan=arrange(board.assets,board.items,job)?
+    let _bounds=x1c_bounds(plan,job)?
+    let first=std.num.max(std.num.max(required,job.bottom)+job.top,job.finish.end)
+    let result=DetailResult{}
+    let r=DetailReport{goal:goal.clone(),required_layers:required,required_z_mm:detail_z(required,job.layer),
+        first_candidate:first,top_layers:job.top,full_layers:plan.layers,support:if full_projection(job) {"full"} else {"local"}}
+    if first>=plan.layers {
+        r.reason="no_room_for_top"
+        result.report=move r
+        return move result
+    }
+    let _valid=arrange(board.assets,board.items,detail_job(job,first))?
+    let stack=sections_for(board,job,mut plan)?
+    // A scheduled tip narrower than a wall cannot be exported. For a
+    // comparison, reject this grid before emission and retain its sibling.
+    if goal.layer_choice!="current" && plan.empty_top>0 {
+        r.reason="missing_top_sections"
+        r.missing_top_sections=plan.empty_top
+        r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+        result.report=move r
+        return move result
+    }
+    let cache=support_plan(job,plan,stack)
+    let original=DetailAttempt{}
+    let payload=detail_archive(board,job,plan,stack,cache,scripts,mut original)?
+    let scene=SupportScene{}
+    let saved=Vec.new<u8>()
+    if goal.full_part {saved=payload.clone()}
+    let (reference,full)=read_x1c_program(move payload,scripts,false,"",mut scene)?
+    if !reference.x1c_audit.checked || reference.layers!=plan.layers {reject("Full plate failed X1C replay")?}
+    let index=deposit_ranges(full)?
+    if index.len()!=plan.layers {reject("Full program layer count differs from schedule")?}
+    r.full_layers=plan.layers
+    r.full_seconds=original.seconds
+    r.full_grams=original.grams
+    r.full_sha256=reference.x1c_audit.program_sha256.clone()
+    r.reference_ms=timer.elapsed_ns().to_f64()/1e6
+    r.checked=true
+    if !targets.is_empty() {
+        let control=joint_program(full,index,plan,targets)?
+        r.reference_pin=limiting_pin(control)?
+        if targets.len()>1 {r.control_pins=control.clone();r.reference_pins=move control}
+        if goal.bridge_fit {
+            r.bridge.status="unchanged"
+            if !r.reference_pin.fits {
+                r.bridge.control=r.reference_pin.clone()
+                r.bridge.control_sha256=r.full_sha256.clone()
+                r.bridge.note="Experimental local bridge strand. Fixed motion and feed, reduced extrusion. Check bonding, sag, cover and actual fit. Transient experiment, repeat the selection after reopening a project."
+                r.bridge.status="not_eligible"
+                let c=propose_bridge(r.reference_pin,job.layer)
+                if independent_conflicts(r.reference_pins,r.reference_pin) {
+                    r.bridge.status="separate_conflicts"
+                } else if c.layer!=0 && c.layer<=required {
+                    r.bridge.choice=c
+                    r.bridge.status="insufficient_backing"
+                    r.bridge.overlap_mm=bridge_overlap(full,index[c.layer-2],c)?
+                    if r.bridge.overlap_mm>=0.05 {
+                        cache.bridge=c
+                        let modified=DetailAttempt{}
+                        let bytes=detail_archive(board,job,plan,stack,cache,scripts,mut modified)?
+                        if goal.full_part {saved=bytes.clone()}
+                        let other=SupportScene{}
+                        let (verified,code)=read_x1c_program(move bytes,scripts,false,"",mut other)?
+                        let spans=deposit_ranges(code)?
+                        r.bridge.status="unverified_change"
+                        if verified.x1c_audit.checked && verified.layers==plan.layers &&
+                            check_bridge_delta(full,code,index,spans,mut r.bridge) {
+                            r.bridge.status="still_restricted"
+                            let audited=joint_program(code,spans,plan,targets)?
+                            r.reference_pin=limiting_pin(audited)?
+                            if targets.len()>1 {r.reference_pins=move audited}
+                            r.full_sha256=verified.x1c_audit.program_sha256.clone()
+                            r.full_seconds=modified.seconds
+                            r.full_grams=modified.grams
+                            if r.reference_pin.fits {
+                                full=move code
+                                index=move spans
+                                r.bridge.status="adjusted"
+                            }
+                        }
+                    }
+                }
+            }
+            r.reference_ms=timer.elapsed_ns().to_f64()/1e6
+        }
+        if !r.reference_pin.fits {
+            r.reason="full_pin_conflict"
+            r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+            result.report=move r
+            return move result
+        }
+    }
+    r.reason="no_matching_cut"
+    let stop=std.num.min(plan.layers,first+goal.max_extra_layers+1)
+    if first>=stop {r.reason="no_room_for_top"}
+    for n in first..stop {
+        let row=DetailAttempt{layers:n,height_mm:detail_z(n,job.layer)}
+        if cut_on_vertex(board.assets[board.items[0].source],row.height_mm) {
+            row.status="cut_on_vertex"
+            r.attempts.push(move row)
+            continue
+        }
+        let hash=""
+        let bytes=detail_candidate(board,job,stack,cache,full,index,scripts,goal,required,mut row,mut hash) catch {
+            std.Malformed => {r.attempts.push(move row);continue}
+            _ => ?
+        }
+        r.attempts.push(row.clone())
+        if !bytes.is_empty() && row.status=="verified" {
+            r.passed=true
+            r.reason="verified"
+            r.chosen=move row
+            r.matched_z_mm=detail_z(r.chosen.command_layers,job.layer)
+            r.trial_sha256=move hash
+            if goal.full_part {result.archive=move saved} else {result.archive=move bytes}
+            break
+        }
+    }
+    if !r.passed {
+        for attempt in r.attempts {
+            if attempt.status=="test_pin_conflict" {r.reason="test_pin_conflict";break}
+            if attempt.status=="time_budget" || attempt.status=="pla_budget" {r.reason="over_budget"}
+        }
+    }
+    r.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    result.report=move r
+    move result
+}

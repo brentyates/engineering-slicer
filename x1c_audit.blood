@@ -1,0 +1,209 @@
+namespace engineering_slicer
+
+// Inspect only the model spool produced by emit, before it is wrapped in
+// machine scripts. Homing, wiping the nozzle and purging use a different
+// envelope. Coordinates here already include the printer Y offset.
+@derive(std.Json)
+struct MotionAudit {
+    support_feed:SupportFeedAudit=SupportFeedAudit{}
+    flow:FlowAudit=FlowAudit{}
+    wipes:WipeAudit=WipeAudit{}
+    walls:WallFeedAudit=WallFeedAudit{}
+    spiral_transfers:u64=0, checked_layers:u64=0, deposited_moves:u64=0, arc_moves:u64=0
+    min_x:f64=0.0, max_x:f64=0.0, min_y:f64=0.0, max_y:f64=0.0
+}
+
+fn check_nozzle(mut audit:MotionAudit,p:XY) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(p.x>=4.0 && p.x<=250.0 && p.y>=20.0 && p.y<=247.0 && (p.x>=18.0 || p.y>=28.0)) {
+        reject("X1C model motion exceeds the plate or enters the cutter zone at X${p.x} Y${p.y}")?
+    }
+    if audit.min_x==0.0 {
+        audit.min_x=p.x
+        audit.min_y=p.y
+    }
+    audit.min_x=audit.min_x.min(p.x)
+    audit.min_y=audit.min_y.min(p.y)
+    audit.max_x=audit.max_x.max(p.x)
+    audit.max_y=audit.max_y.max(p.y)
+}
+
+// The cutter occupies a corner of the machine rectangle. A diagonal can
+// cross it even if both endpoints are legal.
+fn check_segment(a:XY,b:XY) needs {std.sys.Stdio} fails {std.Malformed} {
+    if a.x.min(b.x)>=18.0 || a.y.min(b.y)>=28.0 {return}
+    let t=(18.0-a.x)/(b.x-a.x)
+    if a.y+t*(b.y-a.y)<28.0 { reject("X1C travel crosses the cutter zone")? }
+}
+
+fn check_bend(mut audit:MotionAudit,mut first_layer:FirstFootprint,deposit:bool,a:XY,b:XY,w:MotionWords,clockwise:bool) -> (f64,f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let c=XY{x:a.x+w.i.to_f64(),y:a.y+w.j.to_f64()}
+    let radius=dist(a,c)
+    if !(radius>0.0 && (dist(b,c)-radius).abs()<=0.025) {reject("Invalid X1C arc radius")?}
+    let sign=if clockwise {-1.0f64} else {1.0f64}
+    let turn=2.0*std.f64.PI
+    let from=std.f64.atan2(a.y-c.y,a.x-c.x)
+    let to=std.f64.atan2(b.y-c.y,b.x-c.x)
+    let sweep=if a.x==b.x && a.y==b.y {turn} else {std.f64.rem_euclid(sign*(to-from),turn)}
+    // Each quadrant is monotone in X and Y. Test its bounding box
+    // conservatively against the excluded corner.
+    let prev=a
+    let first=if clockwise {(from/std.f64.HALF_PI).ceil()-1.0} else {(from/std.f64.HALF_PI).floor()+1.0}
+    for k in 0..4u64 {
+        let angle=(first+sign*k.to_f64())*std.f64.HALF_PI
+        if sign*(angle-from)>=sweep {break}
+        let (s,cosine)=std.f64.sin_cos(angle)
+        let p=XY{x:c.x+radius*cosine,y:c.y+radius*s}
+        check_nozzle(mut audit,p)?
+        if deposit {include_first(mut first_layer,p)}
+        if prev.x.min(p.x)<18.0 && prev.y.min(p.y)<28.0 {reject("Arc near X1C cutter")?}
+        prev=p
+    }
+    if prev.x.min(b.x)<18.0 && prev.y.min(b.y)<28.0 {reject("Arc near X1C cutter")?}
+    // XY and I/J round to microns. For fitted model arcs (radius at
+    // least 0.5 mm), budget both endpoint direction errors plus the
+    // radius error times the sweep. Never use chord length for flow.
+    (radius*sweep,0.0045+0.00085*sweep)
+}
+
+fn audit_spool(body:[u8],layers:u64,strokes:u64) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    replay_spool(body,layers,layers,strokes,MachineScripts{})?
+}
+
+fn replay_spool(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    replay_wall_limit(body,layers,scheduled,strokes,scripts,WallLimit{})?
+}
+
+fn replay_wall_limit(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    replay_grid(body,layers,scheduled,strokes,scripts,limit,0.20)?
+}
+
+fn replay_grid(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let footprint=FirstFootprint{}
+    replay_finish_grid(body,layers,scheduled,strokes,scripts,limit,step,FinishAxis{},mut footprint)?
+}
+
+fn replay_finish_grid(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64,axis:FinishAxis,mut footprint:FirstFootprint) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let state=FilamentState{}
+    replay_filament_grid(body,layers,scheduled,strokes,scripts,limit,step,axis,mut footprint,mut state)?
+}
+
+fn replay_filament_grid(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64,axis:FinishAxis,mut footprint:FirstFootprint,mut state:FilamentState) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    replay_schedule(body,layers,scheduled,strokes,scripts,limit,step,axis,mut footprint,mut state,MixedGrid{})?
+}
+
+fn replay_schedule(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64,axis:FinishAxis,mut footprint:FirstFootprint,mut state:FilamentState,band:MixedGrid) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let center_finish=XY{x:0.0,y:0.0}
+    let strict=!scripts.change.is_empty()
+    let wiping=false
+    let wall=false
+    let support=false
+    let seq=Sequence{step,band}
+    let audit=MotionAudit{}
+    let at=0u64
+    let previous=0u64
+    let p=XY{x:0.0,y:0.0}
+    let z=0.0f64
+    let deposit_layer=0u64
+    let feed=0.0f32
+    while at<body.len() {
+        let end=std.num.min(body.len(),std.bytes.find(body,at,body.len(),"\n"))
+        let pos=at
+        let row=body[at..end]
+        at=end+1
+        // The emitter can carry the same feature label across a layer change.
+        if at_bytes(row,0,"; FEATURE: ") {
+            support=std.bytes.eq(row,"; FEATURE: support")
+            wall=std.bytes.eq(row,"; FEATURE: Outer wall") || std.bytes.eq(row,"; FEATURE: Overhang wall") ||
+                (limit.crossings && std.bytes.eq(row,"; FEATURE: Inner wall"))
+        }
+        if std.bytes.eq(row,"; WIPE_START") || std.bytes.eq(row,"; WIPE_END") {
+            let start=std.bytes.eq(row,"; WIPE_START")
+            if strict {filament_marker(mut state,start,wiping,audit.checked_layers)?}
+            wiping=start
+        }
+        if std.bytes.eq(row,"; CHANGE_LAYER") {
+            if audit.checked_layers>0 && previous==audit.deposited_moves {reject("X1C layer has no deposition")?}
+            previous=audit.deposited_moves
+            audit.checked_layers+=1
+            center_finish=finish_center(limit,axis,audit.checked_layers,step)
+        }
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {
+            if strict && at_bytes(row,0,"M976 ") {
+                at=filament_scan(mut state,body,pos,audit.checked_layers,feed,seq.recovery)?
+                continue
+            }
+            if strict {at=sequence_row(mut seq,body,pos,end,audit.checked_layers,layers,scheduled,scripts)?}
+            continue
+        }
+        let w=motion_words(row[3..])
+        if strict {
+            let n=audit.checked_layers
+            sequence_move(mut seq,row,w,n,layers,at<body.len(),z)?
+            let restored=w.has_e && !w.has_x && !w.has_y && w.e>0.0
+            let at_layer=restored && seq.cameras==n && (z-replay_z(band,n,step)).abs()<0.0001
+            filament_move(mut state,row,w,wiping,n,at_layer)?
+        }
+        if w.has_z {
+            z=w.z.to_f64()
+            if !(z>=0.1999 && z<=245.401) {reject("X1C Z motion exceeds model limits")?}
+        }
+        if w.f!=0.0 {feed=w.f}
+        if !(feed>0.0 && feed<=30000.0) {
+            let info="Invalid X1C feed F$feed near layer ${audit.checked_layers}. Expected 0 < F ≤ 30000 mm/min."
+            if wiping && feed>30000.0 {reject_input("$info During wipe.")?}
+            reject_input(info)?
+        }
+        let next=p
+        if w.has_x {next.x=w.x.to_f64()}
+        if w.has_y {next.y=w.y.to_f64()}
+        let arc=row[1]==50 || row[1]==51
+        if !w.has_x && !w.has_y && !arc {continue}
+        check_nozzle(mut audit,next)?
+        let path=0.0f64
+        // Two rounded XY endpoints contribute up to sqrt(2) microns
+        // along a line, plus the error of parsing plate values as f32.
+        let slack=0.00144f64
+        if arc {
+            let first_deposit=audit.checked_layers==1 && w.e>0.0
+            let (length,allowance)=check_bend(mut audit,mut footprint,first_deposit,p,next,w,row[1]==50)?
+            path=length
+            slack=allowance
+        } else if p.x!=0.0 {check_segment(p,next)?}
+        if w.e<0.0 {record_wipe(mut audit.wipes,p,next,w.e,feed,deposit_layer)}
+        if w.e>0.0 {
+            deposit_layer=audit.checked_layers
+            if p.x==0.0 || audit.checked_layers==0 || (z-replay_z(band,audit.checked_layers,step)).abs()>0.0001 ||
+               (!arc && p.x==next.x && p.y==next.y) {
+                reject("Invalid X1C deposition on layer ${audit.checked_layers}")?
+            }
+            if deposit_layer==1 {
+                include_first(mut footprint,p)
+                include_first(mut footprint,next)
+                footprint.deposits+=1
+                if arc {footprint.arcs+=1}
+            }
+            if !arc {path=flow_span(p,next)}
+            record_flow(mut audit.flow,deposit_layer,feed,w.e,path,arc,slack)?
+            if support {record_support_feed(mut audit.support_feed,deposit_layer,feed,path)}
+            if wall {
+                let selected=in_finish_band(limit,audit.checked_layers) && circle_intersects(limit,center_finish,p,next,arc,row[1]==50,w.i.to_f64(),w.j.to_f64())
+                record_wall_feed(mut audit.walls,limit,audit.checked_layers,feed,selected)?
+            }
+            audit.deposited_moves+=1
+            if arc {audit.arc_moves+=1}
+        }
+        p=next
+    }
+    if layers==0 || audit.checked_layers!=layers || previous==audit.deposited_moves || audit.deposited_moves!=strokes {
+        reject("X1C layer or extrusion count changed during emission")?
+    }
+    if strict && (seq.lifts!=layers || seq.cameras!=layers || seq.plane || (layers>1 && !seq.closed)) {
+        reject("Incomplete X1C lift, camera or recovery sequence")?
+    }
+    if strict {
+        filament_finish(mut state,layers)?
+        require_flow(audit.flow)?
+    }
+    audit.spiral_transfers=seq.transfers
+    move audit
+}

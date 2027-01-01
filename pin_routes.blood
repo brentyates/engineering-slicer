@@ -1,0 +1,102 @@
+namespace engineering_slicer
+
+// The same reserved segments drive support generation and final replay.
+// Keep machine space here. Convert machine Y to plate Y only at the
+// vertical lane boundary. Unused Job fields do not affect default paths.
+fn route_axes(p:Placement,height:f64,targets:Vec<SideTarget>,checks:Vec<Insertion>) -> Vec<PinAudit> needs {std.sys.Stdio} fails {std.Malformed} {
+    let pins=Vec.new<PinAudit>()
+    if checks.len()!=targets.len() {reject("Incomplete insertion plan")?}
+    for i in 0..targets.len() {
+        let t=targets[i]
+        let check=checks[i]
+        if !check.allowed || check.id!=t.opening.id {reject("Selected pin cannot enter this mesh")?}
+        let a=gauge_position(p,height,check.from)
+        let b=gauge_position(p,height,check.to)
+        let pin=start_pin(t,a,b)?
+        if check.entry!="sampled" {
+            pin.model.diameter_mm=check.mesh_mm
+            pin.removable.diameter_mm=check.mesh_mm
+            pin.note="Straight ${check.selected} entry. Nominal commanded envelopes along the extended axis, capped by the mesh and scan. Partial end disks conservative. Layer zero means no tighter limit. Check actual fit, assembly and tolerances."
+        }
+        pins.push(move pin)
+    }
+    move pins
+}
+
+fn reserve_axes(board:Board,job:Job,mut plan:Plan) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    let report=OrientationReport{}
+    gauge_scan(board,job,job.pin_routes,mut report)?
+    if insertion_blocked(mut report) {reject("Selected insertion is obstructed in the source mesh")?}
+    plan.pin_axes=route_axes(plan.parts[0],report.scan_height_mm,report.gauges,report.insertions)?
+}
+
+fn verify_routes(plan:Plan,job:Job,code:[u8]) needs {std.sys.Stdio} fails {std.Malformed} {
+    if job.pin_routes.is_empty() {return}
+    if job.pin_routes.len()!=plan.pin_axes.len() {reject("Missing support reservations")?}
+    let index=layer_spans(code)
+    if index.len()!=plan.layers {reject("Missing layers in pin replay")?}
+    let pins=plan.pin_axes.clone()
+    audit_pin_group(code,index,plan.step,mut pins)?
+    let worst=limiting_pin(pins)?
+    if !worst.fits {reject("${worst.label} obstructed after support routing. Review the orientation and required insertion depth.")?}
+}
+
+@derive(Copy)
+struct RouteWindow {lo:f64=0.0,hi:f64=1.0}
+fn route_window(mut w:RouteWindow,start:f64,delta:f64,low:f64,high:f64) -> bool {
+    if delta.abs()<1e-10 {return start>=low-1e-9 && start<=high+1e-9}
+    let a=(low-start)/delta
+    let b=(high-start)/delta
+    w.lo=w.lo.max(a.min(b))
+    w.hi=w.hi.min(a.max(b))
+    w.lo<=w.hi
+}
+
+// Intersect a conservatively expanded XZ slab with each finite axis.
+// Its surviving Y range is forbidden BEFORE support reachability and
+// tracing. Side tips can grow out to 0.60 mm from their original lane.
+fn reserve_lanes(mut room:StrandSlice,axes:Vec<PinAudit>,i:u64,step:f64,side:i64) {
+    if axes.is_empty() {return}
+    let z=detail_z(i+1,step)
+    let bottom=if i==0 {0.0f64} else {z-step}
+    let tip=side.to_f64()*0.60
+    for pin in axes {
+        let a=pin.start
+        let v=sub(pin.end,a)
+        let radius=pin.required_mm*0.5
+        let pad=radius+(if i==0 {0.255f64} else {0.215f64})
+        let height=RouteWindow{}
+        if !route_window(mut height,a.z,v.z,bottom-radius-0.005,z+radius+0.005) {continue}
+        let x0=a.x+v.x*height.lo
+        let x1=a.x+v.x*height.hi
+        let from_lane=strand_start(((x0.min(x1)-pad-tip.max(0.0))*1000.0).floor().to_i64())
+        let stop_lane=strand_start(((x0.max(x1)+pad-tip.min(0.0))*1000.0).ceil().to_i64()+1)
+        for k in from_lane..stop_lane {
+            let x=strand_x(k).to_f64()*0.001
+            let w=height
+            if !route_window(mut w,a.x,v.x,x+tip.min(0.0)-pad,x+tip.max(0.0)+pad) {continue}
+            let y0=a.y+2.0+v.y*w.lo
+            let y1=a.y+2.0+v.y*w.hi
+            let lo=((y0.min(y1)-pad)*1000.0).floor().to_i64()
+            let hi=((y0.max(y1)+pad)*1000.0).ceil().to_i64()
+            room.rows[k].push(StrandSpan{lo,hi})
+            strand_sort(mut room.rows[k])
+        }
+    }
+}
+
+// The mechanical fit requirement belongs to the part. Only support lane
+// generation uses these expanded keep-outs. Stored axes and final checks
+// keep the requested diameter and gap, including on an editable replay.
+fn support_reservations(axes:Vec<PinAudit>,requests:Vec<GaugeSpec>) -> Vec<PinAudit> {
+    let out=axes.clone()
+    for i in 0..out.len() {
+        for request in requests {
+            if request.opening==out[i].opening {
+                out[i].required_mm+=2.0*request.support_extra_mm
+                break
+            }
+        }
+    }
+    move out
+}

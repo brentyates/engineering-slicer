@@ -1,0 +1,428 @@
+namespace engineering_slicer
+
+struct Camera {
+    focus_object:bool=false
+    orbit:bool=false
+    pan_x:f64=0.0
+    pan_y:f64=0.0
+    finding:u64=0
+    bore:u64=0
+    seat:u64=0
+    roof:u64=0
+    contact:bool=false
+    tower: bool = false, whole: bool = false, yaw: f64 = -0.48, tilt: f64 = 0.92, zoom: f64 = 1.0
+}
+@derive(Copy)
+struct Viewport {
+    cx: f64, cy: f64, scale: f64, s: f64, c: f64, st: f64, ct: f64, half: f64
+}
+fn projection(camera: Camera, job: Job, plan: Plan, preview: bool) -> Viewport {
+    let span = plan.selected.size
+    let center = plan.center
+    let t = plan.tools.tower
+    if camera.tower && t.layers>0 {
+        center.x=t.origin.x+t.width*0.5
+        center.y=t.origin.y+t.depth*0.5
+        let pad = t.rib+job.palette.tower.brim*2.0+1.0
+        span.x=t.width+pad
+        span.y=t.depth+pad
+        span.z=t.layers.to_f64()*job.layer
+    }
+    let cw = 1440.0f64
+    let ch = 1080.0f64
+    let (s,co) = std.f64.sin_cos(if preview && !camera.orbit { 0.0 } else { camera.yaw })
+    let (st,ct) = std.f64.sin_cos(if preview && !camera.orbit { std.f64.HALF_PI } else { camera.tilt })
+    let w = span.x*co.abs()+span.y*s.abs()
+    let h = (span.x*s.abs()+span.y*co.abs())*st+span.z*ct
+    let scale = (0.72*cw/w).min(0.63*ch/h).min(0.99*cw/span.x)*camera.zoom
+    if camera.whole && (!preview || camera.orbit) {
+        let box = (co.abs()+s.abs())*job.bed
+        scale = (0.8*cw/box).min(0.76*ch/(box*st+span.z*ct))*camera.zoom
+    }
+    let x = if camera.whole && (!preview || camera.orbit) { 0.0 } else { center.x-job.bed*0.5 }
+    let y = if camera.whole && (!preview || camera.orbit) { 0.0 } else { center.y-job.bed*0.5 }
+    Viewport { cx: camera.pan_x+cw*0.5-(x*co-y*s)*scale, cy: camera.pan_y+ch*0.5+span.z*ct*scale*0.5+(x*s+y*co)*st*scale, scale, s,c: co,st,ct,half: job.bed*0.5 }
+}
+fn screen(cam: Viewport,p: V) -> V {
+    let x = (p.x-cam.half)*cam.scale
+    let y = (p.y-cam.half)*cam.scale
+    let z = p.z*cam.scale
+    let rx = x*cam.c-y*cam.s
+    let ry = x*cam.s+y*cam.c
+    V { x: cam.cx+rx, y: cam.cy-ry*cam.st-z*cam.ct, z: z*cam.st-ry*cam.ct }
+}
+fn screen_point(cam: Viewport, x: f64, y: f64) -> XY {
+    let p = screen(cam,V { x,y,z: 0.0 })
+    XY { x: p.x, y: p.y }
+}
+
+fn shadow(cam: Viewport, p: V) -> V {
+    let q = screen(cam,V { x: p.x+0.48*p.z,y: p.y-0.18*p.z,z: 0.0 })
+    q.z = -1e8
+    q
+}
+
+fn view_model(mut c: Canvas, mesh: Mesh, part: Placement, cam: Viewport, selected: bool,tint:Option<u32>) {
+    for t in mesh.faces {
+        let va = locate(t.a,part)
+        let vb = locate(t.b,part)
+        let vc = locate(t.c,part)
+        facet(mut c,shadow(cam,va),shadow(cam,vb),shadow(cam,vc),0x19252d)
+        let a = screen(cam,va)
+        let b = screen(cam,vb)
+        let d = screen(cam,vc)
+        let n = cross(sub(b,a),sub(d,a))
+        let light = (0.36*n.x+0.76*n.y-0.54*n.z)/length(n).max(1e-12)
+        let lit = (light*0.69+0.31).clamp(0.0,1.0)
+        let color = if selected { blend(0x0d5749,0x5fe2ae,(lit*255.0).to_u32()) } else { blend(0x375364,0xb1cfdd,(lit*255.0).to_u32()) }
+        if tint is .Some(base) {
+            color = blend(0x17272d,base,(lit*255.0).to_u32())
+            if selected { color = blend(color,0xffffff,30) }
+        }
+        facet(mut c,a,b,d,color)
+    }
+}
+
+fn role_color(k: Kind) -> u32 {
+    match k {
+        .Overhang => 0xe64b65, .Tip | .Wall => 0xffaf4c, .Inner => 0xff7750, .Core => 0x60c3f3, .Skin | .Top => 0x83dca4, .Bridge => 0xf3a7dc, .Floating => 0x4bd7cc,
+        .Collar => 0xe8bf72, .Tie => 0xff5771, .Local => 0xb6ed4e, .Support => 0xb997ff, .Gap => 0xf595bb, .Brim => 0x74cee4, .Skirt => 0xbac9ce
+    }
+}
+
+fn layer_value(d: Desk,obj:Layer,line:Stroke) -> f64 {
+    let kind = line.kind
+    let rate = wall_rate(d.job,line,d.current,layer_h(d.plan,d.current),d.plan.parts[obj.part].layers,obj.solid_width)
+    let cap = d.layers[d.current].cooling_feed
+    let speed = (if cap==0 || line.fixed_speed || locked_roof(line,d.job) { rate.feed } else { std.num.min(rate.feed,cap) }).to_f64()/60.0
+    if d.shading=="flow" { rate.area*speed } else { speed }
+}
+
+fn scale_limit(d: Desk) -> f64 {
+    if d.shading=="flow" { return d.job.flow }
+    if d.shading=="type" || d.shading=="filament" { return 1.0 }
+    let peak: f64 = 0.1
+    for obj in d.layers[d.current].objects {
+        for line in obj.lines { peak = peak.max(layer_value(d,obj,line)) }
+    }
+    if d.current<d.plan.tools.tower.layers { peak=peak.max(tower_speed(d.job,d.plan.tools.tower,d.current)) }
+    peak
+}
+
+fn speed_color(value: f64,limit: f64) -> u32 {
+    let colors = [0x7779f6u32,0x50c9f2,0x56dbac,0xf8dc64,0xff765d]
+    let fraction = (value/limit).clamp(0.0,1.0)*4.0
+    let i = std.num.min(fraction.to_u64(),3u64)
+    blend(colors[i],colors[i+1],((fraction-i.to_f64())*255.0).round().to_u32())
+}
+
+fn view_layer(mut c: Canvas, layer: Layer, cam: Viewport, d: Desk,limit: f64) {
+    let tint = rgb(filament_colour(d.job,d.plan.parts[layer.part].item.filament)) ?? 0x49c7a3
+    for road in layer.lines {
+        if road.dry { continue }
+        let color = if d.shading=="filament" { tint } else if d.shading=="type" {if road.enclosed {0xff335f} else if road.indirect {0xed67d6} else if road.grade>0 {0x38cee9} else if road.kind!=.Bridge && road.intent_id>0 && road.intent_id<=32 {0x2ad4b1} else {role_color(road.kind)}} else { speed_color(layer_value(d,layer,road),limit) }
+        let width = (stroke_width(d.job,road.kind,d.current,d.plan.parts[layer.part].layers,path_width(road,layer.solid_width))*cam.scale*0.87).max(1.0)
+        view_stroke(mut c,cam,road,layer.arcs,width,color)
+    }
+}
+
+fn view_stroke(mut c:Canvas,cam:Viewport,road:Stroke,arcs:Vec<Bend>,width:f64,color:u32) {
+    let a = screen_point(cam,road.a.x,road.a.y)
+    let b = screen_point(cam,road.b.x,road.b.y)
+    if road.arc!=0 {
+        let arc = arcs[road.arc.to_u64()-1]
+        // At most a quarter pixel chord error in the current camera.
+        let count = (arc.sweep.abs()*(arc.radius*cam.scale/2.0).sqrt()).ceil().max(2.0).to_u64()
+        for k in 1..count {
+            let p = arc_point(road.a,arc,k.to_f64()/count.to_f64())
+            let next = screen_point(cam,p.x,p.y)
+            stroke(mut c,a,next,width,color)
+            a = next
+        }
+    }
+    stroke(mut c,a,b,width,color)
+}
+
+fn tower_ink(d:Desk,slot:u64,kind:Kind,speed:f64,limit:f64) -> u32 {
+    if !d.preview || d.shading=="filament" { return rgb(filament_colour(d.job,slot)) ?? 0x49c7a3 }
+    if d.shading=="type" { return role_color(kind) }
+    speed_color(if d.shading=="flow" { speed*tower_area(d.job.layer,d.plan.tools.tower.line) } else { speed },limit)
+}
+
+fn view_tower(mut c:Canvas,cam:Viewport,d:Desk,limit:f64) {
+    let t = d.plan.tools.tower
+    let i = if d.preview { d.current } else { 0u64 }
+    if i>=t.layers { return }
+    let course = tower_course(d.job,t,d.plan.tools.changes[i])
+    let width = (t.line*cam.scale*0.87).max(1.0)
+    let origin = screen_point(cam,t.origin.x,t.origin.y)
+    let local = cam
+    local.cx=origin.x
+    local.cy=origin.y
+    local.half=0.0
+    let outer = tower_ink(d,course.wall_slot,.Wall,course.speed,limit)
+    let rim = tower_ink(d,course.wall_slot,.Brim,course.speed,limit)
+    for loop_wall in course.brims {
+        for s in loop_wall.lines { view_stroke(mut c,local,s,loop_wall.arcs,width,rim) }
+    }
+    if !d.preview {
+        let z = t.layers.to_f64()*d.job.layer
+        let pts = course.shell.contour
+        for j in 1..pts.len() {
+            let p = V{x:pts[j-1].x*0.00001,y:pts[j-1].y*0.00001,z:0.0}
+            let q = V{x:pts[j].x*0.00001,y:pts[j].y*0.00001,z:0.0}
+            let a = screen(local,p)
+            let b = screen(local,q)
+            p.z=z
+            q.z=z
+            let e = screen(local,p)
+            let f = screen(local,q)
+            let tint = blend(outer,0x091824,(75.0+70.0*(b.y-a.y).abs()/dist(XY{x:a.x,y:a.y},XY{x:b.x,y:b.y}).max(0.01)).to_u32())
+            facet(mut c,a,b,f,tint)
+            facet(mut c,f,e,a,tint)
+        }
+        local.cy-=z*cam.ct*cam.scale
+        course=tower_course(d.job,t,d.plan.tools.changes[t.layers-1])
+    }
+    for s in course.shell.lines { view_stroke(mut c,local,s,course.shell.arcs,width,outer) }
+    for s in course.fill {
+        if !s.dry {
+            let tint = tower_ink(d,course.fill_slot,.Core,s.speed,limit)
+            view_stroke(mut c,local,s,course.shell.arcs,width,tint)
+        }
+    }
+}
+
+fn plate(mut c: Canvas,cam: Viewport) {
+    let extent = cam.half*2.0
+    let a = screen(cam,V { x: 0.0,y: 0.0,z: 0.0 })
+    let b = screen(cam,V { x: extent,y: 0.0,z: 0.0 })
+    let d = screen(cam,V { x: extent,y: extent,z: 0.0 })
+    let e = screen(cam,V { x: 0.0,y: extent,z: 0.0 })
+    facet(mut c,a,b,d,0x24313b)
+    facet(mut c,d,e,a,0x24313b)
+    let major = if cam.scale > 6.0 { 5u64 } else { 10u64 }
+    for j in 0..=(extent.to_u64()/major) {
+        let u = (j*major).to_f64()
+        let color: u32 = if j%5 == 0 { 0x3b4a56 } else { 0x303f49 }
+        stroke(mut c,screen_point(cam,0.0,u),screen_point(cam,extent,u),0.9,color)
+        stroke(mut c,screen_point(cam,u,0.0),screen_point(cam,u,extent),0.9,color)
+    }
+    for u in [0.0f64,extent] {
+        stroke(mut c,screen_point(cam,0.0,u),screen_point(cam,extent,u),2.0,0x7e919b)
+        stroke(mut c,screen_point(cam,u,0.0),screen_point(cam,u,extent),2.0,0x7e919b)
+    }
+    for z in mut c.depth { z = -1e9 }
+}
+
+fn path_overlays(mut c: Canvas,d: Desk,cam: Viewport) {
+    let pos = XY { x:0.0,y:0.0 }
+    let have_previous = false
+    let slot = 0u64
+    if d.current>0 {
+        for obj in d.layers[d.current-1].objects {
+            if !obj.lines.is_empty() { pos = obj.lines[obj.lines.len()-1].b; slot = d.plan.parts[obj.part].item.filament; have_previous = true }
+        }
+    }
+    for obj in d.layers[d.current].objects {
+        // A tool change visits the chute. Never draw a straight transfer between colours.
+        if !obj.lines.is_empty() && slot!=d.plan.parts[obj.part].item.filament {
+            slot=d.plan.parts[obj.part].item.filament
+            have_previous=false
+        }
+        for line in obj.lines {
+            let a = screen_point(cam,line.a.x,line.a.y)
+            if have_previous {
+                let distance = dist(pos,line.a)
+                let before = screen_point(cam,pos.x,pos.y)
+                if d.show_travel && distance>=0.001 { stroke(mut c,before,a,1.4,0x6e97c9) }
+                if d.show_retract && distance>=(if d.job.machine=="x1c" { 1.0 } else { 2.0 }) {
+                    stroke(mut c,before,before,10.0,0x16242d)
+                    stroke(mut c,before,before,6.0,0xff5b93)
+                }
+            }
+            if d.show_travel && line.dry {
+                stroke(mut c,a,screen_point(cam,line.b.x,line.b.y),1.4,0x6e97c9)
+            }
+            pos = line.b
+            have_previous = true
+        }
+    }
+    let tower=d.plan.tools.tower
+    if d.show_travel && d.current<tower.layers && d.current%4<tower.return_paths.len() {
+        let route=tower.return_paths[d.current%4].view_of()
+        for k in 1..route.len() {
+            let a=route[k-1]
+            let b=route[k]
+            stroke(mut c,screen_point(cam,a.x,a.y),screen_point(cam,b.x,b.y),1.6,0x6e97c9)
+        }
+    }
+    if d.show_seams {
+        for obj in d.layers[d.current].objects {
+            for line in obj.lines {
+                if !line.seam { continue }
+                let p = screen_point(cam,line.a.x,line.a.y)
+                stroke(mut c,p,p,12.0,0x14212b)
+                stroke(mut c,p,p,8.0,if line.bore_angle!=0 {0x63e1b6} else {0xffffff})
+                stroke(mut c,p,p,3.0,0x14212b)
+            }
+        }
+    }
+}
+
+// Lock the preview camera to the first model extrusion footprint. Keep
+// identical framing on layer two, even if the flange is much wider.
+fn contact_view(d:Desk,cam:Viewport) -> Viewport {
+    if d.layers.is_empty() || d.layers[0].objects.len()!=1 {return cam}
+    let outline=anchor_outline(d.layers[0].objects[0])
+    if outline.len()<2 {return cam}
+    let lo=outline[0]
+    let hi=outline[0]
+    for p in outline {
+        lo.x=lo.x.min(p.x)
+        lo.y=lo.y.min(p.y)
+        hi.x=hi.x.max(p.x)
+        hi.y=hi.y.max(p.y)
+    }
+    let pad=if d.job.brim_type=="anchor" || d.job.brim_type=="tabs" {d.job.brim_width.max(5.0)+1.0} else {6.0f64}
+    let scale=(1330.0/(hi.x-lo.x+2.0*pad)).min(990.0/(hi.y-lo.y+2.0*pad))*d.camera.zoom
+    Viewport{cx:720.0-((hi.x+lo.x)*0.5-cam.half)*scale,cy:540.0+((hi.y+lo.y)*0.5-cam.half)*scale,
+        scale,s:0.0,c:1.0,st:1.0,ct:0.0,half:cam.half}
+}
+
+// Overlay a protected model layer and its support plane in the same
+// framing. The report is in machine coordinates, rendering uses bed Y.
+fn roof_view(d:Desk,cam:Viewport) -> Viewport {
+    let n=d.camera.roof
+    if n==0 || (n!=d.current+1 && n!=d.current+3 && n!=d.current+4) {return cam}
+    let i=roof_find(d.stats.support_reach,n)
+    if i==d.stats.support_reach.roofs.len() {return cam}
+    let row=d.stats.support_reach.roofs[i]
+    let points=if row.losses.is_empty() {row.focus.view_of()} else {row.losses.view_of()}
+    if points.is_empty() {return cam}
+    let lo=points[0]
+    let hi=points[0]
+    for p in points {
+        lo.x=lo.x.min(p.x)
+        lo.y=lo.y.min(p.y)
+        hi.x=hi.x.max(p.x)
+        hi.y=hi.y.max(p.y)
+    }
+    let scale=(1330.0/(hi.x-lo.x+12.0)).min(990.0/(hi.y-lo.y+12.0))*d.camera.zoom
+    Viewport{cx:720.0-((hi.x+lo.x)*0.5-cam.half)*scale,cy:540.0+((hi.y+lo.y)*0.5+2.0-cam.half)*scale,
+        scale,s:0.0,c:1.0,st:1.0,ct:0.0,half:cam.half}
+}
+
+fn roof_marks(mut c:Canvas,d:Desk,cam:Viewport) {
+    for row in d.stats.support_reach.roofs {
+        let n=row.pin.layer
+        if n!=d.current+1 && n!=d.current+3 {continue}
+        if d.camera.roof>0 && (d.camera.roof==d.current+1 || d.camera.roof==d.current+3) && d.camera.roof!=n {continue}
+        for p in row.losses {
+            let pt=screen_point(cam,p.x,p.y+2.0)
+            stroke(mut c,pt,pt,(cam.scale*0.16).clamp(3.0,12.0),0xffee4e)
+        }
+        let slots=d.stats.canopy.oblique
+        if n==slots.layer {
+            for p in slots.clearance_conflicts {
+                let pt=screen_point(cam,p.x,p.y+2.0)
+                stroke(mut c,pt,pt,(cam.scale*0.19).clamp(4.0,14.0),0xff498d)
+            }
+        }
+    }
+}
+
+fn render_frame(d: Desk) -> Vec<u8> {
+    canvas_png(view_canvas(d,false))
+}
+
+// The selected layer is exact. Subsample lower shells for depth context only.
+fn layer_context(mut c:Canvas,d:Desk,cam:Viewport,moving:bool) {
+    let cap=if moving {36u64} else {150u64}
+    let step=1+d.current/cap
+    let i=if d.current==0 {0u64} else {(d.current-1)%step}
+    while i<d.current {
+        let plane=cam
+        plane.cy-=layer_z(d.plan,i)*cam.ct*cam.scale
+        let tint=blend(0x274553,0x578294,(i*180/d.current).to_u32())
+        for obj in d.layers[i].objects {
+            for line in obj.lines {
+                if line.dry {continue}
+                if line.kind!=.Wall && line.kind!=.Overhang && line.kind!=.Support && line.kind!=.Tip && i+1!=d.current {continue}
+                let width=(cam.scale*stroke_width(d.job,line.kind,i,d.plan.parts[obj.part].layers,path_width(line,obj.solid_width))).clamp(1.0,32.0)
+                view_stroke(mut c,plane,line,obj.arcs,width,tint)
+            }
+        }
+        i+=step
+    }
+}
+
+fn view_canvas(d:Desk,moving:bool) -> Canvas {drag_canvas(d,moving,PlateDrag{})}
+
+fn drag_canvas(d:Desk,moving:bool,drag:PlateDrag) -> Canvas {
+    let c = if moving {new_canvas(720,540)} else {new_canvas(1440,1080)}
+    let cam = projection(d.camera,d.job,d.plan,d.preview)
+    if d.preview && d.camera.contact {cam=contact_view(d,cam)}
+    if d.preview && d.camera.roof>0 {cam=roof_view(d,cam)}
+    if d.preview && d.camera.bore>0 {cam=bore_view(d,cam)}
+    if d.preview && d.camera.seat>0 {cam=seat_view(d,cam)}
+    if moving {cam.cx*=0.5;cam.cy*=0.5;cam.scale*=0.5}
+    plate(mut c,cam)
+    if d.job.machine == "x1c" {
+        let a = screen_point(cam,0.0,0.0)
+        let b = screen_point(cam,18.0,0.0)
+        let e = screen_point(cam,18.0,28.0)
+        let f = screen_point(cam,0.0,28.0)
+        for k in 1..23u64 {
+            let t = 2.0*k.to_f64()
+            stroke(mut c,screen_point(cam,(t-28.0).max(0.0),t.min(28.0)),screen_point(cam,t.min(18.0),(t-18.0).max(0.0)),1.5,0xb18554)
+        }
+        stroke(mut c,a,b,2.0,0xffb367)
+        stroke(mut c,b,e,2.0,0xffb367)
+        stroke(mut c,e,f,2.0,0xffb367)
+        stroke(mut c,f,a,2.0,0xffb367)
+    }
+    if d.preview {
+        if d.camera.orbit && cam.ct>0.0001 {
+            layer_context(mut c,d,cam,moving)
+            cam.cy-=layer_z(d.plan,d.current)*cam.ct*cam.scale
+        }
+        let limit = scale_limit(d)
+        view_tower(mut c,cam,d,limit)
+        for obj in d.layers[d.current].objects { view_layer(mut c,obj,cam,d,limit) }
+        if d.show_seams || d.show_travel || d.show_retract { path_overlays(mut c,d,cam) }
+        if !d.job.roof_pins.is_empty() {roof_marks(mut c,d,cam)}
+        reference_lines(mut c,d,cam)
+        outline_marker(mut c,d,cam)
+    } else {
+        view_tower(mut c,cam,d,1.0)
+        for i in 0..d.plan.parts.len() {
+            let tint:Option<u32> = if d.plan.tools.preview_only { rgb(filament_colour(d.job,d.plan.parts[i].item.filament)) } else { .None }
+            let selected=if drag.number>0 {i+1==drag.number} else {i==d.active}
+            if drag.moved && selected {
+                let p=d.plan.parts[i].clone()
+                p.translation.x+=drag.center.x-p.center_x
+                p.translation.y+=drag.center.y-p.center_y
+                if !drag.warning.is_empty() {tint=.Some(0xff5647)}
+                view_model(mut c,d.board.assets[p.item.source],p,cam,true,tint)
+            } else {view_model(mut c,d.board.assets[d.plan.parts[i].item.source],d.plan.parts[i],cam,selected,tint)}
+        }
+    }
+    move c
+}
+
+fn canvas_rgba(c: Canvas) -> Vec<u8> {
+    let rgba = Vec.with_capacity<u8>(c.pixels.len()*4)
+    for pixel in c.pixels {
+        rgba.push((pixel >> 16).to_u8())
+        rgba.push((pixel >> 8).to_u8())
+        rgba.push(pixel.to_u8())
+        rgba.push(255)
+    }
+    move rgba
+}
+
+fn canvas_png(move c:Canvas) -> Vec<u8> {
+    let rgba=canvas_rgba(c)
+    image.png_encode(image.Image { w: c.width.to_u32(), h: c.height.to_u32(), pixels: move rgba }) ?? []
+}

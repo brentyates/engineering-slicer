@@ -1,0 +1,137 @@
+namespace engineering_slicer
+
+test "distributed seam targets rotate with the model load and separate neighbors" {
+    let ring=bore_fixture(true,64)
+    let report=Distribution{}
+    for layer in 0..20u64 {
+        let .Some(base)=distributed_start(ring,layer,0,0.0) else {assert false;return}
+        let .Some(turned)=distributed_start(ring,layer,0,90.0) else {assert false;return}
+        let .Some(adjacent)=distributed_start(ring,layer,1,0.0) else {assert false;return}
+        let .Some(next)=distributed_start(ring,layer+1,0,0.0) else {assert false;return}
+        assert turned.vertex==(base.vertex+48)%64 && turned.angle_code==base.angle_code
+        assert adjacent.vertex==turned.vertex
+        assert dist(ring[base.vertex].a,ring[next.vertex].a)>5.0
+        record_start(mut report,base.angle_code)
+    }
+    assert report.starts==20 && report.by_quadrant.len()==4 && report.min_axis_clearance_deg>=30.0
+    for count in report.by_quadrant {assert count==5}
+    let active=0u64
+    for count in report.bins_5deg {if count>0 {active+=1}}
+    assert active==20
+    assert distributed_start(bore_fixture(false,64),0,0,0.0).is_none()
+    assert distributed_start(bore_fixture(true,63),0,0,0.0).is_none()
+    ring[6].a.x+=0.4
+    ring[5].b=ring[6].a
+    assert distributed_start(ring,0,0,0.0).is_none()
+}
+
+test "distributed starts require explicit experiment, spool and a projected load" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let opts=arguments(["plan","examples/coupon.stl","--seam-position","distributed"])?
+        let denied:Option<Report>=try execute("plan",opts,"")
+        assert denied.is_none()
+        opts.data.insert("experimental","true")
+        let absent:Option<Report>=try execute("plan",opts,"")
+        assert absent.is_none()
+        opts.data.insert("orientation","z")
+        opts.data.insert("load","[0,0,1]")
+        let vertical:Option<Report>=try execute("plan",opts,"")
+        assert vertical.is_none()
+        opts.data.insert("load","[1,0,0]")
+        let valid=execute("plan",opts,"")?
+        assert valid.settings.seam_position=="distributed"
+        opts.data.insert("machine","p1s")
+        let wrong:Option<Report>=try execute("plan",opts,"")
+        assert wrong.is_none()
+        opts.data.insert("machine","x1c")
+        opts.data.insert("copies","2")
+        opts.data.insert("filament_ids","[1,2]")
+        let colour:Option<Report>=try execute("plan",opts,"")
+        assert colour.is_none()
+    }
+}
+
+// Independently recover seam positions from commanded, rounded XY moves.
+// This fixture has four walls at each bore, centered at Y126 in machine space.
+fn check_distributed_motion(body:[u8]) {
+    let x=0.0f64
+    let y=0.0f64
+    let at=0u64
+    let layers=0u64
+    let seen=0u64
+    let depositing=false
+    let mask=0u64
+    while at<body.len() {
+        let end=std.num.min(body.len(),std.bytes.find(body,at,body.len(),"\n"))
+        let row=body[at..end]
+        at=end+1
+        if std.bytes.eq(row,"; CHANGE_LAYER") {
+            assert layers==0 || (seen==8 && mask==255)
+            layers+=1
+            mask=0
+            seen=0
+            depositing=false
+        }
+        if seen==8 || row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if !w.has_x && !w.has_y {continue}
+        if !depositing && w.e>0.0 {
+            let right=x>128.0
+            let dx=x-(if right {148.0} else {108.0})
+            let dy=y-126.0
+            let radius=(dx*dx+dy*dy).sqrt()
+            assert radius>5.0 && radius<7.0
+            let angle=std.f64.rem_euclid(std.f64.atan2(dy,dx)*180.0/std.f64.PI,360.0)
+            let axis=std.f64.rem_euclid(angle,90.0)
+            assert axis>=33.7 && axis<=56.3
+            let q=(angle/90.0).to_u64()
+            mask |= 1u64 << (q+(if right {4u64} else {0u64}))
+            seen+=1
+        }
+        depositing=w.e>0.0
+        if w.has_x {x=w.x.to_f64()}
+        if w.has_y {y=w.y.to_f64()}
+    }
+    assert layers==40 && seen==8 && mask==255
+}
+
+test "distributed coupon agrees in UI, estimates, aligned control, and project reload" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let o=arguments(["studio",path.clone(),"--experimental","--plate","supertack","--recipe","examples/selected.json"])?
+        let d=workspace_for(path,o)?
+        command(mut d,"up32")?
+        assert d.job.seam_position=="distributed"
+        command(mut d,"slice")?
+        assert d.show_seams && d.stats.bore_seams.starts==320 && d.stats.wall_seams==480
+        for n in d.stats.bore_seams.by_quadrant {assert n==80}
+        assert d.stats.bore_seams.min_axis_clearance_deg>=30.0
+        let spool=d.spool.to_str()?
+        let scripts=MachineScripts{start:"; start",change:"; change",end:"; end"}
+        let stats=Stats{}
+        let body=preview_body(d,scripts,mut stats)?
+        check_distributed_motion(body)
+        let model=model_archive(d.board,d.plan,d.job)?
+        let info=project_info(zip.Archive.from_bytes(model)?)?
+        assert info.settings.seam_position=="distributed" && info.settings.experimental
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            command(mut d,"compare-seams")?
+            assert d.stats.aligned_control.available
+            assert d.spool.to_str()?==spool
+            let cli=arguments(["estimate",path.clone(),"--experimental","--plate","supertack","--recipe","examples/selected.json","--seam-position","distributed","--compare-seams"])?
+            let a=execute("estimate",cli,"")?
+            assert a.stats.bore_seams.starts==320 && a.stats.aligned_control.available
+            assert a.stats.aligned_control.seconds_delta==d.stats.aligned_control.seconds_delta
+            assert a.stats.aligned_control.grams_delta==d.stats.aligned_control.grams_delta
+            assert a.stats.aligned_control.travel_delta_mm==d.stats.aligned_control.travel_delta_mm
+            let control=execute("estimate",o,"")?
+            assert control.stats.bore_seams.starts==0 && !control.stats.aligned_control.available
+            assert a.stats.aligned_control.aligned_seconds==control.stats.estimated_total_seconds
+            assert a.stats.aligned_control.aligned_grams==control.stats.estimated_grams_pla
+            assert a.stats.aligned_control.aligned_travel_mm==control.stats.travel_mm
+            assert a.stats.x1c_motion.checked_layers==40 && a.stats.x1c_motion.deposited_moves==a.stats.strokes
+        }
+        history(mut d,true)?
+        assert d.job.seam_position=="aligned" && d.layers.is_empty() && !d.stats.aligned_control.available
+    }
+}

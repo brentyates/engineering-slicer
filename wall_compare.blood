@@ -1,0 +1,161 @@
+namespace engineering_slicer
+
+// Collect one small measurement per non-bed wall plane only during a
+// reference comparison. Support-only planes still participate in the scan.
+@derive(Copy,std.Json)
+struct WallMeasure {
+    layer:u64=0, length_mm:f64=0.0, isolated_mm:f64=0.0, longest_mm:f64=0.0
+    without_model_mm:f64=0.0, without_either_mm:f64=0.0
+}
+struct WallStation {
+    top:i64, bottom:i64, measure:WallMeasure
+    lo:XY, hi:XY
+}
+
+fn wall_station(row:WallGap,plane:WallPlane) -> WallStation {
+    let r=row.with_support
+    let lo=XY{x:256.0,y:256.0}
+    let hi=XY{x:0.0,y:0.0}
+    for m in plane.trace.marks {
+        lo.x=lo.x.min(m.a.x).min(m.b.x)
+        lo.y=lo.y.min(m.a.y).min(m.b.y)
+        hi.x=hi.x.max(m.a.x).max(m.b.x)
+        hi.y=hi.y.max(m.a.y).max(m.b.y)
+    }
+    let measure=WallMeasure{layer:r.layer,length_mm:r.length_mm,isolated_mm:row.contact.total.isolated_mm,
+        longest_mm:row.contact.longest.length_mm,without_model_mm:row.model_only.miss_mm,without_either_mm:r.miss_mm}
+    WallStation{top:micron(r.z_mm),bottom:micron(r.z_mm-plane.height),measure,lo,hi}
+}
+
+@derive(std.Json)
+struct WallSource {
+    program_sha256:str="", layers:u64=0, top_mm:f64=0.0
+    planes:u64=0, length_mm:f64=0.0, isolated_mm:f64=0.0, longest_mm:f64=0.0
+}
+@derive(std.Json)
+struct WallDifference {
+    z_mm:f64, candidate:WallMeasure, reference:WallMeasure, delta_mm:f64
+}
+@derive(std.Json)
+struct WallComparison {
+    offset_planes:u64=0, placement_warning:bool=false, increase_reference_layer:u64=0
+    aligned:bool=false, exact:bool=false, message:str=""
+    candidate:WallSource=WallSource{}, reference:WallSource=WallSource{}
+    more:u64=0, less:u64=0, new_warnings:u64=0, cleared:u64=0
+    delta_mm:f64=0.0, max_extent_change_mm:f64=0.0
+    extent_warning:bool=false, extent_z_mm:f64=0.0, extent_layer:u64=0, extent_reference_layer:u64=0
+    first_mismatch:u64=0, largest_increase_layer:u64=0, largest_increase_mm:f64=0.0
+    warnings:Vec<WallDifference> = []
+    note:str="Check the same part and pose. Compared wall layers share Z and thickness. Positive differences mean more isolated length in the candidate. This cannot establish part identity, bonding or print quality."
+}
+
+fn wall_source(code:[u8],mut scan:BranchScan) -> WallSource needs {std.sys.Stdio} fails {std.Malformed} {
+    let e=inspect_program(std.text.from_utf8_slice(code)?,0.0,false)?
+    if !e.start_marker || !e.end_marker || e.layer_notifications!=e.layers || e.layers<2 {
+        reject("Choose a complete single-plate X1C program with layer markers.")?
+    }
+    let scene=SupportScene{wall_audit:true,wall_contact:true,gap:0.0}
+    let window=BandWindow{}
+    scan.compare=true
+    let a=scan_ranked(code,mut scene,mut window,mut scan)?
+    if scan.stations.is_empty() || scan.stations.len()!=a.walls.planes {reject("Missing wall measurements.")?}
+    let top=0i64
+    for row in scan.stations {
+        if row.top<=row.bottom || row.bottom<top || row.measure.length_mm<=0.0 {
+            reject("Expected rising, non-overlapping wall planes.")?
+        }
+        top=row.top
+    }
+    WallSource{program_sha256:hex_digest(std.crypto.sha256(code)),layers:e.layers,top_mm:e.top_z,
+        planes:a.walls.planes,length_mm:a.walls.length_mm,isolated_mm:a.walls.contact_totals.isolated_mm,
+        longest_mm:a.walls.worst_isolated.longest.length_mm}
+}
+
+// Compare every wall interval before publishing any delta. A layer index
+// can include extra support planes and cannot be used to pair the files.
+fn pair_wall_planes(mut out:WallComparison,a:[WallStation],b:[WallStation]) {
+    out.message="Wall heights or thicknesses differ. Check the layer settings and orientation."
+    for i in 0..std.num.min(a.len(),b.len()) {
+        if a[i].top!=b[i].top || a[i].bottom!=b[i].bottom {
+            out.first_mismatch=i+1
+            return
+        }
+    }
+    if a.is_empty() || a.len()!=b.len() || micron(out.candidate.top_mm)!=micron(out.reference.top_mm) {
+        out.first_mismatch=std.num.min(a.len(),b.len())+1
+        return
+    }
+    out.aligned=true
+    out.delta_mm=out.candidate.isolated_mm-out.reference.isolated_mm
+    for i in 0..a.len() {
+        let x=a[i].measure
+        let y=b[i].measure
+        // Span alone is unchanged when a slicer shifts a part or turns it
+        // 180 degrees. Check the center of each wall envelope in plate XY.
+        let dx=(a[i].hi.x+a[i].lo.x-b[i].hi.x-b[i].lo.x)*0.5
+        let dy=(a[i].hi.y+a[i].lo.y-b[i].hi.y-b[i].lo.y)*0.5
+        if dx.abs().max(dy.abs())>0.400001 {out.offset_planes+=1}
+        let width=(a[i].hi.x-a[i].lo.x)-(b[i].hi.x-b[i].lo.x)
+        let depth=(a[i].hi.y-a[i].lo.y)-(b[i].hi.y-b[i].lo.y)
+        let difference=width.abs().max(depth.abs())
+        if difference>out.max_extent_change_mm+0.000001 {
+            out.max_extent_change_mm=difference
+            out.extent_z_mm=a[i].top.to_f64()*0.001
+            out.extent_layer=x.layer
+            out.extent_reference_layer=y.layer
+        }
+        let diff=x.isolated_mm-y.isolated_mm
+        if diff>0.000001 {out.more+=1}
+        if diff< -0.000001 {out.less+=1}
+        if x.isolated_mm>0.0 && y.isolated_mm==0.0 {out.new_warnings+=1}
+        if y.isolated_mm>0.0 && x.isolated_mm==0.0 {out.cleared+=1}
+        if diff>out.largest_increase_mm && diff>0.000001 {
+            out.largest_increase_mm=diff
+            out.largest_increase_layer=x.layer
+            out.increase_reference_layer=y.layer
+        }
+        if x.isolated_mm>0.0 || y.isolated_mm>0.0 {
+            out.warnings.push(WallDifference{z_mm:a[i].top.to_f64()*0.001,candidate:x,reference:y,delta_mm:diff})
+        }
+    }
+    // One nominal X1C nozzle diameter is a review cue. Equal spans
+    // cannot detect a reflection or establish model identity.
+    out.extent_warning=out.max_extent_change_mm>0.400001
+    out.placement_warning=out.offset_planes*2>a.len()
+    out.message=if out.placement_warning {"Wall centers differ on most layers. Match the XY position and rotation before comparing."}
+        else if out.extent_warning {"Heights align but the wall outlines differ by more than 0.40 mm. Check rotation, scale and geometry before interpreting the differences."}
+        else if out.exact {"G-code bytes match. Review any shared warnings."}
+        else {"Wall heights align. Programs differ. Check the same geometry and orientation."}
+}
+
+fn wall_comparison(candidate:[u8],reference:[u8]) -> WallComparison needs {std.sys.Stdio} fails {std.Malformed} {
+    let a=BranchScan{}
+    let b=BranchScan{}
+    measure_wall_pair(candidate,reference,mut a,mut b)?
+}
+
+fn measure_wall_pair(candidate:[u8],reference:[u8],mut a:BranchScan,mut b:BranchScan) -> WallComparison needs {std.sys.Stdio} fails {std.Malformed} {
+    let out=WallComparison{exact:std.bytes.eq(candidate,reference)}
+    out.candidate=wall_source(candidate,mut a)?
+    out.reference=wall_source(reference,mut b)?
+    pair_wall_planes(mut out,a.stations.view_of(),b.stations.view_of())
+    move out
+}
+
+fn wall_input(name:str,move bytes:Vec<u8>) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if name.ends_with(".3mf") || name.ends_with(".3MF") {return checked_plate(move bytes)?}
+    if !name.ends_with(".gcode") && !name.ends_with(".GCODE") {reject("Choose a .gcode or sliced .3mf file.")?}
+    move bytes
+}
+
+fn compare_walls_command(o:Options,root:str) -> WallComparison needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    for key in o.data.keys_view() {
+        if key!="model" && key!="reference" {reject_input("Use only model and reference with compare-walls.")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    let other=scoped(root,opt(o,"reference",""))?
+    if path.is_empty() || other.is_empty() {reject_input("Supply both a candidate and a reference.")?}
+    let a=wall_input(path,std.sys.Fs.read(path)?)?
+    let b=wall_input(other,std.sys.Fs.read(other)?)?
+    wall_comparison(a.view_of(),b.view_of())?
+}

@@ -1,0 +1,147 @@
+namespace offline_check
+
+// Compare two visits to the same editable X1C plate. No reference spool,
+// external settings, printer addresses or commands enter the report.
+@derive(std.Json)
+struct ColourRun {
+    name:str, interface_name:str, passed:bool=false, problem:str="process", elapsed_ms:f64=0.0
+    first_slot:u64=0, changes:u64=0, tower_moves:u64=0, requested_mm3:f64=0.0
+    tower_filament_mm:f64=0.0, estimated_seconds:f64=0.0, sha256:str=""
+}
+
+@derive(std.Json)
+struct OrderSaving {
+    roof:u64, fewer_changes:u64, requested_mm3_saved:f64, tower_filament_mm_saved:f64
+    estimated_seconds_saved:f64
+}
+
+@derive(std.Json)
+struct ColourReport {
+    macos:bool, passed:bool=true, checks:Vec<ColourRun>=[], savings:Vec<OrderSaving>=[]
+    scope:str="Offline two-slot PLA rehearsal only. Times and savings are predictions. No printer export."
+}
+
+fn ams_order(name:str) -> str {if name.ends_with("_auto") {"auto"} else {"studio"}}
+fn ams_model(name:str) -> str {if name.starts_with("ams_1_") {"Colour/Roof-1.3mf"} else {"Colour/Roof-2.3mf"}}
+
+fn colour_sha(name:str) -> str {
+    match name {
+        "ams_1_studio"=>"10724F6F71A8587C878447DD9A2A9A2773BB56A43FB1AB218ECF451FBACF3FCF"
+        "ams_1_auto"=>"05A89B1E368C976D531EE1D40272AFD8DF37DEA40E764B50F4FE33638F69383E"
+        "ams_2_studio"=>"75424C4D345D33949F9619879CB8E611A1BC5D3537FF5C0B64195C0E3235B491"
+        "ams_2_auto"=>"34D1C37D80B43F4FF205BDA5B94AA7CDBBC9267548738F867E9C2E13006C3914"
+        _=>""
+    }
+}
+
+fn colour_number(v:std.json.Value,key:str) -> f64 {field(v,key).as_f64() ?? -1.0}
+
+fn inspect_colour(mut r:ColourRun,v:std.json.Value) -> str {
+    let job=field(v,"settings")
+    let plan=field(v,"plan")
+    let tools=field(plan,"tools")
+    let ams=field(field(v,"stats"),"ams")
+    let objects=field(ams,"object_audit")
+    let tower=field(ams,"tower_audit")
+    let one=r.name.starts_with("ams_1_")
+    let alt=r.name.ends_with("_auto")
+    let first=if alt {2u64} else {1u64}
+    let changes=if alt {2u64} else {3u64}
+    let digest=text(ams,"executable_sha256")
+    r.sha256=if is_digest(digest) {digest.clone()} else {""}
+    if text(job,"ams_profile")!="x1c-04-dual-generic-pla-v1" || text(job,"ams_order")!=ams_order(r.name) ||
+        text(job,"machine")!="x1c" || text(job,"build_plate")!="supertack" || count(job,"bed_temp")!=45 ||
+        !yes(job,"stock_pla") || count(job,"nozzle_temp")!=220 || colour_number(job,"layer")!=0.2 ||
+        field(job,"experimental").as_bool()!=.Some(false) || field(job,"support").as_bool()!=.Some(false) ||
+        !yes(tools,"preview_only") || !yes(ams,"assembled") || field(ams,"reference_checked").as_bool()!=.Some(false) {return "profile"}
+    let parts=field(plan,"parts")
+    let colours=field(field(job,"palette"),"colours")
+    if !parts.is_array() || parts.len()!=3 || !colours.is_array() || colours.len()!=2 ||
+        (colours.at(0) ?? .Null).as_str()!=.Some("#e4433a") || (colours.at(1) ?? .Null).as_str()!=.Some("#3377df") {return "colours"}
+    for i in 0..3u64 {
+        let item=field(parts.at(i) ?? .Null,"item")
+        let label=if i<2 {"Red light.stl"} else if one {"Roof connector 1.stl"} else {"Roof connector 2.stl"}
+        if count(parts.at(i) ?? .Null,"layers")!=(if i<2 {2u64} else {165u64}) ||
+            text(item,"name")!=label || count(item,"filament")!=(if i<2 {1u64} else {2u64}) {return "assignment"}
+    }
+    if !yes(objects,"checked") || count(objects,"instances")!=3 || count(objects,"first_finish_layer")!=2 ||
+        count(objects,"layer_groups")!=165 || count(objects,"object_groups")!=169 ||
+        count(ams,"layers")!=165 || count(ams,"visits")!=169 ||
+        count(ams,"model_moves")!=(if one {7831u64} else {5566u64}) || !yes(field(ams,"leveling"),"checked") {return "model"}
+    let order=field(tools,"order")
+    let swaps=field(tools,"changes")
+    let starts=field(tools,"first_slot")
+    if !yes(order,"available") || !yes(order,"priced") || count(order,"shared_layers")!=2 ||
+        count(order,"selected_slot")!=first || count(order,"recommended_slot")!=2 ||
+        count(ams,"first_slot")!=first || count(ams,"final_slot")!=2 || count(ams,"changes")!=changes ||
+        !swaps.is_array() || swaps.len()!=changes || !starts.is_array() || starts.len()!=165 {return "order"}
+    // Independently walk all 165 layer starts, including the connector alone.
+    let slot=first
+    let purge=0.0
+    for i in 0..165u64 {
+        // first_slot records the first model visit. With the lights complete,
+        // the Studio order changes to slot 2 before the first visit on layer 3.
+        let visit=if i<2 {slot} else {2u64}
+        if (starts.at(i) ?? .Null).as_u64()!=.Some(visit) {return "layer order"}
+        if i>=changes {continue}
+        let row=swaps.at(i) ?? .Null
+        let next=3u64-slot
+        let volume=if slot==1 {310.0} else {400.0}
+        if count(row,"layer")!=i+1 || count(row,"previous")!=slot || count(row,"next")!=next ||
+            colour_number(row,"volume_mm3")!=volume || count(row,"pulses")!=slot+1 {return "purge sequence"}
+        purge+=volume
+        slot=next
+    }
+    if slot!=2 || colour_number(tools,"requested_mm3")!=purge ||
+        count(ams,"flush_sections")!=(if alt {7u64} else {10u64}) {return "purge total"}
+    let deposits=if alt {479u64} else {658u64}
+    let red=colour_number(tower,"slot1_mm")
+    let blue=colour_number(tower,"slot2_mm")
+    if !yes(tower,"checked") || count(tower,"deposits")!=deposits || count(ams,"tower_moves")!=deposits ||
+        count(ams,"tower_shells")!=changes || count(ams,"tower_wipes")!=changes ||
+        count(tower,"arcs")!=(if alt {341u64} else {463u64}) ||
+        !((red-(if alt {29.62490} else {91.50140})).abs()<0.00001) ||
+        !((blue-(if alt {73.12660} else {49.60600})).abs()<0.00001) {return "tower"}
+    let seconds=colour_number(ams,"estimated_seconds")
+    let expected_time=if one {if alt {2329.536} else {2452.847}} else {if alt {2252.080} else {2375.355}}
+    if !((seconds-expected_time).abs()<=0.001) {return "clock"}
+    if !is_digest(digest) || digest!=colour_sha(r.name) {return "program"}
+    r.first_slot=first
+    r.changes=changes
+    r.tower_moves=deposits
+    r.requested_mm3=purge
+    r.tower_filament_mm=red+blue
+    r.estimated_seconds=seconds
+    ""
+}
+
+fn run_ams(slicer:str,root:str) -> u8 needs {std.sys.Process,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    let report=ColourReport{macos:std.os.target()==.MacOs}
+    for roof in [1u64,2u64] {
+        let start=report.checks.len()
+        for order in ["studio","auto"] {
+            let name="ams_${roof}_$order"
+            for via in ["cli","mcp"] {
+                let row=ColourRun{name:name.clone(),interface_name:via.clone()}
+                let timer=std.time.Timer.start()
+                let value=if via=="cli" {call_cli(slicer,root,name) ?? .Null} else {call_mcp(slicer,root,name) ?? .Null}
+                row.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+                if value.is_object() {row.problem=inspect_colour(mut row,value)}
+                row.passed=row.problem.is_empty()
+                report.passed=report.passed && row.passed
+                report.checks.push(move row)
+            }
+        }
+        let base=report.checks[start]
+        let alt=report.checks[start+2]
+        if base.passed && alt.passed && report.checks[start+1].passed && report.checks[start+3].passed {
+            report.savings.push(OrderSaving{roof:roof,fewer_changes:base.changes-alt.changes,
+                requested_mm3_saved:base.requested_mm3-alt.requested_mm3,
+                tower_filament_mm_saved:base.tower_filament_mm-alt.tower_filament_mm,
+                estimated_seconds_saved:base.estimated_seconds-alt.estimated_seconds})
+        }
+    }
+    std.sys.Stdio.write_out(std.json.encode(report))?
+    std.sys.Stdio.write_out("\n")?
+    if report.passed {0} else {1}
+}

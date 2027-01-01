@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+fn roof_trial(x:f64) -> Layer {
+    let line=Stroke{a:XY{x,y:40.0},b:XY{x,y:41.0},kind:.Support}
+    Layer{part:0,lines:[line],arcs:[],angle:0.0,lost:false}
+}
+
+test "roof pins detect traded coverage with identical aggregate results" {
+    let t=RoofStrip{left:90.0,right:94.0,row:160}
+    let a=SupportReach{}
+    measure_roof(mut a,[t.clone()],roof_trial(90.25),5,[],true)
+    let p=a.roofs[0].pin
+    assert p.layer==8 && p.bands=="21110000"
+    let b=SupportReach{}
+    measure_roof(mut b,[t],roof_trial(93.75),5,[p.clone()],false)
+    assert a.near_mm2==b.near_mm2 && a.far_mm2==b.far_mm2
+    assert b.roofs[0].lost_samples==4 && b.roofs[0].lost_mm2==0.5
+    assert b.roofs[0].lost_near_mm2==0.125 && b.roofs[0].new_far_mm2==0.5
+    assert b.roofs[0].first_x_mm==90.25 && b.roofs[0].first_y_mm==38.125
+    assert roof_stale([p.clone()],b)==0 && roof_loss(b)==0.5
+    assert roof_stale([p.clone()],SupportReach{})==8
+}
+
+test "roof pins bind target position layer and sample count" {
+    let a=SupportReach{}
+    let t=RoofStrip{left:90.0,right:94.0,row:160}
+    measure_roof(mut a,[t.clone()],roof_trial(90.25),5,[],true)
+    let p=a.roofs[0].pin.clone()
+    assert roof_pins_valid([p.clone()]) && !roof_pins_valid([p.clone(),p.clone()])
+    let b=SupportReach{}
+    measure_roof(mut b,[RoofStrip{left:90.001,right:94.001,row:160}],roof_trial(90.25),5,[p.clone()],true)
+    assert roof_stale([p.clone()],b)==8
+    p.bands="2"
+    let c=SupportReach{}
+    measure_roof(mut c,[t],roof_trial(90.25),5,[p.clone()],true)
+    assert roof_stale([p.clone()],c)==8
+    p.bands="10x"
+    assert !roof_pins_valid([p.clone()])
+    p.bands="01"
+    p.layer=2
+    assert !roof_pins_valid([p.clone()])
+}
+
+test "roof pins survive project settings and trigger a finer ledge layout" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--support","--support-route","short","--plate","supertack","--reach-limit-mm2","0","--min-near-mm2","504"])?)?
+        slice_plate(mut d)?
+        command(mut d,"layer161")?
+        command(mut d,"protect-roof")?
+        assert !d.preview && d.job.roof_pins.len()==1
+        for _ in 0..6u64 {command(mut d,"up38")?}
+        let settings=arguments(["plan",path.clone(),"--experimental"])?
+        project_settings(mut settings,d.job)?
+        let saved=to_job(settings,"plan","balanced")?
+        assert saved.roof_pins[0].bands.len()==6912 && saved.support_base=="canopy"
+        assert saved.roof_pins[0].target_sha256==d.job.roof_pins[0].target_sha256
+        slice_plate(mut d)?
+        let c=d.stats.canopy
+        assert c.trials.len()==10 && c.selected==9 && c.trials[1].roof_loss_mm2==6.0
+        assert c.trials[9].pitch_um==500 && c.trials[9].roof_loss_mm2==0.0
+        assert !reach_blocked(saved,d.stats.support_reach)
+        let actual=ledge_program(d.spool.view_of())
+        assert actual.near_mm2==864.0 && actual.far_mm2==0.0
+        std.sys.Stdio.write_out(std.json.encode(actual))?
+        command(mut d,"unpin-161")?
+        assert d.job.roof_pins.is_empty()
+        command(mut d,"part-undo")?
+        assert d.job.roof_pins.len()==1
+    }
+}
+
+test "roof pins withhold an improved total when even one protected point is lost" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--orientation","z","--support","--support-route","short","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        command(mut d,"layer161")?
+        command(mut d,"protect-roof")?
+        for _ in 0..5u64 {command(mut d,"up38")?}
+        slice_plate(mut d)?
+        assert d.stats.support_reach.near_mm2>504.0 && d.stats.support_reach.far_mm2==0.0
+        assert d.current==160
+        let denied:Option<Vec<u8>> = try preview_archive(d,MachineScripts{})
+        assert denied.is_none()
+        let first=render_frame(d)
+        command(mut d,"loss-161")?
+        assert d.camera.roof==161 && !std.bytes.eq(first,render_frame(d))
+        let cam=roof_view(d,projection(d.camera,d.job,d.plan,true))
+        command(mut d,"layer159")?
+        let other=roof_view(d,projection(d.camera,d.job,d.plan,true))
+        assert cam.cx==other.cx && cam.cy==other.cy && cam.scale==other.scale
+        assert tools_list().contains("roof_pins")
+    }
+}
+
+test "roof pins report exposes a structured decision without an output file" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let opts=arguments(["roofs","examples/ledge.obj","--support","--experimental","--orientation","z","--roof-layer","161"])?
+        let first=inspect_roofs(opts,"")?
+        assert first.passed && first.reach.roofs.len()==1
+        let pins:Vec<RoofPin> = [first.reach.roofs[0].pin.clone()]
+        opts.data.insert("roof_pins",std.json.encode(pins))
+        opts.data.insert("support_base","strand")
+        let next=inspect_roofs(opts,"")?
+        assert !next.passed && next.stale_layer==0 && next.lost_mm2==12.0 && next.reach.roofs[0].losses.len()==96
+        opts.data.insert("orientation","x")
+        let rotated=inspect_roofs(opts,"")?
+        assert !rotated.passed && rotated.stale_layer==161
+    }
+}

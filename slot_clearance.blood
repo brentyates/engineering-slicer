@@ -1,0 +1,89 @@
+namespace engineering_slicer
+
+// With a 1.12 mm pitch and a 0.50 mm rib, the midpoint has room
+// for width 0.62 - twice the requested nominal edge separation.
+// Zero keeps the original behavior, including the project encoding.
+fn valid_slot_gap(gap:f64,mode:str) -> bool {
+    gap==0.0 || (mode=="slotted_landings" && gap>=0.06 && gap<=0.11 &&
+        (gap*100.0-(gap*100.0).round()).abs()<1e-8)
+}
+
+fn slot_width(gap:f64) -> f64 {
+    (620-2*micron(gap.max(0.06))).to_f64()*0.001
+}
+
+// Validate the actual endpoints, including previously added brim lines.
+// Ordinary tabs and all support deposits keep their original flow.
+fn size_slots(mut report:LandingTabs,base:Layer,upper:Layer,job:Job) needs {std.sys.Stdio} fails {std.Malformed} {
+    if report.slotted==0 {return}
+    if report.slotted>report.tabs.len() || !valid_slot_gap(job.slot_gap_mm,job.brim_type) ||
+        job.brim_type!="slotted_landings" || job.first_width!=0.50 || job.layer!=0.20 ||
+        job.nozzle_mm!=0.40 {reject("Unexpected setup for tab clearance")?}
+    let width=slot_width(job.slot_gap_mm)
+    let ribs=tab_marks(base,true)
+    let second=tab_marks(upper,true)
+    let walls=landing_walls(upper)
+    let model=tab_marks(base,false)
+    let first=report.tabs.len()-report.slotted
+    let air=1e6f64
+    for i in 0..report.tabs.len() {
+        let t=report.tabs[i]
+        if i>=first {
+            let bed=tab_clearance(t.handle,t.tip,ribs)
+            let above=tab_clearance(t.handle,t.tip,second)
+            air=air.min(bed-(width+job.first_width)*0.5).min(above-(width+job.width)*0.5)
+            if air+0.00001<job.slot_gap_mm.max(0.06) || bed>0.56001 ||
+               tab_clearance(t.handle,t.tip,model)<0.60 ||
+               tab_clearance(t.handle,t.tip,walls.trace.marks)>0.002 {
+                reject("Slotted tab misses its wall or has insufficient spacing")?
+            }
+        }
+        model.push(WallMark{a:t.handle,b:t.tip})
+    }
+    report.slot_width_mm=width
+    report.slot_gap_mm=air
+}
+
+// Read the relative E back independently of the rate calculation.
+// CLI packages and preview exports quantize to 5 decimals, preview
+// bodies to 6. Width annotations exist only in packaged programs.
+fn slot_readback(src:[u8],report:LandingTabs,job:Job,packed:bool) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if report.slotted==0 {return 0}
+    if report.slotted>report.tabs.len() || report.slot_width_mm!=slot_width(job.slot_gap_mm) {
+        reject("Tab width differs from the requested slot clearance")?
+    }
+    let first=report.tabs.len()-report.slotted
+    let pos=0u64
+    let count=0u64
+    let active=false
+    let tag=0i64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..end]
+        pos=end+1
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            active=std.bytes.eq(row[11..],"Brim")
+            if !active && count==report.tabs.len() {break}
+        }
+        if row.len()>14 && std.bytes.eq(row[..14],"; LINE_WIDTH: ") {
+            let w=std.num.parse_f64(std.text.from_utf8_slice(row[14..])?)?
+            if !(w>=0.0 && w<10.0) {reject("Invalid tab width")?}
+            tag=micron(w)
+        }
+        if !active || row.len()<4 || !std.bytes.eq(row[..3],"G1 ") {continue}
+        let motion=motion_words(row[3..])
+        if (!motion.has_x && !motion.has_y) || motion.e<=0.0 {continue}
+        if count>=report.tabs.len() || motion.malformed {reject("Unexpected tab extrusion")?}
+        let t=report.tabs[count]
+        let width=if count>=first {report.slot_width_mm} else {job.first_width}
+        let area=(width-0.20)*0.20+std.f64.PI*0.01
+        let want=dist(t.handle,t.tip)*area*job.flow_ratio/(std.f64.PI*0.875*0.875)
+        let tolerance=if packed {0.0000051f64} else {0.0000006f64}
+        if (packed && tag!=micron(width)) || (motion.e.to_f64()-want).abs()>tolerance {
+            reject("Emitted tab flow or width differs from plan")?
+        }
+        count+=1
+    }
+    if count!=report.tabs.len() {reject("Missing tab extrusion")?}
+    report.slotted
+}

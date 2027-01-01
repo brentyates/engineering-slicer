@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+// Limited Arachne case. An acute triangular remnant (possibly with one
+// short bevel) has a single interior maximum of the distance function.
+// Solve the three line bisectors in the no-overlap polygon after meshfix.
+fn bead_peak(remnant:Vec<XY>,pitch:f64) -> Option<Tangency> {
+    if remnant.len()<3 || remnant.len()>8 { return .None }
+    let epsilon=1249.0
+    let poly=foot_wall(brim_miter(foot_wall(remnant,epsilon),epsilon*2.0),epsilon)
+    let n=poly.len()
+    if !brim_convex(poly) || n>4 { return .None }
+    let k=0u64
+    for i in 1..n {
+        if dist(poly[i],poly[(i+1)%n])<dist(poly[k],poly[(k+1)%n]) { k=i }
+    }
+    if n==4 && dist(poly[k],poly[(k+1)%n])>2500.0 { return .None }
+    let a=poly[(k+1)%n]
+    let b=poly[(k+2)%n]
+    let c=poly[(k+3)%n]
+    let d=poly[(k+4)%n]
+    let .Some(mid)=gap_center(a,b,c,d) else { return .None }
+    let r=mid.width*0.5
+    for i in 0..n {
+        let start=poly[i]
+        let end=poly[(i+1)%n]
+        let u=normal(start,end)
+        let distance=(start.x-mid.point.x)*u.x+(start.y-mid.point.y)*u.y
+        if distance<r-1.5 { return .None }
+        if (n==3 || i!=k) && (distance-r).abs()>1.5 { return .None }
+        // A near-parallel pair needs a continuous centerline instead.
+        let v=normal(end,poly[(i+2)%n])
+        if u.x*v.x+u.y*v.y< -0.984807753 { return .None }
+    }
+    let width=2.0*r.floor()
+    if width<34000.0 || width>=1.5*pitch { return .None }
+    .Some(Tangency{point:mid.point,width})
+}
+
+// SkeletalTrapezoidation::generateLocalMaximaSingleBeads distributes
+// the volume of a disk over six chords of a circle with radius w/8.
+// FillConcentricInternal trims the open end by 15% of the X1C nozzle.
+fn clip_bead(end:XY,a:XY,t:f64) -> XY {
+    XY{x:(end.x+t*(a.x-end.x)).to_i64().to_f64(),y:(end.y+t*(a.y-end.y)).to_i64().to_f64()}
+}
+
+fn bead_chords(center:XY,width:f64) -> Vec<XY> {
+    let radius=(width/8.0).floor()
+    let hex=Vec.new<BeadPoint>()
+    for i in 0..6u64 {
+        let theta=(2.0*std.f64.PI/6.0*(5-i).to_f64()).to_f32()
+        let (s,c)=std.f64.sin_cos(theta.to_f64())
+        hex.push(BeadPoint{at:XY{x:center.x+(radius*c).round(),y:center.y+(radius*s).round()},width})
+    }
+    let path=Vec.new<XY>()
+    for p in reduce_junctions(hex,false) {path.push(p.at)}
+    let clip=6000.0
+    while path.len()>1 {
+        let i=path.len()-1
+        let edge=dist(path[i-1],path[i])
+        if edge>clip {
+            path[i]=clip_bead(path[i],path[i-1],clip/edge)
+            break
+        }
+        path.truncate(i)
+        clip-=edge
+    }
+    for p in mut path { p.x*=0.00001;p.y*=0.00001 }
+    move path
+}
+
+// The cut around an isolated peak often leaves more than half a turn.
+// Sum the signed angles to distinguish that turn from its shorter arc.
+fn bead_arc(path:Vec<XY>,tolerance:f64) -> Option<Bend> {
+    let n=path.len()
+    let .Some(circle)=fitted_circle(path.view_of(),tolerance) else { return .None }
+    let length=0.0f64
+    let sweep=0.0f64
+    for i in 1..n {
+        let a=path[i-1]
+        let b=path[i]
+        let x=a.x-circle.center.x
+        let y=a.y-circle.center.y
+        let u=b.x-circle.center.x
+        let v=b.y-circle.center.y
+        let turn=std.f64.atan2(x*v-y*u,x*u+y*v)
+        if turn>=0.0 { return .None }
+        length+=dist(a,b)
+        sweep+=turn
+    }
+    if sweep<= -2.0*std.f64.PI || (sweep.abs()*circle.radius-length).abs()>=0.05*length { return .None }
+    let offset=XY{x:circle.center.x-path[0].x,y:circle.center.y-path[0].y}
+    .Some(Bend{offset,sweep,radius:circle.radius,error_mm:tolerance,segments:n-1})
+}
+
+// This pocket sits above a channel without an infill cavity. The lower
+// walls project a solid shell through the remainder of the current layer.
+// Accept only one printable maximum outside one connected bridge.
+fn shell_pocket(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,wall:Vec<XY>,lower:Vec<XY>,job:Job,origin:XY,step:f64,h:f64) -> bool {
+    if !job.roof_shell || job.density==0.0 || lines.is_empty() || !brim_convex(wall) { return false }
+    let (unused,pitch)=wall_pitches(job.solid_line_width,job.solid_line_width,h)
+    let overlap=(((step*0.5).floor()+(pitch*0.5).floor())*0.15).floor()
+    let half=(0.6*pitch).floor()*0.5
+    if half<=overlap { return false }
+    let trimmed=brim_inset(wall,(step*0.5).floor()-overlap+half)
+    if !brim_convex(trimmed) { return false }
+    let area=brim_miter(trimmed,half)
+    let no_overlap=brim_miter(trimmed,half-overlap)
+    let (unused_outer,outer_pitch)=wall_pitches(job.outer_width,job.outer_width,h)
+    let shell=(job.outer_width.to_f32().to_f64()/0.00001).floor()*0.5+outer_pitch+(job.walls-1).to_f64()*step
+    let zone=expanded_bridge(area,lower,pitch,shell,.Straight)
+    if zone.is_empty() { return false }
+    // The preceding bridge clips the solid. Intersect with the unexpanded
+    // boundary so that infill-wall overlap cannot inflate the bead.
+    let remnant=single_ring(combine_grid(integer_ring(no_overlap),integer_ring(zone),.Difference,true))
+    let .Some(peak)=bead_peak(remnant,pitch) else { return false }
+    let path=bead_chords(peak.point,peak.width)
+    if path.len()<2 { return false }
+    let scans=bridge_scans(area,lower,zone,origin,pitch,h)
+    if scans.is_empty() { return false }
+    let first=XY{x:origin.x+path[0].x,y:origin.y+path[0].y}
+    let end=XY{x:origin.x+path[path.len()-1].x,y:origin.y+path[path.len()-1].y}
+    let at=lines[lines.len()-1].b
+    let last=scans.len()-1
+    if dist(at,first)>dist(at,scans[0].a).min(dist(at,scans[last].b)) { return false }
+    let width=peak.width.to_f32()*0.00001f32+h.to_f32()*(1.0-std.f64.PI*0.25).to_f32()
+    let curve:Option<Bend> = if job.arc_fitting {bead_arc(path,job.arc_tolerance)} else {.None}
+    if curve is .Some(bend) {
+        arcs.push(bend)
+        lines.push(Stroke{a:first,b:end,kind:.Skin,width,arc:arcs.len().to_u32()})
+    } else {
+        let pos=first
+        for i in 1..path.len() {
+            let next=XY{x:origin.x+path[i].x,y:origin.y+path[i].y}
+            lines.push(Stroke{a:pos,b:next,kind:.Skin,width})
+            pos=next
+        }
+    }
+    if dist(end,scans[last].b)<dist(end,scans[0].a) {
+        for j in 0..scans.len() {
+            let s=scans[last-j]
+            let a=s.a
+            s.a=s.b
+            s.b=a
+            lines.push(s)
+        }
+    } else { for s in scans { lines.push(s) } }
+    true
+}

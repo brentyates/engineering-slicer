@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+// Compare planned bead footprints on one placement. No program leaves memory.
+// Support away from the selected recesses can have a different traversal order.
+@derive(std.Json)
+struct SeatSupport {
+    readback:SupportReadback=SupportReadback{}, preserved:bool=false
+    checked:bool=false, holes:u64=0, layers:u64=0
+    ordinary_mm3:f64=0.0, bridged_mm3:f64=0.0, saved_mm3:f64=0.0
+    ordinary_layers:u64=0, bridged_layers:u64=0
+    ordinary_inside:u64=0, bridged_inside:u64=0
+    ordinary_elsewhere:u64=0, bridged_elsewhere:u64=0
+    first_changed_elsewhere:u64=0, elsewhere_equal:bool=false
+}
+
+fn seat_compare_allowed(job:Job,plan:Plan) -> bool {
+    if !job.support || !job.experimental || job.machine!="x1c" || plan.parts.len()!=1 ||
+       job.intent.review.required || (job.counterbore_hole_bridging=="none" && !named_seats(job.intent)) {return false}
+    for f in job.intent.features {
+        if f.min_head_mm>0.0 || f.min_head_depth_mm>0.0 || f.min_passage_mm>0.0 {return false}
+    }
+    true
+}
+
+struct SupportSet { marks:Vec<SupportMark> = [], hits:u64=0, other:Vec<str> = [] }
+
+// Classify the full segment, including the bead radius. Restrict the
+// larger diameter to the head pocket. Never count a single stroke twice.
+fn support_set(layer:PlateLayer,job:Job,plan:Plan,i:u64) -> SupportSet needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=SupportSet{}
+    for obj in layer.objects {
+        for line in obj.lines {
+            if line.kind!=.Support || line.dry {continue}
+            let w=if line.pin_diameter>0.0 {line.pin_diameter} else {stroke_width(job,line.kind,i,plan.parts[obj.part].layers,path_width(line,obj.solid_width))}
+            let a=line.a
+            let b=line.b
+            let shift=XY{x:0.0,y:0.0}
+            let cw=false
+            if line.arc!=0 {
+                let idx=line.arc.to_u64()-1
+                if idx>=obj.arcs.len() {reject("Invalid support arc")?}
+                shift=obj.arcs[idx].offset
+                cw=obj.arcs[idx].sweep<0.0
+            }
+            let hits=false
+            for seat in plan.counterbores {
+                let r=0.5*(w+if i+1<seat.first_layer {seat.recess_mm} else {seat.bore_mm})
+                if line.arc==0 && (a.x.min(b.x)>seat.x+r || a.x.max(b.x)<seat.x-r ||
+                    a.y.min(b.y)>seat.y+r || a.y.max(b.y)<seat.y-r) {continue}
+                if shaft_distance(XY{x:seat.x,y:seat.y},a,b,shift,cw)<r {hits=true;break}
+            }
+            result.marks.push(SupportMark{a,b,shift,arc:line.arc!=0,cw,width:micron(w),selected:hits})
+            if hits {result.hits+=1;continue}
+            result.other.push("${micron(a.x)},${micron(a.y-2.0)}:${micron(b.x)},${micron(b.y-2.0)}:${micron(shift.x)},${micron(shift.y)},$cw:${micron(w)}")
+        }
+    }
+    result.other.sort()
+    move result
+}
+
+fn compare_seat_support(board:Board,job:Job,plan:Plan,layers:Vec<PlateLayer>,stats:Stats,spool:std.bytes.Bytes) -> SeatSupport needs {std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    if !seat_compare_allowed(job,plan) || !stats.paths_measured || plan.counterbores.is_empty() ||
+       stats.passage_checks.len()!=plan.counterbores.len() || layers.len()!=plan.layers {
+        reject("Compare a sliced single-part X1C bridge experiment with support enabled, without mandatory review or minimum fit constraints")?
+    }
+    let control=job.clone()
+    control.mode="measure"
+    control.output=""
+    control.preserve_support=false
+    control.auto_backing=false
+    control.bridge_backing=false
+    control.counterbore_hole_bridging="none"
+    for f in mut control.intent.features {f.bridge="none"}
+    check_intent(control,board.items)?
+    let reference=arrange(board.assets,board.items,control)?
+    let stack=sections_for(board,control,mut reference)?
+    let p=reference.parts[0]
+    let q=plan.parts[0]
+    if !reference.counterbores.is_empty() || reference.layers!=plan.layers || reference.step!=plan.step ||
+       reference.first!=plan.first || p.center_x!=q.center_x || p.center_y!=q.center_y || p.axis!=q.axis || p.angle!=q.angle {
+        reject("Control placement or layer grid changed")?
+    }
+    let before=Vec.new<PlateLayer>()
+    let timer=Timing{}
+    let buf=std.bytes.Bytes.new()
+    let base=run_layers(board,control,reference,stack,mut timer,mut before,mut buf,true,MachineScripts{})?
+    if !base.paths_measured || before.len()!=layers.len() {reject("Incomplete counterbore control slice")?}
+    let source=layer_spans(buf.view_of())
+    let target=layer_spans(spool.view_of())
+    if source.len()!=plan.layers || target.len()!=plan.layers {reject("Incomplete support comparison program")?}
+    let old=SupportCursor{}
+    let now=SupportCursor{}
+    let result=SeatSupport{preserved:job.preserve_support,holes:plan.counterbores.len(),layers:plan.layers,
+        ordinary_mm3:base.support_mm3,bridged_mm3:stats.support_mm3,saved_mm3:base.support_mm3-stats.support_mm3,
+        ordinary_layers:base.support_layers,bridged_layers:stats.support_layers}
+    for i in 0..plan.layers {
+        let left=support_set(before[i],control,plan,i)?
+        let right=support_set(layers[i],job,plan,i)?
+        let z=micron(layer_z(plan,i))
+        let a=support_readback(buf.view_of()[source[i].begin..source[i].end],mut old,left.marks,z)?
+        let b=support_readback(spool.view_of()[target[i].begin..target[i].end],mut now,right.marks,z)?
+        record_support(mut result.readback,a,b,i+1)
+        result.ordinary_inside+=left.hits
+        result.bridged_inside+=right.hits
+        result.ordinary_elsewhere+=left.other.len()
+        result.bridged_elsewhere+=right.other.len()
+        if result.first_changed_elsewhere==0 && left.other!=right.other {result.first_changed_elsewhere=i+1}
+    }
+    if result.bridged_inside!=0 {reject("Bridged support crosses a protected recess or shaft")?}
+    result.elsewhere_equal=result.first_changed_elsewhere==0
+    result.readback.ordinary_elsewhere_e_mm=(result.readback.ordinary_elsewhere_e_mm*1e6).round()/1e6
+    result.readback.bridged_elsewhere_e_mm=(result.readback.bridged_elsewhere_e_mm*1e6).round()/1e6
+    result.readback.checked=true
+    result.readback.same_paths=result.readback.first_path_difference==0
+    result.readback.same_deposits=result.readback.first_deposit_difference==0
+    if job.preserve_support && (!result.elsewhere_equal || !result.readback.same_deposits || result.readback.reversed>0) {
+        reject("Support outside the selected holes changed despite preservation")?
+    }
+    result.checked=true
+    result
+}

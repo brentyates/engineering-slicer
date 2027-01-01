@@ -1,0 +1,160 @@
+namespace engineering_slicer
+
+// Compare emitted X1C relative-E outer-wall centerlines with nominal
+// model sections. Equal layer grid and coordinate frame required.
+@derive(Copy,std.Json)
+struct WallMark {a:XY,b:XY}
+struct WallTrace { marks:Vec<WallMark> = [] }
+@derive(std.Json)
+struct TraceScore {
+    note:str="Length-weighted nominal boundary to nearest outer or overhang centerline. Targets 0.21 mm, omits layer one. Use a single aligned part, a 0.20 mm first layer with the selected step and X1C relative E. Not a surface finish or fit measurement."
+    step_mm:f64=0.20
+    layers:u64=0,missing_layers:u64=0,off_grid:u64=0,marks:u64=0
+    length_mm:f64=0.0,within_005_mm:f64=0.0,within_010_mm:f64=0.0
+    far_mm:f64=0.0,too_close_mm:f64=0.0
+    worst_005_layer:u64=0,worst_005_mm:f64=0.0,first_005_layer:u64=0,first_005_x_mm:f64=0.0,first_005_y_mm:f64=0.0
+    worst_layer:u64=0,worst_missing_mm:f64=0.0
+}
+
+fn trace_mark(mut trace:WallTrace,a:XY,b:XY,op:u8,w:MotionWords) {
+    if op==49 {trace.marks.push(WallMark{a,b});return}
+    let offset=XY{x:w.i.to_f64(),y:w.j.to_f64()}
+    let radius=(offset.x*offset.x+offset.y*offset.y).sqrt()
+    let sweep=directed_sweep(a,b,offset,op==50)
+    let bend=Bend{offset,radius,sweep,error_mm:0.0,segments:1}
+    // Limit sagitta to 0.002 mm for ordinary X1C arcs.
+    let count=(sweep.abs()*(radius/0.016).sqrt()).ceil().clamp(1.0,32768.0).to_u64()
+    let prev=a
+    for i in 1..=count {
+        let next=if i==count {b} else {arc_point(a,bend,i.to_f64()/count.to_f64())}
+        trace.marks.push(WallMark{a:prev,b:next})
+        prev=next
+    }
+}
+
+fn outer_trace(src:[u8],layers:u64,shift:XY,mut score:TraceScore) -> Vec<WallTrace> {
+    let output=Vec.new<WallTrace>()
+    for _ in 0..layers {output.push(WallTrace{})}
+    let pos=0u64
+    let outer=false
+    let active=false
+    let p=XY{x:0.0,y:0.0}
+    let z=0.0f64
+    while pos<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let stop=if end>pos && src[end-1]==13 {end-1} else {end}
+        let row=src[pos..stop]
+        pos=end+1
+        if std.bytes.eq(row,"; CHANGE_LAYER") {active=true}
+        if !active {continue}
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            outer=std.bytes.eq(row[11..],"Outer wall") || std.bytes.eq(row[11..],"Overhang wall")
+        }
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_z {z=w.z.to_f64()}
+        let q=p
+        if w.has_x {q.x=w.x.to_f64()-shift.x}
+        if w.has_y {q.y=w.y.to_f64()+2.0-shift.y}
+        if outer && w.e>0.0 && (w.has_x || w.has_y) && row[1]!=48 {
+            let layer=(1.0+(z-0.20)/score.step_mm).round().max(0.0)
+            if (z-0.20-(layer-1.0)*score.step_mm).abs()>0.0001 || layer>layers.to_f64() || layer<1.0 {score.off_grid+=1}
+            else {trace_mark(mut output[layer.to_u64()-1],p,q,row[1],w)}
+        }
+        p=q
+    }
+    move output
+}
+
+fn trace_row(y:f64) -> u64 {y.floor().clamp(0.0,255.0).to_u64()}
+
+fn score_boundary(paths:Vec<i64>,trace:WallTrace,layer:u64,mut score:TraceScore) {
+    let rows=Vec.new<Vec<u64>>()
+    for _ in 0..256u64 {rows.push([])}
+    for j in 0..trace.marks.len() {
+        let e=trace.marks[j]
+        for k in trace_row(e.a.y.min(e.b.y)-0.32)..=trace_row(e.a.y.max(e.b.y)+0.32) {rows[k].push(j)}
+    }
+    score.layers+=1
+    if trace.marks.is_empty() {score.missing_layers+=1}
+    score.marks+=trace.marks.len()
+    let far=score.far_mm
+    let missed=0.0f64
+    let at=0u64
+    while at<paths.len() {
+        let end=at+1+paths[at].to_u64()*2
+        let a=point(paths,end-2)
+        at+=1
+        while at<end {
+            let b=point(paths,at)
+            let extent=dist(a,b)
+            let count=(extent/0.2).ceil().max(1.0).to_u64()
+            let weight=extent/count.to_f64()
+            for i in 0..count {
+                let p=tower_between(a,b,(i.to_f64()+0.5)/count.to_f64())
+                let nearest=1.0f64
+                for id in rows[trace_row(p.y)] {
+                    let e=trace.marks[id]
+                    if p.x<e.a.x.min(e.b.x)-0.32 || p.x>e.a.x.max(e.b.x)+0.32 {continue}
+                    nearest=nearest.min(segment_distance_sq(p,e.a,e.b))
+                }
+                let delta=nearest.sqrt()-0.21
+                score.length_mm+=weight
+                if delta.abs()<=0.05 {score.within_005_mm+=weight}
+                else {
+                    missed+=weight
+                    if score.first_005_layer==0 {
+                        score.first_005_layer=layer
+                        score.first_005_x_mm=p.x
+                        score.first_005_y_mm=p.y
+                    }
+                }
+                if delta.abs()<=0.10 {score.within_010_mm+=weight}
+                else if delta>0.0 {score.far_mm+=weight}
+                else {score.too_close_mm+=weight}
+            }
+            a=b
+            at+=2
+        }
+    }
+    if missed>score.worst_005_mm {score.worst_005_mm=missed;score.worst_005_layer=layer}
+    if score.far_mm-far>score.worst_missing_mm {score.worst_missing_mm=score.far_mm-far;score.worst_layer=layer}
+}
+
+fn score_trace(bytes:[u8],sections:Vec<Section>,n:u64,shift:XY) -> TraceScore {
+    score_trace_grid(bytes,sections,n,shift,0.20)
+}
+
+fn score_trace_grid(bytes:[u8],sections:Vec<Section>,n:u64,shift:XY,step:f64) -> TraceScore {
+    let result=TraceScore{step_mm:step}
+    let layers=outer_trace(bytes,n,shift,mut result)
+    // Exclude the 0.50 mm wide first layer and its elephant foot correction.
+    for i in 1..n {score_boundary(sections[i].paths,layers[i],i+1,mut result)}
+    move result
+}
+
+fn contour(o:Options,root:str) -> TraceScore needs {std.sys.Stdio,std.sys.Fs,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    for k in o.data.keys_view() {
+        if !among(["model","reference","orientation","layer","shift_x","shift_y"],k) {reject("Unsupported contour option $k")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    let file=scoped(root,opt(o,"reference",""))?
+    let axis=opt(o,"orientation","z")
+    if !among(["x","-x","y","-y","z","-z"],axis) || !(path.ends_with(".stl") || path.ends_with(".STL")) {
+        reject("Use a single STL with a fixed up axis for contour")?
+    }
+    let step=real(o,"layer",0.20,0.12,0.20)?
+    if step!=0.12 && step!=0.20 {reject("Contour requires 0.20 or 0.12 mm layers")?}
+    let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--layer",mm3dp(step),"--plate","supertack","--orientation",axis.clone()])?)?
+    let refs=0u64
+    let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+    let sections=cut_instance(idx,d.job,0)?
+    if sections.len()<2 {reject("Contour comparison needs a second layer")?}
+    let shift=XY{x:real(o,"shift_x",0.0,-256.0,256.0)?,y:real(o,"shift_y",0.0,-256.0,256.0)?}
+    let files=parse_programs(file,std.sys.Fs.read(file)?)?
+    if files.names.len()!=1 {reject("Choose one plate for contour comparison")?}
+    let .Some(bytes)=files.data.get_view(files.names[0]) else {fail std.Malformed{at:0}}
+    let score=score_trace_grid(bytes.view_of(),sections,sections.len(),shift,step)
+    if score.marks==0 || score.off_grid!=0 {reject("No comparable ${fixed2(step)} mm X1C outer-wall program, or unexpected deposition height")?}
+    move score
+}

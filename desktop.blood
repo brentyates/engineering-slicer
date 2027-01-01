@@ -1,0 +1,250 @@
+namespace engineering_slicer
+
+// Show the operation before a synchronous engine pass on the document.
+fn announce(mut s:Workbench,mut w:ui.Scene<WindowAction>,mut sh:ui.Window,actor:str,op:str) needs {ui.WindowHost} {
+    if !among(["compare-file","compare-walls","compare-axes","apply-axis","slice","check-project","open","add","prepare-project","apply-motion-limits","preflight","export","save","reference","match","viewer","wall-compare"],op) {return}
+    s.busy="$actor   /   $op …"
+    w.invalidate()
+    let kind=w.step_host(s,mut sh)
+    let _=sh.present(mut w,kind,true)
+    s.busy=""
+    w.invalidate()
+}
+
+fn desktop(opts:Options) -> u8 needs {ui.WindowHost,ui.desktop.Host,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let s=Workbench{d:workspace_for(opt(opts,"model","examples/coupon.stl"),opts)?}
+    s.d.camera.orbit=true
+    let path=live_path()
+    let lock=std.sys.Fs.lock_path_within("$path.lock",std.time.millis(100))?
+    defer lock.release()
+    if std.sys.Fs.exists(path)? {std.sys.Fs.remove(path)?}
+    let listener=std.sys.Unix.listen_with_mode(path,4,384u32)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener,true)?
+    let sh=ui.Window.open(1320.0,840.0,"Engineering Slicer",.Dark,.Standard{min_w_pt:1120.0,min_h_pt:720.0})
+    if !sh.is_open() {return 2}
+    defer sh.close()
+    let w=ui.Scene.open<WindowAction>(640,1320.0,840.0)
+    defer w.close()
+    let events=Vec.filled<ui.engine.HostEvent>(256,ui.engine.HostEvent{kind:0,mods:0,a:0,b:0,t_ns:0})
+    let changed=true
+    let moving=false
+    let timer=std.time.Timer.start()
+    while !s.d.quit {
+        if !sh.poll_inputs(if moving {4u64} else {18u64},mut events,mut w,mut s,ui.OutlineText{}) {break}
+        let ops=move s.events
+        s.events=[]
+        for a in ops {
+            moving=among(["orbit","pan","zoom","scrub","drag-frame"],a.action)
+            announce(mut s,mut w,mut sh,"You",a.action)
+            window_command(mut s,a)
+            changed=true
+            timer=std.time.Timer.start()
+        }
+        let client:Option<std.os.Fd> = try std.sys.Unix.accept(listener)
+        match move client {
+            .None=>{}
+            .Some(fd)=>{
+                defer std.sys.Net.close_quiet(move fd)
+                let rev=s.revision
+                let _ignored:Option<()> = try live_client(mut s,fd,mut w,mut sh)
+                if s.revision!=rev {changed=true;moving=false}
+            }
+        }
+        if moving && timer.elapsed_ms()>100 {moving=false;changed=true}
+        if changed {
+            let frame=drag_canvas(s.d,moving,s.drag)
+            s.image=sh.replace_image(s.image,canvas_rgba(frame),frame.width.to_u64(),frame.height.to_u64())
+            w.invalidate()
+            changed=false
+        }
+        if w.wants_frame() {let kind=w.step_host(s,mut sh);let _=sh.present(mut w,kind,true)}
+    }
+    std.sys.Fs.remove(path)?
+    0
+}
+
+enum WindowAction { Event(ui.InputEvent), Command(str,str), Scrub(ui.InputEvent) }
+fn pointer_message(move e:ui.InputEvent) -> ui.Reply<WindowAction> {
+    match e.kind {
+        .Down{..} | .Up{..} | .Move | .Cancel | .Wheel{..} => .Send(.Event(move e))
+        _ => .Pass
+    }
+}
+fn scrub_message(move e:ui.InputEvent) -> ui.Reply<WindowAction> {
+    match e.kind {
+        .Down{..} | .Up{..} | .Move | .Cancel | .Wheel{..} => .Send(.Scrub(move e))
+        _ => .Pass
+    }
+}
+
+impl ui.App<WindowAction> for Workbench {
+    fn draw(s:Workbench,mut v:ui.View<WindowAction>) {draw_desktop(s,mut v)}
+    fn on(mut s:Workbench,msg:WindowAction,mut _cmds:ui.Cmds<WindowAction>) {
+        match msg {
+            .Command(op,val) => s.events.push(LiveAction{action:op.clone(),value:val.clone()})
+            .Scrub(e) => {
+                match e.kind {
+                    .Down{..} => s.button=3
+                    .Up{..} | .Cancel => s.button=0
+                    .Wheel{dy,..} => s.events.push(LiveAction{action:if dy>0.0 {"prev"} else {"next"}})
+                    _=>{}
+                }
+                if s.button==3 && !s.d.layers.is_empty() {
+                    let n=1+((e.x/e.rect.w).to_f64().clamp(0.0,1.0)*(s.d.layers.len()-1).to_f64()).round().to_u64()
+                    s.events.push(LiveAction{action:"scrub",value:"$n"})
+                }
+            }
+            .Event(e) => {
+                let x=(e.x/e.rect.w-0.5).to_f64()*1440.0
+                let y=(e.y/e.rect.h-0.5).to_f64()*1080.0
+                match e.kind {
+                    .Down{button,clicks} => {
+                        let left=button==.Left && !e.mods.ctrl && !e.mods.shift
+                        if clicks==2 && left && !s.place_mode {s.events.push(LiveAction{action:"fit"});s.button=0}
+                        else {begin_pointer(mut s,x,y,left)}
+                    }
+                    .Move => pointer_motion(mut s,x,y)
+                    .Up{..} => end_pointer(mut s,x,y,false)
+                    .Cancel => end_pointer(mut s,x,y,true)
+                    .Wheel{dy,precise,..} => {
+                        if s.drag.number>0 {return}
+                        let delta=if precise {dy.to_f64().clamp(-110.0,110.0)*1.35} else {dy.to_f64().clamp(-1.0,1.0)*90.0}
+                        s.events.push(LiveAction{action:"zoom",value:"${x.round().to_i64()},${y.round().to_i64()},${delta.round().to_i64()}"})
+                    }
+                    _=>{}
+                }
+            }
+        }
+    }
+}
+
+fn gesture(mut c:Camera,a:LiveAction) {
+    let values=a.value.split(",")
+    let x=(std.num.parse_i64(values[0]) ?? 0).to_f64()
+    let y=(std.num.parse_i64(values[1]) ?? 0).to_f64()
+    if c.contact || c.bore>0 {c=Camera{yaw:0.0,tilt:std.f64.HALF_PI}}
+    c.orbit=true
+    if a.action=="orbit" {
+        c.yaw-=x*0.005
+        c.tilt=(c.tilt+y*0.005).clamp(0.025,std.f64.HALF_PI)
+    } else if a.action=="pan" {
+        c.pan_x+=x;c.pan_y+=y
+    } else {
+        let delta=(std.num.parse_i64(values[2]) ?? 0).to_f64()
+        let old=c.zoom
+        let factor=1.0-delta.clamp(-1000.0,1000.0)/512000.0
+        for _ in 0..10u64 {factor*=factor}
+        c.zoom=(old*factor).clamp(0.1,16.0)
+        let ratio=c.zoom/old
+        c.pan_x=x+(c.pan_x-x)*ratio
+        c.pan_y=y+(c.pan_y-y)*ratio
+    }
+}
+
+fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if op=="drag-frame" || op=="drag-end" {return}
+    if op=="pause" {s.connected= !s.connected;s.revision+=1;return}
+    if op=="cancel" {s.confirm="";s.d.choice=StudioChoice{};s.notice="Kept current plate";return}
+    if !s.d.choice.bytes.is_empty() {
+        if op=="forward" {s.member=std.num.min(s.member+1,s.d.choice.index.items.len()-1)}
+        if op=="back" && s.member>0 {s.member-=1}
+        if op=="member" || op=="axes" {
+            let digest=s.d.choice.index.source_sha256.clone()
+            choose_member(mut s.d,digest,s.member,op=="axes") catch {_=>{s.notice="Unable to load this Studio member";return}}
+            s.d.camera.orbit=true
+            s.notice="Opened plate member";s.dirty=false;record(mut s,false,"open plate member")
+        }
+        return
+    }
+    if !s.confirm.is_empty() && op!="confirm" {return}
+    if s.editing_xy && !among(["apply-xy","reset-xy","edit-x","edit-y","drag-frame","drag-end","pan","zoom"],op) {
+        s.notice="Apply or cancel the coordinates before continuing"
+        return
+    }
+    if s.draft.pending || op=="edit-process" {
+        if s.confirm.is_empty() && s.d.choice.bytes.is_empty() && s.drag.number==0 {process_command(mut s,a)}
+        return
+    }
+    if op=="page" {s.page=std.num.parse_u64(a.value) ?? 0;return}
+    if op=="move-tool" && !s.d.preview && s.confirm.is_empty() {
+        s.editing_xy=false
+        s.place_mode= !s.place_mode
+        if s.place_mode {s.d.camera=plate_camera();s.page=2;s.notice="Drag a part to position it on the plate"}
+        else {s.notice="Left drag to orbit"}
+        s.revision+=1
+        return
+    }
+    if op=="edit-x" || op=="edit-y" {
+        if !s.place_mode || s.d.preview || !s.confirm.is_empty() {return}
+        if !s.editing_xy {
+            s.draft_x=mm3dp(s.d.plan.parts[s.d.active].center_x)
+            s.draft_y=mm3dp(s.d.plan.parts[s.d.active].center_y)
+        }
+        s.editing_xy=true
+        s.notice="Apply or cancel the new center"
+        if op=="edit-x" {s.draft_x=a.value.clone()} else {s.draft_y=a.value.clone()}
+        return
+    }
+    if op=="reset-xy" {s.editing_xy=false;s.notice="Kept current position";return}
+    if op=="apply-xy" {
+        if !s.place_mode || !s.editing_xy || s.d.preview {return}
+        let raw="${s.draft_x},${s.draft_y}"
+        let warning=placement_error(s.d,raw)
+        if !warning.is_empty() {s.notice=warning.clone();return}
+        if !(desktop_action(mut s,LiveAction{action:"place",value:raw},false) ?? false) {s.notice="Position unchanged. Check plate limits."}
+        return
+    }
+    if op=="snap" {s.fine_move= !s.fine_move;return}
+    if among(["orbit","pan","zoom"],op) {gesture(mut s.d.camera,a);s.revision+=1;return}
+    if op=="scrub" && s.d.preview {
+        let n=std.num.parse_u64(a.value) ?? 1
+        s.d.current=std.num.clamp(n,1u64,s.d.layers.len())-1
+        s.revision+=1;return
+    }
+    if op=="open" || op=="experiment" || op=="export" {
+        if s.dirty || op=="export" {s.confirm=op.clone();return}
+    }
+    if among(["profile","reference","match","wall-compare","viewer","confirm","open","experiment","save","add","export"],op) {
+        let act=if op=="confirm" {s.confirm.clone()} else {op.clone()}
+        s.confirm=""
+        file_dialog(mut s,act) catch {_=>{s.notice="Could not complete $act. Check the file, plate and settings."}}
+        return
+    }
+    if !(desktop_action(mut s,a,false) ?? false) {s.notice="Cannot apply $op to the current plate."}
+}
+
+fn file_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {ui.desktop.Error,std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    if among(["profile","match","wall-compare","reference"],op) {
+        let exts:Vec<str> = if op=="profile" {["json"]} else {["3mf","gcode"]}
+        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{allowed_extensions:move exts})?
+        if files is .Some(paths) {
+            if paths.is_empty() {return}
+            let file=Upload{name:std.path.file_name(paths[0]) ?? "",bytes:std.sys.Fs.read(paths[0])?}
+            let digest=s.d.project_check.program_sha256.clone()
+            if op=="profile" {import_settings(mut s.d,move file)?;s.dirty=true}
+            else if op=="match" {match_uploaded(mut s.d,digest,move file)}
+            else if op=="wall-compare" {wall_reference_upload(mut s.d,digest,move file)}
+            else {s.d.status=verify_upload(mut s.d,move file)?}
+            s.notice=s.d.status.clone()
+            record(mut s,false,op)
+        }
+    } else if among(["viewer","save","export"],op) {
+        let name=if op=="viewer" {"review.gcode"} else if op=="export" {"plate.gcode.3mf"} else {"plate.3mf"}
+        let types:Vec<str>=if op=="viewer" {["gcode"]} else {["3mf"]}
+        let selected=ui.desktop.save_file(ui.desktop.SaveFileOptions{default_name:.Some(name),allowed_extensions:move types})?
+        if selected is .Some(path) {save_window_file(mut s,op,path)?}
+    } else {
+        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some(if op=="experiment" {"Open experimental 3MF"} else {"Choose a model"}),allowed_extensions:["stl","obj","3mf"]})?
+        if files is .Some(paths) {
+            if paths.is_empty() {return}
+            load_file(mut s.d,paths[0],op=="add",op=="experiment")?
+            s.page=0
+            s.member=0
+            if s.d.choice.bytes.is_empty() {s.dirty=op=="add"}
+            s.notice=s.d.status.clone()
+            record(mut s,false,op)
+        }
+    }
+}

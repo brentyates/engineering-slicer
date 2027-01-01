@@ -1,0 +1,203 @@
+namespace engineering_slicer
+
+// One entry per placed instance in plate order. The emitter can visit
+// instances in a different order on each layer. Startup and purge are
+// outside the object paths. Support and bed adhesion stay separate.
+@derive(std.Json)
+struct ObjectUsage {
+    number:u64=0, model_mm3:f64=0.0, model_grams_pla:f64=0.0
+    walls_mm3:f64=0.0, sparse_mm3:f64=0.0, support_mm3:f64=0.0, adhesion_mm3:f64=0.0
+    peak_sparse_layer:u64=0, peak_sparse_mm3:f64=0.0
+}
+
+fn add_deposit(mut row:ObjectUsage,kind:Kind,volume:f64) {
+    if kind==.Support {row.support_mm3+=volume;return}
+    if kind==.Skirt || kind==.Brim {row.adhesion_mm3+=volume;return}
+    row.model_mm3+=volume
+    if kind==.Inner || kind==.Wall || kind==.Overhang || kind==.Tip {row.walls_mm3+=volume}
+    if kind==.Core {row.sparse_mm3+=volume}
+}
+
+fn account_object(mut rows:Vec<ObjectUsage>,count:u64,part:u64,layer:u64,deposit:ObjectUsage) {
+    while rows.len()<count {rows.push(ObjectUsage{number:rows.len()+1})}
+    let r=rows[part].clone()
+    r.model_mm3+=deposit.model_mm3
+    r.model_grams_pla=r.model_mm3*0.00124
+    r.walls_mm3+=deposit.walls_mm3
+    r.sparse_mm3+=deposit.sparse_mm3
+    r.support_mm3+=deposit.support_mm3
+    r.adhesion_mm3+=deposit.adhesion_mm3
+    if deposit.sparse_mm3>r.peak_sparse_mm3 {
+        r.peak_sparse_mm3=deposit.sparse_mm3
+        r.peak_sparse_layer=layer
+    }
+    rows[part]=move r
+}
+
+@derive(Copy,std.Json)
+struct ObjectProcess {
+    walls:u64, infill_percent:f64, custom_walls:bool, custom_infill:bool
+}
+
+fn instance_process(d:Desk,i:u64) -> ObjectProcess {
+    let p=d.board.items[i]
+    ObjectProcess{walls:if p.walls>0 {p.walls} else {d.job.walls},
+        infill_percent:100.0*(if p.density>=0.0 {p.density} else {d.job.density}),
+        custom_walls:p.walls>0,custom_infill:p.density>=0.0}
+}
+
+// Live values use the same percentages as the editor. Distinguish an
+// explicit zero density or an explicit match to the plate from inheritance.
+fn read_process(raw:str) -> ProcessDraft fails {std.Malformed} {
+    if raw=="plate" {return ProcessDraft{walls:"plate",infill:"plate"}}
+    let draft=ProcessDraft{}
+    let fields=raw.split(",")
+    if raw.is_empty() || raw.len()>96 || fields.len()>2 {fail std.Malformed{at:0}}
+    for field in fields {
+        let pair=field.split("=")
+        if pair.len()!=2 || pair[1].is_empty() {fail std.Malformed{at:0}}
+        let value=pair[1]
+        if pair[0]=="walls" && draft.walls.is_empty() {
+            if value!="plate" {
+                let n=std.num.parse_u64(value) ?? 0
+                if n<1 || n>16 {fail std.Malformed{at:0}}
+            }
+            draft.walls=value.clone()
+        } else if pair[0]=="infill" && draft.infill.is_empty() {
+            if value!="plate" {
+                let x=std.num.parse_f64(value)?
+                if !(x>=0.0 && x<=100.0) {fail std.Malformed{at:0}}
+            }
+            draft.infill=value.clone()
+        } else {fail std.Malformed{at:0}}
+    }
+    move draft
+}
+
+struct ProcessDraft {pending:bool=false,walls:str="",infill:str=""}
+
+fn set_object_process(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let draft=read_process(value)?
+    let i=d.active
+    let state=snapshot(d)
+    if !draft.walls.is_empty() {
+        state.items[i].walls=if draft.walls=="plate" {0u64} else {std.num.parse_u64(draft.walls) ?? 0}
+    }
+    if !draft.infill.is_empty() {
+        state.items[i].density=if draft.infill=="plate" {-1.0} else {std.num.parse_f64(draft.infill)?/100.0}
+    }
+    let p=d.board.items[i]
+    if state.items[i].walls==p.walls && state.items[i].density==p.density {return false}
+    apply_change(mut d,move state,"Part ${i+1} updated · Slice the plate to review",true)?
+    true
+}
+
+fn object_usage(d:Desk,i:u64) -> Option<ObjectUsage> {
+    if !d.preview || !d.stats.paths_measured || i>=d.stats.objects.len() {return .None}
+    .Some(d.stats.objects[i].clone())
+}
+
+fn frame_object(mut d:Desk,sparse:bool) -> bool {
+    if sparse {
+        let .Some(use)=object_usage(d,d.active) else {return false}
+        if use.peak_sparse_layer==0 || use.peak_sparse_layer>d.layers.len() {return false}
+        d.current=use.peak_sparse_layer-1
+        d.shading="type"
+    }
+    let p=d.plan.parts[d.active]
+    if d.preview && p.layers>0 && d.current>=p.layers {d.current=p.layers-1}
+    let c=Camera{focus_object:true,orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}
+    let size=projection(c,d.job,d.plan,d.preview)
+    c.zoom=((1120.0/(p.size.x+4.0)).min(800.0/(p.size.y+4.0))/size.scale).clamp(0.1,16.0)
+    let center=screen_point(projection(c,d.job,d.plan,d.preview),p.center_x,p.center_y)
+    c.pan_x=720.0-center.x
+    c.pan_y=540.0-center.y
+    d.camera=move c
+    d.status=if sparse {"Part ${d.active+1} · Peak infill volume on layer ${d.current+1}"} else {"Part ${d.active+1} · Top view"}
+    true
+}
+
+fn object_description(d:Desk) -> str {
+    let process=instance_process(d,d.active)
+    let w=if process.custom_walls {"${process.walls}"} else {"plate"}
+    let f=if process.custom_infill {"${mm3dp(process.infill_percent)}%"} else {"plate"}
+    "#${d.active+1}  W $w  I $f"
+}
+
+fn process_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    let p=instance_process(s.d,s.d.active)
+    if !s.draft.pending {
+        if op!="edit-process" || s.editing_xy {return}
+        s.page=2
+        s.draft=ProcessDraft{pending:true,walls:if p.custom_walls {"${p.walls}"} else {"plate"},
+            infill:if p.custom_infill {"${p.infill_percent}"} else {"plate"}}
+        s.notice="Type a value or choose Plate to follow the global setting"
+        return
+    }
+    match op {
+        "object-walls"=>s.draft.walls=a.value.clone()
+        "object-infill"=>s.draft.infill=a.value.clone()
+        "plate-walls"=>s.draft.walls="plate"
+        "plate-infill"=>s.draft.infill="plate"
+        "cancel-process"=>{s.draft=ProcessDraft{};s.notice="Kept current part settings"}
+        "apply-process"=>{
+            let value="walls=${s.draft.walls},infill=${s.draft.infill}"
+            let parsed:Option<ProcessDraft>=try read_process(value)
+            if parsed.is_none() {s.notice="Enter 1–16 wall loops and 0–100% infill";return}
+            if !(desktop_action(mut s,LiveAction{action:"object-process",value},false) ?? false) {
+                s.notice="No change. Check both entries or choose Cancel."
+            }
+        }
+        _=>s.notice="Apply or cancel the part settings first"
+    }
+}
+
+fn object_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    let i=s.d.active
+    let p=instance_process(s.d,i)
+    let job=s.d.job
+    heading(mut v,"object-label","PART ${i+1}   /   WALLS & INFILL")
+    if s.draft.pending {
+        let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0x0e1921,1.0)),color:.Some(ui.Color.from_rgb(0xf0f6fb,1.0)),
+            pad:ui.Insets.xy(6.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
+        let spec=ui.FieldSpec{w:.Fixed{pt:68.0},h:.Fixed{pt:31.0},style}
+        v.row("part-wall-row",ui.Box{gap:6.0,align:.Center}) {mut v =>
+            caption(mut v,"part-wall-label","Wall loops")
+            v.spacer("wall-gap",.Fill,.Hug)
+            v.field("part-walls","Part wall loops",if s.draft.walls=="plate" {"${job.walls}"} else {s.draft.walls.clone()},spec,|move val| .Command("object-walls",move val))
+            action_button(mut v,"plate-walls","Plate",s.draft.walls=="plate")
+        }
+        v.row("part-fill-row",ui.Box{gap:6.0,align:.Center}) {mut v =>
+            caption(mut v,"part-fill-label","Infill  %")
+            v.spacer("fill-gap",.Fill,.Hug)
+            v.field("part-infill","Part infill percentage",if s.draft.infill=="plate" {mm3dp(job.density*100.0)} else {s.draft.infill.clone()},spec,|move val| .Command("object-infill",move val))
+            action_button(mut v,"plate-infill","Plate",s.draft.infill=="plate")
+        }
+        v.row("object-submit",ui.Box{gap:6.0}) {mut v =>
+            action_button(mut v,"apply-process","Apply to part",true)
+            action_button(mut v,"cancel-process","Cancel")
+        }
+    } else {
+        let walls=if p.custom_walls {"Part"} else {"Plate"}
+        let infill=if p.custom_infill {"Part"} else {"Plate"}
+        caption(mut v,"wall-scope","${p.walls} wall loops  ·  $walls",13.0,if p.custom_walls {0x77edbd} else {0xdce6ec})
+        caption(mut v,"fill-scope","${mm3dp(p.infill_percent)}% infill  ·  $infill",13.0,if p.custom_infill {0x77edbd} else {0xdce6ec})
+        v.row("part-set",ui.Box{gap:6.0}) {mut v =>
+            action_button(mut v,"edit-process","Edit part")
+            if p.custom_walls || p.custom_infill {action_button(mut v,"object-process","Use plate",false,"plate")}
+        }
+        if object_usage(s.d,i) is .Some(usage) {
+            caption(mut v,"part-mass","Model  ·  ${fixed2(usage.model_grams_pla)} g PLA",14.0,0x77edbd)
+            caption(mut v,"wall-mass","Walls  ${fixed2(usage.walls_mm3*0.00124)} g   ·   Sparse  ${fixed2(usage.sparse_mm3*0.00124)} g",12.0)
+            let rest=(usage.model_mm3-usage.walls_mm3-usage.sparse_mm3).max(0.0)
+            caption(mut v,"solid-mass","Other model paths  ${fixed2(rest*0.00124)} g",12.0)
+            if usage.support_mm3+usage.adhesion_mm3>0.0 {
+                caption(mut v,"extra-mass","Support + adhesion  ${fixed2((usage.support_mm3+usage.adhesion_mm3)*0.00124)} g",12.0)
+            }
+            if usage.peak_sparse_layer>0 {action_button(mut v,"show-infill","Show infill   /   L${usage.peak_sparse_layer}")}
+            else {caption(mut v,"empty-core","No sparse infill paths",12.0,0xabc2d0)}
+        }
+    }
+    separator(mut v,"objects-sep")
+}

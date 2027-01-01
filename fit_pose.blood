@@ -1,0 +1,85 @@
+namespace engineering_slicer
+
+// A scan is expressed relative to the upright box. Rotate around its
+// center, then place the new box on the bed, including any plate turns.
+// The single-tool X1C body uses a -2 mm machine Y offset.
+fn gauge_position(p:Placement,height:f64,v:V) -> V {
+    let q=linear_part(V{x:v.x,y:v.y,z:v.z-height*0.5},p.item,p.axis)
+    V{x:p.center_x+q.x,y:p.center_y+q.y-2.0,z:p.size.z*0.5+q.z}
+}
+
+fn pose_targets(c:SideCatalog,specs:Vec<GaugeSpec>) -> Vec<SideTarget> needs {std.sys.Stdio} fails {std.Malformed} {
+    if specs.is_empty() || specs.len()>16 {reject("Choose one to sixteen independent pins")?}
+    let targets=Vec.new<SideTarget>()
+    for t in specs {
+        if t.pin_mm<0.001 {reject("Minimum pin diameter is 0.001 mm")?}
+        for known in targets {if t.opening==known.opening.id {reject("Choose each opening once")?}}
+        let target=select_side(c,t.opening,"pin",t.pin_mm,t.radial_mm)?
+        if target.margin_mm< -1e-9 {reject("${target.opening.label} exceeds the sampled mesh gauge")?}
+        targets.push(move target)
+    }
+    targets.sort_by {a,b => a.opening.id.cmp(b.opening.id)}
+    move targets
+}
+
+fn gauge_scan(board:Board,job:Job,specs:Vec<GaugeSpec>,mut r:OrientationReport) needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
+    if !job.support || !job.roof_pins.is_empty() || !job.roundness_holes.is_empty() || !job.zones.is_empty() ||
+       job.intent.review.required || !job.intent.features.is_empty() || job.initial_height!=0.2 {
+        reject("Compare independent pins with support on, a 0.20 mm first layer and no fixed features, roof edits or local zones")?
+    }
+    let upright=job.clone()
+    upright.orientation=0
+    detach_finish(mut upright)
+    let items=board.items.clone()
+    items[0].axis=0
+    let plan=arrange(board.assets,items,upright)?
+    let c=measure_sides(board,upright,plan)?
+    r.gauges=pose_targets(c,specs)?
+    r.scan_height_mm=c.height_mm
+    r.insertions=plan_entries(board.assets[items[0].source],r.gauges,specs)?
+}
+
+fn check_pose_paths(code:[u8],plan:Plan,height:f64,targets:Vec<SideTarget>,checks:Vec<Insertion>,mut row:OrientationCost) needs {std.sys.Stdio} fails {std.Malformed} {
+    let index=deposit_ranges(code)?
+    if index.len()!=plan.layers {reject("Missing layers in pose program")?}
+    let p=plan.parts[0]
+    let pins=route_axes(p,height,targets,checks)?
+    audit_pin_group(code,index,plan.step,mut pins)?
+    let worst=limiting_pin(pins)?
+    row.program_sha256=hex_digest(std.crypto.sha256(code))
+    row.pin_margin_mm=worst.margin_mm
+    row.pins=move pins
+    if !worst.fits {
+        let obstruction=if worst.removable.diameter_mm<worst.model.diameter_mm {worst.removable} else {worst.model}
+        row.exclusion="${worst.label} · ${obstruction.role} on layer ${obstruction.layer}"
+    } else if row.tiny_base {row.exclusion="tiny base"}
+    else if row.repaired_bottom>0 || row.empty_top>0 {row.exclusion="base or tip requires review"}
+    else if row.support_grams>0.0 && (!row.support_access.checked || row.support_access.unresolved || row.support_access.enclosed_moves>0) {
+        row.exclusion="support access unresolved or enclosed"
+    }
+}
+
+fn pose_allowed(p:OrientationCost) -> bool {
+    p.status=="estimated" && !p.outline.attention && p.exclusion.is_empty() && p.within_budget && p.uses_requested_seams
+}
+
+fn prefer_clear_pose(p:OrientationCost,b:OrientationCost) -> bool {
+    if p.support_grams!=b.support_grams {return p.support_grams<b.support_grams}
+    if p.seconds!=b.seconds {return p.seconds<b.seconds}
+    if p.grams!=b.grams {return p.grams<b.grams}
+    p.pin_margin_mm>b.pin_margin_mm
+}
+
+fn suggest_clear_pose(mut r:OrientationReport) {
+    r.priority="least_support_after_clearance"
+    let best=r.poses.len()
+    for i in 0..r.poses.len() {
+        let p=r.poses[i]
+        if !pose_allowed(p) || !p.frontier || p.pins.len()!=r.gauges.len() {continue}
+        if best==r.poses.len() || prefer_clear_pose(p,r.poses[best]) {best=i}
+    }
+    if best<r.poses.len() {r.recommended_up=r.poses[best].orientation.clone()}
+    else {r.warnings.push("No suggested pose clears all selected gauges and screening limits.")}
+    if !r.routed.is_empty() {r.warnings.push("Routing supports around pins can reduce underside coverage. Compare support reach and inspect the contact surfaces.")}
+    r.warnings.push("Independent axes on the final program. Lowest support mass among eligible frontier rows. Recheck the SHA-256 after export. Check adhesion, indirect support access, insertion, sag and hardware fit separately.")
+}

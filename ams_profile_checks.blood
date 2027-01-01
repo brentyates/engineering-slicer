@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "Saved dual PLA checks both material records and the exact nozzle" {
+    let raw="{\"printer_settings_id\":\"Bambu Lab X1 Carbon 0.4 nozzle\",\"version\":\"02.09.02.65\",\"z_hop\":[\"0.4\",\"0.4\"],\"filament_z_hop\":[\"nil\",\"nil\"],\"nozzle_diameter\":[\"0.4\"],\"filament_type\":[\"PLA\",\"PLA\"],\"filament_colour\":[\"#000000\",\"#ffffff\"],\"filament_flow_ratio\":[\"0.98\",\"0.98\"],\"nozzle_temperature_initial_layer\":[\"220\",\"220\"],\"supertack_plate_temp\":[\"45\",\"45\"],\"supertack_plate_temp_initial_layer\":[\"45\",\"45\"],\"textured_plate_temp\":[\"55\",\"55\"],\"textured_plate_temp_initial_layer\":[\"55\",\"55\"]}"
+    let opts=Options{data:Map.new<str,str>()}
+    merge_json(mut opts,raw)?
+    assert dual_profile(opts)?
+    for bad in [raw.replace("02.09.02.65","02.10"),raw.replace(r#"["0.4"]"#,r#"["0.6"]"#),
+        raw.replace(r#""PLA","PLA""#,r#""PLA","PETG""#),raw.replace(r#""45","45""#,r#""45","50""#),
+        raw.replace(r#""220","220""#,r#""220","215""#),raw.replace(r#""0.98","0.98""#,r#""0.98""#)] {
+        let rejected=Options{data:Map.new<str,str>()}
+        merge_json(mut rejected,bad)?
+        assert !dual_profile(rejected)?
+    }
+}
+
+test "A saved preset cannot bypass tower or material limits or follow a replacement profile" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c"])?)?
+        let job=d.job.clone()
+        job.ams_profile=dual_preset()
+        assert !dual_ready(job)
+        job.fixed_layers=true
+        job.palette=Palette{colours:["#330000","#114477"],matrix:[0.0,330.0,410.0,0.0]}
+        job.palette.tower.enabled=true
+        job.palette.tower.supported=true
+        assert dual_ready(job)
+        let altered=job.clone()
+        altered.palette.tower.motion.print=7200
+        assert dual_ready(altered)
+        altered.palette.tower.motion.print=10001
+        assert !dual_ready(altered)
+        altered=job.clone()
+        altered.palette.tower.motion.retract=1.7
+        assert !dual_ready(altered)
+        altered=job.clone()
+        altered.palette.matrix[1]=0.0
+        assert !dual_ready(altered)
+        altered=job.clone()
+        altered.nozzle_temp=230
+        assert !dual_ready(altered)
+        altered=job.clone()
+        altered.support=true
+        assert !dual_ready(altered)
+        let opts=Options{data:Map.new<str,str>()}
+        project_settings(mut opts,job)?
+        assert opts.ams_profile==dual_preset()
+        set_profile(mut opts,"{}")?
+        assert opts.ams_profile.is_empty() && opts.change_script.is_empty()
+        let unknown=Options{data:Map.new<str,str>()}
+        job.ams_profile="profile.json"
+        project_settings(mut unknown,job)?
+        assert unknown.ams_profile.is_empty()
+    }
+}
+
+test "Reopen both Cab plates with a pinned local template and no uploaded script" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let .Some(pack)=std.sys.Env.var("ENGINEERING_SLICER_ORACLE") else {return}
+        let .Some(root)=std.sys.Env.var("ENGINEERING_SLICER_AMS_CAB") else {return}
+        let settings=std.path.join(pack,"pinned05/two-1/settings.json")
+        for id in ["1","2"] {
+            let path=std.path.join(root,"Roof-$id-Studio-order.3mf")
+            for order in ["studio","auto"] {
+                let d=workspace_for(path,arguments(["studio",path.clone(),"--load-settings",settings.clone(),
+                    "--plate","supertack","--ams-order",order.clone()])?)?
+                assert dual_ready(d.job) && d.change_script==x1c_templates(true)?.filament
+                if id=="1" && order=="auto" {
+                    let mixed=arguments(["plan",path.clone(),"--load-settings","$settings;$settings","--ams-rehearsal","true"])?
+                    let rejected:Option<Report> = try execute("plan",mixed,"")
+                    assert rejected.is_none()
+                }
+                let raw=model_archive(d.board,d.plan,d.job)?
+                let file=zip.Archive.from_bytes(raw)?
+                assert file.find("Metadata/plate_1.gcode").is_none()
+                for key in [project_metadata(),"Metadata/project_settings.config"] {
+                    let data=std.text.from_utf8(file.bytes(key,zip.Options.default())?)?
+                    assert !data.contains("change_filament_gcode") && !data.contains("M620")
+                }
+                slice_plate(mut d)?
+                command(mut d,"ams-rehearse")?
+                let expected=std.json.encode(d.stats.ams)
+                assert d.stats.ams.assembled && d.stats.ams.tower_audit.checked
+                let form=Upload{name:"roof.3mf",bytes:raw.clone()}
+                load_document(mut d,form.clone(),false,false,false)?
+                assert !d.preview && d.change_script.is_empty() && d.studio_config.is_empty()
+                assert dual_ready(d.job) && d.job.ams_order==order && d.job.build_plate=="supertack"
+                slice_plate(mut d)?
+                assert !d.stats.ams.assembled
+                command(mut d,"ams-rehearse")?
+                assert std.json.encode(d.stats.ams)==expected && d.spool.is_empty()
+            }
+        }
+    }
+}

@@ -1,0 +1,84 @@
+namespace engineering_slicer
+
+// Keep the replay report independent of project paths, machine coordinates
+// and the mesh. Layer zero means the mesh cap was already the tighter bound.
+@derive(std.Json)
+struct FitBound {
+    margin_mm:f64, fits:bool, model_margin_mm:f64, removable_margin_mm:f64
+    model_layer:u64, model_role:str, removable_layer:u64, removable_role:str
+}
+@derive(std.Json)
+struct PinReplay {
+    label:str, opening:str, pin_mm:f64, radial_mm:f64, entry:str, depth_mm:f64, support_extra_mm:f64
+    nominal:FitBound, wider:FitBound
+}
+@derive(std.Json)
+struct ClearanceCheck {
+    checked:bool=false, edge_mm:f64=0.030, routes:Vec<PinReplay> = []
+    nominal_conflicts:u64=0, wider_conflicts:u64=0
+    note:str="No reserved pin paths. Joint fit was not evaluated."
+}
+
+fn radial_margin(diameter:f64,required:f64) -> f64 {
+    // Measured diameter is already rounded down to one micron.
+    ((diameter-required)*500000.0).round()/1000000.0
+}
+
+fn fit_bound(p:PinAudit) -> FitBound {
+    FitBound{margin_mm:radial_margin(p.available_mm,p.required_mm),fits:p.fits,
+        model_margin_mm:radial_margin(p.model.diameter_mm,p.required_mm),
+        removable_margin_mm:radial_margin(p.removable.diameter_mm,p.required_mm),
+        model_layer:p.model.layer,model_role:p.model.role.clone(),
+        removable_layer:p.removable.layer,removable_role:p.removable.role.clone()}
+}
+
+fn project_clearance(code:[u8],layers:u64,step:f64,axes:Vec<PinAudit>,specs:Vec<GaugeSpec>,edge:f64) -> ClearanceCheck needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(edge>=0.0 && edge<=0.20) {reject("Use 0 to 0.20 mm per XY edge")?}
+    let r=ClearanceCheck{edge_mm:edge}
+    let n=axes.len()
+    if n!=specs.len() || n>16 {reject("Pin reservations are incomplete")?}
+    if n==0 {return move r}
+    let index=layer_spans(code)
+    if index.len()!=layers {reject("Missing layers in clearance replay")?}
+    let pins=axes.clone()
+    for axis in axes {pins.push(axis.clone())}
+    audit_pin_cases(code,index,step,mut pins,n,r.edge_mm)?
+    for i in 0..n {
+        let a=pins[i]
+        let b=pins[i+n]
+        // Geometry is sorted by ID. Input order can differ in a recipe.
+        let j=n
+        for k in 0..n {
+            if specs[k].opening!=a.opening {continue}
+            if j!=n {reject("Repeated pin request in project")?}
+            j=k
+        }
+        for k in 0..i {if pins[k].opening==a.opening {reject("Repeated pin axis in project")?}}
+        if j==n || (specs[j].pin_mm+2.0*specs[j].radial_mm-a.required_mm).abs()>1e-9 ||
+            !a.checked || !b.checked || b.model.diameter_mm>a.model.diameter_mm ||
+            b.removable.diameter_mm>a.removable.diameter_mm {reject("Inconsistent pin clearance replay")?}
+        let request=specs[j]
+        if !a.fits {r.nominal_conflicts+=1}
+        if !b.fits {r.wider_conflicts+=1}
+        r.routes.push(PinReplay{label:a.label.clone(),opening:a.opening.clone(),
+            pin_mm:request.pin_mm,radial_mm:request.radial_mm,entry:request.entry.clone(),depth_mm:request.depth_mm,support_extra_mm:request.support_extra_mm,
+            nominal:fit_bound(a),wider:fit_bound(b)})
+    }
+    r.checked=true
+    r.note="Signed radial margin after the requested gap, capped by the mesh. Wider adds edge_mm to each XY edge and keeps bead depth fixed. Removable includes supports, brim and skirt. Layer zero means no tighter bead. Straight paths only. Physical fit, sag and removal remain untested."
+    move r
+}
+
+fn fit_cause(v:FitBound) -> str {
+    let model=v.model_margin_mm<=v.removable_margin_mm
+    let layer=if model {v.model_layer} else {v.removable_layer}
+    if layer==0 {return "Mesh limit"}
+    let role=if model {v.model_role.clone()} else {v.removable_role.clone()}
+    "${safe(role)} · layer $layer"
+}
+
+fn margin_text(x:f64) -> str {
+    let um=(x*1000000.0).round()/1000.0
+    let sign=if um>0.0 {"+"} else {""}
+    "$sign${std.json.encode(um)}"
+}

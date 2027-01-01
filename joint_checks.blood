@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+fn trial_tetrahedron() -> Vec<Tri> {
+    let a=V{x:0.0,y:0.0,z:0.0}
+    let b=V{x:4.0,y:0.0,z:0.0}
+    let c=V{x:0.0,y:4.0,z:0.0}
+    let d=V{x:0.0,y:0.0,z:4.0}
+    [Tri{a,b:c,c:b},Tri{a,b,c:d},Tri{a:b,b:c,c:d},Tri{a,c,b:d}]
+}
+
+test "joint exact opposed records preserve remaining bytes, volume and topology" {
+    provide {std.sys.Host} {
+        let faces=trial_tetrahedron()
+        let data=header()
+        for t in faces {write_face(mut data,t)}
+        let t=faces[0]
+        let p=V{x:1.0,y:0.25,z:0.75}
+        write_face(mut data,Tri{a:t.a,b:t.b,c:p})
+        write_face(mut data,Tri{a:t.b,b:t.a,c:p})
+        data.put_u32_le(80,6)
+        let out=std.bytes.Bytes.new()
+        let report=cancel_opposed(data,mut out)?
+        assert report.opposed_pairs==1 && report.output_triangles==4
+        assert (report.source_mm3-report.result_mm3).abs()<1e-9
+        data.put_u32_le(80,4)
+        assert out.len()==284
+        for i in 0..284u64 {assert data.byte(i)==out.byte(i)}
+        assert paired_source(read_mesh(out)?)
+    }
+}
+
+test "joint cleanup refuses identical winding, unpaired and untouched inputs" {
+    provide {std.sys.Host} {
+        let faces=trial_tetrahedron()
+        let data=header()
+        for t in faces {write_face(mut data,t)}
+        data.put_u32_le(80,4)
+        let out=std.bytes.Bytes.new()
+        let no:Option<Cleanup>=try cancel_opposed(data,mut out)
+        assert no.is_none()
+        write_face(mut data,faces[0])
+        data.put_u32_le(80,5)
+        let dup:Option<Cleanup>=try cancel_opposed(data,mut out)
+        assert dup.is_none()
+        assert out.len()==0
+        let m=read_mesh(data)?
+        assert !paired_source(m)
+    }
+}
+
+test "joint distance tests skew edges, parallel faces, crossings and finite range" {
+    let base=trial_tetrahedron()[0]
+    let x=JointHit{}
+    joint_edges(mut x,V{x:0.0,y:0.0,z:0.0},V{x:2.0,y:0.0,z:0.0},V{x:1.0,y:1.0,z:0.4},V{x:1.0,y: -1.0,z:0.4})
+    assert (x.squared-0.16).abs()<1e-8
+    let neighbor=base
+    neighbor.a.z=0.17;neighbor.b.z=0.17;neighbor.c.z=0.17
+    let hit=JointHit{}
+    joint_triangles(mut hit,base,neighbor)
+    assert !hit.pierce && (hit.squared.sqrt()-0.17).abs()<1e-8
+    neighbor.a=V{x:1.0,y:1.0,z: -0.3}
+    joint_triangles(mut hit,base,neighbor)
+    assert hit.pierce && hit.squared==0.0
+    let far=JointHit{}
+    neighbor.a.z=3.0;neighbor.b.z=3.0;neighbor.c.z=3.0
+    joint_triangles(mut far,base,neighbor)
+    assert far.squared>1.0
+}
+
+test "joint vertex sampling distinguishes contact from interior depth" {
+    provide {std.sys.Host} {
+        let data=header()
+        for t in trial_tetrahedron() {write_face(mut data,t)}
+        let b=finish_mesh(mut data)?
+        let a=b.clone()
+        for t in mut a.faces {
+            t.a.x+=0.25;t.b.x+=0.25;t.c.x+=0.25
+            t.a.y+=0.25;t.b.y+=0.25;t.c.y+=0.25
+            t.a.z+=0.25;t.b.z+=0.25;t.c.z+=0.25
+        }
+        let r=joint_distance(a,b,"shifted","fixed")
+        assert r.distance_mm==0.0 && r.crossing_faces==3
+        assert r.probe_available && r.inside_vertices==1 && (r.sampled_depth_mm-0.25).abs()<1e-8
+        let flat=joint_distance(b,b,"first","second")
+        assert flat.distance_mm==0.0 && flat.inside_vertices==0
+    }
+}
+
+test "joint contour scoring follows actual Z, placement and arc sweeps" {
+    let code="; CHANGE_LAYER\nG1 Z0.4\nG1 X1 Y0\n; FEATURE: Outer wall\nG1 X11 Y0 E0.1\n; FEATURE: Support\nG1 X0 Y0 E1.0\n"
+    let s=TraceScore{}
+    let trace=outer_trace(code,2,XY{x:1.0,y:1.79},mut s)
+    assert s.off_grid==0 && trace[1].marks.len()==1
+    score_boundary([2,0,0,10000,0],trace[1],2,mut s)
+    assert (s.length_mm-20.0).abs()<1e-6 && s.within_005_mm==s.length_mm
+    let arc=WallTrace{}
+    trace_mark(mut arc,XY{x:0.0,y:1.0},XY{x:1.0,y:0.0},50,motion_words("I0 J-1"))
+    assert arc.marks.len()>8
+    for mark in arc.marks {
+        let p=tower_between(mark.a,mark.b,0.5)
+        assert (p.x*p.x+p.y*p.y).sqrt()>=0.998
+    }
+}
+
+test "joint source retry restores a missing facet without closing an open contour" {
+    let t=trial_tetrahedron()
+    let bin=Bin{index:1,z:0.5,faces:[1,2]}
+    let idx=Index{faces:t.clone(),bins:[bin.clone()]}
+    assert !section(idx.faces,bin).valid && !recover_section(idx,bin).valid
+    idx.fine.push(t[3])
+    let fixed=recover_section(idx,bin)
+    assert fixed.recovered && fixed.valid && fixed.paths.len()==7
+}

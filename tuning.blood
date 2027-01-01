@@ -1,0 +1,151 @@
+namespace engineering_slicer
+
+// One target, one decision dimension. Never alter unrelated settings, the
+// drill size, the model, or the lower bound supplied by the designer.
+@derive(std.Json)
+struct LocalRow {
+    step:u64, value:f64, blocked_layer:u64=0, status:str="toolpath rejected", feasible:bool=false
+    grams:f64=0.0, seconds:f64=0.0, delta_grams:f64=0.0, delta_seconds:f64=0.0
+    extra_loops:u64=0, length_mm:f64=0.0, layers:u64=0, direct_layers:u64=0
+    target_mm3:f64=0.0, delta_target_mm3:f64=0.0
+}
+
+@derive(std.Json)
+struct LocalReport {
+    target:str="", field:str="", index:u64=0, rows:Vec<LocalRow> = []
+    max_grams:f64=0.0, max_minutes:f64=0.0, selected:i64= -1
+    note:str=""
+}
+
+struct LocalSearch {
+    report:LocalReport, stats:Stats=Stats{}, program:PricedProgram
+}
+
+fn local_target(design:Intent,o:Options) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    if o.data.contains("tune_bolt")==o.data.contains("tune_path") {
+        reject("Select one bolt by name or one load path by number")?
+    }
+    if o.data.contains("tune_bolt") {
+        let i=feature_id(design,opt(o,"tune_bolt",""))
+        if i>=design.features.len() || design.features[i].role!="bolt" {
+            reject("Choose a feature with an assigned bolt role")?
+        }
+        return i
+    }
+    let path=integer(o,"tune_path",0,1,16)?
+    if path>design.paths.len() {reject("The selected load path does not exist")?}
+    design.features.len()+path-1
+}
+
+fn local_value(design:Intent,id:u64) -> f64 {
+    if id>=design.features.len() {return design.paths[id-design.features.len()].width}
+    let n=design.features[id].walls
+    if n==0 {4.0} else {n.to_f64()}
+}
+
+fn set_local_value(mut design:Intent,id:u64,value:f64) {
+    if id<design.features.len() {design.features[id].walls=value.to_u64()}
+    else {design.paths[id-design.features.len()].width=value}
+}
+
+fn local_trial(job:Job,plan:Plan,sections:Vec<Vec<Section>>,cache:SupportPlan,scripts:MachineScripts,id:u64,mut row:LocalRow) -> (Stats,PricedProgram) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let t=Timing{}
+    let layers=Vec.new<PlateLayer>()
+    let body=std.bytes.Bytes.new()
+    let issue=WallIssue{probe:row.step!=0}
+    errdefer {
+        if issue.layer>0 {row.blocked_layer=issue.layer;row.status="wall clearance"}
+    }
+    let stats=run_supported(job,plan,sections,cache,mut issue,mut t,mut layers,mut body,true,scripts,false)?
+    row.status="audit rejected"
+    let priced=price_program(plan,job,scripts,body,mut stats)?
+    apply_prediction(mut stats,priced.schedule)
+    let e=stats.effects[id]
+    row.grams=stats.estimated_grams_pla
+    row.seconds=stats.estimated_total_seconds
+    row.layers=e.layers
+    row.direct_layers=e.direct_layers
+    row.length_mm=e.length_mm
+    row.extra_loops=e.extra_loops
+    row.target_mm3=e.volume_mm3
+    row.status="estimated"
+    (move stats,move priced)
+}
+
+// An enlarged bore can displace a band. Reject a loss of affected layers
+// or loops. A path may shorten where it meets a thicker wall. Its length
+// alone cannot establish that the deposited band is continuous.
+fn retains_effects(original:Vec<Effect>,trial:Vec<Effect>,id:u64) -> bool {
+    if original.len()!=trial.len() {return false}
+    for i in 0..original.len() {
+        if trial[i].direct_layers<original[i].direct_layers {return false}
+        if trial[i].layers<original[i].layers || trial[i].extra_loops<original[i].extra_loops {return false}
+        if i!=id && trial[i].role=="bolt" && trial[i].extra_loops!=original[i].extra_loops {return false}
+    }
+    true
+}
+
+fn tune_local(board:Board,job:Job,mut plan:Plan,id:u64,grams:f64,minutes:f64,retain:bool) -> LocalSearch needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    let design=job.intent
+    let n=design.features.len()
+    let bolt=id<n
+    if !job.experimental || id>=n+design.paths.len() || (bolt && design.features[id].role!="bolt") {
+        reject("Select a bolt or load path in an experimental part")?
+    }
+    let label=if bolt {design.features[id].name.clone()} else {
+        let p=design.paths[id-n]
+        "${p.from} → ${p.to}"
+    }
+    let summary=LocalReport{index:id,target:move label,field:if bolt {"walls"} else {"width_mm"}}
+    summary.note="Select the most additional deposited volume at this target within the limits. Step zero is the original. Missing limits are zero. Band tuning requires one road reaching both endpoints per active layer. Inspect coverage and drilling fit. No strength prediction."
+    if grams<1e9 {summary.max_grams=grams}
+    if minutes<1e9 {summary.max_minutes=minutes}
+    let best=LocalSearch{report:move summary,program:PricedProgram{bytes:std.bytes.Bytes.new()}}
+    let scripts=x1c_scripts()?
+    let _bounds=x1c_bounds(plan,job)?
+    let sections=sections_for(board,job,mut plan)?
+    let cache=mesh_support(board,job,plan,sections)
+    let base=local_value(design,id)
+    let original=Vec.new<Effect>()
+    let most= -1.0f64
+    // Evaluate every legal sample. Cooling and short infill fragments
+    // make cost nonmonotonic, even on a simple extrusion.
+    for step in 0..5u64 {
+        let value=base+step.to_f64()*(if bolt {1.0} else {0.5})
+        if value>(if bolt {16.0} else {20.0}) {break}
+        let candidate=job.clone()
+        if step!=0 {set_local_value(mut candidate.intent,id,value)}
+        let row=LocalRow{step,value}
+        let (stats,priced)=local_trial(candidate,plan,sections,cache,scripts,id,mut row) catch {
+            std.Malformed => {
+                if step==0 {reject("The starting design must pass before tuning")?}
+                best.report.rows.push(move row)
+                continue
+            }
+            _ => ?
+        }
+        if step==0 {original=stats.effects.clone()}
+        else {
+            let first=best.report.rows[0]
+            row.delta_grams=row.grams-first.grams
+            row.delta_seconds=row.seconds-first.seconds
+            row.delta_target_mm3=row.target_mm3-first.target_mm3
+        }
+        if !bolt && row.direct_layers<row.layers {row.status="interrupted band"}
+        else if !retains_effects(original,stats.effects,id) {row.status="lost coverage"}
+        else if step>0 && row.delta_target_mm3<=0.000001 {row.status="no gain"}
+        else if row.grams>grams || row.seconds>minutes*60.0 {row.status="over budget"}
+        else {row.feasible=true}
+        if row.feasible && row.target_mm3>most+0.000001 {
+            most=row.target_mm3
+            best.report.selected=step.to_i64()
+            best.stats=move stats
+            if retain {best.program=move priced}
+        } else if step==0 {
+            // A read-only miss still reports the actual cost of the original.
+            best.stats=move stats
+        }
+        best.report.rows.push(move row)
+    }
+    move best
+}

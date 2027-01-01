@@ -1,0 +1,187 @@
+namespace engineering_slicer
+
+// Inspect emitted instructions. No calls to the template expander, formatting
+// helpers or time predictor. This is a contract for the pinned X1C profiles,
+// not a simulation of the printer or its proprietary calibration procedures.
+@derive(std.Json)
+struct MachineCycle {
+    checked:bool=false, first_slot:u64=0, bed_wait_c:u64=0, nozzle_wait_c:u64=0, peak_command_c:u64=0
+    trim_mm:f64=0.0, leveling_box_mm:Vec<f64>=[], home_alternative:bool=false
+    clearance_z_mm:f64=0.0, drop_z_mm:f64=0.0, park_z_mm:f64=0.0
+    heaters_off:bool=false, fans_off:bool=false
+}
+
+fn leveling_area(line:str,box:[f64]) -> Vec<f64> needs {std.sys.Stdio} fails {std.Malformed} {
+    let parts=words(line)
+    if parts.len()!=6 || parts[0]!="G29" || parts[1]!="A" || box.len()!=4 {reject("Missing X1C leveling bounds")?}
+    let values=Vec.new<f64>()
+    let keys=["X","Y","I","J"]
+    for i in 0..4u64 {
+        let field=parts[i+2]
+        if !field.starts_with(keys[i]) || field.len()<2 {reject("Malformed X1C leveling coordinate")?}
+        let v=std.num.parse_f64(field[1..])?
+        // The profile writes each coordinate with at least micron resolution.
+        if !(v>0.0 && (v-box[i]).abs()<=0.000501) {reject("Leveling bounds disagree with the X1C plate")?}
+        values.push(v)
+    }
+    if values[0]<4.0 || values[1]<22.0 || values[0]+values[2]>250.001 || values[1]+values[3]>249.001 {
+        reject("X1C leveling rectangle outside the reserved print area")?
+    }
+    move values
+}
+
+fn startup_cycle(mut audit:MachineCycle,source:str,box:[f64],plate:str,slot:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if (slot!=1 && slot!=2) || (plate!="supertack" && plate!="textured-pei") {reject("Unsupported X1C start profile")?}
+    let bed=if plate=="supertack" {45u64} else {55u64}
+    let nozzle=0u64
+    let trimmed=false
+    let bed_set=false
+    let absolute=false
+    let metric=false
+    let relative_e=false
+    let leveled=false
+    let detector=false
+    let flag=false
+    let branch=""
+    let depth=0u64
+    let tool=0u64
+    let index=slot-1
+    for raw in source.lines() {
+        let line=raw.split(";")[0].trim()
+        if line.is_empty() {continue}
+        if line=="M1002 judge_flag g29_before_print_flag" && depth==0 {flag=true;continue}
+        if line=="M622 J1" || line=="M622 J0" {
+            if flag {branch=line.clone()}
+            flag=false
+            depth+=1
+            continue
+        }
+        if flag {reject("Missing X1C leveling condition")?}
+        if line=="M623" {
+            if depth==0 {reject("Unmatched X1C startup condition")?}
+            depth-=1
+            if depth==0 {branch=""}
+            continue
+        }
+        if line.starts_with("G29 ") {
+            if depth!=1 || branch!="M622 J1" || !audit.leveling_box_mm.is_empty() || !leveled || audit.bed_wait_c!=bed {
+                reject("Expected one conditional X1C leveling pass after bed heat")?
+            }
+            audit.leveling_box_mm=leveling_area(line,box)?
+        }
+        if line=="G28" && depth==1 && branch=="M622 J0" {audit.home_alternative=true}
+        if line.starts_with("M109 ") || line.starts_with("M104 ") {
+            if !line.starts_with("M109 S") && !line.starts_with("M104 S") {reject("Invalid X1C nozzle heat command")?}
+            let c=std.num.parse_u64(line[6..]) ?? 0u64
+            if c==0 || c>250 {reject("Outside the X1C PLA nozzle heat range")?}
+            audit.peak_command_c=std.num.max(audit.peak_command_c,c)
+            // A conditional heat change cannot satisfy the final wait.
+            nozzle=c
+            audit.nozzle_wait_c=if depth==0 && tool!=1 && tool!=2 && line.starts_with("M109 ") {c} else {0u64}
+        }
+        if line.starts_with("M140 ") || line.starts_with("M190 ") {
+            if depth!=0 || tool==1 || tool==2 {reject("Conditional X1C bed heat")?}
+            if line=="M140 S$bed" {bed_set=true;audit.bed_wait_c=0}
+            else if line=="M190 S$bed" && bed_set {audit.bed_wait_c=bed}
+            else {reject("X1C bed setpoint or wait disagrees with the selected plate")?}
+        }
+        if line.starts_with("G29.1 ") {
+            if depth!=0 {reject("Conditional X1C Z trim")?}
+            if line=="G29.1 Z0" && !trimmed {trimmed=true}
+            else if line=="G29.1 Z-0.04" && trimmed && plate=="textured-pei" && audit.trim_mm==0.0 {audit.trim_mm=-0.04}
+            else {reject("Unexpected X1C plate compensation")?}
+        }
+        if line.starts_with("M620 S") || line.starts_with("M621 S") || line=="T0" || line=="T1" {
+            if depth!=0 {reject("Unexpected X1C tool branch")?}
+            if line=="M620 S${index}A" && tool==0 {tool=1}
+            else if line=="T$index" && tool==1 {tool=2}
+            else if line=="M621 S${index}A" && tool==2 {tool=3;audit.first_slot=slot}
+            else {reject("X1C initial filament selection mismatch")?}
+        }
+        if line=="G91" {absolute=false;relative_e=false}
+        if line=="G90" {absolute=depth==0;relative_e=false}
+        if line=="G20" {metric=false}
+        if line=="G21" {metric=depth==0}
+        if line=="M82" {relative_e=false}
+        if line=="M83" {relative_e=depth==0}
+        if line.starts_with("G29.2 ") {leveled=depth==0 && line=="G29.2 S1"}
+        if line.starts_with("M981 ") {detector=depth==0 && line=="M981 S1 P20000"}
+    }
+    if depth!=0 || flag || tool!=3 || !leveled || !trimmed || (plate=="textured-pei" && audit.trim_mm!=-0.04) ||
+       !audit.home_alternative || audit.leveling_box_mm.len()!=4 || audit.bed_wait_c!=bed ||
+       nozzle!=220 || audit.nozzle_wait_c!=220 || !absolute || !metric || !relative_e || !detector {
+        reject("Incomplete X1C startup, heat waits, plate setup or model entry modes")?
+    }
+}
+
+fn shutdown_cycle(mut audit:MachineCycle,source:str,z:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(z>=0.199999 && z<=245.000001) {reject("Invalid final X1C layer height")?}
+    let lifts=0u64
+    let depth=0u64
+    let unloading=false
+    let detector_off=false
+    let bed_off=false
+    let nozzle_off=false
+    let part=false
+    let aux=false
+    let chamber=false
+    for raw in source.lines() {
+        let line=raw.split(";")[0].trim()
+        if line.is_empty() {continue}
+        if line=="M622 J1" || line=="M622 J0" {depth+=1;continue}
+        if line=="M623" {
+            if depth==0 {reject("Unmatched shutdown condition")?}
+            depth-=1
+            continue
+        }
+        if line=="M620 S255" && !unloading {unloading=true;continue}
+        if line=="M621 S255" && unloading {unloading=false;continue}
+        let direct=depth==0 && !unloading
+        if line.starts_with("M981 ") {detector_off=direct && line=="M981 S0 P20000"}
+        if line.starts_with("M140 ") || line.starts_with("M190 ") || line.starts_with("M104 ") || line.starts_with("M109 ") {
+            if !direct || lifts!=1 {reject("X1C heaters must turn off unconditionally before the final drop")?}
+            if line=="M140 S0" {bed_off=true}
+            else if line=="M104 S0" {nozzle_off=true}
+            else {reject("Unexpected X1C heater command at shutdown")?}
+        }
+        if line.starts_with("M106 ") {
+            if !direct {reject("Conditional X1C fan shutdown")?}
+            if line=="M106 S0" {part=true}
+            else if line=="M106 P2 S0" {aux=true}
+            else if line=="M106 P3 S0" {chamber=true}
+            else {reject("Unexpected fan setting at X1C shutdown")?}
+        }
+        if line=="G91" || line=="G20" || line=="M82" || line.starts_with("G92 Z") {reject("Changed X1C parking mode")?}
+        if line.starts_with("G1 ") || line.starts_with("G0 ") {
+            if line.contains(" Z") {
+                let fields=words(line)
+                if !direct || fields.len()<2 || !fields[1].starts_with("Z") || fields[1].len()<2 ||
+                   fields.len()>3 || (fields.len()==3 && !fields[2].starts_with("F")) {reject("Unexpected X1C shutdown Z move")?}
+                let next=std.num.parse_f64(fields[1][1..])?
+                let high=(z+100.0).min(250.0)
+                let expected=if lifts==0 {z+0.5} else if lifts==1 {high} else {high-2.0}
+                if lifts>=3 || !(next>z && next<=250.0 && (next-expected).abs()<=0.00051) ||
+                   (lifts>0 && (!bed_off || !nozzle_off)) {reject("Invalid X1C clearance or parking height")?}
+                if lifts==0 {audit.clearance_z_mm=next}
+                if lifts==1 {audit.drop_z_mm=next}
+                if lifts==2 {audit.park_z_mm=next}
+                lifts+=1
+            } else if line.contains(" X") || line.contains(" Y") {
+                if lifts!=1 {reject("X1C shutdown traverses before clearance or after parking")?}
+            }
+        }
+    }
+    audit.heaters_off=bed_off && nozzle_off
+    audit.fans_off=part && aux && chamber
+    if !detector_off || depth!=0 || unloading || lifts!=3 || !audit.heaters_off || !audit.fans_off {
+        reject("Incomplete X1C detector, heater, fan or parking shutdown")?
+    }
+}
+
+fn audit_cycle(start:[u8],end:[u8],box:[f64],plate:str,slot:u64,z:f64) -> MachineCycle needs {std.sys.Stdio} fails {std.Malformed} {
+    let audit=MachineCycle{}
+    startup_cycle(mut audit,std.text.from_utf8_slice(start)?,box,plate,slot)?
+    shutdown_cycle(mut audit,std.text.from_utf8_slice(end)?,z)?
+    audit.checked=true
+    move audit
+}

@@ -1,0 +1,159 @@
+namespace engineering_slicer
+
+// Studio formats local X/Y, transforms those rounded coordinates to the
+// plate, subtracts the nozzle offset and formats again in GCode.cpp.
+fn tower_axis(local:f64,extent:f64) -> f32 {
+    let half=extent.to_f32()*0.5f32
+    local.to_f32()-half+half
+}
+
+fn tower_coordinate(local:f64,origin:f64,extent:f64) -> f64 {
+    (arc_component(tower_axis(local,extent).to_f64()).to_f32()+origin.to_f32()).to_f64()
+}
+
+fn tower_word(mut b:std.bytes.Bytes,key:str,value:f64) {
+    b.push_str(key)
+    if value<0.0 { b.push_str("-") }
+    fixed(mut b,value.abs(),1000)
+}
+
+// Travel destinations are unscaled<float>(point). Arc destinations
+// instead use float(unscale(point)), which rounds after multiplying.
+fn tower_float_point(p:XY) -> XY {
+    XY{x:((p.x*100000.0).round().to_f32()*0.00001f32).to_f64(),
+       y:((p.y*100000.0).round().to_f32()*0.00001f32).to_f64()}
+}
+
+// WipeTowerWriter transforms both absolute positions in single
+// precision before subtraction, even when the rotation angle is zero.
+fn tower_delta(at:f64,offset:f64,extent:f64) -> f64 {
+    let center=((at+offset)*100000.0).round().to_f32()*0.00001f32
+    (tower_axis(center.to_f64(),extent)-tower_axis(at,extent)).to_f64()
+}
+
+fn tower_move(mut b:std.bytes.Bytes,t:PrimeTower,s:Stroke,bend:Option<Bend>,first:bool,flow:f64,feed:u64) {
+    let arc = bend.is_some()
+    let len = rib_distance(s.a,s.b).to_f64()
+    if bend is .Some(a) {
+        b.push_str(if a.sweep<0.0 { "G2 " } else { "G3 " })
+        len = a.radius*a.sweep.abs()
+    } else { b.push_str("G1 ") }
+    let x = arc || first || (s.a.x-s.b.x).abs()>0.0001
+    let y = arc || first || (s.a.y-s.b.y).abs()>0.0001
+    if x { tower_word(mut b," X",tower_coordinate(s.b.x,t.origin.x,t.width)) }
+    if y { tower_word(mut b," Y",tower_coordinate(s.b.y,t.origin.y,t.depth)-2.0) }
+    b.push_str(" ")
+    if arc || (x && y && !first) { b.push_str(" ") }
+    if bend is .Some(a) {
+        tower_word(mut b," I",tower_delta(s.a.x,a.offset.x,t.width))
+        tower_word(mut b," J",tower_delta(s.a.y,a.offset.y,t.depth))
+    }
+    if !s.dry {
+        b.push_str(" E")
+        fixed(mut b,(len.to_f32()*flow.to_f32()).to_f64(),10000)
+    }
+    if feed>0 { b.push_str(" F");b.push_u64(feed) }
+    b.push_str("\n")
+}
+
+fn tower_flow(t:PrimeTower,job:Job) -> f64 {
+    (tower_area(job.layer,t.line).to_f32()/(std.f64.PI*0.875*0.875).to_f32()).to_f64()
+}
+
+fn tower_accel(mut b:std.bytes.Bytes,accel:u64) {
+    if accel==0 { return }
+    b.push_str("M204 S")
+    b.push_u64(accel)
+    b.push_str("\n")
+}
+
+fn tower_retract(mut b:std.bytes.Bytes,m:TowerMotion,unload:bool) {
+    if m.retract==0.0 { return }
+    b.push_str(if unload { "G1 E-" } else { "G1 E" })
+    fixed(mut b,m.retract,10000)
+    b.push_str(" F")
+    b.push_u64(m.retract_feed)
+    b.push_str("\n")
+}
+
+fn tower_motion_at(job:Job,i:u64) -> TowerMotion {
+    let m = job.palette.tower.motion
+    if i==0 { m.print=m.first_print;m.travel=m.first_travel }
+    m
+}
+
+fn tower_wipe_text(t:PrimeTower,job:Job,course:TowerCourse,i:u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let flow = tower_flow(t,job)
+    let m = tower_motion_at(job,i)
+    b.push_str("; CP_TOOLCHANGE_WIPE CT0 FL")
+    if i==0 { b.push_str("1\n; LINE_WIDTH: 0.500000\n") }
+    else { b.push_str("0\n") }
+    tower_accel(mut b,m.print)
+    let last = 0u64
+    for k in 0..course.fill.len() {
+        let s = course.fill[k]
+        if t.iron_start && k==1 {
+            tower_retract(mut b,m,true)
+            if m.print!=m.travel { tower_accel(mut b,m.travel) }
+        }
+        if t.iron_start && k==3 {
+            tower_retract(mut b,m,false)
+            if m.print!=m.travel { tower_accel(mut b,m.print) }
+        }
+        let f = (s.speed*60.0).round().to_u64()
+        tower_move(mut b,t,s,.None,k==0,flow,if last==f { 0u64 } else { f })
+        last = f
+    }
+    if i==0 { b.push_str("; LINE_WIDTH: 0.500000\n") }
+    b.push_str("; WIPE_TOWER_END\n")
+    b.to_str() ?? ""
+}
+
+// WipeTowerWriter::generate_path starts at the closest segment. Gaps
+// within the shell trigger a retract and a slow crossing. Moving between
+// brim loops preserves the existing feed rate.
+fn tower_wall_moves(mut b:std.bytes.Bytes,t:PrimeTower,wall:TowerWall,anchor:XY,flow:f64,feed:u64,m:TowerMotion,first_wall:bool,at_speed:bool) -> XY {
+    let first = tower_closest(wall,anchor)
+    let at = anchor
+    for k in 0..wall.lines.len() {
+        let s = wall.lines[(first+k)%wall.lines.len()]
+        let bend:Option<Bend> = if s.arc==0 { .None } else { .Some(wall.arcs[s.arc.to_u64()-1]) }
+        let crossing = k>0 && dist(at,s.a)>0.0001
+        if k==0 || crossing {
+            if crossing { tower_retract(mut b,m,true) }
+            if (k==0 && first_wall) || m.print!=m.travel { tower_accel(mut b,m.travel) }
+            let travel = Stroke {a:at,b:tower_float_point(s.a),dry:true,kind:.Wall}
+            tower_move(mut b,t,travel,.None,false,flow,if crossing { 600u64 } else { 0u64 })
+            at = travel.b
+            if crossing { tower_retract(mut b,m,false) }
+            if m.print!=m.travel { tower_accel(mut b,m.print) }
+        }
+        // I/J use the preceding writer position, even if travel and
+        // arc unscaling put the same grid point at different floats.
+        if bend is .Some(curve) {
+            let a = curve
+            a.offset.x+=s.a.x-at.x
+            a.offset.y+=s.a.y-at.y
+            bend=.Some(a)
+        } else { s.b=tower_float_point(s.b) }
+        s.a=at
+        tower_move(mut b,t,s,bend,false,flow,if (k==0 && !at_speed) || crossing { feed } else { 0u64 })
+        at = s.b
+    }
+    at
+}
+
+fn tower_shell_text(t:PrimeTower,job:Job,course:TowerCourse,i:u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let flow = tower_flow(t,job)
+    let feed = (course.speed*60.0).round().to_u64()
+    let m = tower_motion_at(job,i)
+    b.push_str("; WIPE_TOWER_START\n")
+    let at = tower_wall_moves(mut b,t,course.shell,tower_start(t,i),flow,feed,m,true,i%2!=0)
+    for brim in course.brims {
+        at = tower_wall_moves(mut b,t,brim,at,flow,feed,m,false,true)
+    }
+    b.push_str("; WIPE_TOWER_END\n")
+    b.to_str() ?? ""
+}

@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+test "bed turn rotates asymmetric points in source order at submicron precision" {
+    let t=RoofStrip{left:93.0006,right:95.0,row:164}
+    let p=RoofPin{layer:8,target_sha256:roof_signature(8,[t.clone()]),bands:"2112",rotation:90}
+    let pts=tip_samples(p,[t.clone()])
+    assert pts.len()==4
+    assert pts[0].p.x==214.875 && (pts[0].p.y-93.250525).abs()<1e-9
+    assert pts[3].p.y>94.75 && pts[3].p.y<94.751
+    let reach=SupportReach{}
+    let line=Stroke{kind:.Support,a:XY{x:214.875,y:93.0},b:XY{x:214.875,y:94.0}}
+    let layer=Layer{part:0,lines:[line],arcs:[],angle:0.0,lost:false}
+    measure_roof(mut reach,[t],layer,5,[p.clone()],true)
+    let row=reach.roofs[0]
+    assert row.pin.rotation==90 && row.pin.bands=="2221"
+    assert row.losses.len()==1 && row.losses[0].x==214.875 && (row.losses[0].y-92.750075).abs()<1e-9
+    assert !row.target_changed && row.pin.target_sha256==p.target_sha256
+    p.rotation=45
+    assert !roof_pins_valid([p.clone()])
+    p.rotation=360
+    assert !roof_pins_valid([p.clone()])
+}
+
+test "bed turn undoes rigid transforms before scanning holes and multiple paths" {
+    let p=chamber_box(45000,38000,17000,8400)
+    for x in chamber_box(45300,38300,1000,1100) {p.push(x)}
+    for angle in [90u64,180,270] {
+        let q=roof_unturn(p,angle)
+        assert q!=p && roof_unturn(q,360-angle)==p
+        let a=XY{x:101.375,y:134.164}
+        let b=roof_turn(roof_turn(a,angle),360-angle)
+        assert dist(a,b)<1e-10
+    }
+}
+
+fn turn_fixture(name:str) -> Options needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.json.Bad,std.sys.IoError} {
+    arguments(["orient","examples/${name}.obj","--experimental","--plate","supertack","--support","--support-route","short","--support-base","canopy","--brim-type","no_brim","--orientation","z","--recipe","examples/${name}.json"])?
+}
+
+test "bed turn keeps all 222 sites when the local scan would suggest a pass" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let opts=turn_fixture("slot-37")?
+        let r=orient(opts,"")?
+        assert r.bed_rotations && r.poses.len()==4 && r.apply.is_empty() && pose_failed(r)
+        assert r.requirements[0].bands.len()==222
+        for p in r.poses {
+            assert p.samples==222 && p.excluded==2 && p.verified_deposits==0
+        }
+        let d=workspace_for("examples/slot-37.obj",opts)?
+        d.job.roof_pins[0].rotation=90
+        let bad:Option<Plan>=try arrange(d.board.assets,d.board.items,d.job)
+        assert bad.is_none()
+        d.board.items[0].turns=1
+        slice_plate(mut d)?
+        assert d.stats.support_reach.roofs[0].pin.bands.len()==222
+        assert d.stats.support_reach.roofs[0].lost_samples>0 && reach_blocked(d.job,d.stats.support_reach)
+    }
+}
+
+test "bed turn applies one rotation with its sites and undo restores the source" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let o=turn_fixture("slot-53")?
+        let d=workspace_for("examples/slot-53.obj",o)?
+        let p=d.job.roof_pins[0].clone()
+        command(mut d,"orient")?
+        assert d.orientations.bed_rotations && d.orientations.estimated==4
+        assert d.board.items[0].turns==0 && d.undo.is_empty()
+        for i in 0..4u64 {
+            let row=d.orientations.poses[i]
+            assert row.rotation==i*90 && row.samples==196 && row.verified_deposits==20
+            assert row.support_reach.roofs[0].pin.target_sha256==p.target_sha256
+            assert row.support_reach.roofs[0].lost_samples==0
+        }
+        command(mut d,"pose-1")?
+        assert d.board.items[0].turns==1 && d.job.roof_pins[0].rotation==90 && d.job.roof_pins[0].bands==p.bands
+        slice_plate(mut d)?
+        assert !reach_blocked(d.job,d.stats.support_reach)
+        assert d.stats.canopy.oblique.split.len()==2
+        let project=model_archive(d.board,d.plan,d.job)?
+        let board=decode_board("turn.3mf",project)?
+        let archive=zip.Archive.from_bytes(project)?
+        let saved=project_info(archive)?
+        assert board.items[0].turns==1 && saved.settings.roof_pins[0].rotation==90
+        command(mut d,"part-undo")?
+        assert d.board.items[0].turns==0 && d.job.roof_pins[0].rotation==0
+        o.data.insert("max_grams","0.01")
+        let small=orient(o,"")?
+        assert small.estimated==4 && small.apply.is_empty() && pose_failed(small)
+    }
+}
+
+test "bed turn merges aligned Studio poses without weakening a source or reference band" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let opts=turn_fixture("slot-53")?
+        opts.data.insert("turn_references","[]")
+        let bad:Option<OrientationReport>=try orient(opts,"")
+        assert bad.is_none()
+        if std.sys.Env.var("ENGINEERING_SLICER_TURN_STUDIO") is .Some(paths) {
+            opts.data.insert("turn_references",paths)
+            let r=orient(opts,"")?
+            assert r.references.len()==4 && r.apply.len()==1 && r.requirements.len()==1
+            let pin=r.requirements[0]
+            assert pin.bands.len()==196 && pin.surface=="concealed"
+            for k in 0..4u64 {
+                let src=r.references[k].roof.pin
+                assert src.rotation==k*90 && src.target_sha256==pin.target_sha256
+                for i in 0..pin.bands.len() {assert src.bands.byte(i)<=pin.bands.byte(i)}
+            }
+            assert r.apply[0].roof_pins[0].bands==pin.bands
+            assert r.apply[0].roof_pins[0].rotation==r.apply[0].edits[0].rotate
+        }
+    }
+}

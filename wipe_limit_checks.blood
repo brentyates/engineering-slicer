@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "wipe limit bounds short returns, inherited speed and rounded chords" {
+    provide {std.sys.Host} {
+        let a=XY{x:127.799,y:112.45}
+        let b=XY{x:128.201,y:112.45}
+        let run:Vec<Stroke> = [Stroke{a,b,kind:.Gap}]
+        for request in [35098.192f64,0.0] {
+            let text=std.bytes.Bytes.new()
+            let p=wipe_retract(mut text,run,request,false,a,[],true,1200.0)
+            assert p.x==a.x
+            assert text.to_str()?=="; WIPE_START\nG1 F952\nG1 X127.799 Y110.45 E-.76\n; WIPE_END\nG1 E-.04 F1800\n"
+        }
+        let slow=std.bytes.Bytes.new()
+        let _slow=wipe_retract(mut slow,run,0.0,false,a,[],true,900.0)
+        assert !slow.to_str()?.contains("G1 F")
+        let original=std.bytes.Bytes.new()
+        let _original=wipe_retract(mut original,run,35098.192,false,a,[],false,1200.0)
+        assert original.to_str()?.contains("G1 F35098.192\n")
+        // The second leg rounds from 0.0018 to 0.001 mm and determines
+        // the speed for the entire wipe, despite its tiny contribution.
+        let x=XY{x:40.0006,y:45.0}
+        let y=XY{x:40.0024,y:45.0}
+        let cap=wipe_feed_limit(XY{x:39.0006,y:45.0},[x,y],0.38)
+        assert cap==2647.0
+        assert wipe_feed_limit(a,[b],0.01)==30000.0
+        assert wipe_feed_limit(x,[XY{x:40.0009,y:45.0}],0.38)==1800.0
+    }
+}
+
+test "wipe limit replay checks negative XY independently of labels and subsequent layer tags" {
+    provide {std.sys.Host} {
+        let src="; CHANGE_LAYER\nG1 X100 Y100 Z.2 F18000\nG1 X101 E.1 F2400\n; CHANGE_LAYER\nG1 F952\nG1 X100.598 E-.76\nG1 E-.04 F1800\nG1 Z.4\nG1 X104 E.1 F12000\n"
+        let a=audit_spool(src,2,2)?
+        assert a.wipes.moves==1 && a.wipes.above_limit==0 && a.wipes.peak_layer==1
+        assert a.wipes.peak_retract_mm_s<=30.0 && a.wipes.peak_retract_mm_s>29.98
+        check_wipe_limit(true,a.wipes)?
+        for changed in [src.replace("F952","F953"),src.replace("G1 F952\n",""),src.replace("X100.598","X100.599")] {
+            let b=audit_spool(changed,2,2)?
+            assert b.wipes.above_limit==1
+            check_wipe_limit(false,b.wipes)?
+            let blocked:Option<()> = try check_wipe_limit(true,b.wipes)
+            assert blocked.is_none()
+        }
+        let bad:Option<MotionAudit> = try audit_spool(src.replace("F952","F35098.192"),2,2)
+        assert bad.is_none()
+    }
+}
+
+test "wipe limit preserves stock mode, project settings and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/thin-rib.obj"
+        let o=arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--gap-speed","0"])?
+        let d=workspace_for(path,o)?
+        assert !d.job.limit_wipes && !d.job.experimental
+        command(mut d,"toggle-wipes")?
+        assert d.job.limit_wipes && !d.job.experimental && d.job.gap_speed==0.0
+        let restored=Options{data:Map.new<str,str>()}
+        let bytes=model_archive(d.board,d.plan,d.job)?
+        assert restore_process(mut restored,zip.Archive.from_bytes(bytes)?)?
+        assert to_job(restored,"plan","balanced")?.limit_wipes
+        command(mut d,"part-undo")?
+        assert !d.job.limit_wipes
+        command(mut d,"part-redo")?
+        assert d.job.limit_wipes
+        assert tools_list().contains("limit_wipes")
+        o.data.insert("limit_wipes","true")
+        o.data.insert("machine","p1s")
+        let wrong:Option<Desk>=try workspace_for(path,o)
+        assert wrong.is_none()
+        o.data.insert("machine","x1c")
+        o.data.insert("reference","unused")
+        let mixed:Option<Desk>=try workspace_for(path,o)
+        assert mixed.is_none()
+    }
+}
+
+test "wipe limit restores an audited thin rib without altering any model or travel coordinates" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let path="examples/thin-rib.obj"
+            let scripts=x1c_scripts()?
+            for plate in ["supertack","textured-pei"] {
+                let o=arguments(["estimate",path.clone(),"--orientation","z","--plate",plate.clone(),"--gap-speed","0"])?
+                let blocked:Option<Report>=try execute("estimate",o,"")
+                assert blocked.is_none()
+                let d=workspace_for(path,o)?
+                slice_plate(mut d)?
+                let control=Stats{}
+                let before=preview_body(d,scripts,mut control)?
+                assert before.to_str()?.contains("G1 F35098.192")
+                d.job.limit_wipes=true
+                let limited=Stats{}
+                let after=preview_body(d,scripts,mut limited)?
+                assert control.strokes==limited.strokes && control.filament_mm==limited.filament_mm
+                let original=Vec.new<str>()
+                let modified=Vec.new<str>()
+                for row in before.to_str()?.lines() {if !row.starts_with("G1 F") {original.push(row.clone())}}
+                for row in after.to_str()?.lines() {if !row.starts_with("G1 F") {modified.push(row.clone())}}
+                assert original==modified
+                o.data.insert("limit_wipes","true")
+                let r=execute("estimate",o,"")?
+                assert r.stats.strokes==control.strokes && r.stats.x1c_motion.wipes.moves>0
+                assert r.stats.x1c_motion.wipes.above_limit==0 && r.stats.x1c_motion.wipes.peak_retract_mm_s<=30.00001
+            }
+        }
+    }
+}

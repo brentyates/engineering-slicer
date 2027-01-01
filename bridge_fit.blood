@@ -1,0 +1,143 @@
+namespace engineering_slicer
+
+// A proposal is computed only from the already replayed control. It is
+// transient, never accepted from a project, recipe or client as a path.
+@derive(Copy,std.Json)
+struct BridgeChoice {
+    layer:u64=0, a:XY=XY{x:0.0,y:0.0}, b:XY=XY{x:0.0,y:0.0}
+    diameter_mm:f64=0.0
+}
+@derive(std.Json)
+struct BridgeReview {
+    status:str="", control_sha256:str="", control:PinAudit=PinAudit{}
+    choice:BridgeChoice=BridgeChoice{}, overlap_mm:f64=0.0
+    commands:u64=0, changed:u64=0, before_e_mm:f64=0.0, after_e_mm:f64=0.0
+    note:str=""
+}
+
+fn bridge_xy(a:XY,b:XY) -> bool {
+    micron(a.x)==micron(b.x) && micron(a.y)==micron(b.y)
+}
+
+fn fit_bridge(mut layer:PlateLayer,choice:BridgeChoice) needs {std.sys.Stdio} fails {std.Malformed} {
+    let hits=0u64
+    if layer.objects.len()!=1 || !(choice.diameter_mm>=0.25 && choice.diameter_mm<=0.39) {reject("Invalid local bridge plan")?}
+    for line in mut layer.objects[0].lines {
+        if line.kind!=.Bridge || line.dry || line.arc!=0 || line.width!=0.0f32 || line.thick_bridge {continue}
+        if bridge_xy(XY{x:line.a.x,y:line.a.y-2.0},choice.a) && bridge_xy(XY{x:line.b.x,y:line.b.y-2.0},choice.b) {
+            line.pin_diameter=choice.diameter_mm
+            hits+=1
+        }
+    }
+    if hits!=1 {reject("Local bridge selection changed or is ambiguous")?}
+}
+
+// Only count straight walls and solid model strokes immediately below.
+// Each distance estimate covers half a sampling interval on either side.
+// Omitting arcs, supports and uncertain starts may reject a workable plan.
+fn bridge_overlap(code:[u8],prev:LayerSpan,c:BridgeChoice) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let span=dist(c.a,c.b)
+    let n=(span/0.04).ceil().max(1.0).to_u64()
+    let room=Vec.new<f64>()
+    for _ in 0..=n {room.push(0.0)}
+    let role=""
+    let width=0.0f64
+    let a=XY{x:0.0,y:0.0}
+    let positioned=false
+    let i=prev.begin
+    while i<prev.end {
+        let end=std.num.min(prev.end,std.bytes.find(code,i,prev.end,"\n"))
+        let row=code[i..end]
+        i=end+1
+        if at_bytes(row,0,"; FEATURE: ") {role=std.text.from_utf8_slice(row[11..])?}
+        if at_bytes(row,0,"; LINE_WIDTH: ") {width=std.num.parse_f64(std.text.from_utf8_slice(row[14..])?.trim())?}
+        if row.len()<3 || row[0]!=71 || std.bytes.eq(row,"G17") {continue}
+        let w=motion_words(row[3..])
+        let b=a
+        if w.has_x {b.x=micron(w.x.to_f64()).to_f64()*0.001}
+        if w.has_y {b.y=micron(w.y.to_f64()).to_f64()*0.001}
+        if positioned && w.has_x && w.has_y && w.e>0.0 && row[1]==49 && width>0.0 && width<=0.6 &&
+            among(["Outer wall","Inner wall","Internal solid infill","Bottom surface","Top surface"],role) {
+            let r=(width+c.diameter_mm)*0.5
+            for k in 0..=n {
+                let p=tower_between(c.a,c.b,k.to_f64()/n.to_f64())
+                room[k]=room[k].max(r-segment_distance_sq(p,a,b).sqrt())
+            }
+        }
+        if w.has_x && w.has_y {positioned=true}
+        a=b
+    }
+    let least=1.0f64
+    for v in room {least=least.min(v)}
+    (least-span*0.5/n.to_f64()).max(0.0)
+}
+
+// Take the largest strand on a 0.01 mm grid leaving 0.01 mm radial
+// reserve. A 0.25 mm strand has about the area of a normal fine wall.
+fn propose_bridge(control:PinAudit,step:f64) -> BridgeChoice {
+    let m=control.model
+    if !control.checked || control.fits || m.role!="Bridge" || m.layer<3 || m.width_mm!=0.40 ||
+        (m.height_mm-0.40).abs()>0.0001 || control.removable.diameter_mm<control.required_mm ||
+        m.z_mm<=control.start.z.max(control.end.z) || dist(m.from_xy,m.to_xy)>3.0 ||
+        dist(m.from_xy,m.to_xy)<0.4 {return BridgeChoice{}}
+    for k in 0..15u64 {
+        let d=(39-k).to_f64()*0.01
+        if d<step+0.12-1e-8 {break}
+        let bead=PinStroke{a:m.from_xy,b:m.to_xy,radius:d*0.5,bottom:m.z_mm-d,top:m.z_mm}
+        if pin_clip(control.start,control.end,bead) is .Some(part) {
+            if pin_gap(control.start,control.end,part)>=control.required_mm*0.5+0.01 {
+                return BridgeChoice{layer:m.layer,a:m.from_xy,b:m.to_xy,diameter_mm:d}
+            }
+        }
+    }
+    BridgeChoice{}
+}
+
+// Verify every body command, including progress, in original order. Only
+// the final E word of one known directed line may change. The width
+// comments and archive statistics are verified separately by replay.
+fn check_bridge_delta(a:[u8],b:[u8],left:Vec<LayerSpan>,right:Vec<LayerSpan>,mut review:BridgeReview) -> bool {
+    let c=review.choice
+    if left.len()!=right.len() || c.layer==0 || c.layer>left.len() {return false}
+    for k in 0..left.len() {
+        let src=a[left[k].begin..left[k].end]
+        let dst=b[right[k].begin..right[k].end]
+        let x=CursorLine{}
+        let y=CursorLine{}
+        let point=XY{x:0.0,y:0.0}
+        let known=false
+        loop {
+            let first=next_command(src,mut x)
+            if first!=next_command(dst,mut y) {return false}
+            if !first {break}
+            review.commands+=1
+            let before=src[x.begin..x.end]
+            let after=dst[y.begin..y.end]
+            if !std.bytes.eq(before,after) {
+                if k+1!=c.layer || review.changed!=0 || !known || !bridge_xy(point,c.a) ||
+                    !at_bytes(before,0,"G1 X") || !at_bytes(after,0,"G1 X") {return false}
+                let at=std.bytes.find(before,0,before.len()," E")
+                if at>=before.len() || at>=after.len() || at!=std.bytes.find(after,0,after.len()," E") ||
+                    !std.bytes.eq(before[..at],after[..at]) || std.bytes.find(before,at+2,before.len()," ")<before.len() ||
+                    std.bytes.find(after,at+2,after.len()," ")<after.len() {return false}
+                let original=motion_words(before[3..])
+                let trial=motion_words(after[3..])
+                if original.malformed || trial.malformed || !trial.has_x || !trial.has_y ||
+                    !bridge_xy(XY{x:trial.x.to_f64(),y:trial.y.to_f64()},c.b) ||
+                    !(trial.e>0.0f32 && trial.e<original.e) {return false}
+                review.before_e_mm=original.e.to_f64()
+                review.after_e_mm=trial.e.to_f64()
+                let scale=c.diameter_mm/0.40
+                if (review.after_e_mm-review.before_e_mm*scale*scale).abs()>0.000011 {return false}
+                review.changed+=1
+            }
+            if k+1==c.layer && before.len()>3 && before[0]==71 && before[2]==32 {
+                let w=motion_words(before[3..])
+                if w.has_x {point.x=w.x.to_f64()}
+                if w.has_y {point.y=w.y.to_f64()}
+                if w.has_x && w.has_y {known=true}
+            }
+        }
+    }
+    review.changed==1
+}

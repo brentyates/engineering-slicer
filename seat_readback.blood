@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+// Retain multiplicity and match within each layer. Reverse an arc by
+// exchanging endpoints and direction around the same absolute center.
+struct SupportMark { a:XY, b:XY, shift:XY, arc:bool, cw:bool, width:i64, selected:bool }
+struct SupportPrint { directed:Vec<str> = [], paths:Vec<str> = [], deposits:Vec<str> = [], filament:u64=0 }
+struct SupportCursor { x:i64=0, y:i64=0, z:i64=0, positioned:bool=false }
+
+@derive(std.Json)
+struct SupportReadback {
+    checked:bool=false, matched_paths:u64=0, matched_deposits:u64=0, reversed:u64=0
+    first_path_difference:u64=0, first_deposit_difference:u64=0
+    same_paths:bool=false, same_deposits:bool=false
+    ordinary_elsewhere_e_mm:f64=0.0, bridged_elsewhere_e_mm:f64=0.0
+}
+
+fn deposit_key(mut result:SupportPrint,ax:i64,ay:i64,bx:i64,by:i64,arc:bool,cw:bool,dx:i64,dy:i64,width:i64,e:u64) {
+    let a=ax*1000000+ay
+    let b=bx*1000000+by
+    let flip=a>b
+    if flip {let tmp=a;a=b;b=tmp}
+    let bend=if arc {"C${ax+dx}:${ay+dy}:${cw!=flip}"} else {"L"}
+    let track="$a,$b,$bend,$width"
+    result.paths.push(track.clone())
+    result.deposits.push("$track,$e")
+    result.directed.push("$track,$e,$flip")
+    result.filament+=e
+}
+
+// Preview emits a fixed six decimal E word. Parse its digits directly,
+// avoiding loss of a unit in a long stroke converted through f32.
+fn support_extrusion(row:[u8]) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let at=std.bytes.find(row,0,row.len()," E")
+    if at>=row.len() {reject("Support stroke has no extrusion")?}
+    let n=0u64
+    let digits=0u64
+    let dot=false
+    for j in at+2..row.len() {
+        let c=row[j]
+        if c==32 || c==59 {break}
+        if c==46 && !dot {dot=true;continue}
+        if c<48 || c>57 || n>1000000000 {reject("Invalid support extrusion")?}
+        n=n*10+(c-48).to_u64()
+        if dot {digits+=1}
+    }
+    if !dot || digits!=6 || n==0 {reject("Expected positive six-place support extrusion")?}
+    n
+}
+
+fn support_readback(data:[u8],mut state:SupportCursor,marks:Vec<SupportMark>,z:i64) -> SupportPrint needs {std.sys.Stdio} fails {std.Malformed} {
+    let result=SupportPrint{}
+    let pos=0u64
+    let k=0u64
+    let support=false
+    while pos<data.len() {
+        let end=std.num.min(data.len(),std.bytes.find(data,pos,data.len(),"\n"))
+        let row=data[pos..end]
+        pos=end+1
+        if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+            support=std.bytes.eq(row,"; FEATURE: support")
+            continue
+        }
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_z {state.z=micron(w.z.to_f64())}
+        if !w.has_x && !w.has_y {continue}
+        let x=state.x
+        let y=state.y
+        let positioned=state.positioned
+        if w.has_x {state.x=micron(w.x.to_f64())}
+        if w.has_y {state.y=micron(w.y.to_f64())}
+        if w.has_x && w.has_y {state.positioned=true}
+        if !support || !w.has_e || w.e<0.0 {continue}
+        if k>=marks.len() || !positioned || state.z!=z || !w.has_x || !w.has_y || w.malformed || w.extra || w.has_p || row[1]==48 {
+            reject("Unexpected support deposit at Z $z microns")?
+        }
+        let m=marks[k]
+        k+=1
+        let dx=micron(w.i.to_f64())
+        let dy=micron(w.j.to_f64())
+        let cw=row[1]==50
+        if m.arc!=(row[1]>=50) || m.arc!=w.has_i || m.arc!=w.has_j || cw!=m.cw ||
+           dx!=micron(m.shift.x) || dy!=micron(m.shift.y) ||
+           (x-micron(m.a.x)).abs()>1 || (y-micron(m.a.y-2.0)).abs()>1 ||
+           state.x!=micron(m.b.x) || state.y!=micron(m.b.y-2.0) {
+            reject("Support readback disagrees with the generated stroke at Z $z microns")?
+        }
+        let e=support_extrusion(row)?
+        if !m.selected {deposit_key(mut result,x,y,state.x,state.y,m.arc,cw,dx,dy,m.width,e)}
+    }
+    if k!=marks.len() {reject("Incomplete support motion at Z $z microns")?}
+    result.directed.sort()
+    result.paths.sort()
+    result.deposits.sort()
+    move result
+}
+
+fn shared_support(a:Vec<str>,b:Vec<str>) -> u64 {
+    let i=0u64
+    let j=0u64
+    let n=0u64
+    while i<a.len() && j<b.len() {
+        if a[i]==b[j] {n+=1;i+=1;j+=1}
+        else if a[i]<b[j] {i+=1}
+        else {j+=1}
+    }
+    n
+}
+
+fn record_support(mut r:SupportReadback,a:SupportPrint,b:SupportPrint,number:u64) {
+    let same=shared_support(a.deposits,b.deposits)
+    r.matched_paths+=shared_support(a.paths,b.paths)
+    r.matched_deposits+=same
+    r.reversed+=same-shared_support(a.directed,b.directed)
+    if r.first_path_difference==0 && a.paths!=b.paths {r.first_path_difference=number}
+    if r.first_deposit_difference==0 && a.deposits!=b.deposits {r.first_deposit_difference=number}
+    r.ordinary_elsewhere_e_mm+=a.filament.to_f64()/1e6
+    r.bridged_elsewhere_e_mm+=b.filament.to_f64()/1e6
+}

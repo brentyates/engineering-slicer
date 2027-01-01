@@ -1,0 +1,159 @@
+namespace engineering_slicer
+
+test "load cases retain independent projections under sign, scale and XY turns" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let o=arguments(["studio",path.clone(),"--experimental","--recipe","examples/side-pull.json"])?
+        let d=workspace_for(path,o)?
+        let a=screen_loads(d.job,0)
+        assert a.checks.len()==2 && a.checks[0].z_fraction==0.0
+        assert a.limiting_case=="Side pull" && (a.min_margin-0.05).abs()<1e-9
+        let expected=[0.6f64,0.6,0.0,0.0,0.8,0.8]
+        for i in 0..6u64 {
+            let r=screen_loads(d.job,i.to_i64())
+            assert (r.checks[1].z_fraction-expected[i]).abs()<1e-9
+            assert r.checks[1].passed==(i<4)
+        }
+        d.job.intent.review.cases[0].direction=[0.0,-40.0,30.0]
+        d.board.items[0].turns=1
+        d.board.items[0].scale=0.75
+        let plan=arrange(d.board.assets,d.board.items,d.job)?
+        assert review_problem(d.job,plan).is_empty()
+        d.job.intent.review.cases[0].max_z_fraction=0.6
+        assert review_problem(d.job,plan).is_empty()
+        d.job.intent.review.cases[0].max_z_fraction=0.5999
+        assert review_problem(d.job,plan).contains("Side pull")
+        let blocked:Option<()>=try slice_plate(mut d)
+        assert blocked.is_none() && d.layers.is_empty()
+    }
+}
+
+test "load cases reject malformed or ambiguous declarations" {
+    let a=LoadCase{name:"Wind",direction:[0.0,1.0,0.0],max_z_fraction:0.0}
+    let r=DesignReview{cases:[a.clone()]}
+    assert !load_problem(r).is_empty()
+    r.required=true
+    assert load_problem(r).is_empty()
+    for name in ["Primary","","Wind\n2","   ","<Wind>"] {
+        r.cases[0].name=name.clone()
+        assert !load_problem(r).is_empty()
+    }
+    r.cases[0]=a.clone()
+    r.cases[0].direction=[0.0,0.0,0.0]
+    assert !load_problem(r).is_empty()
+    r.cases[0].direction=[1.0,2.0]
+    assert !load_problem(r).is_empty()
+    r.cases[0]=a.clone()
+    r.cases[0].max_z_fraction=1.1
+    assert !load_problem(r).is_empty()
+    r.cases[0]=a.clone()
+    r.cases.push(a.clone())
+    assert load_problem(r).contains("Duplicate")
+    r.cases.truncate(1)
+    for i in 1..8u64 {
+        let b=a.clone()
+        b.name="Load $i"
+        r.cases.push(move b)
+        assert load_problem(r).is_empty()==(i<7)
+    }
+}
+
+test "load cases editor deliberately invalidates confirmation and preserves undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/reviewed.json"])?)?
+        assert d.job.intent.review.confirmed
+        let bad:Option<()>=try load_case_form(mut d,"index=1&name=Reverse&x=0&y=0&z=0&limit=15")
+        assert bad.is_none() && d.job.intent.review.confirmed
+        load_case_form(mut d,"index=1&name=Side+pull&x=0&y=4&z=-3&limit=65")?
+        assert !d.job.intent.review.confirmed && d.job.intent.review.cases[0].name=="Side pull"
+        assert review_inputs(d.job).contains("priority")
+        command(mut d,"review-rank-margin")?
+        command(mut d,"review-confirm")?
+        command(mut d,"slice")?
+        assert d.stats.review.checked && d.stats.review.loads.limiting_case=="Side pull"
+        assert d.stats.review.direct_band_layers==32
+        command(mut d,"prepare")?
+        load_case_form(mut d,"index=1&name=Lift&x=0&y=0&z=1&limit=30")?
+        assert d.layers.is_empty() && review_problem(d.job,d.plan).contains("Lift")
+        command(mut d,"part-undo")?
+        assert d.job.intent.review.confirmed && d.job.intent.review.cases[0].name=="Side pull"
+        load_case_form(mut d,"index=1&remove=yes")?
+        assert d.job.intent.review.cases.is_empty() && !d.job.intent.review.confirmed
+        load_case_form(mut d,"index=0&x=-1&y=1&z=0&limit=12.5")?
+        assert d.job.intent.review.max_z_fraction==0.125 && d.job.load[0]== -1.0
+    }
+}
+
+test "load cases protect Pareto tradeoffs and rank the tightest constraint" {
+    let a=OrientationCost{orientation:"z",status:"estimated",seconds:40.0,grams:6.0,within_budget:true,uses_requested_seams:true}
+    let b=a.clone()
+    b.seconds=50.0
+    record_load(mut a.loads,"Primary",0.0,0.5)
+    record_load(mut b.loads,"Primary",0.0,0.5)
+    record_load(mut a.loads,"Lift",0.8,0.85)
+    record_load(mut b.loads,"Lift",0.6,0.85)
+    assert !dominates(a,b) && !dominates(b,a)
+    assert better_pose(b,a) && !better_pose(a,b)
+    b.seconds=40.0
+    assert dominates(b,a)
+}
+
+test "load cases offer distinct priorities on a supported U channel and reuse measured costs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let path="examples/channel.obj"
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/channel.json","--plate","supertack"])?)?
+            command(mut d,"orient")?
+            assert d.orientations.estimated==4 && d.orientations.choices.len()==4
+            assert d.orientations.recommended_up=="y" && d.orientations.poses[4].support_grams>4.0
+            assert d.orientations.poses[0].loads.min_margin<0.051
+            assert d.orientations.poses[0].support_grams==0.0
+            let time=d.orientations.elapsed_ms
+            for key in ["support","material","time"] {
+                command(mut d,"review-rank-$key")?
+                assert d.orientations.recommended_up=="z"
+                assert d.orientations.elapsed_ms==time && d.orientations.priority==key
+                assert !d.job.intent.review.confirmed
+            }
+            command(mut d,"review-rank-margin")?
+            assert d.orientations.recommended_up=="y"
+            command(mut d,"pose-4")?
+            command(mut d,"review-confirm")?
+            command(mut d,"slice")?
+            assert d.stats.review.checked && d.stats.review.loads.checks.len()==2
+            assert d.stats.review.loads.worst_z_fraction==0.6 && d.layers.len()==120
+            command(mut d,"prepare")?
+            load_case_form(mut d,"index=1&name=Cable+lift&x=0&y=3&z=4&limit=55")?
+            assert d.orientations.poses.is_empty()
+            command(mut d,"orient")?
+            assert d.orientations.estimated==0 && d.orientations.recommended_up.is_empty()
+            assert d.orientations.choices.is_empty() && d.orientations.poses[4].status.contains("Cable lift")
+        }
+    }
+}
+
+test "load cases keep hard requirements ahead of cost and never average opposing loads" {
+    provide {std.sys.Host} {
+        let path="examples/channel.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--experimental","--recipe","examples/channel.json"])?)?
+        let opposite=d.job.intent.review.cases[0].clone()
+        opposite.name="Opposed"
+        opposite.direction=[0.0,-3.0,-4.0]
+        opposite.max_z_fraction=0.75
+        d.job.intent.review.cases.push(move opposite)
+        let a=screen_loads(d.job,0)
+        assert a.checks.len()==3 && a.checks[1].passed && !a.checks[2].passed
+        assert a.limiting_case=="Opposed" && a.min_margin<0.0
+        let r=OrientationReport{}
+        for i in 0..6u64 {
+            let checks=screen_loads(d.job,i.to_i64())
+            r.poses.push(OrientationCost{orientation:up_axis(i),loads:move checks,within_budget:i!=4,uses_requested_seams:true,status:"estimated",seconds:i.to_f64()})
+        }
+        rank_poses(mut r,"time")
+        assert r.recommended_up=="-y"
+        r.poses[5].tiny_base=true
+        rank_poses(mut r,"time")
+        assert r.recommended_up.is_empty() && r.choices.is_empty()
+    }
+}

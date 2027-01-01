@@ -1,0 +1,142 @@
+namespace engineering_slicer
+
+fn mixed_fixture() -> Desk needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let path="examples/coupon.stl"
+    workspace_for(path,arguments(["studio",path.clone(),"--experimental","--plate","supertack","--bottom","5",
+        "--orientation","z","--support","--support-base","strand","--support-route","short"])?)?
+}
+
+test "mixed grid preserves all original samples outside the band and forbids regular export" {
+    provide {std.sys.Host} {
+        let d=mixed_fixture()?
+        for blocks in 1..=5u64 {
+            let p=d.plan.clone()
+            let g=MixedGrid{after:7,blocks}
+            apply_band(mut p,g)?
+            assert p.layers==40+2*blocks && p.parts[0].layers==p.layers
+            let z=0i64
+            for i in 0..p.layers {
+                let h=if i>=7 && i<7+blocks*5 {120i64} else {200i64}
+                z+=h
+                assert micron(layer_h(p,i))==h && micron(layer_z(p,i))==z
+                assert micron(replay_z(g,i+1,0.20))==z
+                if i<7 {assert layer_z(p,i)==layer_z(d.plan,i)}
+                if i>=7+blocks*5 {assert layer_z(p,i)==layer_z(d.plan,i-blocks*2)}
+            }
+            assert z==8000
+            let denied:Option<Vec<f64>>=try x1c_bounds(p,d.job)
+            assert denied.is_none()
+            let again:Option<()>=try apply_band(mut p,g)
+            assert again.is_none()
+        }
+        for g in [MixedGrid{},MixedGrid{after:0,blocks:1},MixedGrid{after:37,blocks:1},MixedGrid{after:1,blocks:6}] {
+            let p=d.plan.clone()
+            let denied:Option<()>=try apply_band(mut p,g)
+            assert denied.is_none()
+        }
+    }
+}
+
+test "mixed grid schedules every triangle against its physical midplane" {
+    provide {std.sys.Host} {
+        let d=mixed_fixture()?
+        apply_band(mut d.plan,MixedGrid{after:7,blocks:1})?
+        let refs=0u64
+        let idx=schedule(d.board,d.plan,d.plan.parts[0],mut refs)?
+        assert idx.bins.len()==42 && refs>0
+        assert micron(idx.bins[6].z)==1300 && micron(idx.bins[7].z)==1460
+        assert micron(idx.bins[11].z)==1940 && micron(idx.bins[12].z)==2100
+        let total=0u64
+        for b in idx.bins {
+            assert first_midplane(idx.bins,b.z)==b.index
+            assert first_midplane(idx.bins,b.z+0.000001)==b.index+1
+            let count=0u64
+            for f in idx.faces {
+                if f.a.z.min(f.b.z).min(f.c.z)<=b.z && f.a.z.max(f.b.z).max(f.c.z)>b.z {count+=1}
+            }
+            assert b.faces.len()==count
+            total+=count
+        }
+        assert total==refs
+    }
+}
+
+test "mixed grid keeps at least 200 microns clear above and below each support" {
+    provide {std.sys.Host} {
+        let d=mixed_fixture()?
+        let g=MixedGrid{after:7,blocks:1}
+        apply_band(mut d.plan,g)?
+        let s=Vec.new<Section>()
+        for i in 0..d.plan.layers {s.push(Section{index:i,paths:[],valid:true})}
+        let line=Stroke{a:XY{x:110.0,y:40.0},b:XY{x:110.0,y:60.0},kind:.Support}
+        for j in 3..d.plan.layers {
+            let i=j-gap_steps(g,j)
+            let gap=micron(layer_z(d.plan,j-1))-micron(layer_z(d.plan,i))
+            assert gap>=200 && gap<=320
+            assert micron(layer_z(d.plan,j-1))-micron(layer_z(d.plan,i+1))<200
+            s[j].paths=[4,108000,40000,112000,40000,112000,60000,108000,60000]
+            assert mixed_room(s,g,i,0).rows[52].is_empty()
+            assert mixed_clear([line.clone()],s,d.plan,i)?==1
+            assert !mixed_room(s,g,i+1,0).rows[52].is_empty()
+            let bad:Option<u64>=try mixed_clear([line.clone()],s,d.plan,i+1)
+            assert bad.is_none()
+            let paths=s[j].paths.clone()
+            s[j].paths.clear()
+            s[i+1].paths=move paths
+            assert !mixed_room(s,g,j,0).rows[52].is_empty()
+            let reverse:Option<u64>=try mixed_clear([line.clone()],s,d.plan,j)
+            assert reverse.is_none()
+            s[i+1].paths.clear()
+        }
+    }
+}
+
+fn mixed_readback(body:[u8],layers:u64,n:u64,g:MixedGrid,scripts:MachineScripts) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let footprint=FirstFootprint{}
+    let state=FilamentState{}
+    replay_schedule(body,layers,layers,n,scripts,WallLimit{},0.2,FinishAxis{},mut footprint,mut state,g)?
+}
+
+test "mixed grid replays the new height sequence and rejects tampered heights thickness or lifts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=mixed_fixture()?
+        let g=MixedGrid{after:7,blocks:1}
+        apply_band(mut d.plan,g)?
+        let sections=sections_for(d.board,d.job,mut d.plan)?
+        let support=mixed_support(sections[0],d.plan,d.job)
+        let issue=WallIssue{}
+        let timings=Timing{}
+        let scripts=replay_fixture()
+        let stats=run_supported(d.job,d.plan,sections,support,mut issue,mut timings,mut d.layers,mut d.spool,true,scripts,false)?
+        let body=std.text.from_utf8_slice(d.spool.view_of())?
+        let audit=mixed_readback(body,42,stats.strokes,g,scripts)?
+        assert audit.checked_layers==42 && audit.deposited_moves==stats.strokes
+        let wrong:Option<MotionAudit>=try mixed_readback(body,42,stats.strokes,MixedGrid{},scripts)
+        assert wrong.is_none()
+        for broken in [body.replace("; Z_HEIGHT: 1.52\n","; Z_HEIGHT: 1.6\n"),
+            body.replace("; LAYER_HEIGHT: 0.12\n","; LAYER_HEIGHT: 0.2\n"),
+            body.replace("G3 Z1.92 I1.217","G3 Z2 I1.217"),body.replace("G1 Z1.52\n","G1 Z1.6\n")] {
+            assert broken!=body
+            let bad:Option<MotionAudit>=try mixed_readback(broken,42,stats.strokes,g,scripts)
+            assert bad.is_none()
+        }
+    }
+}
+
+test "mixed grid accepts only an explicit experimental comparison and never a destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        assert tools_list().contains("mixed_band")
+        let o=arguments(["mixed-band","examples/coupon.stl","--start-z","1.4","--x","128","--y","126","--radius","60"])?
+        let missing:Option<MixedReport>=try mixed_band(o,"")
+        assert missing.is_none()
+        o.data.insert("experimental","true")
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let r=mixed_band(o,"")?
+            assert r.standard.layers==40 && r.trial.layers==42 && r.trial.top_mm==8.0
+            assert r.trial.band.rows.len()==6 && r.standard.band.rows.len()==4
+        }
+        o.data.insert("output","no.gcode")
+        let bad:Option<MixedReport>=try mixed_band(o,"")
+        assert bad.is_none()
+    }
+}

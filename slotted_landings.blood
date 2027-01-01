@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+fn contact_brim(name:str) -> bool {name=="landings" || name=="slotted_landings"}
+
+// Only place these optional tabs in a real pair of parallel bed ribs.
+// A 1.12 mm pitch leaves 60 microns of nominal air on either side.
+// The wall and the other tabs retain the ordinary 0.60 mm guard.
+fn bracketed_handle(a:XY,q:XY,ribs:Vec<WallMark>) -> bool {
+    let left=false
+    let right=false
+    for r in ribs {
+        let dx=micron(r.a.x)-micron(a.x)
+        if (dx!=560 && dx!= -560) || micron(r.a.x)!=micron(r.b.x) {continue}
+        let overlap=a.y.max(q.y).min(r.a.y.max(r.b.y))-a.y.min(q.y).max(r.a.y.min(r.b.y))
+        if overlap<1.0 {continue}
+        if dx<0 {left=true} else {right=true}
+        if left && right {return true}
+    }
+    false
+}
+
+fn slot_tip(p:XY,model:Vec<WallMark>,ribs:Vec<WallMark>,upper:Vec<WallMark>,support:Vec<WallMark>,
+    outline:Vec<Edge>,rim:Vec<WallMark>) -> Option<LandingTab> {
+    for sign in [-1.0f64,1.0] {
+        let u=XY{x:0.0,y:sign}
+        let a=landing_offset(p,u,3.04)
+        let b=landing_offset(p,u,-0.16)
+        let q=landing_offset(p,u,0.74)
+        if a.x<5.0 || a.x>249.0 || a.y.min(b.y)<23.0 || a.y.max(b.y)>248.0 ||
+           (a.x<19.0 && a.y.min(b.y)<31.0) {continue}
+        if !bracketed_handle(a,q,ribs) || winding(outline,q.x*1000.0,q.y*1000.0)!=0 {continue}
+        if tab_clearance(q,a,rim)<0.28 || tab_clearance(a,b,model)<0.60 {continue}
+        let handle=tab_clearance(q,a,upper)
+        let base=tab_clearance(a,b,ribs)
+        let next=tab_clearance(a,b,support)
+        if handle<0.54 || base<0.55999 || next<0.55999 {continue}
+        return .Some(LandingTab{handle:a,tip:b,bed_clearance_mm:base,upper_clearance_mm:next.min(handle)})
+    }
+    .None
+}
+
+// Walk the actual missing run, intersecting it with lane midlines.
+// Try the middle first, then the shoulders. Limit scoring to nine
+// candidates per pass even for a long arc crossing many lanes.
+fn slot_points(r:MissRun,w:WallPlane) -> Vec<XY> {
+    let points=Vec.new<XY>()
+    let g=rib_lanes(false)
+    let mid=landing_at(r,w,0.5)
+    for i in r.first_mark..=r.last_mark {
+        let a=if i==r.first_mark {r.start} else {w.trace.marks[i].a}
+        let b=if i==r.last_mark {r.end} else {w.trace.marks[i].b}
+        if (a.x-b.x).abs()<0.001 {continue}
+        let lo=lane_start(g,micron(a.x.min(b.x))-g.pitch/2)
+        let hi=lane_start(g,micron(a.x.max(b.x))-g.pitch/2+1)
+        for j in lo..hi {
+            let x=(lane_x(g,j)+g.pitch/2).to_f64()*0.001
+            let f=(x-a.x)/(b.x-a.x)
+            if f<0.0 || f>1.0 {continue}
+            let p=reach_point(tower_between(a,b,f))
+            let n=points.len()
+            if n>0 && dist(points[n-1],p)<0.001 {continue}
+            if n>=9 && dist(points[8],mid)<=dist(p,mid) {continue}
+            if n<9 {points.push(p)}
+            let k=points.len()-1
+            while k>0 && dist(points[k-1],mid)>dist(p,mid) {
+                points[k]=points[k-1]
+                k-=1
+            }
+            points[k]=p
+        }
+    }
+    move points
+}
+
+fn slot_landings(mut report:LandingTabs,mut bed:WallTrace,w:WallPlane,base:Layer,top:Vec<WallMark>,
+    support:Vec<WallMark>,outline:Vec<Edge>,rim:Vec<WallMark>) {
+    let model=tab_marks(base,false)
+    let ribs=tab_marks(base,true)
+    for t in report.tabs {model.push(WallMark{a:t.handle,b:t.tip})}
+    let open=MissRun{}
+    let score=landing_measure(bed,w,mut open)
+    for _ in 0..4u64 {
+        if score.longest_mm<4.0 {break}
+        let best=score.longest_mm+0.5*score.open_mm+0.1*score.miss_mm
+        let chosen:Option<LandingTab>=.None
+        for p in slot_points(score.longest,w) {
+            report.tried+=1
+            let .Some(tab)=slot_tip(p,model,ribs,top,support,outline,rim) else {continue}
+            let n=bed.marks.len()
+            bed.marks.push(WallMark{a:tab.handle,b:tab.tip})
+            let proposed=MissRun{}
+            let next=landing_measure(bed,w,mut proposed)
+            bed.marks.truncate(n)
+            if next.open_mm>score.open_mm+0.001 || next.longest_mm>score.longest_mm+0.001 ||
+                next.miss_mm>score.miss_mm-0.50 {continue}
+            let cost=next.longest_mm+0.5*next.open_mm+0.1*next.miss_mm
+            if cost<best {best=cost;chosen=.Some(tab)}
+        }
+        let .Some(tab)=chosen else {break}
+        let m=WallMark{a:tab.handle,b:tab.tip}
+        bed.marks.push(m)
+        model.push(m)
+        report.tabs.push(tab)
+        report.slotted+=1
+        report.contact_bound_mm2+=tab_capsule(0.904)
+        score=landing_measure(bed,w,mut open)
+    }
+    report.open_after_mm=score.open_mm
+    report.longest_after_mm=score.longest_mm
+    report.miss_after_mm=score.miss_mm
+}

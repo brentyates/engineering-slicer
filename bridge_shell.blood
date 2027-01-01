@@ -1,0 +1,199 @@
+namespace engineering_slicer
+
+// PrintObject::discover_vertical_shells on a fully solid, convex pocket.
+// Retain the square joins during opening, then trim to the support boundary.
+fn solid_shell(inside:Vec<XY>,pitch:f64) -> Vec<XY> {
+    let spacing=pitch.to_f32()*1.05f32
+    let narrow=0.5f32*0.65f32*spacing
+    let sparse=0.5f32*1.2f32*spacing
+    let over=0.2f32*spacing
+    let core=foot_wall(brim_miter(inside,10.0),narrow.to_f64())
+    let grown=corner_offset(core,(narrow+sparse).to_f64(),true)
+    let regular=foot_wall(grown,(sparse-over).to_f64())
+    single_ring(combine_grid(integer_ring(regular),integer_ring(inside),.Intersection,true))
+}
+
+// LayerRegion::process_external_surfaces and RegionExpansion.cpp.
+// Handle one open, straight contact with a solid shell.
+fn bridge_zone(area:Vec<XY>,lower:Vec<XY>,pitch:f64,shell:f64) -> Vec<XY> {
+    expanded_bridge(area,lower,pitch,shell,.Full)
+}
+
+@derive(std.Eq)
+enum BridgeWave { Full, Straight, Connected }
+
+fn expanded_bridge(area:Vec<XY>,lower:Vec<XY>,pitch:f64,shell:f64,wave:BridgeWave) -> Vec<XY> {
+    let expansion=(shell*2.0f64.sqrt()).to_f32()
+    // Five round expansions when the 0.05 mm seed fits in a quarter step.
+    if expansion<105000.0f32 || !brim_convex(lower) { return [] }
+    let increment=((expansion-5000.0f32)/5.0f32).to_f64()
+    let sup=brim_miter(lower,10.0)
+    let bridge=single_ring(combine_grid(integer_ring(area),integer_ring(sup),.Difference,true))
+    let contact=single_ring(combine_grid(integer_ring(area),integer_ring(sup),.Intersection,true))
+    if !brim_convex(bridge) || !brim_convex(contact) { return [] }
+    let seed=Vec.new<XY>()
+    for a in bridge {
+        for b in contact { if a.x==b.x && a.y==b.y { seed.push(a) } }
+    }
+    if seed.len()!=2 { return [] }
+    let inside=solid_shell(contact,pitch)
+    if !brim_convex(inside) { return [] }
+    // The source is square-offset, opened, then clipped as a polyline.
+    // Preserve short connected corners at the end of a partial wave.
+    let square=corner_offset(bridge,5000.0,true)
+    let shape=Vec.new<XY>()
+    // Start outside the clip region so one continuous contact does
+    // not split across the closing edge of the square offset.
+    let start=0u64
+    for j in 0..square.len() {
+        if inside_interval(square[j],square[j],inside).hi==0.0 {start=j;break}
+    }
+    for k in 0..square.len() {
+        let j=(start+k)%square.len()
+        let u=square[j]
+        let v=square[(j+1)%square.len()]
+        let portion=inside_interval(u,v,inside)
+        if wave!=.Connected && dist(u,v)*(portion.hi-portion.lo)<5000.0 { continue }
+        if portion.hi<=portion.lo { continue }
+        let first=clip_crossing(u,v,portion.lo)
+        let last=clip_crossing(u,v,portion.hi)
+        if shape.is_empty() {shape.push(first)}
+        else if dist(shape[shape.len()-1],first)>=1.0 {return []}
+        shape.push(last)
+    }
+    if shape.len()<2 || shape.len()>4 { return [] }
+    let corner=shape.len()>=3
+    if corner && (wave!=.Connected || !brim_convex(shape)) { return [] }
+    for index in 0..5u64 {
+        let expanded=round_contour(shape,increment,10000.0,index==0 && shape.len()>2)
+        shape=single_ring(combine_grid(integer_ring(expanded),integer_ring(inside),.Intersection,true))
+        if !brim_convex(shape) { return [] }
+    }
+    if wave==.Full && !diff(integer_ring(inside),integer_ring(shape)).is_empty() { return [] }
+    // Close the two polygons together. Expanding them independently keeps
+    // the intersections that determine both ends of the rectilinear path.
+    let radius=(0.55f32*0.65f32*1.05f32*pitch.to_f32()).to_f64()
+    let left=brim_miter(bridge,radius)
+    let right=brim_miter(shape,radius)
+    let combined=single_ring(combine_grid(integer_ring(left),integer_ring(right),.Union,true))
+    if corner {
+        bridge_crossings(mut combined,left,right)
+        bridge_crossings(mut combined,right,left)
+    }
+    join_tied_edges(mut combined,left,right)
+    join_tied_edges(mut combined,right,left)
+    if !corner { return foot_wall(combined,radius) }
+    // ClipperOffset::AddPath skips edges shorter than 0.005 of
+    // the expansion distance before recomputing the unit normals.
+    short_edges(mut combined,radius)
+    foot_wall(combined,radius)
+}
+
+fn short_edges(mut combined:Vec<XY>,radius:f64) {
+    let count=combined.len()
+    let cutoff=radius.abs()*0.005
+    while count>1 && dist(combined[count-1],combined[0])<cutoff { count-=1 }
+    let write=0u64
+    for j in 0..count {
+        if write>0 && dist(combined[write-1],combined[j])<cutoff { continue }
+        combined[write]=combined[j]
+        write+=1
+    }
+    combined.truncate(write)
+}
+
+// Clipper sorts active edges by the rounded X at each scanline. If
+// two overlapping edges remain tied to their next vertex, no crossing
+// is inserted. Follow the outgoing contour up to that shared endpoint.
+fn same_scan(a:XY,b:XY,c:XY,d:XY,y:f64) -> bool {
+    let x=a.x+((b.x-a.x)*(y-a.y)/(b.y-a.y)).round()
+    let z=c.x+((d.x-c.x)*(y-c.y)/(d.y-c.y)).round()
+    x==z
+}
+
+fn join_tied_edges(mut ring:Vec<XY>,first:Vec<XY>,second:Vec<XY>) {
+    scan_ties(mut ring,first,second,false)
+}
+
+fn scan_ties(mut ring:Vec<XY>,first:Vec<XY>,second:Vec<XY>,lower:bool) {
+    for i in 0..first.len() {
+        let a=first[i]
+        let b=first[(i+1)%first.len()]
+        for j in 0..second.len() {
+            let c=second[j]
+            let d=second[(j+1)%second.len()]
+            if !((a.y<c.y && c.y<b.y && b.y<d.y) || (a.y>c.y && c.y>b.y && b.y>d.y)) { continue }
+            if !same_scan(a,b,c,d,b.y) || !same_scan(a,b,c,d,c.y) { continue }
+            let lo=b.y.min(c.y)
+            let hi=b.y.max(c.y)
+            let tied=true
+            for p in ring {
+                if p.y>lo && p.y<hi && !same_scan(a,b,c,d,p.y) { tied=false;break }
+            }
+            if !tied { continue }
+            let written=0u64
+            let shared=false
+            for k in 0..ring.len() {
+                let p=ring[k]
+                if p.y>=lo && p.y<=hi && segment_distance_sq(p,b,c)<=1.0 {
+                    if shared { continue }
+                    shared=true
+                    ring[written]=if lower && c.y<b.y {c} else {b}
+                } else { ring[written]=p }
+                written+=1
+            }
+            ring.truncate(written)
+        }
+    }
+}
+
+// Clipper::BuildIntersectList compares rounded edge positions at each
+// scanline. Two nearly parallel descending edges can start tied, diverge,
+// then exchange order after another tie. IntersectPoint clamps the second
+// crossing to the last scanline visited before the exchange.
+fn bridge_crossings(mut ring:Vec<XY>,one:Vec<XY>,two:Vec<XY>) {
+    if ring.len()<4 { return }
+    for i in 0..one.len() {
+        let a=one[i]
+        let b=one[(i+1)%one.len()]
+        if a.y<=b.y { continue }
+        for j in 0..two.len() {
+            let c=two[j]
+            let d=two[(j+1)%two.len()]
+            if !(a.y>c.y && c.y>b.y && b.y>d.y) || !same_scan(a,b,c,d,c.y) { continue }
+            let u=(a.x-b.x)/(a.y-b.y)
+            let v=(c.x-d.x)/(c.y-d.y)
+            if u<=v || c.x+((b.y-c.y)*v).round()<=b.x { continue }
+            let cross=b.y+(c.x+(b.y-c.y)*v-b.x)/(u-v)
+            let higher=c.y
+            let lower=b.y
+            for p in ring {
+                if p.y>=c.y || p.y<=b.y || p.y==cross.round() { continue }
+                if p.y>cross && !same_scan(a,b,c,d,p.y) { higher=higher.min(p.y) }
+                if p.y<cross && same_scan(a,b,c,d,p.y) { lower=lower.max(p.y) }
+            }
+            if higher!=c.y && lower==b.y { continue }
+            for k in 0..ring.len() {
+                let mid=(k+1)%ring.len()
+                let end=(k+2)%ring.len()
+                if dist(ring[k],c)==0.0 && ring[mid].y==cross.round() && dist(ring[end],b)==0.0 {
+                    if higher==c.y {
+                        // The edges never reversed order at a scanline.
+                        // Retain the original boundary up to its endpoint.
+                        let w=0u64
+                        for m in 0..ring.len() {
+                            if m==k || m==mid { continue }
+                            ring[w]=ring[m]
+                            w+=1
+                        }
+                        ring.truncate(w)
+                        return
+                    }
+                    ring[k]=ring[mid]
+                    ring[mid]=XY{x:c.x+((lower-c.y)*v).round(),y:lower}
+                    return
+                }
+            }
+        }
+    }
+}

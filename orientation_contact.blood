@@ -1,0 +1,84 @@
+namespace engineering_slicer
+
+// Never rotate a slice-local selection onto a different feature. Use the
+// existing pin or design-specific comparison when those constraints apply.
+fn can_compare_contact(job:Job) -> bool {
+    job.machine=="x1c" && job.sample_layers==0 && job.roof_pins.is_empty() &&
+    job.pin_routes.is_empty() && job.roundness_holes.is_empty() &&
+    job.finish.speed==0 && job.finish_opening.is_empty() && job.zones.is_empty() &&
+    !job.intent.review.required && job.intent.features.is_empty() && job.intent.paths.is_empty()
+}
+
+// Keep every estimated row available for inspection. A warning suppresses
+// highlighting and automatic recommendations, never the user's manual axis.
+fn pose_contact_issue(p:OrientationCost) -> str {
+    if !p.walls.checked || p.layers==0 || p.walls.planes+1!=p.layers {return "incomplete wall check"}
+    if p.outline.attention {return outline_reason(p.outline)}
+    if p.bores.attention {return bore_issue(p.bores)}
+    if p.walls.attention || p.walls.isolated_mm>0.0 {return "isolated wall paths"}
+    if p.flow_excess>0 || p.wipe_excess>0 {return "motion limits exceeded"}
+    if p.tiny_base || p.repaired_bottom>0 || p.empty_top>0 || p.brim_skipped {return "review base or tip"}
+    if p.support_grams>0.0 && (!p.support_access.checked || p.support_access.unresolved || p.support_access.enclosed_moves>0) {
+        return "review support access"
+    }
+    ""
+}
+
+fn bore_issue(r:BoreReview) -> str {
+    if r.partial {return "incomplete round opening scan"}
+    for z in r.zones {
+        if !z.attention {continue}
+        if !z.measured {return "axis ${z.axis} missing wall evidence on layers ${z.first}–${z.last}"}
+        return "axis ${z.axis} opening Ø${mm3dp(z.opening_mm)} mm of ${mm3dp(z.section_mm)} mm · ${z.role} on layer ${z.tight_layer}"
+    }
+    "review round openings"
+}
+
+fn measure_contact(code:[u8],stats:Stats,sections:Vec<Vec<Section>>,mut row:OrientationCost) needs {std.sys.Stdio} fails {std.Malformed} {
+    let scene=SupportScene{gap:0.0,wall_contact:true,wall_audit:true}
+    observe_bores(mut scene.bores,sections)
+    let result=scan_support(code,mut scene)?
+    row.bores=finish_bores(scene.bores)
+    row.walls=summarize_walls(result.walls)
+    row.program_sha256=hex_digest(std.crypto.sha256(code))
+    row.flow_excess=stats.x1c_motion.flow.above_nominal
+    row.wipe_excess=stats.x1c_motion.wipes.above_limit
+    if stats.x1c_motion.checked_layers!=row.layers || stats.x1c_motion.flow.checked==0 {
+        row.exclusion="incomplete motion check"
+    } else {row.exclusion=pose_contact_issue(row)}
+}
+
+fn suggest_contact(mut r:OrientationReport) {
+    let best=r.poses.len()
+    r.recommended_up=""
+    for i in 0..r.poses.len() {
+        let p=r.poses[i]
+        if !pose_allowed(p) || !p.frontier || !pose_contact_issue(p).is_empty() {continue}
+        if best==r.poses.len() {best=i;continue}
+        let b=r.poses[best]
+        if p.load_z_fraction<b.load_z_fraction || (p.load_z_fraction==b.load_z_fraction &&
+           (pose_cost(p,"time")<pose_cost(b,"time") ||
+            (pose_cost(p,"time")==pose_cost(b,"time") && pose_cost(p,"material")<pose_cost(b,"material")))) {best=i}
+    }
+    if best==r.poses.len() {
+        r.warnings.push("No axis passed the outline, opening, wall, motion, base and process checks. Review individual poses.")
+    } else {
+        r.recommended_up=r.poses[best].orientation.clone()
+    }
+    r.warnings.push("Suggested axis favors lower vertical load fraction, then time and total PLA. Wall contact estimates use zero vertical gap. Inspect bridges, supports and the saved project separately.")
+}
+
+fn contact_detail(p:OrientationCost) -> str {
+    let s=""
+    if p.walls.attention {
+        s.push(" · ${mm3dp(p.walls.isolated_mm)} mm isolated · longest ${mm3dp(p.walls.longest_mm)} mm on layer ${p.walls.layer}")
+    } else if p.walls.checked && p.walls.planes+1==p.layers {
+        s.push(if p.walls.planes>0 {" · no isolated walls detected"} else {" · bed layer only"})
+    }
+    let opening=if p.bores.attention {bore_issue(p.bores)} else {""}
+    if !opening.is_empty() {s.push(" · ${safe(opening)}")}
+    else if p.bores.checked {s.push(" · ${p.bores.zones.len()} vertical opening sections checked")}
+    if p.flow_excess>0 || p.wipe_excess>0 {s.push(" · ${p.flow_excess} flow and ${p.wipe_excess} wipe warnings")}
+    if !p.exclusion.is_empty() && p.exclusion!=opening && !p.walls.attention && !p.outline.attention {s.push(" · ${safe(p.exclusion)}")}
+    move s
+}

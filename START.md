@@ -1,0 +1,30 @@
+# Build and run the Mac app
+
+Build the command-line executable first using the [quick start](README.md). You can work directly with the executable or make a local app bundle. Run the following in the source root with a fresh build directory. The ad hoc signature is intended for your own local build.
+
+```sh
+app="build/Engineering Slicer.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp build/engineering-slicer "$app/Contents/MacOS/"
+cp packaging/Info.plist "$app/Contents/"
+cp packaging/EngineeringSlicer.icns examples/coupon.stl LICENSE NOTICE.md "$app/Contents/Resources/"
+cp -R notices "$app/Contents/Resources/"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+"$app/Contents/MacOS/engineering-slicer" preflight
+open "$app"
+```
+
+Only one window owns the live session. Close any earlier window after saving your project. A terminal environment variable may be unavailable when you start the app from Finder. Launch its executable from the terminal if you need a custom Studio path.
+
+## Check two parts
+
+Use [the rail exercise](validation/process207/README.md). The **Process** panel sets plate defaults. The **Objects** panel lists individual parts. A dot marks an override. In **Edit part**, a highlighted **Plate** means the value follows the plate. Type a number to override it. **Use plate** clears both overrides. Changes invalidate the previous slice.
+
+**Fit part** centers the selected instance. **Show infill** zooms to its busiest sparse infill layer and keeps all plate paths available. The model mass excludes bed adhesion, support, purge and startup. Wall and sparse-fill masses are subsets of the model mass.
+
+## Inspect the result
+
+Use **Check project** after every slice. A changed plate invalidates its previous export check. **Compare G-code** reports a byte comparison independently from **Compare wall contact**. For the latter, use the same placed geometry and turn off automatic arrangement in Studio. An XY warning disables the overlay. Purple lines are external wall centerlines. Orange indicates a projected deficit in the model outline. A pink marker locates a skipped loop.
+
+Save editable projects with **Save project**. Engineering Slicer stores per-part process choices in its own project metadata. A third-party editor may drop those choices. Keep an original copy. A checked printer archive is separate from the editable project. A motion or geometry warning is a reason to investigate before physical use. There is no command here to contact or start a printer.

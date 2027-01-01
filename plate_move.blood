@@ -1,0 +1,181 @@
+namespace engineering_slicer
+
+// Positions are one-based while a gesture is active. No triangle arrays or
+// planned toolpaths are copied into the transient preview.
+struct PlateDrag {
+    number:u64=0,revision:u64=0,center:XY=XY{x:0.0,y:0.0}
+    moved:bool=false,warning:str=""
+}
+
+fn model_at(d:Desk,x:f64,y:f64) -> u64 {
+    if d.preview {return 0}
+    let cam=projection(d.camera,d.job,d.plan,false)
+    let hit=0u64
+    let nearest= -1e30f64
+    for i in 0..d.plan.parts.len() {
+        let p=d.plan.parts[i]
+        for t in d.board.assets[p.item.source].faces {
+            let a=screen(cam,locate(t.a,p))
+            let b=screen(cam,locate(t.b,p))
+            let c=screen(cam,locate(t.c,p))
+            if x<a.x.min(b.x).min(c.x) || x>a.x.max(b.x).max(c.x) ||
+               y<a.y.min(b.y).min(c.y) || y>a.y.max(b.y).max(c.y) {continue}
+            // Same orthographic depth and tie break as facet(). A hole or
+            // an empty portion of a bounding box cannot select the object.
+            let det=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+            if det.abs()<1e-9 {continue}
+            let u=((x-a.x)*(c.y-a.y)-(y-a.y)*(c.x-a.x))/det
+            let v=((y-a.y)*(b.x-a.x)-(x-a.x)*(b.y-a.y))/det
+            if u< -1e-8 || v< -1e-8 || u+v>1.00000001 {continue}
+            let depth=a.z+u*(b.z-a.z)+v*(c.z-a.z)
+            if depth>=nearest {hit=i+1;nearest=depth}
+        }
+    }
+    hit
+}
+
+fn center_warning(d:Desk,i:u64,at:XY) -> str {
+    let p=d.plan.parts[i]
+    let left=at.x-p.size.x*0.5
+    let front=at.y-p.size.y*0.5
+    if !in_bounds(d.job,left,front,p.size.x,p.size.y) {return "Outside printable area"}
+    if d.machine=="x1c" && left-margin_mm(d.job)<18.0 && front-margin_mm(d.job)<28.0 {return "Too near front cutter"}
+    for j in 0..d.plan.parts.len() {
+        if i!=j && too_close(d.job,p,d.plan.parts[j],at.x,at.y) {return "Too close to part ${j+1}"}
+    }
+    ""
+}
+
+fn parse_center(raw:str) -> XY fails {std.Malformed} {
+    let pair=raw.split(",")
+    if pair.len()!=2 || raw.len()>64 {fail std.Malformed{at:0}}
+    let x=std.num.parse_f64(pair[0])?
+    let y=std.num.parse_f64(pair[1])?
+    if !(x>=0.0 && x<=500.0 && y>=0.0 && y<=500.0) {fail std.Malformed{at:0}}
+    XY{x,y}
+}
+
+fn move_center(mut d:Desk,i:u64,at:XY) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if d.preview || i>=d.plan.parts.len() || !center_warning(d,i,at).is_empty() {return false}
+    let dx=at.x-d.plan.parts[i].center_x
+    let dy=at.y-d.plan.parts[i].center_y
+    if dx.abs().max(dy.abs())<0.000001 {return false}
+    let state=snapshot(d)
+    state.items[i].dx+=dx
+    state.items[i].dy+=dy
+    state.active=i
+    apply_change(mut d,move state,"Part ${i+1}   ·   X ${mm3dp(at.x)}   Y ${mm3dp(at.y)} mm",true)?
+    true
+}
+
+fn plate_camera() -> Camera {Camera{whole:true,orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}}
+
+fn begin_pointer(mut s:Workbench,x:f64,y:f64,left:bool) {
+    s.x=x;s.y=y;s.drag=PlateDrag{}
+    s.button=if left {1} else {2}
+    if left && (s.editing_xy || s.draft.pending) {s.button=0;return}
+    if !left || s.d.preview || !s.confirm.is_empty() || !s.d.choice.bytes.is_empty() {return}
+    s.button=4
+    if s.place_mode {
+        let hit=model_at(s.d,x+720.0,y+540.0)
+        if hit==0 {s.button=0;return}
+        let p=s.d.plan.parts[hit-1]
+        s.drag=PlateDrag{number:hit,revision:s.revision,center:XY{x:p.center_x,y:p.center_y}}
+    }
+}
+
+fn slide_part(mut s:Workbench,x:f64,y:f64) {
+    let i=s.drag.number-1
+    let cam=projection(s.d.camera,s.d.job,s.d.plan,false)
+    let p=s.d.plan.parts[i]
+    let step=if s.fine_move {0.1} else {1.0}
+    let dx=(x-s.x)/cam.scale
+    let dy=(s.y-y)/(cam.scale*cam.st)
+    let at=XY{x:((p.center_x+dx*cam.c+dy*cam.s)/step).round()*step,
+              y:((p.center_y-dx*cam.s+dy*cam.c)/step).round()*step}
+    s.drag.center=at
+    s.drag.moved=true
+    s.drag.warning=center_warning(s.d,i,at)
+}
+
+fn pointer_motion(mut s:Workbench,x:f64,y:f64) {
+    if s.button==4 {
+        if !s.drag.moved && (x-s.x).abs().max((y-s.y).abs())<5.0 {return}
+        if s.drag.number>0 {
+            slide_part(mut s,x,y)
+            s.events.push(LiveAction{action:"drag-frame"})
+            return
+        }
+        s.button=1
+    }
+    if s.button==1 || s.button==2 {
+        let mode=if s.button==1 {"orbit"} else {"pan"}
+        let dx=(x-s.x).round().to_i64()
+        let dy=(y-s.y).round().to_i64()
+        if dx!=0 || dy!=0 {s.events.push(LiveAction{action:mode,value:"$dx,$dy,0"})}
+        s.x+=dx.to_f64();s.y+=dy.to_f64()
+    }
+}
+
+fn end_pointer(mut s:Workbench,x:f64,y:f64,cancel:bool) {
+    if s.button==4 && !cancel && !s.d.preview {
+        let far=(x-s.x).abs().max((y-s.y).abs())>=5.0
+        if s.drag.number>0 && (s.drag.moved || far) {
+            slide_part(mut s,x,y)
+            let at=s.drag.center
+            let n=s.drag.number
+            let p=s.d.plan.parts[n-1]
+            if !s.drag.warning.is_empty() {s.notice="${s.drag.warning} · Kept previous placement"}
+            else if (at.x-p.center_x).abs().max((at.y-p.center_y).abs())>=0.000001 {
+                s.events.push(LiveAction{action:"drop",value:"$n,${mm3dp(at.x)},${mm3dp(at.y)}",revision:s.drag.revision})
+            }
+        } else if !far {
+            let hit=if s.drag.number>0 {s.drag.number} else {model_at(s.d,x+720.0,y+540.0)}
+            if hit>0 {s.events.push(LiveAction{action:"select",value:"$hit",revision:s.revision})}
+        }
+    }
+    if s.drag.number>0 {s.events.push(LiveAction{action:"drag-end"})}
+    s.button=0
+    s.drag=PlateDrag{}
+}
+
+fn center_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    let p=s.d.plan.parts[s.d.active]
+    let x=mm3dp(p.center_x)
+    let y=mm3dp(p.center_y)
+    heading(mut v,"position","PART CENTER   /   mm")
+    if s.drag.number>0 {
+        caption(mut v,"moving","X  ${mm3dp(s.drag.center.x)}      Y  ${mm3dp(s.drag.center.y)}",15.0,0x77edbd)
+        if !s.drag.warning.is_empty() {caption(mut v,"drag-warning",s.drag.warning,13.0,0xff9069)}
+    } else if s.place_mode {
+        let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0x0e1921,1.0)),color:.Some(ui.Color.from_rgb(0xf0f6fb,1.0)),
+            pad:ui.Insets.xy(7.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
+        let spec=ui.FieldSpec{w:.Fixed{pt:79.0},h:.Fixed{pt:31.0},style}
+        v.row("centers",ui.Box{gap:6.0,align:.Center}) {mut v =>
+            caption(mut v,"x-label","X")
+            v.field("x-center","X center",if s.editing_xy {s.draft_x.clone()} else {x.clone()},spec,|move val| .Command("edit-x",move val))
+            caption(mut v,"y-label","Y")
+            v.field("y-center","Y center",if s.editing_xy {s.draft_y.clone()} else {y.clone()},spec,|move val| .Command("edit-y",move val))
+        }
+        v.row("move-options",ui.Box{gap:6.0,align:.Center}) {mut v =>
+            if s.editing_xy {
+                action_button(mut v,"apply-xy","Apply",true)
+                action_button(mut v,"reset-xy","Cancel")
+            } else {
+                action_button(mut v,"snap",if s.fine_move {"Snap  0.1 mm"} else {"Snap  1 mm"})
+                action_button(mut v,"move-tool","Done",true,"","finish")
+            }
+        }
+    } else {caption(mut v,"current","X  $x      Y  $y",14.0,0x77edbd)}
+}
+
+@derive(std.Json)
+struct PlacementError {ok:bool=false,error:str}
+
+fn placement_error(d:Desk,value:str) -> str {
+    let parsed:Option<XY>=try parse_center(value)
+    let .Some(at)=parsed else {return "Enter a plate center as X,Y in millimeters."}
+    let p=d.plan.parts[d.active]
+    if (at.x-p.center_x).abs().max((at.y-p.center_y).abs())<0.000001 {return "Part is already at this center."}
+    center_warning(d,d.active,at)
+}
