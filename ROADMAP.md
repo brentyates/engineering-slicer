@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 317
+## Evidence at Build 318
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Batch plate assembly](README.md#assemble-several-files-as-plates) uses the file picker or Finder paste, supports single-step undo when appending and preserves independent settings. [Case 74](validation/everyday218/assemble.blood) compares three saved programs to CLI, MCP and isolated live results. | Finder drag and drop, combining saved workspaces with existing history and physical print checks. |
 | [Fixed infill](lattice.blood) adds Aligned Rectilinear, Triangles and Tri-hexagon. [Case 73](validation/everyday218/lattice.blood) checks every archived sparse stroke, compares CLI, MCP and live edits and restores Grid. | Measure strength and buildup at crossings, add overlap control and evaluate small pockets. |
 | [Isolated wall review](README.md#inspect-an-isolated-wall) traces the longest gap in Preview. [Case 16](validation/everyday218/rails.blood) distinguishes the wider opening below part 2 on L21, flips the linked pair and undoes the flip. | Inspect every gap, handle noncircular steps and verify the alternative pose on hardware. |
 | [Height ranges](README.md#reinforce-a-height-range) assign wall count and sparse density per copy. [Case 72](validation/everyday218/height_ranges.blood) checks 400 layers and a separate dense layer below the added walls. | Validate strength and finish. The bolt rail still flags isolated walls on layer 21. Arbitrary modifier volumes and further settings remain open. |

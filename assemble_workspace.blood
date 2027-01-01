@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct AssembledPlate {
+    number:u64,name:str,parts:u64,source_sha256:str,input_sha256:str,pattern:str
+}
+
+@derive(std.Json)
+struct AssemblyReport {
+    plates:Vec<AssembledPlate>=[],active_plate:u64=1,saved:bool=false,workspace_sha256:str=""
+    note:str="Independent plates. Check the workspace before export. No print or printer connection."
+}
+
+fn plate_input(path:str) -> bool {
+    let lower=std.text.lower(path)
+    lower.ends_with(".stl") || lower.ends_with(".obj") || (lower.ends_with(".3mf") && !lower.ends_with(".gcode.3mf"))
+}
+
+// Start each file from a fresh ordinary job. A previous plate's process,
+// overrides and experimental flags must never leak into the following mesh.
+fn read_plate_set(paths:Vec<str>,names:Vec<str>,mut report:AssemblyReport,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+    -> OpenPlates needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.json.Bad,std.sys.IoError,zip.Error} {
+    let n=paths.len()
+    if n<2 || n>PLATE_LIMIT || (!names.is_empty() && names.len()!=n) ||
+        report.active_plate==0 || report.active_plate>n {reject_input("Use 2–12 files, one name per plate and a valid active plate.")?}
+    let result=OpenPlates{active:report.active_plate-1,names:[],desks:[]}
+    for i in 0..n {
+        let path=paths[i]
+        check_worker_cancel(signal)?
+        post_slice_progress(signal,4*i+1)
+        if !plate_input(path) {reject_input("Plate ${i+1} needs an STL, OBJ or editable 3MF.")?}
+        let leaf=leaf_name(path)
+        let stem=leaf[..leaf.len()-4]
+        let name=if !names.is_empty() {names[i].clone()} else if valid_plate_name(stem) {stem.clone()} else {"Plate ${i+1}"}
+        if !valid_plate_name(name) {reject_input("Invalid name for plate ${i+1}.")?}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,RECOVERY_PAYLOAD_LIMIT)?
+        let hash=hex_digest(std.crypto.sha256(bytes))
+        check_worker_cancel(signal)?
+        post_slice_progress(signal,4*i+2)
+        let d=new_plate_desk()?
+        load_document_control(mut d,Upload{name:leaf.clone(),bytes:std.bytes.Bytes.into_vec(move bytes)},false,false,false,signal)?
+        if !d.choice.bytes.is_empty() || !can_store_plate(d) {
+            reject_input("Plate ${i+1} needs an ordinary single-spool X1C model. Open Studio projects separately to choose a plate.")?
+        }
+        check_worker_cancel(signal)?
+        post_slice_progress(signal,4*i+3)
+        // Native reload is session-only. Workspaces never retain the path.
+        if signal.is_some() && d.board.assets.len()==1 && !std.text.lower(path).ends_with(".3mf") {
+            d.board.assets[0].disk=MeshDisk{path:path.clone(),sha256:hash.clone()}
+        }
+        d.camera.orbit=true
+        cache_input(mut d)
+        let .Some(copy)=workspace_copy(d) else {fail std.Malformed{at:i}}
+        let size=checkpoint_metadata(copy.header).len()
+        result.staged_bytes+=copy.used+size+128
+        if size>8388608 || result.staged_bytes+67584>RECOVERY_PAYLOAD_LIMIT {reject_input("The combined plates exceed the workspace limit.")?}
+        report.plates.push(AssembledPlate{number:i+1,name:name.clone(),parts:d.board.items.len(),
+            source_sha256:move hash,input_sha256:d.input_sha256.clone(),pattern:d.job.pattern.clone()})
+        result.names.push(move name)
+        result.desks.push(move d)
+        post_slice_progress(signal,4*i+4)
+    }
+    check_worker_cancel(signal)?
+    move result
+}
+
+fn assemble_workspace(o:Options,root:str) -> AssemblyReport needs {std.sys.Fs,std.sys.Stdio}
+    fails {std.Malformed,std.json.Bad,std.sys.IoError,zip.Error} {
+    for key in o.data.keys_view() {
+        if !among(["model","add","names","active_plate","output"],key) {reject_input("Workspace inputs use their own settings.")?}
+    }
+    let names=std.json.decode<Vec<str>>(opt(o,"names","[]"))?
+    let more=std.json.decode<Vec<str>>(opt(o,"add","[]"))?
+    if more.is_empty() || more.len()>=PLATE_LIMIT || (o.data.contains("names") && names.len()!=more.len()+1) {
+        reject_input("Use 2–12 models and supply one name per plate when naming tabs.")?
+    }
+    let active=integer(o,"active_plate",1,1,more.len()+1)?
+    let report=AssemblyReport{active_plate:active}
+    let paths:Vec<str>=[scoped(root,opt(o,"model",""))?]
+    for name in more {paths.push(scoped(root,name)?)}
+    let path=if o.data.contains("output") {studio_workspace_path(root,opt(o,"output",""))?} else {""}
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let data=read_plate_set(paths,names,mut report,signal)?
+    let bytes=studio_workspace_bytes(data)?
+    let reopened=decode_plates(bytes.view_of())?
+    if reopened.active!=data.active || reopened.names!=data.names || reopened.desks.len()!=paths.len() {fail std.Malformed{at:0}}
+    for i in 0..paths.len() {
+        if input_identity(reopened.desks[i])!=report.plates[i].input_sha256 {reject_input("Workspace round trip changed plate ${i+1}.")?}
+    }
+    report.workspace_sha256=hex_digest(std.crypto.sha256(bytes))
+    if !path.is_empty() {
+        let saved=publish_verified_save(path,bytes,"",.None,true,true)?
+        if !(saved is .Durable) {reject_input("Could not confirm a new workspace file.")?}
+        let disk=std.sys.Fs.read_regular_bounded_nofollow(path,bytes.len())?
+        if !std.bytes.eq(bytes,disk) {reject_input("Saved workspace verification failed.")?}
+        report.saved=true
+    }
+    move report
+}

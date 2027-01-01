@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+test "assemble tabs shares native multiple selection with editable and plain inputs" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("tabs-desk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        let original=input_identity(s.d)
+        let post=std.path.resolve("examples/Post.obj")?
+        let custom="$root/Many walls.3mf"
+        let d=workspace_for(post,arguments(["studio",post.clone(),"--plate","supertack","--orientation","z","--walls","5","--pattern","triangles"])?)?
+        std.sys.Fs.write_atomic(custom,model_archive(d.board,d.plan,d.job)?)?
+        let files:Vec<str>=[custom.clone(),post.clone()]
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(files.clone()))
+        file_dialog(mut s,"plate-add")?
+        assert s.slice_job.file_count==2 && s.slice_job.kind=="plate-add-many" && finish_test_trial(mut s)
+        assert current_plate(s)==2 && plate_count(s)==3 && marked_plates(s)==[2u64,3u64]
+        assert s.d.job.walls==5 && s.d.job.pattern=="triangles" && s.plates.changes.len()==1
+        assert workspace_plate_label(s,2)=="Many walls" && s.dirty && !inspect_live(s,1).contains(root)
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"3"},false)?
+        assert s.d.board.assets[0].disk.path==post
+        assert s.d.job.walls==2 && s.d.job.pattern=="grid" && workspace_plate_label(s,3)=="Post"
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let reopened=decode_plates(encode_plates(copy)?)?
+        assert reopened.desks[2].board.assets[0].disk.path.is_empty()
+        assert reopened.desks.len()==3 && reopened.desks[1].job.walls==5 && reopened.desks[2].job.walls==2
+        assert desktop_action(mut s,LiveAction{action:"plate-undo"},false)?
+        assert live_target(s)==target && plate_count(s)==1 && !s.dirty && input_identity(s.d)==original
+        assert !workspace_open(s) && s.plates.parked.is_empty()
+        assert queue_import(mut s,files,"plate-add-many",true) && finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        assert !can_undo_plate(s) && !desktop_action(mut s,LiveAction{action:"plate-undo"},false)?
+        assert plate_count(s)==3 && s.d.job.walls==4
+    }
+}
+
+test "assemble tabs refuses partial imports, stale targets, cancellation and over-capacity requests" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        let p=std.path.resolve("examples/bolt-rail.obj")?
+        let paths:Vec<str>=[p.clone(),std.path.resolve("examples/Post.obj")?]
+        let target=live_target(s)
+        let initial=input_identity(s.d)
+        assert !queue_import(mut s,[p.clone()],"plate-add-many",true)
+        assert !queue_import(mut s,Vec.filled<str>(12,p.clone()),"plate-add-many",true)
+        assert !queue_import(mut s,[p.clone(),"/tmp/job.gcode.3mf"],"plate-add-many",true)
+        assert queue_import(mut s,[p.clone(),"$p/missing.obj"],"plate-add-many",true)
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="failed" && s.notice.contains("File 2")
+        assert queue_import(mut s,paths,"plate-add-many",true)
+        let worker=poll_slice(mut s,.None)
+        assert cancel_slice(mut s,false)
+        drain_test_import(mut s,move worker)
+        assert s.slice_job.phase=="cancelled"
+        assert queue_import(mut s,paths,"plate-add-many",true)
+        let pending=poll_slice(mut s,.None)
+        s.connected=false
+        drain_test_import(mut s,move pending)
+        assert s.slice_job.phase=="superseded"
+        s.connected=true
+        assert target==live_target(s) && initial==input_identity(s.d) && !s.dirty
+        assert !workspace_open(s) && s.plates.parked.is_empty() && s.plates.changes.is_empty()
+    }
+}
+
+test "assemble tabs on a clean blank project uses no placeholder and Finder can choose separate tabs" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let files:Vec<str>=[std.path.resolve("examples/coupon.stl")?,std.path.resolve("examples/Post.obj")?]
+        let s=blank_test_plate()?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(files.clone()))
+        file_dialog(mut s,"open")?
+        assert finish_test_trial(mut s)
+        assert s.dirty && plate_count(s)==2 && current_plate(s)==1 && workspace_plate_label(s,1)=="coupon"
+        assert s.plates.changes.is_empty() && workspace_dirty(s) && s.project_path.is_empty()
+        s.finder.paths=files.clone()
+        assert finder_can_add(s) && finder_new_plate(s)
+        finder_command(mut s,"finder-plate")
+        assert finish_test_trial(mut s) && marked_plates(s)==[3u64,4u64]
+        assert desktop_action(mut s,LiveAction{action:"plate-undo"},false)?
+        assert s.plates.sources==files
+        assert s.dirty && marked_plates(s).is_empty() && plate_count(s)==2 && current_plate(s)==1
+        s.finder.paths=[files[0].clone(),"/tmp/saved.3mf"]
+        assert !finder_can_add(s) && finder_new_plate(s)
+        let blank=blank_test_plate()?
+        assert desktop_action(mut blank,LiveAction{action:"set",value:"walls=6"},false)?
+        assert !queue_import(mut blank,files,"plate-add-many",false)
+    }
+}
+
+test "assemble tabs validates all MCP paths and rejects overwrites and bad settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("tabs-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.write_atomic("$root/post.obj",std.sys.Fs.read("examples/Post.obj")?)?
+        let raw=r#"{"model":"post.obj","add":["post.obj"],"names":["A","B"],"active_plate":2}"#
+        let preview=call_tool("assemble_workspace",std.json.Value.parse(raw)?,root)
+        assert preview.contains(r#""saved":false"#) && !preview.contains(root)
+        let saved=assemble_workspace(arguments(["assemble-workspace","post.obj","--add","post.obj","--active-plate","2",
+            "--names",r#"["A","B"]"#,"-o","Pair.esplates"])?,root)?
+        assert saved.saved && saved.plates.len()==2 && preview.contains(saved.workspace_sha256)
+        let path="$root/Pair.esplates"
+        let (workspace,digest)=open_plates_file(path)?
+        assert saved.workspace_sha256==digest && workspace.names==["A","B"] && workspace.active==1
+        for args in [r#"{"add":["post.obj"],"output":"Pair.esplates"}"#,r#"{"add":["../post.obj"]}"#,
+            r#"{"add":["post.obj"],"names":["one"]}"#,r#"{"add":["post.obj"],"names":["Bad/name","B"]}"#,
+            r#"{"add":["post.obj"],"active_plate":3}"#,r#"{"add":["post.obj"],"walls":9}"#,
+            r#"{"add":["post.obj"],"output":"../outside.esplates"}"#,r#"{"add":["post.obj"],"output":"bad.3mf"}"#,
+            r#"{"add":["post.obj"],"active_plate":"2"}"#,r#"{"add":["post.obj","missing.obj"],"output":"Absent.esplates"}"#,
+            r#"{"add":"[\"post.obj\"]"}"#] {
+            let json=args.replace("{",r#"{"model":"post.obj","#)
+            let reply=call_tool("assemble_workspace",std.json.Value.parse(json)?,root)
+            assert reply.contains(r#""isError":true"#) && !reply.contains(root)
+        }
+        assert save_destination("$root/Absent.esplates")?.is_none()
+        assert hex_digest(std.crypto.sha256(std.sys.Fs.read(path)?))==digest
+    }
+}

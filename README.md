@@ -57,8 +57,9 @@ For a file already selected in Finder, press **⌘C**, switch to Engineering Sli
 - **Open** replaces the project with one STL, OBJ, editable 3MF or .esplates workspace. Unsaved changes require a separate confirmation.
 - **Add to current plate** adds one or more STL or OBJ files together. The plate limit is 64 objects. Undo removes the batch.
 - **Add as new plate** keeps the existing plates and opens one model or project in another tab when the workspace supports it.
+- For several files, choose **Add N plates** to put each STL, OBJ or editable Engineering Slicer 3MF on a [separate tab](#assemble-several-files-as-plates).
 
-The list holds up to ten distinct file paths in `~/Library/Application Support/Engineering Slicer/Recent`. Successful ordinary opens and verified editable saves update it. The starter sample, model additions, printer exports and failed imports do not. The app reads copied file URLs only when you request a paste. Text paths, mixed project batches and sliced G-code archives are excluded. Finder drag and drop is still unavailable.
+The list holds up to ten distinct file paths in `~/Library/Application Support/Engineering Slicer/Recent`. Successful ordinary opens and verified editable saves update it. The starter sample, model additions, printer exports and failed imports do not. The app reads copied file URLs only when you request a paste. Text paths, workspace batches and sliced G-code archives are excluded. Finder drag and drop is still unavailable.
 
 ## Get a sliced file for the X1C
 
@@ -280,6 +281,25 @@ Click a tab to return to its camera, layer, settings and undo history. A star ma
 **Save project** writes an editable 3MF for a standalone plate or an Engineering Slicer `.esplates` file for a workspace with up to 12 plates. **Save plate as 3MF…** makes a separate editable copy and leaves workspace changes unsaved. Export applies to the active checked plate. Reopen a workspace with **Open** or `engineering-slicer studio FILE.esplates`. It restores the active tab, order, names, parts, settings and per-plate edit histories. Slice and check again after opening.
 
 Workspaces support ordinary single-spool X1C 0.4 mm plates in slot 1. The file is limited to 160 MiB total, with the recovery limits per plate. Workspace saves and recovery require every retained edit to fit. Imported custom scripts, protected Studio settings, experimental jobs and multi-slot history can prevent saving. In that case keep the window open and save individual 3MF copies. Studio cannot open the workspace format.
+
+### Assemble several files as plates
+
+From a clean empty bed, choose **Open** and select several files to start a new workspace. In an existing project choose **Plates → + Add plate…** to append several tabs in one operation. You can also [paste from Finder](#open-recent-files-and-paste-from-finder). Choose **Add to current plate** for several meshes on a shared bed or **Add N plates** for separate beds. The total limit is 12 tabs.
+
+Each selected file becomes an independent plate. Engineering Slicer 3MFs retain their saved process and placement. Raw STL and OBJ files in a batch start with fresh X1C SuperTack PLA defaults. Review orientation and speed limits before slicing. For Studio files that require a choice, open each separately. Exclude sliced archives, experimental projects and existing workspaces from the batch. If any file fails, the open project stays intact.
+
+After appending, **Slice selected** checks just the new tabs. Use **Undo plate change** to remove the batch together before editing it. The older tabs keep their history and checked previews. Starting from an empty bed creates a new unsaved document. Use **Save project** to keep it.
+
+To prepare a workspace offline, use the same order as the desired tabs. Repeat `--add` for each additional file. Optional names replace the default file stems. Select a starting tab with `--active-plate` (one-based, default 1). Omit `-o` to check the assembly in memory. A save requires a new filename.
+
+```sh
+build/engineering-slicer assemble-workspace examples/coupon.stl \
+  --add examples/step.obj --add examples/Post.obj \
+  --names '["Coupon","Step","Post"]' --active-plate 2 -o Parts.esplates
+build/engineering-slicer check-workspace Parts.esplates
+```
+
+The assembly report includes the source and slice-input hashes for each tab. A successful assembly establishes that the inputs survived the round trip. Read each plate's check and review warnings before considering export. [MCP and live commands](LIVE.md#assemble-independent-files).
 
 ### Delete or restore a plate
 

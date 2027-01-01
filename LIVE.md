@@ -115,7 +115,7 @@ For a restart check, copy the target at revision 1, close the clean window, then
 
 ## Follow an import
 
-Use the local live CLI to choose files. `open`, `add`, `add-many`, `preview-replace`, `preview-replace-source`, `replace` and `replace-source` wait in the client while the window works. Append `-start` to return the queued job immediately. With either form, send the current revision and target. Only the user can confirm replacing unsaved work. An AI open on a dirty plate is refused.
+Use the local live CLI to choose files. `open`, `add`, `add-many`, `plate-add-many`, `preview-replace`, `preview-replace-source`, `replace` and `replace-source` wait in the client while the window works. Append `-start` to return the queued job immediately. With either form, send the current revision and target. Only the user can confirm replacing unsaved work. An AI open on a dirty plate is refused.
 
 ```sh
 build/engineering-slicer live open-start "examples/bolt-rail.obj" "$revision" "$target"
@@ -258,6 +258,7 @@ A processed request does not imply that project checks passed.
 | reload, reload-source | Review a bound STL or OBJ from this session. No value or path. Select one instance first. Append -start to queue without waiting. |
 | preview-replace, preview-replace-source | Local CLI only. Stage the single or linked mesh revision for review in the window. The import finishing does not apply the edit. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
+| plate-add-many | Local CLI only. Supply a JSON array of paths to append independent tabs. See [workspace assembly](#assemble-independent-files). |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
 | compare-file, compare-file-start | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
 | compare-walls, compare-walls-start | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
@@ -815,6 +816,24 @@ tool_timeout_sec = 300
 The [OpenCode example](examples/opencode.json) assumes an installation in Applications. The MCP client supplies the AI. No model or account is embedded in the app. Live access starts enabled. The session listens only on the owning user's socket at `~/Library/Caches/engineering-slicer-<build>.sock` with mode 0600. Local programs running as that user can access it. Pause blocks reads and changes until resumed. Closing the app ends the session. Save edits before quitting.
 
 Advanced experimental studies remain available through the headless tools. The window does not expose every research parameter.
+
+## Assemble independent files
+
+For the offline MCP tool `assemble_workspace`, use relative model paths under the server root. Omit `output` for an in-memory preview. The following arguments write a new workspace.
+
+```json
+{"model":"Coupon.3mf","add":["Step.3mf","Post.3mf"],"names":["Coupon","Step","Post"],"active_plate":2,"output":"Parts.esplates"}
+```
+
+Check the ordered `plates` array, `source_sha256` and `input_sha256` for each file. Then use `check_workspace` with `{"model":"Parts.esplates"}` and compare `workspace_sha256`. A workspace can contain plates that still need review. The offline tool never changes an open document.
+
+For a running document, use the local CLI with the current target and revision. Live MCP does not accept file paths.
+
+```sh
+build/engineering-slicer live plate-add-many '["Step.3mf","Post.3mf"]' "$revision" "$target"
+```
+
+The asynchronous form `plate-add-many-start` reports progress through `slice_job`. Use `import-cancel` while the worker is active. A successful append selects the first new plate, changes the target and marks the new tabs. Inspect again before editing. Use `plate-undo` before changing any of the added plates. A clean blank document instead starts a new workspace. Keep approval and saving with the person at the window. See [supported inputs](README.md#assemble-several-files-as-plates).
 
 ## Change the infill pattern
 

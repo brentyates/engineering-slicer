@@ -1,0 +1,104 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct AssemblyRun {
+    workspace_sha256:str="",programs:Vec<str>=[],mcp_identical:bool=false,overwrite_rejected:bool=false
+    partial_refused:bool=false,live_checked:u64=0,undone:bool=false
+}
+
+fn assembly_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"assembly")
+    std.sys.Fs.create_dir(dir)?
+    let report=AssemblyRun{}
+    let models=["examples/coupon.stl","examples/step.obj","examples/Post.obj"]
+    let patterns=["grid","gyroid","triangles"]
+    let names=["Coupon","Step","Post"]
+    let paths=Vec.new<str>()
+    for i in 0..models.len() {
+        let path=std.path.join(dir,"${names[i]}.3mf")
+        let args=options("export",models[i])
+        for v in ["--pattern",patterns[i].clone(),"-o",path.clone()] {args.push(v.clone())}
+        outcome.reason="Unable to save the ${names[i]} control."
+        if !ready(run(app,move args)?) {return}
+        let control=Case{name:names[i].clone()}
+        checked(app,path,std.path.join(dir,"${names[i]}.gcode.3mf"),mut control)?
+        if control.status!="passed" {outcome.reason=control.reason.clone();return}
+        paths.push(path.clone())
+        report.programs.push(control.program_sha256.clone())
+        if i==0 {
+            outcome.program_sha256=control.program_sha256.clone()
+            outcome.archive_sha256=control.archive_sha256.clone()
+            outcome.replay=control.replay.clone()
+        }
+    }
+    outcome.reason="Workspace assembly changed order, names, settings or active plate."
+    let output=std.path.join(dir,"Local.esplates")
+    let args:Vec<str>=["assemble-workspace",paths[0].clone(),"--add",paths[1].clone(),"--add",paths[2].clone(),"--active-plate","2","-o",output.clone()]
+    let local=run(app,args.clone())?
+    if !ready(local) || !yes(local.value,"saved") || count(local.value,"active_plate")!=2 {return}
+    report.workspace_sha256=text(local.value,"workspace_sha256")
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"assemble_workspace","arguments":{"model":"Coupon.3mf","add":["Step.3mf","Post.3mf"],"active_plate":2,"output":"Agent.esplates"}}}"#
+    outcome.reason="The CLI and MCP assemblies must match byte for byte."
+    let remote=plate_tool(app,dir,request)?
+    if remote.encode()!=local.value.encode() || std.sys.Fs.read(output)?!=std.sys.Fs.read(std.path.join(dir,"Agent.esplates"))? {return}
+    report.mcp_identical=true
+    outcome.reason="A repeated save must refuse to overwrite the existing workspace."
+    if run(app,move args)?.code==0 {return}
+    report.overwrite_rejected=true
+    outcome.reason="The saved workspace must reopen on Step and preserve all three printer programs."
+    let verified=run(app,["check-workspace",output])?
+    if !ready(verified) || !yes(verified.value,"passed") || count(verified.value,"plate_number")!=2 ||
+        count(verified.value,"checked")!=3 || text(verified.value,"workspace_sha256")!=report.workspace_sha256 {return}
+    for i in 0..names.len() {
+        let tab=slice_row(verified.value,i+1)
+        if text(tab,"name")!=names[i] || !yes(tab,"exact") || text(tab,"program_sha256")!=report.programs[i] ||
+            text(slice_row(local.value,i+1),"pattern")!=patterns[i] {return}
+    }
+    outcome.assembly=.Some(move report)
+    if native {spawn_native(app,mut outcome,paths[0],"assemble",dir)?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn native_assembly(peer:NativePeer,initial:std.json.Value,dir:str,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.assembly.clone() else {return}
+    let original=text(initial,"target")
+    let step=std.path.join(dir,"Step.3mf")
+    outcome.reason="A missing last file must leave the original plate untouched."
+    let invalid:Vec<str>=[step.clone(),std.path.join(dir,"Missing.3mf")]
+    let rejected=edit(peer,initial,"plate-add-many",std.json.encode(invalid))
+    if !busy_job(rejected) {return}
+    let kept=wait_job(peer,original,count(job(rejected),"id"))
+    if text(job(kept),"phase")!="failed" || yes(kept,"dirty") || field(kept,"plates").len()!=1 ||
+        text(kept,"input_sha256")!=text(initial,"input_sha256") {return}
+    report.partial_refused=true
+    outcome.reason="The live batch must add Step and Post in order and mark only the new plates."
+    let paths:Vec<str>=[step.clone(),std.path.join(dir,"Post.3mf")]
+    let raw=std.json.encode(paths)
+    let start=edit(peer,kept,"plate-add-many",raw)
+    if !busy_job(start) {return}
+    let added=wait_job(peer,original,count(job(start),"id"),true)
+    if !plate_step(start,added,2) || field(added,"marked_plates").encode()!="[2,3]" ||
+        text(added,"pattern")!="gyroid" || text(slice_row(added,3),"name")!="Post" ||
+        yes(edit(peer,kept,"plate-add-many",raw),"ok") {return}
+    outcome.reason="The three live plates must agree with separate checked exports."
+    let run=edit(peer,added,"slice-all-start")
+    if !busy_job(run) {return}
+    let done=wait_job(peer,text(added,"target"),count(job(run),"id"))
+    if text(job(done),"phase")!="completed" {return}
+    for n in 1..=3u64 {
+        let row=slice_row(done,n)
+        if !yes(row,"checked") || text(row,"program_sha256")!=report.programs[n-1] {return}
+        report.live_checked+=1
+    }
+    outcome.reason="One list undo must restore the checked coupon without leaving extra tabs."
+    let undo=edit(peer,done,"plate-undo")
+    if !yes(undo,"ok") || yes(undo,"dirty") || text(undo,"target")!=original || field(undo,"plates").len()!=1 ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || text(undo,"program_sha256")!=report.programs[0] {return}
+    report.undone=true
+    outcome.assembly=.Some(move report)
+    outcome.reason=""
+    outcome.status="passed"
+}
