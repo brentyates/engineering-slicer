@@ -3,6 +3,7 @@ namespace engineering_slicer
 @derive(std.Json)
 struct SliceJob {
     id:u64=0,kind:str="",value:str="",phase:str="idle",stage:str="",elapsed_ms:u64=0
+    file_index:u64=0,file_count:u64=0
     candidate:u64=0,candidates:u64=0
     input_sha256:str="",target:str="",content_revision:u64=0,ai:bool=false
 }
@@ -10,10 +11,12 @@ struct SliceJob {
 // The window owns the join handle. Only the cancellation source and one
 // progress counter are shared. No window or editable document crosses threads.
 struct SliceRequest {
+    source:ImportSource=ImportSource{}
     d:Desk,kind:str,value:str,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>
 }
+struct WorkerReply {result:Option<Desk>=.None,digest:str="",problem:str=""}
 struct SliceWorker {
-    id:u64,thread:std.sys.Thread<Option<Desk>>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>
+    id:u64,thread:std.sys.Thread<WorkerReply>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 fn slice_active(s:Workbench) -> bool {
@@ -22,9 +25,9 @@ fn slice_active(s:Workbench) -> bool {
 
 fn slice_matches(s:Workbench) -> bool {
     let j=s.slice_job
-    !s.d.quit && (j.kind!="check" || s.d.preview) && j.target==live_target(s) && j.content_revision==s.d.mark.number &&
+    !s.d.quit && import_matches(s) && (j.kind!="check" || s.d.preview) && j.target==live_target(s) && j.content_revision==s.d.mark.number &&
         !s.d.input_sha256.is_empty() && j.input_sha256==s.d.input_sha256 &&
-        !document_draft(s) && s.confirm.is_empty() && s.d.choice.bytes.is_empty() && (!j.ai || s.connected)
+        !document_draft(s) && s.confirm.is_empty() && (s.d.choice.bytes.is_empty() || (j.file_count>0 && among(["member","axes"],j.kind))) && (!j.ai || s.connected)
 }
 
 fn queue_slice(mut s:Workbench,ai:bool,checking:bool=false) -> bool needs {std.sys.Clock} {
@@ -47,6 +50,7 @@ fn cancel_slice(mut s:Workbench,ai:bool) -> bool {
     s.slice_job.phase="cancelling"
     s.slice_job.stage="Cancelling"
     s.notice="Cancelling ${s.slice_job.kind}"
+    if importing(s) {s.revision+=1;return true}
     record(mut s,ai,"Cancel ${s.slice_job.kind}")
     true
 }
@@ -58,8 +62,13 @@ fn finish_slice(mut s:Workbench,phase:str,note:str) {
     s.revision+=1
 }
 
+fn run_plate_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if !req.source.paths.is_empty() {return run_import_worker(move req)}
+    WorkerReply{result:run_slice_worker(move req)}
+}
+
 fn run_slice_worker(move req:SliceRequest) -> Option<Desk> needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
-    let SliceRequest{d,kind,value,scripts,cancel,progress}=move req
+    let SliceRequest{d,kind,value,scripts,cancel,progress,..}=move req
     defer std.tasks.CancelSource.close(move cancel)
     defer std.sync.Shared.release_atomic(move progress)
     if cancel.is_cancelled() {return .None}
@@ -83,11 +92,13 @@ fn run_slice_worker(move req:SliceRequest) -> Option<Desk> needs {std.sys.Fs,std
 fn spawn_slice(mut s:Workbench) -> Option<SliceWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks} {
     let cancel=std.tasks.CancelSource.new()
     let progress=std.sync.Shared.new_atomic(0u64)
-    let kind=s.slice_job.kind
+    let kind=s.slice_job.kind.clone()
     let trial= !trial_kind(kind).is_empty()
-    let copy=if trial {trial_snapshot(s.d)} else if kind=="check" {review_snapshot(s.d)} else {slice_snapshot(s.d)}
-    let request=SliceRequest{d:move copy,kind:kind.clone(),value:s.slice_job.value.clone(),scripts:preview_scripts(s.d),cancel:cancel.share(),progress:progress.share()}
-    let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some(if trial {trial_title(kind)} else if kind=="check" {"Check project"} else {"Slice plate"})},{move arg => run_slice_worker(move arg)})
+    let loading=importing(s)
+    let copy=if loading {import_snapshot(mut s)} else if trial {trial_snapshot(s.d)} else if kind=="check" {review_snapshot(s.d)} else {slice_snapshot(s.d)}
+    let source=if loading {s.import_source.clone()} else {ImportSource{}}
+    let request=SliceRequest{source:move source,d:move copy,kind:kind.clone(),value:s.slice_job.value.clone(),scripts:if loading {.None} else {preview_scripts(s.d)},cancel:cancel.share(),progress:progress.share()}
+    let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some(if loading {"Import"} else if trial {trial_title(kind)} else if kind=="check" {"Check project"} else {"Slice plate"})},{move arg => run_plate_worker(move arg)})
     match move started {
         .Ok(thread)=>{
             s.slice_job.phase="running"
@@ -123,20 +134,21 @@ fn slice_stage(n:u64) -> str {
     }
 }
 
-fn reap_slice(move worker:SliceWorker) -> Option<Desk> {
+fn reap_slice(move worker:SliceWorker) -> WorkerReply {
     let SliceWorker{thread,cancel,progress,..}=move worker
     std.tasks.CancelSource.close(move cancel)
     std.sync.Shared.release_atomic(move progress)
     std.sys.Thread.join(move thread)
 }
 
-fn complete_slice(mut s:Workbench,id:u64,move output:Option<Desk>) {
+fn complete_slice(mut s:Workbench,id:u64,move output:Option<Desk>,digest:str="",problem:str="") {
     if id!=s.slice_job.id || !slice_active(s) {return}
     if s.slice_job.phase=="cancelling" {
         finish_slice(mut s,"cancelled","Cancelled. Previous work kept.")
     } else if !slice_matches(s) {
         finish_slice(mut s,"superseded","")
     } else if move output is .Some(result) {
+        if importing(s) {install_import(mut s,move result,digest);return}
         if !trial_kind(s.slice_job.kind).is_empty() {
             install_trial(mut s,move result)
             return
@@ -159,7 +171,7 @@ fn complete_slice(mut s:Workbench,id:u64,move output:Option<Desk>) {
         }
         finish_slice(mut s,"completed",notice)
     } else {
-        finish_slice(mut s,"failed","Operation failed. Check the model and process settings.")
+        finish_slice(mut s,"failed",if problem.is_empty() {"Operation failed. Check the model and process settings."} else {problem.clone()})
     }
 }
 
@@ -179,14 +191,15 @@ fn poll_slice(mut s:Workbench,move pending:Option<SliceWorker>) -> Option<SliceW
             if id==s.slice_job.id && s.slice_job.phase=="running" {
                 let n=worker.progress.with(|p| p.load(.Acquire))
                 let kind=s.slice_job.kind
-                if s.slice_job.candidates>0 {
+                if importing(s) {import_progress(mut s,n)} else if s.slice_job.candidates>0 {
                     s.slice_job.candidate=if n>2000 {n-2000} else {0u64}
                     s.slice_job.stage=trial_stage(kind,n)
                 } else {s.slice_job.stage=slice_stage(n)}
             }
             return .Some(move worker)
         }
-        complete_slice(mut s,id,reap_slice(move worker))
+        let WorkerReply{result,digest,problem}=reap_slice(move worker)
+        complete_slice(mut s,id,move result,digest,problem)
     }
     if s.slice_job.phase=="cancelling" {finish_slice(mut s,"cancelled","Cancelled. Previous work kept.")}
     if s.slice_job.phase=="queued" {return spawn_slice(mut s)}

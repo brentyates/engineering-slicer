@@ -4,13 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 236 coverage
+## Build 237 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Prepare and file controls | Open, add, replace, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Selected Studio plates, bounded recovery history | Recent files, switching between multiple editable plates |
+| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Selected Studio plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 237 keeps the selected warning and layer visible during import. The light workspace shows the filename and progress under Process, **Cancel import** in the usual upper-right job position and elapsed time in the footer. In a Mac window with three parts on the plate, cancelling a seven-file Add restored **Export 3MF** with the wall warning still focused on layer 21, move 93. The [native retry case](validation/everyday218/imports.blood) also zooms during Open and checks that an invalid file preserves the last checked result.
 
 Build 236 [adds an opening navigator](opening_panel.blood). On the Mac, choosing Openings → Last located rail 24. Choosing #141 showed the support inside the recess on layer 2. Choosing #144 showed the shaft on layer 22. Both views retained the same checked program. [Compact and wide tests](opening_panel_checks.blood) cover part changes, paging within a part, Fit plate and unverified measurements.
 

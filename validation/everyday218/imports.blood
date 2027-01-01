@@ -1,0 +1,115 @@
+namespace everyday_acceptance
+
+// Plenty of actual geometry for multiple UI ticks even on fast readers.
+fn import_segments() -> u64 {12288}
+
+@derive(std.Json)
+struct NativeImports {
+    failed_job:u64, failed_ms:u64, cancelled_job:u64, cancelled_ms:u64
+    completed_job:u64, completed_ms:u64, zoom_ms:f64, triangles:u64
+    preserved_layer:u64, preserved_deposit:u64, initial_input_sha256:str
+    checked_program_sha256:str, opened_input_sha256:str, stale_target_rejected:bool
+}
+
+fn start_open(peer:NativePeer,v:std.json.Value,action:str,path:str) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let start=edit(peer,v,action,path)
+    let j=job(start)
+    if !yes(start,"ok") || !busy_job(start) || text(start,"target")!=text(v,"target") ||
+        text(j,"kind")!="open" || count(j,"id")<=count(job(v),"id") || text(j,"target")!=text(v,"target") ||
+        text(j,"input_sha256")!=text(v,"input_sha256") || count(j,"content_revision")!=count(v,"content_revision") ||
+        count(j,"file_index")!=1 || count(j,"file_count")!=1 || text(j,"value")!=(std.path.file_name(path) ?? "") {return .Null}
+    move start
+}
+
+fn wait_open(peer:NativePeer,start:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if !busy_job(start) {return .Null}
+    let done=wait_job(peer,text(start,"target"),count(job(start),"id"),true)
+    if text(job(done),"phase")!="completed" || text(done,"session_id")!=text(start,"session_id") ||
+        text(done,"document_id")==text(start,"document_id") {return .Null}
+    move done
+}
+
+fn import_preview(base:std.json.Value,v:std.json.Value,id:u64) -> bool {
+    same_checked_plate(base,v,count(v,"revision"),10,2,!busy_job(v)) && count(v,"revision")>count(base,"revision") &&
+        text(job(v),"kind")=="open" && count(job(v),"id")==id && text(v,"model")==text(base,"model") &&
+        count(v,"selected")==count(base,"selected") && count(v,"layer_floor")==5 && count(v,"layers")==40 &&
+        text(v,"review_status")==text(base,"review_status") && count(v,"review_count")==count(base,"review_count")
+}
+
+fn check_native_imports(dir:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The limited coupon could not be checked and focused before opening a file."
+    let checked=replay_40_layers(peer,initial,mut outcome)
+    if !yes(checked,"checked_export_available") || text(checked,"program_sha256").len()!=64 {return}
+    let range=edit(peer,checked,"layer-view","range=5,10")
+    let base=edit(peer,range,"deposit","2")
+    if !same_review(checked,base,count(checked,"revision")+2,10,2) {return}
+    outcome.reason="Could not write the temporary import fixtures."
+    let invalid=std.path.join(dir,"missing vertices.obj")
+    std.sys.Fs.write_atomic(invalid,"v 0 0 0\nf 1 2 3\n")?
+    let name="Sensor housing 64 mm.obj"
+    let path=std.path.join(dir,name)
+    std.sys.Fs.write_atomic(path,housing_obj(import_segments()))?
+
+    outcome.reason="Opening a malformed OBJ did not start a background job on the checked plate."
+    let bad=start_open(peer,base,"open",invalid)
+    let first=count(job(bad),"id")
+    if !import_preview(base,bad,first) {return}
+    outcome.reason="The malformed OBJ did not fail cleanly with the checked coupon still selected."
+    let failed=wait_job(peer,text(base,"target"),first)
+    if text(job(failed),"phase")!="failed" || !import_preview(base,failed,first) ||
+        field(failed,"zoom").as_f64()!=field(base,"zoom").as_f64() {return}
+
+    outcome.reason="The high-resolution housing did not start opening in the background."
+    let started=start_open(peer,failed,"open-start",path)
+    let id=count(job(started),"id")
+    if !import_preview(base,started,id) {return}
+    let active=status(peer)
+    let timer=std.time.Timer.start()
+    while text(job(active),"phase")=="queued" && timer.elapsed_ms()<10000 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        active=status(peer)
+    }
+    if text(job(active),"phase")!="running" || !import_preview(base,active,id) {return}
+    outcome.reason="The checked coupon did not respond to zoom during import."
+    let watch=std.time.Timer.start()
+    let zoomed=edit(peer,active,"zin")
+    let latency=watch.elapsed_ns().to_f64()/1e6
+    let zoom=field(zoomed,"zoom").as_f64()
+    if !busy_job(zoomed) || !import_preview(base,zoomed,id) || zoom==field(active,"zoom").as_f64() {return}
+    outcome.reason="Cancelling the import did not keep the checked preview and updated zoom."
+    let cancel=edit(peer,zoomed,"import-cancel")
+    if !yes(cancel,"ok") || count(job(cancel),"id")!=id {return}
+    let stopped=wait_job(peer,text(base,"target"),id)
+    if text(job(stopped),"phase")!="cancelled" || !import_preview(base,stopped,id) ||
+        field(stopped,"zoom").as_f64()!=zoom {return}
+
+    outcome.reason="Retry did not install a fresh unchecked document in the same window."
+    let retry=start_open(peer,stopped,"open-start",path)
+    let last=count(job(retry),"id")
+    if !import_preview(base,retry,last) {return}
+    let opened=wait_open(peer,retry)
+    let input=text(opened,"input_sha256")
+    if !unchecked(opened) || text(opened,"mode")!="prepare" || text(opened,"model")!=name || count(opened,"parts")!=1 ||
+        input.len()!=64 || input==text(base,"input_sha256") || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || field(opened,"redo").as_u64()!=.Some(0) || count(opened,"layers")!=0 {return}
+    outcome.reason="A request using the old document target was not rejected at the new revision."
+    let stale=native_request(peer,NativeAction{action:"v2/set",value:"walls=5",target:text(base,"target"),revision:count(opened,"revision")})?
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("window or document changed") {return}
+    outcome.reason="The new document no longer matches the complete housing after the stale request."
+    let page=edit(peer,opened,"inspect","1")
+    let state=field(page,"state")
+    let part=field(page,"objects").at(0) ?? .Null
+    let triangles=count(part,"triangles")
+    if !yes(page,"ok") || text(state,"target")!=text(opened,"target") || count(state,"revision")!=count(opened,"revision") ||
+        text(state,"input_sha256")!=input || count(job(state),"id")!=last || triangles!=28*import_segments() {return}
+
+    outcome.program_sha256=text(base,"program_sha256")
+    outcome.imports=.Some(NativeImports{failed_job:first,failed_ms:count(job(failed),"elapsed_ms"),
+        cancelled_job:id,cancelled_ms:count(job(stopped),"elapsed_ms"),zoom_ms:latency,completed_job:last,
+        completed_ms:count(job(opened),"elapsed_ms"),triangles,preserved_layer:count(stopped,"layer"),
+        preserved_deposit:count(stopped,"deposit"),initial_input_sha256:text(base,"input_sha256"),
+        checked_program_sha256:text(base,"program_sha256"),opened_input_sha256:move input,stale_target_rejected:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

@@ -15,9 +15,16 @@ fn header() -> std.bytes.Bytes {
     b
 }
 fn finish_mesh(mut b: std.bytes.Bytes) -> Mesh needs { std.sys.Stdio } fails { std.Malformed } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    finish_mesh_control(mut b,signal)?
+}
+
+fn finish_mesh_control(mut b: std.bytes.Bytes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Mesh needs { std.sys.Stdio } fails { std.Malformed } {
+    check_worker_cancel(signal)?
     let n = (b.len()-84)/50
     b.put_u32_le(80,n.to_u32())
-    read_mesh(b)?
+    read_mesh_control(b,signal)?
 }
 fn words(s: str) -> Vec<str> {
     let out = Vec.new<str>()
@@ -28,10 +35,25 @@ fn words(s: str) -> Vec<str> {
 }
 
 fn read_text_mesh(src: str, obj: bool) -> Mesh needs { std.sys.Stdio } fails { std.Malformed } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    read_text_mesh_control(src,obj,signal)?
+}
+
+fn read_text_mesh_control(src: str, obj: bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Mesh needs { std.sys.Stdio } fails { std.Malformed } {
+    check_worker_cancel(signal)?
     let b = header()
     let verts = Vec.new<V>()
-    for line in src.lines() {
-        let row = line.trim()
+    // Scan one row at a time to avoid allocating the entire file as lines
+    // before the worker can observe a stop request.
+    let pos=0u64
+    let lines=0u64
+    while pos<src.len() {
+        if lines%256==0 {check_worker_cancel(signal)?}
+        lines+=1
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        let row=src[pos..end].trim()
+        pos=end+1
         if (!obj && row.starts_with("vertex")) || (obj && (row.starts_with("v ") || row.starts_with("v\t"))) {
             let fields = words(row)
             if fields.len() < 4 { reject("Bad vertex")? }
@@ -44,6 +66,7 @@ fn read_text_mesh(src: str, obj: bool) -> Mesh needs { std.sys.Stdio } fails { s
             let fields = words(row)
             let idx = Vec.new<u64>()
             for i in 1..fields.len() {
+                if i%1024==0 {check_worker_cancel(signal)?}
                 if fields[i].starts_with("#") { break }
                 let f = fields[i].split("/")
                 let v = std.num.parse_i64(f[0]) ?? 0
@@ -52,12 +75,13 @@ fn read_text_mesh(src: str, obj: bool) -> Mesh needs { std.sys.Stdio } fails { s
             }
             if idx.len() < 3 { reject("Incomplete OBJ face")? }
             for i in 2..idx.len() {
+                if i%1024==0 {check_worker_cancel(signal)?}
                 write_face(mut b,Tri { a: verts[idx[0]], b: verts[idx[i-1]], c: verts[idx[i]] })
             }
         }
     }
     if !obj && !verts.is_empty() { reject("Incomplete STL triangle")? }
-    finish_mesh(mut b)?
+    finish_mesh_control(mut b,signal)?
 }
 
 struct Instance { key: str, matrix: Vec<f64> }
@@ -82,13 +106,23 @@ fn read_instance(t: xml.Token, buf: [u8], file: str) -> Instance needs { std.sys
 }
 
 fn read_object_file(data: [u8], file: str, mut model: Assembly) needs { std.sys.Stdio } fails { std.Malformed } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    read_object_file_control(data,file,mut model,signal)?
+}
+
+fn read_object_file_control(data: [u8], file: str, mut model: Assembly,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) needs { std.sys.Stdio } fails { std.Malformed } {
+    check_worker_cancel(signal)?
     let scan = xml.Scanner.with_options(xml.Options { max_buffer_bytes: 128000000 })
     scan.try_push(data) catch { _ => { fail std.Malformed { at: 0 } } }
     scan.finish()
     let vertices = Vec.new<V>()
     let part = Part { faces: [], children: [] }
     let key = ""
+    let tokens=0u64
     loop {
+        if tokens%256==0 {check_worker_cancel(signal)?}
+        tokens+=1
         let step = scan.next() ?? xml.Step.NeedMore
         if step is .Eof { break }
         let .Token(t) = step else { reject("Invalid XML in $file")?; break }
@@ -143,15 +177,24 @@ fn transformed(v: V, stack: Vec<Vec<f64>>, scale: f64) -> V {
 }
 
 fn flatten(a: Assembly, node: Instance, mut stack: Vec<Vec<f64>>, mut b: std.bytes.Bytes, mut count: u64) needs { std.sys.Stdio } fails { std.Malformed } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    flatten_control(a,node,mut stack,mut b,mut count,signal)?
+}
+
+fn flatten_control(a: Assembly, node: Instance, mut stack: Vec<Vec<f64>>, mut b: std.bytes.Bytes, mut count: u64,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) needs { std.sys.Stdio } fails { std.Malformed } {
+    check_worker_cancel(signal)?
     if stack.len() >= 32 || count >= 100000 { reject("3MF assembly too deep or large")? }
     count += 1
     let .Some(part) = a.parts.get_view(node.key) else { reject("Missing 3MF component ${node.key}")?; return }
     stack.push(node.matrix.clone())
     if b.len()+part.faces.len()*50 > 200000084 { reject("Triangle limit exceeded")? }
-    for t in part.faces {
+    for i in 0..part.faces.len() {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        let t=part.faces[i]
         write_face(mut b,Tri { a: transformed(t.a,stack,a.scale), b: transformed(t.b,stack,a.scale), c: transformed(t.c,stack,a.scale) })
     }
-    for child in part.children { flatten(a,child,mut stack,mut b,mut count)? }
+    for child in part.children { flatten_control(a,child,mut stack,mut b,mut count,signal)? }
     stack.truncate(stack.len()-1)
 }
 
@@ -160,25 +203,40 @@ fn assembly_from(archive:zip.Archive) -> Assembly needs { std.sys.Stdio } fails 
 }
 
 fn assembly_mode(archive:zip.Archive,indexed:bool) -> Assembly needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    assembly_mode_control(archive,indexed,signal)?
+}
+
+fn assembly_mode_control(archive:zip.Archive,indexed:bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Assembly needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    check_worker_cancel(signal)?
     let model = Assembly { indexed, parts: Map.new<str,Part>(), build: [], scale: 0.0 }
     for f in archive.entries() {
         if f.path.ends_with(".model") {
+            check_worker_cancel(signal)?
             let raw = archive.bytes(f.path,zip.Options.default())?
-            read_object_file(raw,f.path,mut model)?
+            read_object_file_control(raw,f.path,mut model,signal)?
         }
     }
     move model
 }
 
 fn read_3mf(data: [u8]) -> Mesh needs { std.sys.Stdio } fails { std.Malformed, zip.Error } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    read_3mf_control(data,signal)?
+}
+
+fn read_3mf_control(data: [u8],signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Mesh needs { std.sys.Stdio } fails { std.Malformed, zip.Error } {
+    check_worker_cancel(signal)?
     let archive = zip.Archive.from_bytes(data)?
-    if !object_slots(archive)?.is_empty() { reject("Open two-colour projects as the main input to preserve assignments")? }
-    let model = assembly_from(archive)?
+    if !object_slots_control(archive,signal)?.is_empty() { reject("Open two-colour projects as the main input to preserve assignments")? }
+    let model = assembly_mode_control(archive,false,signal)?
     let stack = Vec.new<Vec<f64>>()
     let count = 0u64
     let b = header()
-    for node in model.build { flatten(model,node,mut stack,mut b,mut count)? }
-    finish_mesh(mut b)?
+    for node in model.build { flatten_control(model,node,mut stack,mut b,mut count,signal)? }
+    finish_mesh_control(mut b,signal)?
 }
 
 fn load_model(path: str) -> Mesh needs { std.sys.Stdio, std.sys.Fs } fails { std.Malformed, std.sys.IoError, zip.Error } {
@@ -187,10 +245,17 @@ fn load_model(path: str) -> Mesh needs { std.sys.Stdio, std.sys.Fs } fails { std
 }
 
 fn decode_model(path: str,bytes: Vec<u8>) -> Mesh needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    decode_model_control(path,bytes,signal)?
+}
+
+fn decode_model_control(path: str,bytes: Vec<u8>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Mesh needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+    check_worker_cancel(signal)?
     if bytes.len() > 200000084 { reject("Input exceeds 200 MB")? }
-    if path.ends_with(".3mf") || path.ends_with(".3MF") { return read_3mf(bytes)? }
-    if path.ends_with(".obj") || path.ends_with(".OBJ") { return read_text_mesh(std.text.from_utf8(bytes)?,true)? }
+    if path.ends_with(".3mf") || path.ends_with(".3MF") { return read_3mf_control(bytes,signal)? }
+    if path.ends_with(".obj") || path.ends_with(".OBJ") { return read_text_mesh_control(std.text.from_utf8(bytes)?,true,signal)? }
     if !path.ends_with(".stl") && !path.ends_with(".STL") { reject("Use STL, OBJ or 3MF")? }
-    if bytes.len() >= 84 && 84+50*std.bytes.load_u32_le(bytes,80).to_u64() == bytes.len() { return read_mesh(bytes)? }
-    read_text_mesh(std.text.from_utf8(bytes)?,false)?
+    if bytes.len() >= 84 && 84+50*std.bytes.load_u32_le(bytes,80).to_u64() == bytes.len() { return read_mesh_control(bytes,signal)? }
+    read_text_mesh_control(std.text.from_utf8(bytes)?,false,signal)?
 }

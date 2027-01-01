@@ -65,6 +65,19 @@ revision=$(printf '%s' "$state" | jq -er .revision)
 
 For a restart check, copy the target at revision 1, close the clean window, then reopen the same file. An edit with the old target and revision 1 must fail. Read status and confirm the new session is still clean at revision 1. Repeat after opening the same file in that window, using its new revision with the prior target. Confirm both attempts leave the timeline unchanged.
 
+## Follow an import
+
+Use the local live CLI to choose files. `open`, `add`, `add-many`, `replace` and `replace-source` wait in the client while the window works. Append `-start` to return the queued job immediately. With either form, send the current revision and target. Only the user can confirm replacing unsaved work. An AI open on a dirty plate is refused.
+
+```sh
+build/engineering-slicer live open-start "examples/bolt-rail.obj" "$revision" "$target"
+build/engineering-slicer live status
+```
+
+Follow the same session and `slice_job.id`. The job records the original target, input digest, basename in `value`, one-based `file_index`, `file_count`, stage and elapsed milliseconds. After Open, read status without binding to the previous target. A completed open can either present a Studio choice on the old plate or load a new document. Inspect again before editing. The window reads the selected member from the same archive it indexed.
+
+Use `import-cancel` with the latest revision and target while the intended job is active. Live MCP can inspect and cancel an import. File selection stays with the local CLI and window. Cancellation is cooperative. An input edit, changing the selected replacement part or pausing an AI job discards the pending result. Export resumes on the original checked plate after cancellation or failure. A successful Add or Replace invalidates the previous check and commits one undo step.
+
 ## Follow a background slice
 
 Build 219 adds `desktop_build` and `slice_job` to live status. For interactive use, send `slice-start` with the current revision and target. Poll `live status` and follow the same target and job ID. A job moves from `queued` to `running`. Check `stage`, `elapsed_ms` and `input_sha256`. Orbit and zoom can change the window revision without changing the input. To cancel, verify the active job and pass the current revision and target to `slice-cancel`. Wait for `cancelled` after `cancelling`. An edit can leave the job `superseded`. Pause invalidates work started by an agent. After `failed` or a changed target, inspect the document again. Only `completed` installs the new preview.
@@ -105,6 +118,7 @@ A processed request does not imply that project checks passed.
 | peak-move | In Preview, choose `speed` or `flow`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
+| import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
 | open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |

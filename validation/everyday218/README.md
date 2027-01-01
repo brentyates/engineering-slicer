@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v11`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v12`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,13 +39,21 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening seven isolated native windows in sequence with the compiled slicer from Build 236 or later.
+On a logged-in Mac, opt in to opening eight isolated native windows in sequence with the compiled slicer from Build 237 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all seven scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all eight scenarios as skipped. No native scenario writes a printer archive.
+
+### Keep the checked preview during an import
+
+The **native background import and retry** case checks a coupon with both motion limits on, shows layers 5 through 10 and selects move 2. It submits a malformed OBJ through `open` and expects a failed job. Next it submits a generated 344,064-triangle sensor housing through `open-start`, zooms while the worker runs and sends `import-cancel`. Both terminal states must preserve the checked coupon, selected move, layer range and history. Export must become available again. The zoom change must survive cancellation.
+
+The runner polls unbound status on the same private socket. Only a successful retry may change the document target. It must open the complete housing in Prepare with no approval or history. An edit using the previous target and the current revision must fail without changing the new plate. The `imports` field records job IDs and elapsed times, zoom response time, triangle count, input and program digests, preserved selection and rejection of the old target.
+
+To reproduce the larger input separately, run `build/everyday-acceptance --import-obj > "$out/Sensor housing 64 mm.obj"` in the temporary directory setup above. This version uses 12,288 segments per ring. The CLI replay fixture keeps its original 128 segments.
 
 ### Compare heights while inspecting a checked plate
 
@@ -150,4 +158,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 12 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and six skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 14 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and eight skipped windows. Neither failed plan should carry an archive digest.

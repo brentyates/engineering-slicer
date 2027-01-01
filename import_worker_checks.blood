@@ -1,0 +1,177 @@
+namespace engineering_slicer
+
+// Interleave a window action between spawn and the first completion poll.
+// Even a tiny mesh that has already finished reading must lose to that input.
+fn drain_test_import(mut s:Workbench,move pending:Option<SliceWorker>) needs {std.sys.Threads,std.sys.Clock,std.tasks.Tasks,std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    let worker=move pending
+    let timer=std.time.Timer.start()
+    while worker.is_some() && timer.elapsed_ms()<30000 {
+        std.sys.Clock.sleep(std.time.millis(2))
+        worker=poll_slice(mut s,move worker)
+    }
+    close_slice(move worker)
+}
+
+test "background import opens a fresh target while adding one mesh stays undoable on that target" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        let old=live_target(s)
+        let path=std.path.resolve("examples/step.obj")?
+        assert queue_import(mut s,[path.clone()],"open",true)
+        assert live_target(s)==old && finish_test_trial(mut s)
+        let target=live_target(s)
+        let opened=input_identity(s.d)
+        assert target!=old && !s.dirty && s.d.undo.is_empty() && s.d.redo.is_empty()
+        assert s.d.model=="step.obj" && s.d.board.items.len()==1 && s.d.active==0
+        assert !inspect_live(s,1).contains(path)
+        assert queue_import(mut s,[std.path.resolve("examples/coupon.stl")?],"add",false)
+        assert finish_test_trial(mut s)
+        assert live_target(s)==target && s.dirty && s.d.undo.len()==1 && s.d.active==1
+        assert s.d.board.items.len()==2 && s.d.board.items[1].name=="coupon.stl"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==opened && !s.dirty && live_target(s)==target
+    }
+}
+
+test "background import survives thread allocation refusal without touching the plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Denied} {
+        let s=proposal_test_plate()?
+        let original=input_identity(s.d)
+        assert queue_import(mut s,[std.path.resolve("examples/step.obj")?],"add",false)
+        let worker=poll_slice(mut s,.None)
+        close_slice(move worker)
+        assert s.slice_job.phase=="failed" && input_identity(s.d)==original
+        assert !s.dirty && s.d.undo.is_empty() && s.d.board.assets.len()==1
+    }
+}
+
+test "background import keeps checked bytes and redo on failed or cancelled multi-add" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Redo branch"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"review-focus",value:"walls"},false)?
+        let prior=live_summary(s)
+        let redo=std.json.encode(s.d.redo)
+        let bytes=checked_plate(checked_download(s.d,prior.program_sha256,"supertack")?)?
+        assert prior.checked_export_available && prior.redo==1 && prior.deposit>0
+        let first=std.path.resolve("examples/step.obj")?
+        for phase in ["failed","cancelled"] {
+            let second=std.path.resolve(if phase=="failed" {"examples/no-such-model.stl"} else {"examples/coupon.stl"})?
+            assert queue_import(mut s,[first.clone(),second],"add-many",false)
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && s.slice_job.phase=="running"
+            if phase=="cancelled" {assert cancel_slice(mut s,false)}
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase==phase && s.d.board.assets.len()==1
+            let after=live_summary(s)
+            assert after.target==prior.target && after.input_sha256==prior.input_sha256
+            assert after.content_revision==prior.content_revision && after.dirty==prior.dirty
+            assert after.undo==prior.undo && std.json.encode(s.d.redo)==redo
+            assert after.mode=="preview" && after.review_focus=="walls" && after.selected==prior.selected
+            assert after.layer==prior.layer && after.layer_floor==prior.layer_floor && after.deposit==prior.deposit
+            assert after.checked_export_available && after.program_sha256==prior.program_sha256
+            assert checked_plate(checked_download(s.d,after.program_sha256,"supertack")?)?==bytes
+        }
+    }
+}
+
+test "background import keeps linked meshes and recovery history across replacement and multi-add" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        let original=input_identity(s.d)
+        let target=live_target(s)
+        let revised=std.path.resolve("examples/step.obj")?
+        let rail=std.path.resolve("examples/bolt-rail.obj")?
+        let coupon=std.path.resolve("examples/coupon.stl")?
+        assert queue_import(mut s,[revised.clone()],"replace-source",true)
+        assert !queue_import(mut s,[rail.clone()],"add",false)
+        assert !queue_slice(mut s,false)
+        assert finish_test_trial(mut s)
+        let linked=input_identity(s.d)
+        assert linked!=original && live_target(s)==target && s.dirty && s.d.undo.len()==1
+        assert s.d.board.assets.len()==2 && source_count(s.d,s.d.board.items[0].source)==2
+        assert s.d.board.items[1].name=="step.obj"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==original && !s.dirty && s.d.redo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==linked && s.dirty && s.d.redo.is_empty()
+        assert queue_import(mut s,[coupon.clone(),rail.clone()],"add-many",false)
+        assert finish_test_trial(mut s)
+        let added=input_identity(s.d)
+        assert live_target(s)==target && s.d.undo.len()==2 && s.d.active==2
+        assert s.d.board.items.len()==4 && source_count(s.d,s.d.board.items[0].source)==2
+        let direct=proposal_test_plate()?
+        import_models(mut direct.d,[revised],"replace-source")?
+        import_models(mut direct.d,[coupon,rail],"add-many")?
+        assert added==input_identity(direct.d)
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==model_archive(direct.d.board,direct.d.plan,direct.d.job)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==linked && s.dirty && s.d.redo.len()==1
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==linked && source_count(restored,restored.board.items[0].source)==2
+        history(mut restored,true)?
+        assert input_identity(restored)==original
+        history(mut restored,false,2)?
+        assert input_identity(restored)==added && restored.active==2
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==added && s.d.redo.is_empty()
+    }
+}
+
+test "background import discards a late replacement after selection changes and AI work after Pause or an edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let path=std.path.resolve("examples/step.obj")?
+        for reason in ["select","pause","edit"] {
+            let s=proposal_test_plate()?
+            let target=live_target(s)
+            let original=input_identity(s.d)
+            let op=if reason=="select" {"replace"} else if reason=="edit" {"open"} else {"add"}
+            assert queue_import(mut s,[path.clone()],op,true)
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && s.slice_job.phase=="running"
+            if reason=="select" {window_command(mut s,LiveAction{action:"select",value:"2"})}
+            if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            if reason=="edit" {window_command(mut s,LiveAction{action:"set",value:"walls=5"})}
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase=="superseded" && live_target(s)==target
+            assert s.d.board.assets.len()==1 && s.d.board.items.len()==2
+            if reason=="edit" {
+                assert s.dirty && s.d.undo.len()==1 && s.d.job.walls==5
+                assert !queue_import(mut s,[path.clone()],"open",true)
+            } else {
+                assert input_identity(s.d)==original && !s.dirty && s.d.undo.is_empty()
+                if reason=="select" {assert s.d.active==1}
+                if reason=="pause" {assert !s.connected}
+            }
+        }
+    }
+}
+
+test "background import holds a Studio choice on the old plate and reads the chosen member from that exact archive" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("import-choice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Parts – 2 plates.3mf")
+        let bytes=part_fixture("1","normal_part","1","")?
+        let digest=hex_digest(std.crypto.sha256(bytes))
+        std.sys.Fs.write_atomic(path,bytes)?
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        let identity=input_identity(s.d)
+        assert queue_import(mut s,[path.clone()],"open",true)
+        assert finish_test_trial(mut s)
+        assert live_target(s)==target && s.d.choice.index.plates==2 && input_identity(s.d)==identity
+        assert s.d.choice.path==path && s.d.choice.index.source_sha256==digest
+        assert !queue_import(mut s,[path.clone()],"open",false)
+        std.sys.Fs.write_atomic(path,"unrelated revision")?
+        window_command(mut s,LiveAction{action:"member"})
+        assert importing(s) && finish_test_trial(mut s)
+        assert s.d.model=="Fixture" && s.d.plan.parts[0].size.x==8.0
+        assert live_target(s)!=target && s.project_path==path && s.project_sha256==digest && !s.dirty
+    }
+}

@@ -1,0 +1,175 @@
+namespace engineering_slicer
+
+// Only basenames and progress go into the live job. Paths stay inside the app.
+struct ImportSource {
+    paths:Vec<str>=[],part:u64=0,base:u64=0,member:u64=0
+}
+
+fn file_op(op:str) -> bool {among(["open","add","add-many","replace","replace-source"],op)}
+fn import_start(op:str) -> str {
+    if !op.ends_with("-start") {return ""}
+    let kind=op[0..op.len()-6]
+    if file_op(kind) {kind.clone()} else {""}
+}
+fn opening_file(op:str) -> bool {among(["open","experiment","member","axes"],op)}
+fn importing(s:Workbench) -> bool {slice_active(s) && s.slice_job.file_count>0}
+fn import_matches(s:Workbench) -> bool {
+    let j=s.slice_job
+    if j.file_count==0 {return true}
+    if opening_file(j.kind) {return !j.ai || !s.dirty}
+    if s.d.board.assets.len()!=s.import_source.base {return false}
+    !among(["replace","replace-source"],j.kind) || (!multi(s) && s.d.active==s.import_source.part && can_replace_model(s.d))
+}
+
+fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {std.sys.Clock} {
+    let member=op=="member" || op=="axes"
+    if (!file_op(op) && !opening_file(op)) || paths.is_empty() || paths.len()>64 {return false}
+    if slice_active(s) || document_draft(s) || jumping(s) || s.pending_group.is_some() || !s.confirm.is_empty() {return false}
+    if member==s.d.choice.bytes.is_empty() || (ai && (!s.connected || !file_op(op) || (s.dirty && opening_file(op)))) {return false}
+    if op=="add" || op=="add-many" {
+        if paths.len()+s.d.board.items.len()>64 {return false}
+    } else if paths.len()!=1 {return false}
+    if !opening_file(op) && op!="add" && op!="add-many" && (multi(s) || !can_replace_model(s.d)) {return false}
+    for path in paths {if !member && !std.path.is_abs(path) {return false}}
+    cache_input(mut s.d)
+    s.slice_started=std.sys.Clock.now()
+    s.import_source=ImportSource{paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
+    s.slice_job=SliceJob{id:s.slice_job.id+1,kind:op.clone(),value:leaf_name(paths[0]),phase:"queued",stage:"Preparing",
+        target:live_target(s),input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,file_index:1,file_count:paths.len()}
+    s.notice="Loading ${s.slice_job.value}"
+    s.revision+=1
+    true
+}
+
+fn import_snapshot(mut s:Workbench) -> Desk {
+    let d=s.d
+    if !opening_file(s.slice_job.kind) {
+        let copy=slice_snapshot(d)
+        copy.plan=d.plan.clone()
+        return move copy
+    }
+    let plan=Plan{selected:d.plan.selected,choices:[],skipped_degenerate:0,triangles:0,layers:0,first:0.0,step:0.0}
+    let copy=Desk{board:Board{assets:[],items:[]},job:d.job.clone(),plan:move plan,camera:Camera{},model:"",
+        machine:d.machine.clone(),layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    copy.choice=move s.d.choice
+    s.d.choice=StudioChoice{}
+    move copy
+}
+
+fn import_progress(mut s:Workbench,n:u64) {
+    if n==0 || n==SLICE_CANCELLED_AT {return}
+    let index=(n-1)/4
+    if index>=s.import_source.paths.len() {return}
+    s.slice_job.file_index=index+1
+    s.slice_job.value=leaf_name(s.import_source.paths[index])
+    s.slice_job.stage=match (n-1)%4 {
+        0=>"Reading file"
+        1=>"Loading model"
+        2=>"Arranging plate"
+        _=>"Finishing"
+    }
+}
+
+fn import_step(progress:std.sync.Shared<std.sync.Atomic<u64>>,cancel:std.tasks.CancelSource,n:u64) fails {std.Malformed} {
+    if cancel.is_cancelled() {fail std.Malformed{at:SLICE_CANCELLED_AT}}
+    progress.with(|p| p.store(n,.Release))
+    if cancel.is_cancelled() {fail std.Malformed{at:SLICE_CANCELLED_AT}}
+}
+
+fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+    defer close_slice_progress(move signal)
+    let digest=""
+    let state=snapshot(d)
+    for i in 0..source.paths.len() {
+        let path=source.paths[i]
+        import_step(progress,cancel,i*4+1)?
+        if op=="member" || op=="axes" {
+            digest=d.choice.index.source_sha256.clone()
+            import_step(progress,cancel,2)?
+            choose_member_control(mut d,digest,source.member,op=="axes",false,signal)?
+            break
+        }
+        let name=std.path.file_name(path) ?? ""
+        let bytes=std.sys.Fs.read(path)?
+        import_step(progress,cancel,i*4+2)?
+        if opening_file(op) {
+            if std.text.lower(name).ends_with(".3mf") {digest=hex_digest(std.crypto.sha256(bytes))}
+            load_document_control(mut d,Upload{name:move name,bytes:move bytes},false,false,op=="experiment",signal)?
+        } else if op=="replace" || op=="replace-source" {
+            replace_model_control(mut d,Upload{name:move name,bytes:move bytes},op=="replace-source",signal)?
+        } else {
+            stage_model_control(mut d,mut state,Upload{name:move name,bytes:move bytes},signal)?
+        }
+    }
+    let end=source.paths.len()*4
+    if op=="add" || op=="add-many" {
+        import_step(progress,cancel,end-1)?
+        finish_add(mut d,move state)?
+    }
+    import_step(progress,cancel,end)?
+    d.camera.orbit=true
+    if d.choice.bytes.is_empty() {cache_input(mut d)}
+    move digest
+}
+
+fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std.sys.Stdio} {
+    let SliceRequest{d,kind,source,cancel,progress,..}=move req
+    defer std.tasks.CancelSource.close(move cancel)
+    defer std.sync.Shared.release_atomic(move progress)
+    let digest=read_import(mut d,source,kind,cancel,progress) catch {_=>{
+        let n=progress.with(|p| p.load(.Acquire))
+        let i=if n>0 && n<=source.paths.len()*4 {(n-1)/4} else {0u64}
+        let file=ellipsis(leaf_name(source.paths[i]),28)
+        return WorkerReply{problem:"Could not load $file. Previous plate kept."}
+    }}
+    if cancel.is_cancelled() {return WorkerReply{}}
+    WorkerReply{result:.Some(move d),digest:move digest}
+}
+
+fn install_import(mut s:Workbench,move result:Desk,digest:str) {
+    let op=s.slice_job.kind.clone()
+    let ai=s.slice_job.ai
+    let source=s.import_source.paths[0].clone()
+    let end=s.slice_job.file_count*4
+    import_progress(mut s,end)
+    s.member=0
+    if opening_file(op) {
+        if !result.choice.bytes.is_empty() {
+            s.d.choice=move result.choice
+            s.d.choice.path=move source
+            finish_slice(mut s,"completed","Choose a Studio plate member.")
+            return
+        }
+        s.d=move result
+        opened_project(mut s)
+        if !digest.is_empty() {s.project_path=move source;s.project_sha256=digest.clone()}
+        s.page=0
+    } else {
+        // The worker omits history-only geometry. Count the complete original
+        // pool before transferring any new mesh or making an undo entry.
+        let base=s.import_source.base
+        let count=0u64
+        for mesh in s.d.board.assets {count+=mesh.faces.len()}
+        for i in base..result.board.assets.len() {count+=result.board.assets[i].faces.len()}
+        if count>4000000 {finish_slice(mut s,"failed","Save and reopen to compact the project.");return}
+        let state=snapshot(result)
+        let i=0u64
+        for mesh in move result.board.assets {
+            if i>=base {s.d.board.assets.push(move mesh)}
+            i+=1
+        }
+        commit_change(mut s.d,move state,move result.plan,result.status,true)
+        s.d.input_sha256=move result.input_sha256
+        s.dirty=true
+        if op=="add" || op=="add-many" {s.d.camera=Camera{orbit:true,whole:true}}
+        s.page=2
+        s.group.clear()
+    }
+    s.openings=OpeningBrowser{}
+    s.place_mode=false
+    s.slice_job.phase="completed"
+    s.slice_job.stage=""
+    s.notice=s.d.status.clone()
+    record(mut s,ai,op)
+}

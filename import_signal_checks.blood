@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+test "cancellable import preserves OBJ, binary STL and project geometry and leaves progress to the worker" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let active:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(47u64))
+        defer close_slice_progress(move active)
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let digest=mesh_digest(d.board.assets[0])
+        let raw=model_archive(d.board,d.plan,d.job)?
+        load_document_control(mut d,Upload{name:"coupon.stl",bytes:std.sys.Fs.read("examples/coupon.stl")?},false,false,false,active)?
+        assert mesh_digest(d.board.assets[0])!=digest
+        replace_model_control(mut d,Upload{name:"rail.obj",bytes:std.sys.Fs.read(path)?},false,active)?
+        assert mesh_digest(d.board.assets[d.board.items[0].source])==digest
+        load_document_control(mut d,Upload{name:"rail.3mf",bytes:move raw},false,false,false,active)?
+        assert mesh_digest(d.board.assets[0])==digest
+        let state=snapshot(d)
+        stage_model_control(mut d,mut state,Upload{name:"rail.obj",bytes:std.sys.Fs.read(path)?},active)?
+        assert state.items.len()==2 && d.board.assets.len()==2
+        if active is .Some(a) {assert a.with(|p| p.load(.Acquire))==47}
+    }
+}
+
+test "cancellable import reports the stop sentinel before mutating a document" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let state=snapshot(d)
+        let file=Upload{name:"coupon.stl",bytes:std.sys.Fs.read("examples/coupon.stl")?}
+        let staged:Option<()>=try stage_model_control(mut d,mut state,file.clone(),stop)
+        assert staged.is_none() && state.items.len()==1
+        let replaced:Option<()>=try replace_model_control(mut d,file.clone(),false,stop)
+        assert replaced.is_none()
+        load_document_control(mut d,move file,false,false,false,stop) catch {
+            std.Malformed{at}=>{
+                assert at==SLICE_CANCELLED_AT && d.model==path && d.undo.is_empty() && d.board.assets.len()==1
+                return
+            }
+            _=>{assert false}
+        }
+        assert false
+    }
+}
+
+test "cancellable import scans CRLF and final text rows and stops at the mesh reader" {
+    provide {std.sys.Host} {
+        let obj="# millimètres\r\nv 0 0 0\r\nv 3 0 0\nv 0 4 0\nv 0 0 5\nf -4 -2 -3\nf 1 2 4\nf 2 3 4\nf 1 4 3"
+        let ascii="solid test\r\nvertex 0 0 0\r\nvertex 0 4 0\nvertex 3 0 0\nvertex 0 0 0\nvertex 3 0 0\nvertex 0 0 5\nvertex 3 0 0\nvertex 0 4 0\nvertex 0 0 5\nvertex 0 0 0\nvertex 0 0 5\nvertex 0 4 0"
+        let a=read_text_mesh(obj,true)?
+        let b=read_text_mesh(ascii,false)?
+        assert a.faces.len()==4 && mesh_digest(a)==mesh_digest(b)
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        let text:Option<Mesh>=try read_text_mesh_control(ascii,false,stop)
+        let valid:Option<()>=try validate_control(a,stop)
+        assert text.is_none() && valid.is_none()
+        let archive=zip.Archive.from_bytes(part_fixture("1","normal_part","1","")?)?
+        let model:Option<Assembly>=try assembly_mode_control(archive,true,stop)
+        assert model.is_none()
+        let bytes=std.sys.Fs.read("examples/coupon.stl")?
+        let _=read_mesh_control(bytes,stop) catch {
+            std.Malformed{at}=>{assert at==SLICE_CANCELLED_AT;return}
+        }
+        assert false
+    }
+}
+
+test "cancellable import preserves a pending Studio selection through cancellation and opens the requested member" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(2u64))
+        defer close_slice_progress(move signal)
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        load_document_control(mut d,Upload{name:"parts.3mf",bytes:part_fixture("1","normal_part","1","")?},false,false,false,signal)?
+        let digest=d.choice.index.source_sha256.clone()
+        assert !digest.is_empty() && d.choice.index.plates==2
+        let stopped:Option<()>=try choose_member_control(mut d,digest,0,false,false,stop)
+        assert stopped.is_none() && d.choice.index.source_sha256==digest && d.model==path
+        choose_member_control(mut d,digest,0,false,false,signal)?
+        assert d.choice.bytes.is_empty() && d.plan.parts[0].size.x==8.0
+    }
+}
