@@ -1,0 +1,193 @@
+namespace engineering_slicer
+
+// Hold only aggregate estimates between edits. Both runs borrow the same
+// immutable meshes, use production layer order and discard the program.
+@derive(std.Json)
+struct ProcessEstimate {
+    walls:u64=0, infill_percent:f64=0.0, supports:bool=false
+    seconds:f64=0.0, grams_pla:f64=0.0, support_grams:f64=0.0
+    layers:u64=0, moves:u64=0, support_layers:u64=0
+    flow_excess:u64=0, wipe_excess:u64=0, motion_checked:bool=false
+    isolated_mm:f64=0.0, wall_layer:u64=0, walls_checked:bool=false
+    outline_attention:bool=false, opening_attention:bool=false
+    support_attention:bool=false, warning:str="", program_sha256:str=""
+}
+
+@derive(std.Json)
+struct ProcessDelta {
+    seconds:f64=0.0, grams_pla:f64=0.0, support_grams:f64=0.0
+    isolated_mm:f64=0.0, flow_excess:i64=0, wipe_excess:i64=0
+}
+
+@derive(std.Json)
+struct ProcessComparison {
+    ready:bool=false, change:str="", baseline:ProcessEstimate=ProcessEstimate{}
+    candidate:ProcessEstimate=ProcessEstimate{}, delta:ProcessDelta=ProcessDelta{}
+    wall_overrides:u64=0, infill_overrides:u64=0
+}
+
+struct ProcessChoice {walls:u64=0,density:f64= -1.0,supports:str=""}
+
+fn parse_process_choice(raw:str) -> ProcessChoice fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>96 {fail std.Malformed{at:0}}
+    let r=ProcessChoice{}
+    for field in raw.split(",") {
+        let pair=field.split("=")
+        if pair.len()!=2 || pair[1].is_empty() {fail std.Malformed{at:0}}
+        if pair[0]=="walls" && r.walls==0 {
+            r.walls=std.num.parse_u64(pair[1]) ?? 0
+            if r.walls<1 || r.walls>12 {fail std.Malformed{at:0}}
+        } else if pair[0]=="infill" && r.density<0.0 {
+            let pct=std.num.parse_f64(pair[1])?
+            if !(pct>=0.0 && pct<=100.0) {fail std.Malformed{at:0}}
+            r.density=pct/100.0
+        } else if pair[0]=="supports" && r.supports.is_empty() && among(["on","off"],pair[1]) {
+            r.supports=pair[1].clone()
+        } else {fail std.Malformed{at:0}}
+    }
+    move r
+}
+
+fn valid_process_choice(value:str) -> bool {
+    let t:Option<ProcessChoice>=try parse_process_choice(value)
+    t.is_some()
+}
+
+fn can_compare_process(d:Desk) -> bool {
+    recipe_supported(d) && can_compare_contact(d.job) && d.job.stock_pla &&
+        d.plan.parts.len()>0 && !d.detail.passed
+}
+
+fn process_variant(j:Job,t:ProcessChoice) -> Job {
+    let job=j.clone()
+    if t.walls>0 {job.walls=t.walls}
+    if t.density>=0.0 {job.density=t.density}
+    if !t.supports.is_empty() {job.support=t.supports=="on"}
+    move job
+}
+
+fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str) -> ProcessEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let job=source.clone()
+    job.mode="estimate"
+    job.output=""
+    job.body_only=true
+    let plan=arrange(board.assets,board.items,job)?
+    let _bounds=x1c_bounds(plan,job)?
+    let sections=sections_for(board,job,mut plan)?
+    let cache=slice_support(board,job,plan,sections)?
+    let wall=WallIssue{contact_probe:true}
+    let timing=Timing{}
+    let layers=Vec.new<PlateLayer>()
+    let body=std.bytes.Bytes.new()
+    let stats=run_supported(job,plan,sections,cache,mut wall,mut timing,mut layers,mut body,true,scripts,false)?
+    check_reach(job,stats.support_reach)?
+    let priced=price_program(plan,job,scripts,body,mut stats)?
+    apply_prediction(mut stats,priced.schedule)
+    let code=priced_gcode(plan,job,priced.bytes,priced.schedule,stats,config)?
+    let row=OrientationCost{orientation:"plate",layers:plan.layers,outline:stats.outline.clone(),
+        support_access:stats.support_access.clone(),support_grams:stats.support_mm3*0.00124,
+        tiny_base:stats.base_model_mm3/job.initial_height<1.0}
+    for p in plan.parts {
+        row.repaired_bottom+=p.repaired_bottom
+        row.empty_top+=p.empty_top
+        row.brim_skipped=row.brim_skipped || p.brim_skipped
+    }
+    measure_contact(code.view_of(),stats,sections,mut row)?
+    if !stats.wall_checks.unresolved.is_empty() && row.exclusion.is_empty() {
+        row.exclusion="Unverified wall on layer ${stats.wall_checks.unresolved[0]}"
+    }
+    ProcessEstimate{walls:job.walls,infill_percent:job.density*100.0,supports:job.support,
+        seconds:stats.estimated_total_seconds,grams_pla:stats.estimated_grams_pla,support_grams:row.support_grams,
+        layers:plan.layers,moves:stats.strokes,support_layers:stats.support_layers,
+        flow_excess:row.flow_excess,wipe_excess:row.wipe_excess,
+        motion_checked:stats.x1c_motion.checked_layers==plan.layers && stats.x1c_motion.flow.checked>0,
+        isolated_mm:row.walls.isolated_mm,wall_layer:row.walls.layer,
+        walls_checked:row.walls.checked && row.walls.planes+1==plan.layers,
+        outline_attention:row.outline.attention,opening_attention:row.bores.attention,
+        support_attention:row.support_grams>0.0 && (!row.support_access.checked || row.support_access.unresolved || row.support_access.enclosed_moves>0),
+        warning:move row.exclusion,program_sha256:move row.program_sha256}
+}
+
+fn compare_process(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    if !can_compare_process(d) {return false}
+    let choice:Option<ProcessChoice>=try parse_process_choice(value)
+    let .Some(t)=choice else {return false}
+    let job=process_variant(d.job,t)
+    if job.walls==d.job.walls && job.density==d.job.density && job.support==d.job.support {return false}
+    let scripts=x1c_scripts()?
+    let a=measure_process(d.board,d.job,scripts,d.studio_config)?
+    if d.preview && d.project_check.passed && d.project_check.program_sha256!=a.program_sha256 {return false}
+    let b=measure_process(d.board,job,scripts,"")?
+    let delta=ProcessDelta{seconds:b.seconds-a.seconds,grams_pla:b.grams_pla-a.grams_pla,
+        support_grams:b.support_grams-a.support_grams,isolated_mm:b.isolated_mm-a.isolated_mm,
+        flow_excess:b.flow_excess.to_i64()-a.flow_excess.to_i64(),wipe_excess:b.wipe_excess.to_i64()-a.wipe_excess.to_i64()}
+    let result=ProcessComparison{ready:true,change:value.clone(),baseline:move a,candidate:move b,delta:move delta}
+    for p in d.board.items {
+        if p.walls>0 {result.wall_overrides+=1}
+        if p.density>=0.0 {result.infill_overrides+=1}
+    }
+    d.comparison_process=move result
+    true
+}
+
+fn same_process_cost(j:Job,r:ProcessEstimate) -> bool {
+    j.walls==r.walls && j.density*100.0==r.infill_percent && j.support==r.supports
+}
+
+fn apply_process_choice(mut d:Desk) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=d.comparison_process
+    if !r.ready || !can_compare_process(d) || !same_process_cost(d.job,r.baseline) {return false}
+    if d.preview && d.project_check.passed && d.project_check.program_sha256!=r.baseline.program_sha256 {return false}
+    let state=snapshot(d)
+    state.job=process_variant(d.job,parse_process_choice(r.change)?)
+    if !same_process_cost(state.job,r.candidate) {return false}
+    state.studio_config=""
+    apply_change(mut d,move state,"Applied ${r.change}. Slice and check the plate.",false)?
+    true
+}
+
+fn process_gap(v:f64) -> str {
+    let sign=if v< -0.005 {"−"} else if v>0.005 {"+"} else {""}
+    "$sign${fixed2(v.abs())}"
+}
+
+fn process_result(mut v:ui.View<WindowAction>,key:str,p:ProcessEstimate) {
+    caption(mut v,"cost-$key","$key    ${duration_text(p.seconds)}   ·   ${fixed2(p.grams_pla)} g",13.0,0x8be5c2)
+    caption(mut v,"support-$key","Support ${fixed2(p.support_grams)} g    ·    ${mm3dp(p.isolated_mm)} mm isolated",12.0,0xabc2d0)
+    if !p.warning.is_empty() {caption(mut v,"issue-$key",ellipsis(p.warning,31),12.0,0xffbe7a)}
+    if p.flow_excess>0 || p.wipe_excess>0 {
+        caption(mut v,"motion-$key","Flow ${p.flow_excess}   ·   Wipe ${p.wipe_excess} above limit",12.0,0xffbe7a)
+    }
+}
+
+fn process_comparison_controls(d:Desk,mut v:ui.View<WindowAction>) {
+    if !can_compare_process(d) {return}
+    separator(mut v,"compare-process-rule")
+    heading(mut v,"compare-process-title","COMPARE PLATE SETTINGS")
+    let w=if d.job.walls<12 {d.job.walls+1} else {11u64}
+    let fill=if d.job.density<0.25 {"25"} else {"15"}
+    let support=if d.job.support {"off"} else {"on"}
+    v.row("compare-options",ui.Box{gap:5.0}) {mut v =>
+        action_button(mut v,"compare-process","$w walls",false,"walls=$w")
+        action_button(mut v,"compare-process","$fill% fill",false,"infill=$fill")
+    }
+    v.row("compare-more",ui.Box{gap:5.0}) {mut v =>
+        action_button(mut v,"compare-process","Both",false,"walls=$w,infill=$fill")
+        action_button(mut v,"compare-process","Supports $support",false,"supports=$support")
+    }
+    let r=d.comparison_process
+    if !r.ready {return}
+    let p=r.candidate
+    caption(mut v,"what-if","${p.walls} walls   ·   ${mm3dp(p.infill_percent)}%   ·   Support ${toggle_text(p.supports)}")
+    if r.wall_overrides>0 || r.infill_overrides>0 {
+        caption(mut v,"compare-overrides","Part overrides stay in effect",12.0,0xffbe7a)
+    }
+    process_result(mut v,"Now",r.baseline)
+    process_result(mut v,"Trial",p)
+    caption(mut v,"compare-delta","${process_gap(r.delta.seconds/60.0)} min    ·    ${process_gap(r.delta.grams_pla)} g PLA",14.0)
+    v.row("trial-actions",ui.Box{gap:6.0}) {mut v =>
+        action_button(mut v,"apply-process-choice","Apply trial",true)
+        action_button(mut v,"dismiss-trial","Keep current")
+    }
+    separator(mut v,"trial-end")
+}

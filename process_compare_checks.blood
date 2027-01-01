@@ -1,0 +1,95 @@
+namespace engineering_slicer
+
+test "process comparison validates a single bounded trial before measuring" {
+    for raw in ["","walls=0","walls=13","walls=-1","walls=x","walls=3,walls=4","infill=101",
+        "infill=NaN","infill=-1","infill=10,","infill=0,infill=9","supports=true","supports=on,supports=off",
+        "supports=ON","plate","temperature=220","walls=4,flow=12","output=/tmp/a"] {
+        assert !valid_process_choice(raw)
+    }
+    for raw in ["walls=12","infill=0","infill=100","supports=on","supports=off","walls=3,infill=17.5,supports=on"] {
+        assert valid_process_choice(raw)
+    }
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        assert !apply_process_choice(mut d)?
+        assert !compare_process(mut d,"walls=2")?
+        assert !compare_process(mut d,"supports=maybe")?
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        s.d.comparison_process=ProcessComparison{ready:true,change:"walls=4"}
+        let rev=s.revision
+        provide {ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+            window_command(mut s,LiveAction{action:"dismiss-trial"})
+        }
+        assert !s.d.comparison_process.ready && !s.dirty && s.d.undo.is_empty()
+        assert s.revision==rev+1 && s.d.job.walls==2
+        let on=process_variant(d.job,parse_process_choice("supports=on")?)
+        assert on.support && on.walls==d.job.walls && on.density==d.job.density
+        assert !process_variant(on,parse_process_choice("supports=off")?).support
+        d.job.experimental=true
+        assert !compare_process(mut d,"walls=4")? && !d.comparison_process.ready && d.undo.is_empty()
+    }
+}
+
+test "process comparison preserves the checked preview until a single undoable choice reproduces the measured program" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let edits=r#"[{"part":1,"rotate":0,"scale":1,"x":-41.75,"y":-22.25},{"part":2,"rotate":0,"scale":1,"x":30.25,"y":5.75}]"#
+        let local=r#"[{"part":2,"walls":4,"density":0.325}]"#
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack",
+            "--edits",edits,"--overrides",local,"--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"21"},false)?
+        assert desktop_action(mut s,LiveAction{action:"deposit",value:"32"},false)?
+        let review=std.json.encode(s.d.project_check)
+        let original=s.d.project_check.program_sha256.clone()
+        let settings=std.json.encode(s.d.job)
+        let before=render_frame(s.d)
+        let trial=parse_live_step(std.json.Value.parse(r#"{"action":"compare-process","value":"walls=4,infill=30"}"#)?,s.revision)?
+        assert desktop_action(mut s,trial,true)?
+        assert !desktop_action(mut s,trial,true)?
+        let r=s.d.comparison_process.clone()
+        assert r.ready && r.wall_overrides==1 && r.infill_overrides==1
+        assert r.baseline.program_sha256==original && r.baseline.motion_checked && r.baseline.walls_checked
+        assert r.baseline.isolated_mm>0.0 && !r.baseline.warning.is_empty()
+        assert r.candidate.seconds>0.0 && r.candidate.grams_pla>r.baseline.grams_pla
+        assert r.delta.grams_pla==r.candidate.grams_pla-r.baseline.grams_pla
+        assert r.delta.seconds==r.candidate.seconds-r.baseline.seconds
+        assert r.candidate.walls==4 && r.candidate.infill_percent==30.0 && r.candidate.program_sha256!=original
+        assert std.json.encode(s.d.project_check)==review && std.json.encode(s.d.job)==settings
+        assert s.d.preview && s.d.current==20 && s.d.active==1 && s.d.cursor.number==32
+        assert s.d.undo.is_empty() && !s.dirty && std.bytes.eq(before,render_frame(s.d))
+        let commit=LiveAction{action:"apply-process-choice",revision:s.revision}
+        assert desktop_action(mut s,commit,true)? && !desktop_action(mut s,commit,true)?
+        assert s.dirty && !s.d.preview && !s.d.project_check.checked_export_available && s.d.undo.len()==1
+        assert s.d.job.limit_flow && s.d.job.limit_wipes && !s.d.comparison_process.ready
+        assert instance_process(s.d,0).infill_percent==30.0 && instance_process(s.d,1).infill_percent==32.5
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.program_sha256==r.candidate.program_sha256
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert s.d.undo.is_empty() && std.json.encode(s.d.job)==settings && s.d.active==1
+        assert !apply_process_choice(mut s.d)?
+    }
+}
+
+test "plan measures a trial after a clearance edit without applying it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let actions=r#"[{"action":"place","value":"128,20"},{"action":"shift-inside"}]"#
+        let o=arguments(["plan","examples/bolt-rail.obj","--machine","x1c","--plate","supertack","--orientation","z",
+            "--plate-actions",actions,"--compare-process","walls=4,infill=30"])?
+        let report=execute("plan",o,"")?
+        let .Some(r)=report.comparison_process else {assert false;return}
+        let .Some(c)=report.clearance else {assert false;return}
+        assert c.inside && report.plan.parts[0].center_y==31.0
+        assert r.ready && r.candidate.walls==4 && r.candidate.infill_percent==30.0
+        assert r.baseline.walls==report.settings.walls && r.baseline.walls!=r.candidate.walls
+        assert r.baseline.program_sha256!=r.candidate.program_sha256 && report.settings.output.is_empty()
+        let invalid:Option<Report>=try execute("export",o,"")
+        assert invalid.is_none()
+    }
+}

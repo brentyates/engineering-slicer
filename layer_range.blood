@@ -1,0 +1,147 @@
+namespace engineering_slicer
+
+// One-based lower boundary, inclusive. The existing selected layer is
+// the upper boundary. Neither one changes the geometry or the Z grid.
+@derive(Copy,std.Json)
+struct LayerRange { single:bool=false, floor:u64=1 }
+
+fn clamp_layer_view(mut d:Desk) {
+    if !d.preview {return}
+    if d.range_view.single {d.range_view.floor=d.current+1}
+    else {d.range_view.floor=std.num.clamp(d.range_view.floor,1u64,d.current+1)}
+}
+
+fn valid_layer_view(value:str) -> bool {
+    if value=="stack" || value=="single" {return true}
+    if value.len()>64 {return false}
+    let pair=value.split("=")
+    if pair.len()!=2 || pair[1].is_empty() {return false}
+    if pair[0]=="floor" {return (std.num.parse_u64(pair[1]) ?? 0)>0}
+    if pair[0]=="z" {
+        let mm=std.num.parse_f64(pair[1]) ?? -1.0
+        return mm>=0.0 && mm<=1e6
+    }
+    (pair[0]=="next" || pair[0]=="prev") && (pair[1]=="visible" || among(visibility_groups(),pair[1]))
+}
+
+// Lower bound on the actual top Z, including different first-layer and
+// transition heights. A target above the final plane returns count.
+fn preview_height_index(plan:Plan,count:u64,mm:f64) -> u64 {
+    let lo=0u64
+    let hi=count
+    while lo<hi {
+        let k=lo+(hi-lo)/2
+        if layer_z(plan,k)+1e-9<mm {lo=k+1} else {hi=k}
+    }
+    lo
+}
+
+fn feature_layer(d:Desk,group:str,forward:bool) -> u64 {
+    let mask=d.visibility
+    if group!="visible" {
+        mask=PathVisibility{
+            walls:group=="walls" && mask.walls,infill:group=="infill" && mask.infill,
+            skin:group=="skin" && mask.skin,bridges:group=="bridges" && mask.bridges,
+            adhesion:group=="adhesion" && mask.adhesion,support:group=="support" && mask.support,
+            other:group=="other" && mask.other}
+    }
+    if !(mask.walls || mask.infill || mask.skin || mask.bridges || mask.support || mask.adhesion || mask.other) {return d.layers.len()}
+    let i=d.current
+    while (forward && i+1<d.layers.len()) || (!forward && i>0) {
+        if forward {i+=1} else {i-=1}
+        for obj in d.layers[i].objects {
+            if !visible_instance(d,obj.part) {continue}
+            for line in obj.lines {
+                if !line.dry && path_enabled(mask,line.kind) {return i}
+            }
+        }
+    }
+    d.layers.len()
+}
+
+fn layer_view(mut d:Desk,value:str) -> bool {
+    if !d.preview || d.current>=d.layers.len() || !valid_layer_view(value) {return false}
+    if value=="stack" {d.range_view=LayerRange{};return true}
+    if value=="single" {d.range_view=LayerRange{single:true,floor:d.current+1};return true}
+    let pair=value.split("=")
+    if pair[0]=="floor" {
+        let n=std.num.parse_u64(pair[1]) ?? 0
+        if n==0 || n>d.current+1 {return false}
+        d.range_view=LayerRange{floor:n}
+        return true
+    }
+    let target=if pair[0]=="z" {
+        preview_height_index(d.plan,d.layers.len(),std.num.parse_f64(pair[1]) ?? 0.0)
+    } else {feature_layer(d,pair[1],pair[0]=="next")}
+    if target>=d.layers.len() {return false}
+    if d.current!=target {
+        d.current=target
+        d.cursor=PreviewCursor{}
+        if d.camera.tower && target>=d.plan.tools.tower.layers {d.camera=Camera{}}
+    }
+    clamp_layer_view(mut d)
+    true
+}
+
+fn range_button(mut v:ui.View<WindowAction>,text:str,value:str,on:bool=false) {
+    let bg=if on {0x62e4b3u32} else {0x30414d}
+    let fg=if on {0x0e2b24u32} else {0xe3edf2}
+    let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(bg,1.0)),color:.Some(ui.Color.from_rgb(fg,1.0)),
+        hover_bg:.Some(ui.Color.from_rgb(if on {0x93f0d2} else {0x425b6c},1.0)),
+        pressed_bg:.Some(ui.Color.from_rgb(0x20765c,1.0)),pad:ui.Insets.xy(7.0,4.0),radius:4.0,font:ui.Font{size_pt:12.0}})
+    v.button_styled("range-$text",text,style,.Command("layer-view",value.clone()))
+}
+
+fn layer_view_controls(mut v:ui.View<WindowAction>,d:Desk) {
+    if !d.preview || d.current>=d.layers.len() {return}
+    let r=d.range_view
+    let top=d.current+1
+    let z=layer_z(d.plan,d.current)
+    let last=layer_z(d.plan,d.layers.len()-1)
+    let low=layer_z(d.plan,r.floor-1)-layer_h(d.plan,r.floor-1)
+    v.col("range",ui.Box{gap:4.0}) {mut v =>
+        heading(mut v,"layer-bounds","L${r.floor}–$top   /   ${mm3dp(low.max(0.0))}–${mm3dp(z)} mm")
+        v.row("slices",ui.Box{gap:5.0}) {mut v =>
+            range_button(mut v,"Single","single",r.single)
+            range_button(mut v,"Start here","floor=$top",!r.single && r.floor>1)
+            range_button(mut v,"Stack","stack",!r.single && r.floor==1)
+        }
+        v.row("jump-height",ui.Box{gap:5.0,align:.Center}) {mut v =>
+            range_button(mut v,"−1 mm","z=${(z-1.0).max(0.0)}")
+            range_button(mut v,"+1 mm","z=${(z+1.0).min(last)}")
+            caption(mut v,"layer-z","Z ${mm3dp(z)}",12.0,0xb5c8d3)
+        }
+        v.row("jump-ink",ui.Box{gap:5.0}) {mut v =>
+            range_button(mut v,"Prev visible","prev=visible")
+            range_button(mut v,"Next visible","next=visible")
+        }
+    }
+}
+
+// Declare shortcuts on each draw. Focused scene fields receive editing
+// keys before window bindings. While any editor is open, omit bindings
+// entirely, even if its text field is temporarily out of focus.
+fn layer_keys_enabled(s:Workbench) -> bool {
+    s.d.preview && !s.d.layers.is_empty() && s.confirm.is_empty() &&
+        s.d.choice.bytes.is_empty() && s.busy.is_empty() && s.recipes.pending.is_empty() &&
+        !s.draft.pending && !s.grid.pending && !s.transform.pending && !s.editing_xy && s.drag.number==0
+}
+
+fn layer_key_bindings(s:Workbench,mut v:ui.View<WindowAction>) {
+    if !layer_keys_enabled(s) {return}
+    let plain=ui.Mods{}
+    let shift=ui.Mods{shift:true}
+    v.key(.Up,plain,.Command("next",""))
+    v.key(.Down,plain,.Command("prev",""))
+    v.key(.Up,shift,.Command("layer-view","next=visible"))
+    v.key(.Down,shift,.Command("layer-view","prev=visible"))
+    v.key(.Home,plain,.Command("layer","1"))
+    v.key(.End,plain,.Command("layer","${s.d.layers.len()}"))
+    v.key(.Char{ch:'s'},plain,.Command("layer-view","single"))
+    v.key(.Char{ch:'f'},plain,.Command("layer-view","floor=${s.d.current+1}"))
+    v.key(.Char{ch:'a'},plain,.Command("layer-view","stack"))
+    if deposit_count(s.d)>0 {
+        v.key(.Left,plain,.Command("deposit-prev",""))
+        v.key(.Right,plain,.Command("deposit-next",""))
+    }
+}

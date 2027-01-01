@@ -29,7 +29,7 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 ## Try it
 
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move XY** switches to a top view for positioning.
-2. Choose **Objects → duplicate**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
+2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
 4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
 5. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
@@ -38,9 +38,15 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 
 In Prepare, use **Transform** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
 
+Use **+ Add** to import several models and arrange the whole plate in one step. To keep placement when a CAD model changes, choose **Objects → Replace mesh**. Select one revised STL or OBJ for the selected part or all linked copies. The up axis, rotation, scale, center, filament and local process settings stay with each instance. Undo restores the previous geometry.
+
+On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift inside limits** moves the group together when a translation can clear the estimated boundaries. Check brims, supports and actual moves after slicing.
+
+Use **Process → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
+
 Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Store and apply 0.20 mm presets for ordinary X1C export. The window owns saving, replacing and deleting presets.
 
-In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. Filters affect the drawing. The exported program always includes the full plate.
+In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
 
 ## Use an agent
 

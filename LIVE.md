@@ -28,6 +28,8 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
+| replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
+| add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
 | compare-file | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
 | compare-walls | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
@@ -43,10 +45,14 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
+| shift-inside | In Prepare, translate all parts together when `clearance.can_shift` is true. Read signed margins and `dx_mm`, `dy_mm` first. |
+| compare-process | Supply one or more of `walls=4,infill=30,supports=on` and the current revision. Read `comparison_process` in inspection. |
+| apply-process-choice | Apply the measured trial with the latest revision. Slice and check again. |
 | grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
 | clone-near | Add a copy without moving existing parts. The older duplicate action rearranges the entire plate. |
 | layout | All parts. Use center, row, column, align-left, align-right, align-bottom, align-top, align-x, align-y, space-x or space-y. Spacing equalizes edge gaps. |
 | recipe | Apply a saved slot from 1 to 4. Inspect `recipes.entries` first. Preset changes leave object overrides intact. |
+| layer-view | In Preview, use `single`, `stack`, `floor=8`, `z=2.4`, `next=visible` or `prev=bridges`. Supply the revision. Height selects the first layer ending at or above the requested mm. Searches respect visibility and instance isolation. |
 | visibility | In Preview, `object` toggles isolation, `all` resets, `toggle=walls` and `solo=infill` filter groups. Other groups are skin, bridges, support, adhesion and other. Read `visibility_counts` for current-layer moves and hidden markers. |
 | place | In Prepare, set the selected part’s absolute center in plate mm. Supply X,Y as a single string and the current revision. |
 | select, layer, bore | One-based index. Slice before choosing layers. Check the project before inspecting measured bores. |
@@ -72,12 +78,23 @@ After a manual export or verification, `slicer_inspect` and `live inspect` show 
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, transform, place, object-process, grid, clone-near, layout and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, transform, place, object-process, grid, clone-near, layout, shift-inside and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
 build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" --measure-paths true
 ```
+
+## Compare process settings
+
+```sh
+steps='[{"action":"place","value":"128,20"},{"action":"shift-inside"}]'
+build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" --compare-process walls=4,infill=30
+```
+
+For headless MCP use `plan` with `plate_actions` and `compare_process`. Read `clearance` for the placement estimate and `comparison_process.baseline`, `candidate` and `delta` for the two programs. Positive deltas mean the trial used more. Object overrides stay active. Run standalone Studio reference checks separately. The process test computes two slices synchronously and writes no printer file.
+
+In a live Preview, use **S** for a single layer, **F** to set the first visible layer and **A** for the full stack. Home and End jump to the first and last layers. The selected layer is rendered in full detail. Lower layers provide sampled context. These controls preserve the checked program.
 
 ## MCP
 

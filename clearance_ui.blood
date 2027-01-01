@@ -1,0 +1,181 @@
+namespace engineering_slicer
+
+// Signed distances to the X1C export envelope in plate coordinates.
+// This is an early geometry check. It never grants export permission.
+@derive(std.Json)
+struct PlateClearance {
+    available:bool=false, inside:bool=false, can_shift:bool=false
+    dx_mm:f64=0.0, dy_mm:f64=0.0
+    left_mm:f64=0.0, right_mm:f64=0.0, front_mm:f64=0.0, back_mm:f64=0.0
+    top_mm:f64=0.0, cutter_mm:f64=0.0
+    skirt_mm:f64=0.0, brim_mm:f64=0.0, brim_pending:bool=false
+    message:str="", scope:str="Model bounds, skirts and known brims. Check actual brims, supports, travel and motion after slicing."
+}
+
+// Fixed outer brims use paired loops, rounded down to an even count.
+// Auto brim depends on the first section and is unknown before slicing.
+fn outer_allowance(job:Job) -> f64 {
+    if job.brim_type!="outer_only" {return 0.0}
+    let pitch=brim_pitch(job)
+    let pairs=(job.brim_width/(2.0*pitch*0.00001)).floor()
+    if pairs==0.0 {return 0.0}
+    ((job.brim_object_gap*100000.0).round()+pitch*2.0*pairs)*0.00001+0.5*(job.first_width-pitch*0.00001)
+}
+
+// Each part imposes dx >= corner.x OR dy >= corner.y. The feasible
+// lower Y boundary is a descending staircase. Its nearest point occurs
+// at the projected origin or at one of the X breakpoints.
+fn nearest_nudge(corners:Vec<XY>,low:XY,high:XY) -> Option<XY> {
+    if low.x>high.x || low.y>high.y {return .None}
+    let start=low.x.max(0.0).min(high.x)
+    let best:Option<XY>=.None
+    let cost=1e20f64
+    for i in 0..=corners.len() {
+        let x=if i==corners.len() {start} else {corners[i].x}
+        if x<start || x>high.x || x*x>=cost {continue}
+        let floor=low.y
+        for c in corners {
+            if x<c.x {floor=floor.max(c.y)}
+        }
+        if floor>high.y {continue}
+        let y=floor.max(0.0).min(high.y)
+        let dist2=x*x+y*y
+        if dist2<cost {
+            cost=dist2
+            best=.Some(XY{x,y})
+        }
+    }
+    best
+}
+
+fn inspect_print_area(plan:Plan,job:Job,sliced:bool) -> PlateClearance {
+    let r=PlateClearance{}
+    if job.machine!="x1c" || job.nozzle_mm!=0.4 || job.bed!=256.0 || job.height!=250.0 ||
+        plan.parts.is_empty() || plan.layers==0 || plan.band.blocks>0 || plan.tools.preview_only {return r}
+    for p in plan.parts {if p.item.filament!=1 {return r}}
+    r.available=true
+    r.skirt_mm=if job.skirts==0 {0.0f64} else {job.skirt_distance+job.first_width*job.skirts.to_f64()}
+    r.brim_pending= !sliced && job.brim_type!="no_brim"
+    r.top_mm=245.0-layer_z(plan,scheduled_layers(plan)-1)
+    // Keep the order used by profile_bounds for floating point edge cases.
+    let x=plan.center.x-plan.selected.size.x*0.5-r.skirt_mm
+    let y=plan.center.y-plan.selected.size.y*0.5-r.skirt_mm
+    if plan.parts.len()==1 {
+        x+=plan.parts[0].arrange_shift.x
+        y+=plan.parts[0].arrange_shift.y
+    }
+    let right=x+(plan.selected.size.x+2.0*r.skirt_mm)
+    let back=y+(plan.selected.size.y+2.0*r.skirt_mm)
+    let reserve=margin_mm(job)
+    let low=XY{x: -job.bed,y: -job.bed}
+    let high=XY{x:job.bed,y:job.bed}
+    let corners=Vec.new<XY>()
+    r.cutter_mm=job.bed
+    for p in plan.parts {
+        let brim=p.brim_extent.max(outer_allowance(job))
+        r.brim_mm=r.brim_mm.max(brim)
+        let edge=brim+r.skirt_mm
+        let left=p.center_x-p.size.x*0.5
+        let front=p.center_y-p.size.y*0.5
+        let far=p.center_x+p.size.x*0.5
+        let rear=p.center_y+p.size.y*0.5
+        if brim>0.0 {
+            x=x.min(left-edge)
+            y=y.min(front-edge)
+            right=right.max(far+edge)
+            back=back.max(rear+edge)
+        }
+        if p.brim_extent>0.0 {
+            x=x.min(p.brim_min.x)
+            y=y.min(p.brim_min.y)
+            right=right.max(p.brim_max.x)
+            back=back.max(p.brim_max.y)
+        }
+        // The editor reserves placement space. The nozzle audit separately
+        // excludes X < 18 and printer Y < 28, or plate Y < 30.
+        low.x=low.x.max(reserve-left)
+        low.y=low.y.max(reserve-front)
+        high.x=high.x.min(job.bed-reserve-far)
+        high.y=high.y.min(job.bed-reserve-rear)
+        let edit=XY{x:18.0+reserve-left,y:28.0+reserve-front}
+        let print=XY{x:18.0+edge-left-p.arrange_shift.x,y:30.0+edge-front-p.arrange_shift.y}
+        corners.push(edit)
+        corners.push(print)
+        r.cutter_mm=r.cutter_mm.min((-edit.x).max(-edit.y)).min((-print.x).max(-print.y))
+    }
+    r.left_mm=x-4.0
+    r.right_mm=250.0-right
+    r.front_mm=y-2.0-20.0
+    r.back_mm=249.0-back
+    low.x=low.x.max(-r.left_mm)
+    low.y=low.y.max(-r.front_mm)
+    high.x=high.x.min(r.right_mm)
+    high.y=high.y.min(r.back_mm)
+    if r.top_mm<0.0 {
+        r.message="Above Z 245 mm"
+    } else if low.x<=0.0 && low.y<=0.0 && high.x>=0.0 && high.y>=0.0 && r.cutter_mm>=0.0 {
+        r.inside=true
+        r.message="Within estimated limits"
+    } else if nearest_nudge(corners,low,high) is .Some(delta) {
+        r.dx_mm=delta.x
+        r.dy_mm=delta.y
+        r.can_shift= !job.experimental
+        r.message=if r.cutter_mm<0.0 {"Near front cutter"} else {"Outside print limits"}
+    } else {
+        r.message="Rearrange or resize parts"
+    }
+    move r
+}
+
+fn plate_clearance(d:Desk) -> PlateClearance {
+    let r=inspect_print_area(d.plan,d.job,!d.layers.is_empty())
+    if d.preview {r.can_shift=false}
+    move r
+}
+
+fn shift_inside(mut d:Desk) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=plate_clearance(d)
+    if !r.can_shift {return false}
+    let dx=r.dx_mm
+    let dy=r.dy_mm
+    for _ in 0..2u64 {
+        let state=snapshot(d)
+        let parts=d.plan.parts.clone()
+        for p in mut parts {p.center_x+=dx;p.center_y+=dy}
+        rebase_centers(d,mut state.items,parts)?
+        // Rebase can put a mathematically exact boundary a few ulps
+        // outside the strict packaging gate. Retry only that tiny residual.
+        let trial=arrange(d.board.assets,state.items,state.job)?
+        let remaining=inspect_print_area(trial,state.job,false)
+        if !remaining.inside {
+            if !remaining.can_shift || remaining.dx_mm.abs().max(remaining.dy_mm.abs())>1e-7 {return false}
+            if remaining.dx_mm!=0.0 {dx+=if remaining.dx_mm>0.0 {1e-8} else { -1e-8}}
+            if remaining.dy_mm!=0.0 {dy+=if remaining.dy_mm>0.0 {1e-8} else { -1e-8}}
+            continue
+        }
+        for k in 0..parts.len() {
+            let p=trial.parts[k]
+            if p.axis!=parts[k].axis || (p.center_x-parts[k].center_x).abs().max((p.center_y-parts[k].center_y).abs())>1e-7 {return false}
+        }
+        let msg="Moved plate group   /   X ${signed_measure(dx)}   Y ${signed_measure(dy)} mm"
+        apply_change(mut d,move state,msg,true)?
+        return true
+    }
+    false
+}
+
+fn clearance_controls(mut v:ui.View<WindowAction>,d:Desk) {
+    if d.preview {return}
+    let r=plate_clearance(d)
+    if !r.available {return}
+    heading(mut v,"print-area","X1C PRINT MARGINS   /   mm")
+    caption(mut v,"margin-state",r.message,13.0,if r.inside {0x78e6bf} else {0xffbd72})
+    caption(mut v,"margin-x","Left ${signed_measure(r.left_mm)}   Right ${signed_measure(r.right_mm)}",12.0)
+    caption(mut v,"margin-y","Front ${signed_measure(r.front_mm)}   Back ${signed_measure(r.back_mm)}",12.0)
+    caption(mut v,"margin-z","Top ${signed_measure(r.top_mm)}   Cutter ${signed_measure(r.cutter_mm)}",12.0)
+    if r.can_shift {
+        caption(mut v,"nudge-size","Move X ${signed_measure(r.dx_mm)}   Y ${signed_measure(r.dy_mm)}",13.0,0xffbd72)
+        action_button(mut v,"shift-inside","Shift inside limits",true)
+    }
+    caption(mut v,"margin-note","Check brims and paths after slicing",12.0,0x93b6c8)
+}

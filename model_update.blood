@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+fn source_count(d:Desk,source:u64) -> u64 {
+    let count=0u64
+    for item in d.board.items {
+        if item.source==source {count+=1}
+    }
+    count
+}
+
+fn can_replace_model(d:Desk) -> bool {
+    !d.preview && !d.job.experimental && !d.job.intent.review.required &&
+        d.job.intent.features.is_empty() && d.job.intent.paths.is_empty() &&
+        d.job.pin_routes.is_empty() && d.job.roundness_holes.is_empty() &&
+        d.job.roof_pins.is_empty() && d.job.finish.speed==0 && d.job.finish_opening.is_empty() &&
+        d.job.zones.is_empty() && d.job.sample_layers==0 && d.active<d.board.items.len()
+}
+
+fn replacement_controls(d:Desk,mut v:ui.View<WindowAction>) {
+    if !can_replace_model(d) {return}
+    let count=source_count(d,d.board.items[d.active].source)
+    v.row("replace-mesh",ui.Box{gap:5.0}) {mut v =>
+        action_button(mut v,"replace","Replace mesh…")
+        if count>1 {action_button(mut v,"replace-source","All $count copies…")}
+    }
+}
+
+// Old meshes stay immutable for undo and redo. Count the whole retained
+// asset pool separately from the instance budget enforced by arrange().
+fn retain_mesh(mut d:Desk,move mesh:Mesh) needs {std.sys.Stdio} fails {std.Malformed} {
+    validate(mesh)?
+    let count=mesh.faces.len()
+    for asset in d.board.assets {count+=asset.faces.len()}
+    if count>4000000 {reject("Save and reopen to compact the project")?}
+    d.board.assets.push(move mesh)
+}
+
+fn replace_model(mut d:Desk,move upload:Upload,linked:bool) needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if !can_replace_model(d) {reject("Choose a standard part in Prepare")?}
+    let name=leaf_name(upload.name)
+    let lower=std.text.lower(name)
+    if !lower.ends_with(".stl") && !lower.ends_with(".obj") {reject("Choose one STL or OBJ mesh")?}
+    let mesh=decode_model(lower,upload.bytes)?
+    let n=d.board.assets.len()
+    let state=snapshot(d)
+    let source=state.items[d.active].source
+    let parts=d.plan.parts.clone()
+    let count=0u64
+    for i in 0..state.items.len() {
+        if i!=d.active && (!linked || state.items[i].source!=source) {continue}
+        let axis=parts[i].axis
+        state.items[i].name=name.clone()
+        state.items[i].source=n
+        state.items[i].axis=axis
+        state.items[i].keep_center=false
+        let a=linear_part(mesh.lo,state.items[i],axis)
+        let b=linear_part(mesh.hi,state.items[i],axis)
+        parts[i].size=V{x:(a.x-b.x).abs(),y:(a.y-b.y).abs(),z:(a.z-b.z).abs()}
+        count+=1
+    }
+    rebase_centers(d,mut state.items,parts)?
+    retain_mesh(mut d,move mesh)?
+    errdefer d.board.assets.truncate(n)
+    let target=if count==1 {"part ${d.active+1}"} else {"$count copies"}
+    apply_change(mut d,move state,"Replaced mesh on $target. Check clearance.",true,true)?
+}
+
+fn stage_model(mut d:Desk,mut state:Revision,move file:Upload) needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    if state.items.len()>=64 {reject("A plate holds at most 64 parts")?}
+    let n=d.board.assets.len()
+    retain_mesh(mut d,decode_model(file.name,file.bytes)?)?
+    state.items.push(Piece{source:n,name:leaf_name(file.name)})
+}
+
+fn finish_add(mut d:Desk,move state:Revision) needs {std.sys.Stdio} fails {std.Malformed} {
+    state.active=d.board.items.len()
+    let count=state.items.len()-state.active
+    for item in mut state.items {
+        item.keep_center=false
+        item.dx=0.0
+        item.dy=0.0
+    }
+    let added=if count==1 {"one model"} else {"$count models"}
+    apply_change(mut d,move state,"Added $added and arranged plate",true)?
+}
+
+fn import_models(mut d:Desk,paths:Vec<str>,op:str) needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    let swap=op=="replace" || op=="replace-source"
+    if paths.is_empty() || (swap && paths.len()!=1) || (!swap && paths.len()+d.board.items.len()>64) {reject("Check model count")?}
+    let n=d.board.assets.len()
+    errdefer d.board.assets.truncate(n)
+    let state=snapshot(d)
+    for path in paths {
+        if !std.path.is_abs(path) {reject("Use absolute model paths")?}
+        let file=Upload{name:std.path.file_name(path) ?? "",bytes:std.sys.Fs.read(path)?}
+        if swap {
+            replace_model(mut d,move file,op=="replace-source")?
+            return
+        }
+        stage_model(mut d,mut state,move file)?
+    }
+    finish_add(mut d,move state)?
+    d.camera=plate_camera()
+}

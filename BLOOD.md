@@ -2,6 +2,23 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 210 development batch
+
+Three agents worked on clearance, layer navigation and process comparison in parallel. The integration work included mesh replacement, multi-file import and the shared document commands. Blood caught a borrowed placement held across a mutation, an array passed to a vector parameter and missing desktop service wiring in a dismissal test. The collision test originally used a replacement smaller than the old part. Reversing the fixtures exercised refusal and rollback. On the M4 Max with Blood 0.0.28, four jobs, four threads, installed Studio profiles, the Mac fixture kit and the optional fascia enabled, all 851 native tests passed in 28.182 s on the final warm run. An earlier run took 43.585 s. These measure local test turnaround, not a development speedup.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+```
+
+For the [rail trial](LIVE.md#compare-process-settings), the X1C front margin required an 11 mm shift. The live window, CLI plan and headless MCP plan agreed on the current and trial program hashes. Applying and checking the trial reproduced its predicted hash.
+
+| Rail process | Seconds | PLA g | Isolated wall mm | Program SHA-256 |
+|---|---:|---:|---:|---|
+| Two walls, 15% | 1168.79 | 4.326 | 97.877 | `178733884CA792D0EE2A6C842A1B907DC447DB6C176853557DF4EE6013446120` |
+| Four walls, 30% | 1444.02 | 6.053 | 226.216 | `5E51CC71B829EEFF54BF93FB7B365629FE44EA4CE42B7C7DA1E1F182D3F20839` |
+
+Both variants flagged isolated walls. More material alone does not establish a better part. On the private Bore, Light, Ring and Spur projects the baseline hashes matched [the ordinary regression set](validation/review200/ordinary.json). Spur retained its out-of-reach edge warning in both variants. These comparisons establish internal replay consistency. Studio byte equality and physical performance require separate evidence.
+
 ## Build 209 development batch
 
 Three parallel coding agents handled placement, visibility and preset storage. Shared document commands and integration were developed alongside them. The integration run caught a collision when duplicating a part after deletion. Duplicate now recomputes automatic placement. Clone retains existing centers. No overall speedup has been established from one batch.
