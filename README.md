@@ -452,6 +452,14 @@ Under **Strength**, choose the number of top and bottom layers and optionally se
 
 On the standard single-spool X1C plate, try 1.21 mm above and 0.81 mm below. The 0.20 mm preset uses seven and five layers. The 0.16 mm preset uses eight above, five at the bed and six at raised bottoms. Use **Compare layer heights** to review each choice. See the [replay instructions](validation/everyday218/README.md#compare-shell-thickness).
 
+### Choose a sparse infill pattern
+
+Go to **Strength → Infill → Sparse infill pattern** and choose **Grid**, **Cubic**, **Zig-zag**, **Rectilinear** or **Gyroid**. Search for a pattern name to jump to this control. Grid remains the default. Set the density and direction below Strength, slice, choose **Single** in Preview and step between two middle layers. On the [rail](examples/bolt-rail.obj) try layers 10 and 11 and look around the three openings. The blue paths should change with height.
+
+Gyroid follows a continuous surface through the part. Direction rotates the surface in the XY plane. Density sets a target averaged over a full repeat. A small pocket can contain more or less material. At 0% there are no sparse lines. At 100% Gyroid uses alternating straight lines. Check close curves at high density for overlap. The current implementation uses short straight segments, which can substantially increase G-code size.
+
+[Reproduce the two-part evaluation](validation/gyroid288/README.md) or [use live control](LIVE.md#change-the-infill-pattern). The offline rail check still flags an isolated inner wall on layer 21. No strength or print qualification is implied.
+
 ### Change wall order and infill direction
 
 In **Process → Global → Quality**, click **Order of walls** to switch between **Inner/Outer** and **Outer/Inner**. This controls which perimeter prints first. **Clockwise walls** changes the direction around a loop. A single perimeter has no second wall to reorder. An outer brim can require the outer wall first on layer 1.

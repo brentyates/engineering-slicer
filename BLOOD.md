@@ -1033,3 +1033,20 @@ The native comparison, live inspection, CLI and eight offline MCP tools share on
 With Blood 0.0.28 and four workers, a frozen release build in a fresh source checkout took 20.25 s with cached packages. The uncached native test verdicts took 100.44 s for 1,520 passes. The native everyday runner completed 60/60 in 73.06 s. These runs overlapped and include contention. They do not measure a speedup. The offline kit passed 25 tests and 31 checks on the locally signed bundle. The comparison with Build 286 found zero G-code digest changes in 42 inputs. Both versions held the same narrow wedge.
 
 A light Blood scene exercised scrolling, per-setting selection and the resulting edit at widths of 1120 and 1440 points. The file tests used the in-memory desktop host with real disk I/O. They covered a canceled filename correction, a Unicode name, changed input after review, stale commands, Pause and Undo. Real Finder panels and manual visual acceptance remain open. No new Studio byte match or printer test is claimed.
+
+## Build 288 Gyroid through the ordinary slicing pipeline
+
+The [two-plate exercise](validation/gyroid288/README.md) reopens both projects, checks the saved program and verifies the real sparse moves around all three rail bores. An agent edit and Undo reproduced the original Grid program and preview. The upper density range exposes a cost in segment count. This build emits Gyroid as linear chords. The signed Mac app uses the same engine.
+
+Each benchmark used four Blood workers, a warmup and seven measured package runs. Times are specific to this Mac. Each row reproduced 7/7 programs and 7/7 archives from the warmup.
+
+| Part | Pattern | Deposits | G-code bytes | Archive bytes | Median ms | P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| Post | Grid | 6,642 | 277,815 | 42,267 | 5.98 | 6.34 |
+| Post | Gyroid | 104,108 | 3,530,115 | 721,796 | 49.30 | 49.82 |
+| Rail | Grid | 4,364 | 444,767 | 75,450 | 12.48 | 12.62 |
+| Rail | Gyroid | 31,197 | 1,349,797 | 291,440 | 24.19 | 24.29 |
+
+At 75% the rail reached 413,778 deposits. Before compacting the paths, require a bound on deviation from the underlying curve and independent validation of the emitted arc extrema against the clipped region and bore clearances. Studio uses arcs in the sparse region. Its three rail captures also changed ordering in the first layer, an independent source of comparison failures.
+
+The incremental frozen release build took 3.09 s. All 1,532 native tests passed in 93.60 s and the 60 native everyday workflows passed in 72.86 s. The two suites overlapped with other work. The offline kit passed 25 tests and 31 bundle checks. Compared with Build 287, the 42 existing program digests were unchanged and the narrow wedge stayed held. Tests of the picker used light headless scenes at widths 1120 and 1440 and the actual renderer. Manual usability and printer behavior remain unverified.

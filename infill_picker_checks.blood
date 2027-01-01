@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+test "infill picker native controls open from Strength and process search and close without an edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/Post.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{process_tab:1,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","y","--plate","supertack"])?)?}
+            capture_process(mut s,"Opened plate")
+            let sh=ui.Window.headless(.Light)
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(868,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            let menu=panel.child("row-pattern").child("-pattern-menu-")
+            let pattern=panel.child("patterns-3").child("-set-pattern=gyroid")
+            let start=s.revision
+            for op in ["open","escape","search","pick"] {
+                if op=="search" {window_command(mut s,LiveAction{action:"process-search",value:"gYroid"})}
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                assert scene.rect_of(pattern).is_some()==s.pattern_open
+                if op=="escape" {
+                    scene.input(mut s,.Key{key:.Escape,mods:ui.Mods{}})
+                } else {
+                    let id=if op=="open" {menu} else if op=="pick" {pattern}
+                        else {panel.child("process-result-pattern").child("setting").child("-process-pick-pattern")}
+                    let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                    for _ in 0..40u64 {
+                        if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<height-35.0 {break}
+                        scene.input(mut s,.Wheel{x:initial.x+4.0,y:520.0,dy: -1.0})
+                        let _=scene.step(s,mut sh,ui.OutlineText{})
+                    }
+                    let .Some(b)=scene.rect_of(id) else {assert false;return}
+                    assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<height-30.0
+                    scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                    scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                }
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert s.pattern_open==(op=="open" || op=="search")
+                if op!="pick" {assert s.revision==start && !s.dirty && s.d.undo.is_empty()}
+            }
+            assert s.d.job.pattern=="gyroid" && s.d.undo.len()==1 && s.dirty && s.process_tab==1 && s.revision==start+1
+            assert changed_choices(s).len()==1 && changed_choices(s)[0].key=="pattern"
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+            assert s.d.job.pattern=="grid" && changed_choices(s).is_empty()
+            window_command(mut s,LiveAction{action:"feature-guide"})
+            window_command(mut s,LiveAction{action:"guide-query",value:"rectilinear"})
+            let rows=guide_results(s)
+            assert rows.len()==1 && rows[0].dest=="pattern" && rows[0].detail.contains("Gyroid")
+            window_command(mut s,LiveAction{action:"guide-go",value:"pattern"})
+            assert !s.guide.open && s.pattern_open && s.process_tab==1
+        }
+    }
+}
+
+test "infill picker uses one live edit, preserves per-part density and round trips through a preset" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--copies","2","--overrides",r#"[{"part":2,"walls":4,"density":0.625}]"#])?)?}
+        capture_process(mut s,"Opened plate")
+        let revision=s.revision
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"set","value":"pattern=gyroid"}"#)?,revision)?
+        assert find_live("gyroid").contains("pattern=grid") && inspect_live(s,1).contains("gyroid")
+        let malformed:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"set","value":"pattern=gyroid=0"}"#)?,revision)
+        assert malformed.is_none()
+        for value in ["pattern=graded","pattern=staggered","pattern=bad","pattern=","pattern=gyroid "] {
+            assert !desktop_action(mut s,LiveAction{action:"set",value:value.clone(),revision},true)?
+        }
+        assert !desktop_action(mut s,LiveAction{action:"set",value:"pattern=gyroid"},true)?
+        s.connected=false
+        assert !desktop_action(mut s,step,true)?
+        s.connected=true
+        assert s.d.undo.is_empty() && s.revision==revision
+        assert desktop_action(mut s,step,true)? && !desktop_action(mut s,step,true)?
+        assert s.d.undo.len()==1 && s.history[0].contains("Gyroid") && s.history[0].contains("AI")
+        assert live_summary(s).pattern=="gyroid" && s.d.job.pattern=="gyroid"
+        assert instance_process(s.d,1).infill_percent==62.5 && infill_pattern_notice(s.d).contains("overlap")
+        assert inspect_live(s,1).contains("Above 50%")
+        let r=recipe_current(s.d.job,1)
+        let .Some(decoded)=parse_portable(portable_data("Gyroid 15%",r)) else {assert false;return}
+        assert decoded.preset.pattern=="gyroid"
+        assert desktop_action(mut s,LiveAction{action:"set",value:"pattern=gyroid",revision:s.revision},true)?
+        assert s.revision==revision+1 && s.d.undo.len()==1
+        capture_process(mut s,"Gyroid")
+        assert desktop_action(mut s,LiveAction{action:"set",value:"pattern=rectilinear",revision:s.revision},true)?
+        assert changed_choices(s)[0].can_reset && infill_pattern_notice(s.d).is_empty()
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"pattern",revision:s.revision},true)?
+        assert s.d.job.pattern=="gyroid" && changed_choices(s).is_empty()
+        s.d.board.items[1].print_excluded=true
+        assert infill_pattern_notice(s.d).is_empty()
+        s.d.job.density=1.0
+        assert infill_pattern_notice(s.d).contains("solid rectilinear")
+    }
+}

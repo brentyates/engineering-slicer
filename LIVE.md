@@ -240,7 +240,7 @@ A processed request does not imply that project checks passed.
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
 | filament | No value. Show the sliced paths by filament in Preview. |
 | wall-order | Use `inner-first` or `outer-first` for an explicit choice. Omit the value to toggle. Read `inner_first` in the status. |
-| set | One numeric assignment in the displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. See process_fields in inspect. |
+| set | Use pattern=gyroid or a numeric assignment in displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. Inspect infill_patterns and process_fields. |
 | process-changes | `show` or `hide` the Changed panel without editing the plate. |
 | process-reference | Choose `opened` or `applied` when both are available. Opens the comparison and changes the reset source. |
 | reset-setting | Restore one changed global key from the selected comparison. Adds one undo step. |
@@ -712,3 +712,15 @@ tool_timeout_sec = 300
 The [OpenCode example](examples/opencode.json) assumes an installation in Applications. The MCP client supplies the AI. No model or account is embedded in the app. Live access starts enabled. The session listens only on the owning user's socket at `~/Library/Caches/engineering-slicer-<build>.sock` with mode 0600. Local programs running as that user can access it. Pause blocks reads and changes until resumed. Closing the app ends the session. Save edits before quitting.
 
 Advanced experimental studies remain available through the headless tools. The window does not expose every research parameter.
+
+## Change the infill pattern
+
+Read the current target, revision, `pattern`, `infill_patterns` and `infill_pattern_note` from the window. Use `set` with `pattern=gyroid` for a specific choice. The other ordinary values are `grid`, `cubic`, `zig-zag` and `rectilinear`. The older increase and decrease controls still cycle the original choices. Explicit selection is independent of that cycle. The agent cannot choose the two research patterns on an ordinary plate.
+
+```json
+{"action":"set","value":"pattern=gyroid"}
+```
+
+Bind this edit to the current target and revision. Inspect again before slicing. In Preview use `layer-view` with `single`, then `layer` with `10` or `11` on the Z-up rail. Use `undo` to restore the prior process. Slice again before comparing. A saved approval belongs to one program and must be checked again.
+
+Offline MCP plan and export take `"pattern":"gyroid"`. [The test](gyroid_workflow_checks.blood) compares the complete editable file with the CLI export and reads the checked archived program. The [native review](gyroid_preview_checks.blood) compares the rendered previews as well as the machine bytes.

@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+// Slice sin(x)cos(y) + sin(y)cos(z) + sin(z)cos(x) = 0 at the
+// deposition midplane. Solve along the axis that has two real roots for
+// every transverse coordinate. The sign choice unwraps atan2 so neither
+// branch can jump by a full cell at a quadrant boundary.
+@derive(Copy)
+struct GyroidPlane {sz:f64,cz:f64,swap:bool,scale:f64}
+
+fn gyroid_plane(period:f64,z:f64) -> GyroidPlane {
+    let scale=period/std.f64.TAU
+    let (sz,cz)=std.f64.sin_cos(z/scale)
+    GyroidPlane{sz,cz,swap:sz.abs()>cz.abs(),scale}
+}
+
+fn gyroid_root(g:GyroidPlane,u:f64,second:bool) -> f64 {
+    let (s,c)=std.f64.sin_cos(u/g.scale)
+    // a sin(v) + b cos(v) = k
+    let flip=if !g.swap && g.cz<0.0 {-1.0f64} else {1.0f64}
+    let a=if g.swap {c} else {flip*g.cz}
+    let b=if g.swap {g.sz} else {flip*s}
+    let k=if g.swap {-s*g.cz} else {-flip*g.sz*c}
+    let phi=std.f64.atan2(b,a)
+    let root=std.f64.atan2(k,(a*a+b*b-k*k).max(0.0).sqrt())
+    g.scale*(if second {std.f64.PI-root-phi} else {root-phi})
+}
+
+// Start with sixteenths of the period, including the saddle locations.
+// Refine the tighter bends without forcing straight spans to the same step.
+fn gyroid_chord(mut row:Vec<XY>,g:GyroidPlane,second:bool,a:XY,b:XY,depth:u64) {
+    if depth<10 && b.x-a.x>0.035 {
+        let x=(a.x+b.x)*0.5
+        let y=gyroid_root(g,x,second)
+        if (y-0.5*(a.y+b.y)).abs()>0.012 {
+            let m=XY{x,y}
+            gyroid_chord(mut row,g,second,a,m,depth+1)
+            gyroid_chord(mut row,g,second,m,b,depth+1)
+            return
+        }
+    }
+    row.push(b)
+}
+
+fn gyroid_row(g:GyroidPlane,step:f64,x0:f64,x1:f64,second:bool) -> Vec<XY> {
+    let start=((x0-0.001)/step).floor().to_i64()
+    let stop=((x1+0.001)/step).ceil().to_i64()
+    let x=start.to_f64()*step
+    let a=XY{x,y:gyroid_root(g,x,second)}
+    let row=Vec.new<XY>()
+    row.push(a)
+    let n=start
+    while n<stop {
+        n+=1
+        let u=n.to_f64()*step
+        let b=XY{x:u,y:gyroid_root(g,u,second)}
+        gyroid_chord(mut row,g,second,a,b,0)
+        a=b
+    }
+    move row
+}
+
+// Two branches per cell. Integrating their arc length over one complete Z
+// cycle gives 2.45878 cell widths per cell on average. 'spacing' already
+// accounts for bead cross section and requested material fraction.
+fn gyroid_core(mut lines:Vec<Stroke>,core:Vec<i64>,angle:f64,spacing:f64,z:f64) {
+    if core.is_empty() || !(spacing>0.0) {return}
+    let period=2.45878*spacing.min(1e7)
+    let g=gyroid_plane(period,z)
+    let (s,c)=std.f64.sin_cos(angle*std.f64.PI/180.0)
+    let low=XY{x:1e9,y:1e9}
+    let high=XY{x: -1e9,y: -1e9}
+    let i=0u64
+    while i<core.len() {
+        let end=i+1+2*core[i].to_u64()
+        i+=1
+        while i<end {
+            let p=project(point(core,i),c,s)
+            let u=if g.swap {p.y} else {p.x}
+            let v=if g.swap {p.x} else {p.y}
+            low.x=low.x.min(u)
+            high.x=high.x.max(u)
+            low.y=low.y.min(v)
+            high.y=high.y.max(v)
+            i+=2
+        }
+    }
+    if low.x>=high.x || low.y>=high.y {return}
+    let mask=gyroid_mask(core)
+    let step=(period/16.0).min(32.0)
+    let first=gyroid_row(g,step,low.x,high.x,false)
+    let second=gyroid_row(g,step,low.x,high.x,true)
+    // Each root is within one period of its origin. Visit both branches
+    // before advancing, reversing successive occupied runs to reduce travel.
+    let index=(low.y/period).floor().to_i64()-1
+    let last=(high.y/period).ceil().to_i64()+1
+    let reverse=false
+    let path=Vec.new<XY>()
+    while index<=last {
+        let shift=index.to_f64()*period
+        for other in [false,true] {
+            path.clear()
+            let bottom=1e20f64
+            let top= -1e20f64
+            let row=if other {second.view_of()} else {first.view_of()}
+            for p in row {
+                let v=p.y+shift
+                bottom=bottom.min(v)
+                top=top.max(v)
+                let q=if g.swap {XY{x:v,y:p.x}} else {XY{x:p.x,y:v}}
+                path.push(project(q,c,-s))
+            }
+            if top<low.y || bottom>high.y {continue}
+            if reverse {path.reverse()}
+            let prior=lines.len()
+            gyroid_clip(mut lines,mask,path)
+            if lines.len()>prior {reverse= !reverse}
+        }
+        index+=1
+    }
+}

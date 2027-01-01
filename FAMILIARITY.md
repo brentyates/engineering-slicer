@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 287 coverage
+## Build 288 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -34,6 +34,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
+| Strength → Infill | Choose Grid, Cubic, Zig-zag, Rectilinear or Gyroid by name. Search, compare, reset and save the pattern. | [Gyroid](validation/gyroid288/README.md) uses straight chords. Density may vary across small regions. | Gyroid arc fitting, explicit overlap and additional fill families |
 | Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches, Minimum layer time and Min print speed under Cooling | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
@@ -73,6 +74,15 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
 | Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
+
+## Build 288 walkthrough
+
+1. Open [bolt-rail.obj](examples/bolt-rail.obj) upright along Z with SuperTack and 15% infill. Check that Strength shows Grid. Open the pattern list and press Escape. The plate should stay clean.
+2. Search for Gyroid and select it. Check that **Changed** shows the new pattern and that Reset returns to Grid. Apply Gyroid again and save a process preset.
+3. Slice and inspect layers 10 and 11 in Single mode. In line type colors, check the blue curves around the three openings. Check the warning on layer 21 separately. Undo the edit and slice again. Compare the restored Grid view on layer 10.
+4. Ask an agent to [apply Gyroid](LIVE.md#change-the-infill-pattern). Watch the change on the plate, pause control and undo. Check the placement and meaning of the selector against Studio.
+
+Headless native clicks and Escape passed at widths of 1120 and 1440 points. The actual preview renderer reproduced the original Grid image after undo. A live person still needs to judge the menu placement, layer navigation and handoff.
 
 ## Build 287 walkthrough
 

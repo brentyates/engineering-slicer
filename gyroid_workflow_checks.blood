@@ -1,0 +1,106 @@
+namespace engineering_slicer
+
+// Use the serialized, rounded endpoints, including the actual travel into
+// each extrusion. X1C motion is 2 mm below the plate in Y.
+fn rail_sparse_motion(program:str) -> Vec<Vec<Stroke>> {
+    let layers=Vec.new<Vec<Stroke>>()
+    let sparse=false
+    let at=XY{x:0.0,y:0.0}
+    for row in program.lines() {
+        if row=="; CHANGE_LAYER" {layers.push([]);sparse=false}
+        if row=="; MACHINE_END_GCODE_START" {break}
+        if row.starts_with("; FEATURE: ") {sparse=row=="; FEATURE: Sparse infill"}
+        if layers.is_empty() || !(row.starts_with("G1 ") || row.starts_with("G0 ") ||
+            row.starts_with("G2 ") || row.starts_with("G3 ")) {continue}
+        let words=motion_words(row[3..])
+        if !words.has_x && !words.has_y {continue}
+        let target=XY{x:if words.has_x {words.x.to_f64()} else {at.x},
+            y:if words.has_y {words.y.to_f64()+2.0} else {at.y}}
+        if sparse && words.e>0.0 {
+            assert row.starts_with("G1 ") && !words.malformed && dist(at,target)>0.0009
+            layers[layers.len()-1].push(Stroke{kind:.Core,a:at,b:target})
+        }
+        at=target
+    }
+    move layers
+}
+
+test "gyroid workflow emitted curves clear the shaft and recess of every rail opening" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--pattern","gyroid","--limit-flow","true","--limit-wipes","true"])?)?
+        slice_plate(mut d)?
+        let part=d.plan.parts[0]
+        assert d.job.pattern=="gyroid" && !d.job.experimental && (part.size.x-54.0).abs()<0.001
+        let code=checked_plate(preview_archive(d,replay_fixture())?)?
+        let planes=rail_sparse_motion(std.text.from_utf8_slice(code.view_of())?)
+        assert planes.len()==40 && planes[0].is_empty() && planes[39].is_empty()
+        let turns=0u64
+        for i in 0..planes.len() {
+            // The fixture has 8.4 mm recesses below 4 mm Z and 4.4 mm
+            // passages above. Check the full swept bead against each opening.
+            let radius=(if i<20 {4.2f64} else {2.2})+d.job.sparse_width*0.5
+            let lines=planes[i].view_of()
+            for k in 0..lines.len() {
+                let line=lines[k]
+                for offset in [-18.0f64,0.0,18.0] {
+                    let center=XY{x:part.center_x+offset,y:part.center_y}
+                    assert segment_distance_sq(center,line.a,line.b)>=radius*radius
+                }
+                if k==0 {continue}
+                let p=lines[k-1]
+                if dist(p.b,line.a)>0.001 {continue}
+                let cross=(p.b.x-p.a.x)*(line.b.y-line.a.y)-(p.b.y-p.a.y)*(line.b.x-line.a.x)
+                let sine=cross.abs()/(dist(p.a,p.b)*dist(line.a,line.b))
+                if sine>0.03 && sine<0.65 {turns+=1}
+            }
+        }
+        assert turns>100 && planes[9].len()>20 && planes[10].len()>20 && planes[29].len()>20
+        // Reversing traversal of identical lines cannot satisfy this test.
+        let shifted=0u64
+        for line in planes[9] {
+            let middle=XY{x:(line.a.x+line.b.x)*0.5,y:(line.a.y+line.b.y)*0.5}
+            let nearest=1e6f64
+            for other in planes[10] {nearest=nearest.min(segment_distance_sq(middle,other.a,other.b))}
+            if nearest>0.03*0.03 && nearest<0.5*0.5 {shifted+=1}
+        }
+        assert shifted>10
+    }
+}
+
+test "gyroid workflow shares editable CLI and MCP exports and replays the checked X1C archive" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("gyroid-rail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        let model=std.path.join(root,"rail.obj")
+        let project=std.path.join(root,"cli.3mf")
+        std.sys.Fs.write_atomic(model,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        let opts=arguments(["export",model.clone(),"--orientation","z","--plate","supertack",
+            "--pattern","gyroid","--limit-flow","true","--limit-wipes","true","-o",project.clone()])?
+        let report=execute("export",opts,"")?
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export","arguments":{"model":"rail.obj","orientation":"z","plate":"supertack","pattern":"gyroid","limit_flow":true,"limit_wipes":true,"output":"mcp.3mf"}}}"#
+        let reply=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert reply.get("isError")?.as_bool()==.Some(false)
+        assert reply.get("structuredContent")?.get("settings")?.get("pattern")?.as_str()==.Some("gyroid")
+        let data=std.sys.Fs.read(project)?
+        assert data==std.sys.Fs.read(std.path.join(root,"mcp.3mf"))?
+        let saved=saved_job(data,false)?
+        assert saved.pattern=="gyroid" && saved.density==report.settings.density && !saved.experimental
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let check=project_command(arguments(["check-project",project.clone(),"--plate","supertack"])?, "")?
+        assert check.checked_export_available && check.exact && check.passed && check.replay_checked
+        assert check.program_sha256==check.reopened_sha256 && check.bores.zones.len()==6
+        for zone in check.bores.zones {assert zone.measured && zone.wall_layers==20 && zone.opening_mm>4.3}
+        let d=workspace_for(project,arguments(["studio",project.clone()])?)?
+        assert d.job.pattern=="gyroid"
+        command(mut d,"slice")?
+        command(mut d,"check-project")?
+        let file=checked_download(d,check.program_sha256,"supertack")?
+        assert hex_digest(std.crypto.sha256(checked_plate(move file)?))==check.program_sha256
+        let handoff=d.project_check.handoff
+        assert handoff.checked && handoff.layers==40 && handoff.plate=="supertack" && handoff.model_id=="BL-P001"
+        assert std.json.encode(handoff)==std.json.encode(check.handoff)
+    }
+}
