@@ -1,0 +1,75 @@
+namespace engineering_slicer
+
+test "pinned storage preserves legacy project bytes and exposes only the chosen linked copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(file,arguments(["studio",file.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?}
+        // Escaped field-like text must survive the legacy encoding.
+        let name=r#"Left,"arrange_fixed":false}"#
+        assert rename_object(mut s.d,name)?
+        let before=input_identity(s.d)
+        let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+        // Captured from the Build 263 writer with the same fixture.
+        assert before=="08E7298D199443CFB117C81F763F1EE17CB1BEB3C477D04CEF7386CBA3E183FE"
+        assert hex_digest(std.crypto.sha256(original))=="1E169B170E7025998941F6B2C07FB1282B3A2147885446A7E219CB4C23E8B4EA"
+        let legacy=zip.Archive.from_bytes(original)?
+        let raw=std.text.from_utf8(legacy.bytes(project_metadata(),zip.Options.default())?)?
+        assert !raw.contains(r#""arrange_fixed":"#)
+        let board=checked_board("legacy.3mf",original,false)?
+        assert !board.items[0].arrange_fixed && !board.items[1].arrange_fixed && board.items[0].name==name
+        let .Some(old)=recovery_copy(s.d) else {assert false;return}
+        old.header.build=263
+        let checkpoint=encode_checkpoint(old)?
+        assert hex_digest(std.crypto.sha256(checkpoint))=="AF79661F16C5A4DB1E26A3910D44181BC328E53E6C33791748B7B12E49BD0F5C"
+        let end=4+std.bytes.load_u32_le(checkpoint,0).to_u64()
+        let header=std.text.from_utf8_slice(checkpoint.view_of()[4..end])?
+        assert !header.contains(r#""arrange_fixed":"#) && header.contains(r#""custom_name":false"#)
+        assert input_identity(decode_checkpoint(checkpoint)?)==before
+
+        assert set_arrange_pin(mut s.d,"on:2")?
+        let pinned=input_identity(s.d)
+        assert pinned!=before
+        let info=std.json.Value.parse(inspect_live(s,1))?
+        let rows=info.get("objects")?
+        assert rows.at(0)?.get("arrange_fixed")?.as_bool()==.Some(false)
+        assert rows.at(1)?.get("arrange_fixed")?.as_bool()==.Some(true)
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(saved,.Some(save_plate(s.d)))?
+        let reopened=checked_board("pinned.3mf",saved,false)?
+        assert reopened.assets.len()==1 && reopened.items.len()==2 && reopened.items[0].name==name
+        assert !reopened.items[0].arrange_fixed && reopened.items[1].arrange_fixed
+        history(mut s.d,true)?
+        assert input_identity(s.d)==before && model_archive(s.d.board,s.d.plan,s.d.job)?==original
+        history(mut s.d,false)?
+        assert input_identity(s.d)==pinned
+    }
+}
+
+test "pinned storage keeps independent plate histories through recovery and workspace reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/bolt-rail.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--copies","3","--orientation","z","--plate","supertack"])?)?
+        let original=input_identity(d)
+        let .Some(a)=recovery_copy(d) else {assert false;return}
+        assert set_arrange_pin(mut d,"on:1,3")?
+        let pair=input_identity(d)
+        assert set_arrange_pin(mut d,"off:1")?
+        let single=input_identity(d)
+        assert pair!=single && pair!=original && single!=original
+        history(mut d,true)?
+        let .Some(b)=recovery_copy(d) else {assert false;return}
+        let r=decode_checkpoint(encode_checkpoint(b)?)?
+        assert input_identity(r)==pair && r.undo.len()==1 && r.redo.len()==1
+        let steps=history_changes(r)
+        assert steps[1].summary=="2 objects   ·   Arrange  Free → Pinned"
+        assert steps[2].summary=="#1   ·   Arrange  Pinned → Free"
+        let bytes=encode_plates(PlatesCopy{active:1,names:["Free","Pinned"],copies:[move a,move b]})?
+        let result=decode_plates(bytes)?
+        assert input_identity(result.desks[0])==original && input_identity(result.desks[1])==pair
+        history(mut result.desks[1],false)?
+        assert input_identity(result.desks[1])==single && result.desks[1].board.items[2].arrange_fixed
+        assert !result.desks[1].board.items[0].arrange_fixed && !result.desks[1].board.items[1].arrange_fixed
+        history(mut result.desks[1],true,2)?
+        assert input_identity(result.desks[1])==original && result.desks[0].undo.is_empty()
+    }
+}

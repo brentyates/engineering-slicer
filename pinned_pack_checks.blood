@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+test "pinned packing turns only the loose coupon and respects the requested gap on replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--plate","supertack","--orientation","z"])?)?
+        // The 30 × 80 anchor leaves 107 mm to the right bed edge.
+        // With a 74 mm gap the loose 80 × 30 model must turn.
+        d.board.items[1].arrange_fixed=true
+        d.board.items[1].turns=1
+        let parts=d.plan.parts.clone()
+        parts[0].center_x=50.0
+        parts[0].center_y=128.0
+        parts[1]=nest_orient(d.plan.parts[1],1)
+        parts[1].center_x=128.0
+        parts[1].center_y=128.0
+        rebase_for_job(d,mut d.board.items,parts,d.job)?
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        let bed=pack_bed(d,74.0)
+        assert pinned_layout(d.board.assets,d.plan.parts,bed,false,false).spots.is_empty()
+        let r=pinned_layout(d.board.assets,d.plan.parts,bed,true,false)
+        assert r.spots.len()==2 && r.turned==1 && r.spots[0].turns==1 && r.spots[1].turns==0
+        let state=snapshot(d)
+        assert place_packed(d,mut state,bed,r,false)?
+        let plan=arrange(d.board.assets,state.items,d.job)?
+        let a=plan.parts[1]
+        let b=plan.parts[0]
+        assert a.item.arrange_fixed && a.item.turns==1 && b.item.turns==1
+        assert a.center_x==128.0 && a.center_y==128.0 && b.center_y==a.center_y
+        assert (a.center_x-b.center_x).abs()==104.0
+    }
+}
+
+test "pinned packing rejects cutter and margin conflicts, and checks spacing between anchors" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=nested_elbow_desk(170.0)?
+        let bed=pack_bed(d,4.0)
+        let parts=d.plan.parts.clone()
+        for p in mut parts {p.item.arrange_fixed=true}
+        parts[0].center_x=bed.box.left+20.0
+        parts[0].center_y=bed.box.front+20.0
+        assert pinned_layout(d.board.assets,parts,bed,true,true).spots.is_empty()
+        parts[0].center_y=bed.cut.y+20.0
+        assert pinned_layout(d.board.assets,parts,bed,true,false).spots.len()==2
+        parts[0].center_x-=0.01
+        assert pinned_layout(d.board.assets,parts,bed,true,true).spots.is_empty()
+        parts[0].center_x=112.0
+        parts[0].center_y=126.0
+        assert pinned_layout(d.board.assets,parts,bed,true,false).spots.len()==2
+        parts[0].center_y+=0.01
+        assert pinned_layout(d.board.assets,parts,bed,true,false).spots.is_empty()
+    }
+}
+
+test "pinned packing fills an exact slot between two pins in document order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","3","--plate","supertack","--orientation","z"])?)?
+        // The 86 mm slot from X=84 to X=170 holds one coupon with
+        // exactly 3 mm on both sides. Both anchors touch a bed limit.
+        let parts=d.plan.parts.clone()
+        parts[0].center_x=210.0
+        parts[1].center_x=127.0
+        parts[2].center_x=44.0
+        for i in 0..3u64 {
+            parts[i].center_y=if i==1 {190.0} else {128.0}
+            d.board.items[i].arrange_fixed=i!=1
+        }
+        rebase_for_job(d,mut d.board.items,parts,d.job)?
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        let bed=pack_bed(d,3.0)
+        let r=pinned_layout(d.board.assets,d.plan.parts,bed,true,false)
+        assert r.spots.len()==3 && r.turned==0
+        let state=snapshot(d)
+        assert place_packed(d,mut state,bed,r,false)?
+        let plan=arrange(d.board.assets,state.items,d.job)?
+        for i in 0..3u64 {
+            assert plan.parts[i].center_x==parts[i].center_x && plan.parts[i].center_y==128.0
+        }
+    }
+}
+
+test "pinned packing interlocks large elbows around an unmoved anchor with a bounded search" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=large_elbows()?
+        d.board.items[0].arrange_fixed=true
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        let bed=pack_bed(d,8.0)
+        assert pinned_layout(d.board.assets,d.plan.parts,bed,true,false).spots.is_empty()
+        let a=d.plan.parts[0]
+        let seed=PinnedSpace{free:[],result:PackResult{spots:[PackSpot{},PackSpot{}]}}
+        pinned_insert(mut seed,0,a.clone(),0,bed.gap)
+        for limit in [NestBudget{candidates:0},NestBudget{visits:1},NestBudget{faces:1}] {
+            let budget=limit.clone()
+            let spot=pinned_nest(d.board.assets,seed,d.plan.parts[1],bed,true,PackSpot{},mut budget)
+            assert spot.box.right==0.0
+        }
+        for rotate in [false,true] {
+            let r=pinned_layout(d.board.assets,d.plan.parts,bed,rotate,true)
+            assert r.spots.len()==2 && r.spots[0].turns==0
+            let state=snapshot(d)
+            assert place_packed(d,mut state,bed,r,false)?
+            let plan=arrange(d.board.assets,state.items,d.job)?
+            let p=plan.parts[0]
+            let q=plan.parts[1]
+            assert p.center_x==a.center_x && p.center_y==a.center_y && p.item.turns==a.item.turns
+            assert q.item.turns==(if rotate {2u64} else {0u64})
+            assert footprints_clear(d.board.assets,p,q,p.center_x,p.center_y,8.0)
+            assert !footprints_clear(d.board.assets,p,q,p.center_x,p.center_y,8.001)
+            let again=pinned_layout(d.board.assets,d.plan.parts,bed,rotate,true)
+            assert again.spots[1].turns==r.spots[1].turns && again.spots[1].box.left==r.spots[1].box.left
+            assert again.spots[1].box.front==r.spots[1].box.front
+        }
+        assert pinned_layout(d.board.assets,d.plan.parts,pack_bed(d,210.0),true,true).spots.is_empty()
+        d.plan.parts[1].item.arrange_fixed=true
+        assert pinned_layout(d.board.assets,d.plan.parts,bed,true,true).spots.is_empty()
+        assert pinned_layout(d.board.assets,d.plan.parts,pack_bed(d,4.0),true,true).spots.len()==2
+    }
+}

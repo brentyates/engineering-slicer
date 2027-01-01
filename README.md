@@ -283,6 +283,14 @@ In Prepare, select a part and choose **Cut**. Enter the height above the bed and
 
 When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
 
+### Keep parts in place during Arrange
+
+In **Prepare**, right-click a part on the bed or its row in **Objects** and choose **Pin for Arrange**. To pin several, Command-click them first. Pinned rows show **Pinned**, including in Preview. Use the same menu to unpin. A mixed selection pins the remaining free members.
+
+**Arrange** holds those positions and angles while it fits the other parts. **Add**, **Copy + fit** and the first-layer fit option also respect pins. An added copy starts free. A grid starts at its pinned object and grows toward positive X and Y. If a layout would move a pin or the search finds no fit, the plate stays as it was. Try a smaller gap, move a part or unpin it. Check actual paths after slicing.
+
+A pin applies to automatic layout on a standard single-spool X1C plate. You can still explicitly move or turn a pinned part, shift the plate inside limits or delete the object. Save a project or workspace to retain pins. Pin changes appear in Undo and require a fresh check before export. [Try the linked posts](validation/everyday218/README.md#pin-one-linked-post).
+
 For mixed parts, try **Objects → Auto arrange**. Pick a minimum gap and keep rotations fixed or allow turns in multiples of 90°. If rectangles cannot fit, the standard single-spool SuperTack workflow can nest projected shapes with Auto or no brim, supports off and no skirt. Add, Copy + fit and Arrange also try nesting with rotations fixed if ordinary rows fail. Undo restores the previous layout.
 
 Try [NestingElbow.obj](examples/NestingElbow.obj) with Z up. Use **Copy + fit**, then choose **4 mm** under **Allow 90° turns**. The second elbow turns 180°. The two 160 mm shapes share a 160 × 196 mm area with 4 mm between the arms. Slice to check the actual brim and toolpaths.

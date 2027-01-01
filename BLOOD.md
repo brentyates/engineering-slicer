@@ -770,3 +770,13 @@ The [coverage pass](skipped_loop.blood) runs on the final ordered planned stroke
 [Reproduce both synthetic controls](validation/everyday218/README.md#compare-skipped-inner-and-outer-loops) with the public runner. Builds 262 and 263 produced byte-identical embedded G-code for each of the converted plate (193,176 bytes), the inner spur (35,797) and the uncovered outer spur (28,130). Each program was extracted from a separate checked package and compared using `cmp`. These comparisons are between local builds. Studio byte equivalence remains a separate test.
 
 The cached Blood release build took 5.50 s. The uncached native suite passed 1,327 tests in 92.47 s during concurrent checks. All 39 integrated cases, 25 verifier tests and 31 temporary Mac kit checks passed. The Mac walkthrough used simulated input. Physical printing remains untested.
+
+## Build 264 Per-instance Arrange pins
+
+[Reproduce the linked-post case](validation/everyday218/README.md#pin-one-linked-post) with the four-worker native runner. The pin alone changed the document identity while preserving the program digest. The 4 mm arrangement moved the free post and bridge. A 250 mm request failed without a partial project. The [storage checks](pinned_storage_checks.blood) compare an unpinned document, 3MF and recovery header against Build 263 with the same build marker. Adding a default field to a Blood JSON record can change all three encodings. The writer omits the false pin on these paths.
+
+The [solver](pinned_pack.blood) reserves the fixed footprints before placing free parts. Trials share a budget of 8,192 projected candidates, four million faces and twelve million visits. The [tests](pinned_pack_checks.blood) cover an exact 86 mm opening between anchors, an orientation-dependent fit, a cutter conflict and interlocking elbows. A failed bounded search cannot prove a plate is impossible.
+
+An eight-part assembly provided a separate Mac check. The original and pin-only checks agreed byte for byte by program SHA-256. The toolbar and CLI agreed after Arrange on the 79-layer program. Both layouts warned about isolated walls. The longest flagged span changed from 37.232 mm on layer 2 to 16.749 mm on layer 44. The measurement depends on the planned paths. Neither result establishes physical strength or printability.
+
+With the pinned Blood compiler, four workers, installed profiles and local fixtures, the incremental release build took 6.03 s concurrent with the uncached native suite. All 1,336 tests passed in 108.96 s. The integrated run passed 40 cases, 25 verifier tests and 31 temporary Mac kit checks. The Mac walkthrough used simulated pointer input. No physical print was attempted.
