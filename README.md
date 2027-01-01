@@ -19,6 +19,8 @@ BLOOD_JOBS=4 blood build --release --frozen -o build/engineering-slicer
 build/engineering-slicer studio examples/coupon.stl --plate supertack
 ```
 
+Run the [everyday workflow checks](validation/everyday218/README.md#native-review-and-interruption) with `--headless` to leave the desktop free. The app uses an isolated Blood scene and a memory clipboard for each live case.
+
 For X1C checks, install Bambu Studio locally. The app searches Applications for the required templates and verifies their contents. If needed, set the profile path before starting the executable. Use the actual app name on your Mac.
 
 ```sh
@@ -35,6 +37,12 @@ In **Prepare**, start at the top left with Printer, Plate type and Project Filam
 Use **Feature guide** or **⌘F** to search for Studio terms. Try “tree”, “AMS” or “wall loops”. Filter by location and **Available**, **Partial** or **Missing**. **Show** opens a setting. **Slice plate** explicitly starts a slice when a Preview is needed. Escape returns to your workspace. The guide holds live edits until you close it. Finish any draft or active tool first.
 
 In **Preview**, open the **Color scheme** selector in **Slicing Result**. The legend counts visible moves by type on the active layer. Use the two handles on the right for layers and the bottom slider for moves. [Everyday coverage](FAMILIARITY.md) lists the tested limits.
+
+## Start with an empty plate
+
+Launching the app or running `build/engineering-slicer studio` starts with an empty X1 Carbon plate, a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. **New** (⌘N) starts over in the same window. If you have unsaved work, cancel to save it first or confirm that you want to discard it across all plates. **Open sample** adds the bundled coupon.
+
+Choose **Add models** to bring in your first meshes together. You can set the process before importing. Blank settings are temporary until you add geometry. **Open** loads a document, including its saved settings where available. Preview, slicing, checking and project saves require geometry. In a single-plate session **Undo** can return to the empty bed and **Redo** restores the batch. A new workspace and crash recovery retain only steps with models.
 
 ## Open recent files and paste from Finder
 

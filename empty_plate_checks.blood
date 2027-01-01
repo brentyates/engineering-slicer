@@ -1,0 +1,170 @@
+namespace engineering_slicer
+
+fn blank_test_plate() -> Workbench needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    let s=Workbench{session_id:"0123456789abcdef0123456789abcdef",d:new_plate_desk()?}
+    capture_process(mut s,"Opened plate")
+    move s
+}
+
+test "blank project is a real empty X1C plate, inspectable with no selected object" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=blank_test_plate()?
+        let state=live_summary(s)
+        assert state.parts==0 && state.selected==0 && state.selected_parts.is_empty() && state.part.is_empty() && state.up.is_empty()
+        assert state.plate=="supertack" && state.printer=="x1c" && state.mesh_sources==0 && state.layers==0
+        assert !state.dirty && !state.checked_export_available && !queue_slice(mut s,true)
+        let doc=inspect_live(s,1)
+        assert doc.contains(r#""objects":[]"#) && !doc.contains("coupon.stl")
+        let frame=desktop_frame(s,false)
+        assert frame.width==1440 && frame.height==1080
+        for op in ["slice","check-project","save","export","select","rotate-part","remove","replace","plate-copy","plate-add","atomic","propose-group"] {
+            let a=LiveAction{action:op.clone(),revision:s.revision,target:live_target(s)}
+            assert !live_refusal(s,a).is_empty()
+            assert !desktop_action(mut s,a,true)?
+            window_command(mut s,a)
+        }
+        assert !slice_active(s) && empty_plate(s) && !s.dirty
+        for width in [1120.0f32,1440.0f32] {
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(762,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for tab in 0..5u64 {
+                s.process_tab=tab
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let root=workspace_root()
+            let nav=root.child("navigation")
+            let .Some(add)=scene.rect_of(nav.child("nav-add-")) else {assert false;return}
+            assert add.x+add.w<=width && scene.rect_of(nav.child("nav-slice-plate")).is_none()
+            assert scene.rect_of(root.child("work").child("settings").child("slot-1")).is_some()
+            scene.input(mut s,.Down{x:add.x+3.0,y:add.y+3.0})
+            scene.input(mut s,.Up{x:add.x+3.0,y:add.y+3.0})
+            assert s.events.len()==1 && s.events[0].action=="add"
+            s.events.clear()
+            for page in [2u64,4,6,0] {
+                s.page=page
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+        }
+    }
+}
+
+test "blank project imports two meshes together and undoes back through process choices" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("blank-start")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=blank_test_plate()?
+        let target=live_target(s)
+        let initial=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4",revision:s.revision},true)?
+        let prepared=input_identity(s.d)
+        assert !s.dirty && prepared!=initial
+        let paths:Vec<str>=[std.path.resolve("examples/bolt-rail.obj")?,std.path.resolve("examples/Post.obj")?]
+        assert queue_import(mut s,[paths[0].clone(),"$root/missing.obj"],"add-many",true)
+        assert !finish_test_trial(mut s) && empty_plate(s) && input_identity(s.d)==prepared
+        assert queue_import(mut s,paths,"add-many",true)
+        assert cancel_slice(mut s,true) && !finish_test_trial(mut s)
+        assert empty_plate(s) && s.d.board.assets.is_empty() && !s.dirty
+        assert queue_import(mut s,paths,"add-many",true)
+        assert finish_test_trial(mut s)
+        assert s.dirty && s.d.job.walls==4 && s.d.board.items.len()==2 && s.d.board.assets.len()==2
+        let applied=input_identity(s.d)
+        assert live_target(s)==target && applied!=prepared && !inspect_live(s,1).is_empty()
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
+        assert input_identity(restored)==applied
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert empty_plate(s) && !s.dirty && input_identity(s.d)==prepared && live_summary(s).selected==0
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert empty_plate(s) && input_identity(s.d)==initial && !inspect_live(s,1).is_empty()
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert input_identity(s.d)==applied && s.dirty
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert s.d.preview && s.d.layers.len()>0
+        let path="$root/空 plate.3mf"
+        save_window_file(mut s,"save",path)?
+        assert !s.dirty && !s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && empty_plate(s)
+        assert !queue_slice(mut s,false)
+        let refused:Option<()>=try save_window_file(mut s,"save",path)
+        assert refused.is_none()
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==applied && !s.dirty
+        assert queue_import(mut s,[path.clone()],"open",false)
+        assert finish_test_trial(mut s) && live_target(s)!=target && s.d.job.walls==4 && s.d.board.items.len()==2
+    }
+}
+
+test "blank project New needs a human decision on unsaved changes and preserves Pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        assert duplicate_plate(mut s)?
+        let current=live_target(s)
+        window_command(mut s,LiveAction{action:"new-project"})
+        assert s.confirm=="new-project" && plate_count(s)==2
+        window_command(mut s,LiveAction{action:"cancel"})
+        assert s.confirm.is_empty() && plate_count(s)==2 && live_target(s)==current
+        window_command(mut s,LiveAction{action:"new-confirm"})
+        assert plate_count(s)==2
+        window_command(mut s,LiveAction{action:"pause"})
+        window_command(mut s,LiveAction{action:"new-project"})
+        window_command(mut s,LiveAction{action:"new-confirm"})
+        assert !s.connected && live_target(s)!=target && live_target(s)!=current
+        assert plate_count(s)==1 && empty_plate(s) && !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "blank project headless scenes preserve settings and Pause across first imports and fresh targets" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory,ui.WindowHost} {
+        let s=blank_test_plate()?
+        s.headless=true
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        let scene=ui.Scene.open<WindowAction>(831,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let t=live_target(s)
+        for a in [LiveAction{action:"build-plate",value:"textured-pei"},
+            LiveAction{action:"spool-color",value:"117733"},
+            LiveAction{action:"adhesion",value:"skirts=1,distance=3"},
+            LiveAction{action:"set",value:"height=0.16"}] {
+            window_command(mut s,a)
+            assert empty_plate(s) && !s.dirty && sh.host_handle()==0
+            scene.invalidate()
+            present_scene(s,mut scene,mut sh)
+        }
+        assert s.d.job.layer==0.16 && s.d.job.build_plate=="textured-pei" && s.d.job.skirts==1 && spool_hex(s.d)=="117733"
+        let path=std.path.resolve("examples/bolt-rail.obj")?
+        ui.desktop.MemoryDesktopCtrl.set_clipboard_files([path.clone()])
+        window_command(mut s,LiveAction{action:"finder-paste"})
+        assert !finder_new_plate(s) && finder_can_add(s)
+        window_command(mut s,LiveAction{action:"finder-add"})
+        assert finish_test_trial(mut s) && s.d.board.items.len()==1 && live_target(s)==t
+        assert s.d.job.layer==0.16 && s.d.job.build_plate=="textured-pei" && s.d.job.skirts==1 && spool_hex(s.d)=="117733"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && empty_plate(s)
+        window_command(mut s,LiveAction{action:"sample-project"})
+        assert finish_test_trial(mut s) && s.d.board.items.len()==1 && s.d.redo.is_empty()
+        assert s.d.board.items[0].name=="coupon.stl" && s.d.board.assets.len()==1
+        window_command(mut s,LiveAction{action:"pause"})
+        scene.invalidate()
+        present_scene(s,mut scene,mut sh)
+        scene.input(mut s,.Key{key:.Char{ch:'n'},mods:ui.Mods{cmd:true}})
+        assert s.events.len()==1 && s.events[0].action=="new-project"
+        let request=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,request)
+        scene.invalidate()
+        present_scene(s,mut scene,mut sh)
+        assert s.confirm=="new-project"
+        window_command(mut s,LiveAction{action:"new-confirm"})
+        assert empty_plate(s) && s.headless && !s.connected && s.d.board.assets.is_empty() && live_target(s)!=t
+        window_command(mut s,LiveAction{action:"pause"})
+        assert !live_refusal(s,LiveAction{action:"add-start",value:path.clone(),revision:s.revision,target:t.clone()}).is_empty()
+        assert sh.host_handle()==0 && live_summary(s).headless
+    }
+}

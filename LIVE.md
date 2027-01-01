@@ -2,6 +2,10 @@
 
 Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Fresh slices and project checks run in a background worker. The footer shows the job, input step, stage and elapsed time. Layer height, process and six-axis comparisons use the same background job slot. Combined edits with rechecks, other comparison tools and imports still run on the window thread.
 
+A new empty project reports `parts: 0`, `selected: 0`, an empty selection and no part name. Set global process values first, then use `add-start` with an absolute mesh path or `add-many-start` with a JSON array of paths. The first batch is one undoable action on the same target. Use `open-start` to replace the document. Only the person at the Mac can start a New project. Always inspect again after the target changes.
+
+The [acceptance runner](validation/everyday218/README.md#native-review-and-interruption) uses temporary homes for `--headless`. It requires `headless: true` from the child before live edits. Normal windows report false. The same revision and target checks apply.
+
 When `file_picker` is true, the person at the Mac is choosing a recent file or reviewing a Finder selection. Status and inspection remain available while live access is enabled. Wait for the picker to close and inspect the target and revision again before editing. The list, search and pasted paths stay outside live responses. A successful replacement changes the target. Use the existing file actions for explicit paths.
 
 From the checkout, inspect the current document first.

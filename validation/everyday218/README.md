@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 293 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 295 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v60`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--native`, twenty-five additional cases run for a total of 61.
+The runner reports one JSON record with corpus version `everyday218/v61`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--headless`, twenty-six additional cases run for a total of 62.
 
 | Case | Pass condition |
 |---|---|
@@ -83,7 +83,7 @@ out=$(mktemp -d)
 
 Both preparations selected Y up in Build 284. In Preview fit the part on layer 20 and choose **Single**. Note the diagonal grid and the first inner wall at move 1. Change **Quality → Order of walls** to **Outer/Inner**. Under **Strength**, enter 0 for **Infill direction** and apply. **Changed** should list exactly two settings. Slice again and check the project. Expect the outer wall first, then the inner wall at move 5, and a grid parallel to X and Y. Undo twice, slice and check again. The original program must return.
 
-Read `cases[58].wall_sequence`. The runner packages and reopens both checked archives and counts positive XY moves on layer 20. It classifies sparse infill lines with at least 9 mm displacement on either axis to exclude short connectors. The 18 long diagonal lines became 15 horizontal and 3 vertical. The proposed program must match headless MCP. With `--native`, it must also match the edited window and `native_undo_sha256` must equal `baseline_sha256`. These checks measure toolpaths. Fit and strength after printing remain untested.
+Read `cases[58].wall_sequence`. The runner packages and reopens both checked archives and counts positive XY moves on layer 20. It classifies sparse infill lines with at least 9 mm displacement on either axis to exclude short connectors. The 18 long diagonal lines became 15 horizontal and 3 vertical. The proposed program must match headless MCP. With `--headless`, it must also match the edited window and `native_undo_sha256` must equal `baseline_sha256`. These checks measure toolpaths. Fit and strength after printing remain untested.
 
 ## Pick a wall and step through seams
 
@@ -109,7 +109,7 @@ For a manual check on the [500-layer variant](#compare-preview-colors-and-layer-
 
 Read `cases[3].usage` for the three-object plate. The runner compares complete CLI and MCP `estimate` results under `stats.usage`. It adds shared machine time and PLA once, checks the totals against the full program and sums grams across features. The independent [archive reader](motion_events.blood) groups deposited filament by the G-code labels 15, 30 and 45. It compares the number of deposits and the grams for each object, including brim and skirt, against its estimate. This fixture has no support.
 
-With `--native`, `cases[54].preview_metrics.usage_identical` confirms that live inspection and the reopened archive’s `x1c_audit.usage` match the CLI for every usage field. The runner then sets the live price to 27.50 per kg, checks the full cost result against CLI and clears the price without disturbing the current project check. Read `cost_identical` and `priced_total`. Case 3 uses the same illustrative price in MCP. Time and mass are predictions for the complete plate.
+With `--headless`, `cases[54].preview_metrics.usage_identical` confirms that live inspection and the reopened archive’s `x1c_audit.usage` match the CLI for every usage field. The runner then sets the live price to 27.50 per kg, checks the full cost result against CLI and clears the price without disturbing the current project check. Read `cost_identical` and `priced_total`. Case 3 uses the same illustrative price in MCP. Time and mass are predictions for the complete plate.
 
 ## Compare Preview colors and layer times
 
@@ -160,7 +160,7 @@ for spacing in 0.2 0; do
 done
 ```
 
-[Case 53](support_interface.blood) reads `Metadata/plate_1.gcode` from both checked archives. Compare `cases[52].support_interface.spaced` and `.solid`. With 0.42 mm lines the measured pitch should change from 0.62 to 0.42 mm. Layer 158 changes from 37 to 55 lines along X and layer 159 changes from 56 to 82 along Y. Both archives retain 3,930 ordinary support moves, including the perimeters on these two layers. The runner also compares CLI and MCP editable files and program digests. With `--native`, it checks **Changed**, steps from layer 158 to 159, selects the first interface move and verifies that one Undo restores the original ledge program. These are geometry and replay checks. Ease of removal and underside finish need physical tests.
+[Case 53](support_interface.blood) reads `Metadata/plate_1.gcode` from both checked archives. Compare `cases[52].support_interface.spaced` and `.solid`. With 0.42 mm lines the measured pitch should change from 0.62 to 0.42 mm. Layer 158 changes from 37 to 55 lines along X and layer 159 changes from 56 to 82 along Y. Both archives retain 3,930 ordinary support moves, including the perimeters on these two layers. The runner also compares CLI and MCP editable files and program digests. With `--headless`, it checks **Changed**, steps from layer 158 to 159, selects the first interface move and verifies that one Undo restores the original ledge program. These are geometry and replay checks. Ease of removal and underside finish need physical tests.
 
 ## Restrict support to the build plate
 
@@ -176,7 +176,7 @@ for model in support-step ledge; do
 done
 ```
 
-[Case 52](support_placement.blood) reports `cases[51].support_placement`. It compares editable CLI and MCP files byte for byte, reopens both and reads the packaged toolpaths. The [ledge](../../examples/ledge.obj) must reproduce its original program digest, including 3,972 support moves on layers 1 through 159. The 115.8 mm² reported on the short floor is the largest planned support area lost on any single part and layer. It does not measure printable overhang or strength. With `--native`, the runner checks the single **Changed** row, the warning location and one Undo back to the original program.
+[Case 52](support_placement.blood) reports `cases[51].support_placement`. It compares editable CLI and MCP files byte for byte, reopens both and reads the packaged toolpaths. The [ledge](../../examples/ledge.obj) must reproduce its original program digest, including 3,972 support moves on layers 1 through 159. The 115.8 mm² reported on the short floor is the largest planned support area lost on any single part and layer. It does not measure printable overhang or strength. With `--headless`, the runner checks the single **Changed** row, the warning location and one Undo back to the original program.
 
 Case 52 also shortens the floor to 10 mm by changing the four vertex lines beginning with `v 15.5 ` to begin with `v 10 `. Under the same roof, a portion can now reach the bed. Compare both settings using the commands above. Both programs have support on 29 planes and 54.66 mm of support on the bed. With the restriction enabled, the largest omitted area is 60 mm² on layer 11. The 28 support pairs have zero missed length against the 0.40 mm centerline threshold. This test catches a misplaced column even when the plane count stays constant.
 
@@ -192,7 +192,7 @@ out=$(mktemp -d)
 "$app" check-project "$out/support-step.3mf" --plate supertack | jq '{support,review}'
 ```
 
-Read `cases[50].support_start` in the [runner](support_start.blood). Of the 102.66 mm of support on layer 11, 92.881 mm lies within 0.40 mm of earlier model paths and 9.779 mm falls outside that distance. This measures path length with a zero vertical gap. Whether the start will hold remains unknown. The 18 later support pairs have zero missed length. The runner compares the archive, CLI and MCP results and checks the original Build 275 program digest. With `--native`, the same focus command used by **Show** selects move 2. The runner then opens Support settings and checks that the selected move, program digest and edit history stay unchanged.
+Read `cases[50].support_start` in the [runner](support_start.blood). Of the 102.66 mm of support on layer 11, 92.881 mm lies within 0.40 mm of earlier model paths and 9.779 mm falls outside that distance. This measures path length with a zero vertical gap. Whether the start will hold remains unknown. The 18 later support pairs have zero missed length. The runner compares the archive, CLI and MCP results and checks the original Build 275 program digest. With `--headless`, the same focus command used by **Show** selects move 2. The runner then opens Support settings and checks that the selected move, program digest and edit history stay unchanged.
 
 ## Adjust support under the ledge
 
@@ -220,7 +220,7 @@ Read `cases[49].support_settings`. The [support case](support_settings.blood) co
 
 The stem ends at X 115 mm. Add the requested XY clearance and half the 0.42 mm line width to locate the nearest centerline. Add the full line width to the base spacing to get the pitch. In Preview, step from layer 158 through 161. The revised support should end before two empty support planes, with the first ledge extrusion on 161. The explicit pattern aligns between support layers. Inspect the remaining overhang wall warning on layer 161. Removal and adhesion require physical testing.
 
-With `--native`, the runner edits all four settings in one atomic action. **Changed** must list four Support entries and the next check must reproduce the revised CLI review. One Undo must restore the original clean input and a fresh check must reproduce `baseline_sha256`.
+With `--headless`, the runner edits all four settings in one atomic action. **Changed** must list four Support entries and the next check must reproduce the revised CLI review. One Undo must restore the original clean input and a fresh check must reproduce `baseline_sha256`.
 
 ## Inspect the faceted rails
 
@@ -237,7 +237,7 @@ out=$(mktemp -d)
 
 Read `cases[48].faceted_rails`. The [case](faceted_rails.blood) requires one outer loop on layer 1 and two on each higher layer. Only layer 2 needs recovery. The CLI and MCP must agree on project bytes, probes, wall checks, review and program. The checked archive must replay with four layers, 473 moves and no isolated span. For each wall type, positive extrusion moves on layer 2 must end five times on the left rail and four times on the right.
 
-With `--native`, the runner follows `restored-1-2`. In Preview select **Show** on **Recovered wall**. Check that layer 2 has both rails, each with an inner and an outer wall. The reviewed program and undo history should remain intact. These checks leave physical wall strength and adhesion unverified.
+With `--headless`, the runner follows `restored-1-2`. In Preview select **Show** on **Recovered wall**. Check that layer 2 has both rails, each with an inner and an outer wall. The reviewed program and undo history should remain intact. These checks leave physical wall strength and adhesion unverified.
 
 ## Inspect the horizontal bore tangent
 
@@ -254,7 +254,7 @@ out=$(mktemp -d)
 
 Read `cases[47].tangent_section`. The [case](tangent_section.blood) checks the net cut areas of 72, 72 and 69.6 mm² on layers 12 through 14. Only layer 13 needs recovery. The next cut must leave the opening clear. The CLI and MCP must agree on editable project bytes, the three cuts, repair details, wall contact and the checked program. The archived program must replay with 50 layers, 1,531 moves and no sampled isolated wall.
 
-With `--native`, the runner follows `tangent-1-13` in Preview. **Show** on **Recovered section** should select part 1 and isolate layer 13 while preserving the checked program and undo history. These checks cover nominal geometry and toolpaths. Actual bridging and fit remain untested.
+With `--headless`, the runner follows `tangent-1-13` in Preview. **Show** on **Recovered section** should select part 1 and isolate layer 13 while preserving the checked program and undo history. These checks cover nominal geometry and toolpaths. Actual bridging and fit remain untested.
 
 ## Inspect the recovered inner wall
 
@@ -271,7 +271,7 @@ out=$(mktemp -d)
 
 Read `cases[46].inner_restore`. The [case](inner_restore.blood) checks that the initial signed area of −27.081616 mm² becomes 74.318654 mm² after recovering the inner wall. Layer 3 is a control with no repair. The CLI and MCP must agree on editable project bytes, both probes, the checked 10-layer program and the review. The runner packages the program and verifies the archive against a fresh replay.
 
-With `--native`, the runner selects `inner-1-2` in Preview. Choosing **Show** on **Recovered inner wall** must isolate layer 2 of part 1 while preserving the checked program and undo history. The area describes the region enclosed by the inset before seam placement and arc fitting. It does not measure the printed hole.
+With `--headless`, the runner selects `inner-1-2` in Preview. Choosing **Show** on **Recovered inner wall** must isolate layer 2 of part 1 while preserving the checked program and undo history. The area describes the region enclosed by the inset before seam placement and arc fitting. It does not measure the printed hole.
 
 ## Inspect the sloped shelf
 
@@ -287,7 +287,7 @@ out=$(mktemp -d)
 
 Read `cases[45].skin_repair`. The two original signed areas were −24.083052 mm² each. The corrected skin areas are about 200.174 and 178.915 mm². For each repair, the test checks that the solid region and sparse core account for the parent area within 0.00001 mm². The nominal deposited paths must leave the full 3.994 mm section clear on layers 1 through 5. The CLI and MCP must agree on editable bytes, the 15-layer program, both repairs, the opening and the review. The runner packages and reads back the checked archive.
 
-With `--native`, the runner sends `review-focus` with `skin-1-4` to isolate the layer with the largest initial error. To retrace that step in Preview, choose **Show L4** under **Rebuilt skin**. Inspect opening 1 to jump to its tightest layer. Both actions retain the checked program and history. A separate isolated wall warning remains on layer 6. These checks do not establish physical fit.
+With `--headless`, the runner sends `review-focus` with `skin-1-4` to isolate the layer with the largest initial error. To retrace that step in Preview, choose **Show L4** under **Rebuilt skin**. Inspect opening 1 to jump to its tightest layer. Both actions retain the checked program and history. A separate isolated wall warning remains on layer 6. These checks do not establish physical fit.
 
 ## Lock a linked post
 
@@ -295,7 +295,7 @@ The [edit lock case](object_lock.blood) offsets Locator to (173, 117) mm. Send `
 
 Read `cases[44].object_lock`. The initial and locked programs must match. Reopen the locked plate and align with `front,2,1,3`. The first post sets the front edge at Y = 98 mm even though Locator is active. Check the 30-layer result against explicit placement of Locator at Y = 108 mm and the bridge at Y = 103 mm. Compare the editable CLI and MCP projects byte for byte.
 
-With `--native`, inspect `cases[44].native_object_lock`. Verify that rejected edits leave the revision, history, poses and overrides unchanged. Reopen the saved lock, repeat alignment and match the checked program and findings. One Undo must restore the clean locked plate. Send `object-lock` with `off:1` and repeat the previously refused move.
+With `--headless`, inspect `cases[44].native_object_lock`. Verify that rejected edits leave the revision, history, poses and overrides unchanged. Reopen the saved lock, repeat alignment and match the checked program and findings. One Undo must restore the clean locked plate. Send `object-lock` with `off:1` and repeat the previously refused move.
 
 ## Exclude a linked post
 
@@ -303,19 +303,19 @@ The [print selection case](print_selection.blood) uses two linked posts and a br
 
 Read `cases[43].print_selection`. The checked program must differ from the full plate and match a separate project with Locator removed. Compare both checked archives byte for byte on six entries under `Metadata/` covering G-code, object bounds, slice information, model settings and both preview images. Re-enable Locator with `on:2` and reproduce the original checked program.
 
-With `--native`, inspect `cases[43].native_print_selection`. Refuse stale selection order and exclusion of the last printable objects, then undo and reopen the CLI project. Preview must show only rows 1 and 3 as printable, with positive model volumes. All three rows must stay visible, with no model, adhesion or support volume on row 2. Re-enable Locator and check that a fresh review restores the full program.
+With `--headless`, inspect `cases[43].native_print_selection`. Refuse stale selection order and exclusion of the last printable objects, then undo and reopen the CLI project. Preview must show only rows 1 and 3 as printable, with positive model volumes. All three rows must stay visible, with no model, adhesion or support volume on row 2. Re-enable Locator and check that a fresh review restores the full program.
 
 ## Recall a named selection
 
 The [named group case](named_group.blood) starts with two linked posts and their independent bridge. Group Locator and the bridge with `group-objects` and `2,3:Locator set`. Save, reopen and rename both members to `Brücke & post`. Renaming only one member alongside the ungrouped post must fail without a partial file. Read `cases[42].named_group` for agreement between a single MCP sequence and the two CLI saves, dissolution via member 2 and the original and grouped program digests. The checked archive must reproduce the original 30 layers.
 
-With `--native`, read `cases[42].native_group`. The app must reject reversed selection order and an overlapping group. Undo rename and creation separately, then open the CLI project. Select the bridge and use `select-group` with `3`. The bridge stays first in the selection, followed by Locator. A 1 mm X nudge must move these two members to X = 129 and 159 mm, respectively, leaving the other linked post at 98 mm. Undo, dissolve via Locator and undo again. Preview must show the original membership and match the checked CLI result.
+With `--headless`, read `cases[42].native_group`. The app must reject reversed selection order and an overlapping group. Undo rename and creation separately, then open the CLI project. Select the bridge and use `select-group` with `3`. The bridge stays first in the selection, followed by Locator. A 1 mm X nudge must move these two members to X = 129 and 159 mm, respectively, leaving the other linked post at 98 mm. Undo, dissolve via Locator and undo again. Preview must show the original membership and match the checked CLI result.
 
 ## Hide objects and copy a selection
 
 The [selection case](subset.blood) starts with the linked Studio posts and their bridge. Read `cases[41].subset` for the full program digest and an independent control. In the control, CLI and MCP each select object 3 and remove it. The two saved projects must match byte for byte. Reopen the CLI project, verify the post centers and Locator overrides, then check the two-post program and read back the checked archive.
 
-With `--native`, inspect `cases[41].native_subset`. Hiding both posts selects the remaining bridge. Hiding the last visible object must fail. Reveal one post and then all, select posts 2 and 1 in that order and use `object-visibility` with `only:2,1`. The bridge remains included in the slice. The checked program must match all three original parts, with unchanged input identity and edit history.
+With `--headless`, inspect `cases[41].native_subset`. Hiding both posts selects the remaining bridge. Hiding the last visible object must fail. Reveal one post and then all, select posts 2 and 1 in that order and use `object-visibility` with `only:2,1`. The bridge remains included in the slice. The checked program must match all three original parts, with unchanged input identity and edit history.
 
 Return to Prepare and send `plate-from-selection` with `2,1`. The new plate must contain only the two posts in their original plate order. Locator remains active with three walls and 25% infill. Both objects must be visible and the new plate must have its own target and empty history. Its checked program must match the control. Use `plate-undo` to return to the clean original with the bridge still hidden. Selecting the bridge reveals it. The runner also checks rejection of a reversed selection and a request to copy every object through this command.
 
@@ -325,7 +325,7 @@ The [alignment case](alignment.blood) moves Locator to (173, 117) mm and pins th
 
 Read `cases[40].alignment` for the checked programs. After reopening the aligned project, `space-x,2,1,3` should leave both posts in place and center the 24 mm wide bridge at X = 135.5 mm. Each edge gap is 19.5 mm. The runner checks clearance, links and process overrides. It compares the saved 3MF byte for byte with a single MCP sequence and checks the program against independent absolute placements. Aligning left would overlap the posts. A repeated front alignment would change nothing. Both must fail without a partial file.
 
-With `--native`, inspect `cases[40].native_alignment`. The running app must reject reversed selection order, a collision and a repeated alignment without altering history. One Undo must restore the pinned layout. Redo and spacing must match the CLI after slicing, checking and reopening. A final `preview-align-parts` proposal for the back edges should stage the bridge at Y = 113 mm while the saved center remains at Y = 103 mm. The pending proposal must prevent a direct AI edit.
+With `--headless`, inspect `cases[40].native_alignment`. The running app must reject reversed selection order, a collision and a repeated alignment without altering history. One Undo must restore the pinned layout. Redo and spacing must match the CLI after slicing, checking and reopening. A final `preview-align-parts` proposal for the back edges should stage the bridge at Y = 113 mm while the saved center remains at Y = 103 mm. The pending proposal must prevent a direct AI edit.
 
 ## Pin one linked post
 
@@ -335,7 +335,7 @@ Inspect `cases[39].arrange_pin`. The CLI pins post 1 with `arrange-pin` and `on:
 
 After reopening the pinned layout, `auto-arrange` with `4,rotate` must preserve the first post's center and orientation while moving Locator and the bridge. The runner measures all three gaps from the cuboids, compares the 3MF byte for byte with a single MCP pin-and-arrange request and verifies the checked archive. Requesting a 250 mm gap must leave no partial output in either interface.
 
-With `--native`, inspect `cases[39].native_pin`. The live window must reject reversed selection order and an impossible gap without changing the document or history. Undo Arrange restores the pinned input. Undo Pin restores the clean original. Opening the saved pinned project and arranging again must reproduce the same input and checked 30-layer program.
+With `--headless`, inspect `cases[39].native_pin`. The live window must reject reversed selection order and an impossible gap without changing the document or history. Undo Arrange restores the pinned input. Undo Pin restores the clean original. Opening the saved pinned project and arranging again must reproduce the same input and checked 30-layer program.
 
 ## Compare skipped inner and outer loops
 
@@ -355,7 +355,7 @@ Inspect `cases[38].inner_spur`. On layers 3 through 7, the wider profile has zer
 
 For the narrow control, all six outer markers lie inside the source and about 6.89 mm from the nearest planned model bead. The distance to the source boundary limits the confirmed uncovered disk to a radius of about 0.109 mm. The CLI and MCP must return identical outline and review evidence for each part. The two program digests are pinned to Build 262 before these diagnostics were added.
 
-With `--native`, the runner focuses the first inner warning via `review-focus loops`, then uses `outline-point 5` to reach layer 7. Both views must keep the same checked program, plate history and marker data.
+With `--headless`, the runner focuses the first inner warning via `review-focus loops`, then uses `outline-point 5` to reach layer 7. Both views must keep the same checked program, plate history and marker data.
 
 ## Check Studio import diagnostics
 
@@ -417,7 +417,7 @@ build/engineering-slicer check-project "$dir/resize.3mf" --plate supertack
 
 The [archive check](resize.blood) reads both X and Y spans of the deposited outer wall paths on each layer. First-layer centerlines span 63.2 × 63.2 mm on the first part and 49.2 × 63.2 mm on the second. From layer 2 each edge is inset by 0.21 mm. Only part 2 continues past layer 6 to layer 12. Read `resize.walls` on case 32 (zero-based).
 
-With `--native`, the first window checks the edit, undo and the reopened CLI project. A second isolated window displays a `preview-resize` proposal at the requested dimensions. Its input, history, linked meshes and saved state must stay intact even if a direct edit is attempted. The runner ends that isolated session without applying the proposal.
+With `--headless`, the first window checks the edit, undo and the reopened CLI project. A second isolated window displays a `preview-resize` proposal at the requested dimensions. Its input, history, linked meshes and saved state must stay intact even if a direct edit is attempted. The runner ends that isolated session without applying the proposal.
 
 ## Mirror one linked elbow
 
@@ -434,7 +434,7 @@ build/engineering-slicer check-project "$dir/mirror.3mf" --plate supertack
 
 In the first layer of the checked X1C archive, only the long arms reach Y 150 mm. The midpoints of the outer walls across these arms should fall at X 66.4 and 189.6 mm. An unchanged second elbow would have its arm at X 138.4 mm. Read `mirror.arm_x_mm` on case 31 (zero-based).
 
-With `--native`, the runner selects part 2 in the linked pair and applies `mirror` with `x,2`. The window must show two independent meshes at their starting centers. Check all six layers, then undo once to recover the linked input and clear the check. Reopen the mirrored CLI project in the same window and repeat the check. Both programs and reviews must match the CLI result. Read `mirror.live` for input and program digests.
+With `--headless`, the runner selects part 2 in the linked pair and applies `mirror` with `x,2`. The window must show two independent meshes at their starting centers. Check all six layers, then undo once to recover the linked input and clear the check. Reopen the mirrored CLI project in the same window and repeat the check. Both programs and reviews must match the CLI result. Read `mirror.live` for input and program digests.
 
 The runner then returns to Prepare and renames an elbow so Undo has a real edit to reverse. Select parts 2 and 1 in that order. A `preview-mirror` request with `x,1,2` must fail. The matching request with `x,2,1` proposes moving part 2 to X 92 mm and part 1 to X 164 mm. Both stay at Y 128 mm. Inspect `cases[31].mirror.preview` for the proposed X centers in selection order. The original centers, input digest and history must remain unchanged. Direct live Mirror and Undo must both fail while this proposal awaits a decision. The runner leaves Apply and Cancel to the person in the window.
 
@@ -451,7 +451,7 @@ app=build/engineering-slicer
 "$app" check-project "$out/relief.3mf" --plate supertack | jq '.wall_checks, .review, .checked_export_available'
 ```
 
-Expect one loop on all three cuts. Only layers 2 and 3 in this probe have a restored wall. The complete check reports nine 0.42 mm walls with minimum boundary clearance within 0.007 mm of 0.21 mm before seams and arc fitting. Review groups them under `restored-1-2` and checked export remains available. With `--native`, the runner opens the same saved project, slices, checks the program and focuses that warning. It requires single-layer Preview at layer 2 with the checked digest unchanged. Read `cases[29].restored_wall.native_focus_layer` for the selected layer. It stays null in a CLI-only run.
+Expect one loop on all three cuts. Only layers 2 and 3 in this probe have a restored wall. The complete check reports nine 0.42 mm walls with minimum boundary clearance within 0.007 mm of 0.21 mm before seams and arc fitting. Review groups them under `restored-1-2` and checked export remains available. With `--headless`, the runner opens the same saved project, slices, checks the program and focuses that warning. It requires single-layer Preview at layer 2 with the checked digest unchanged. Read `cases[29].restored_wall.native_focus_layer` for the selected layer. It stays null in a CLI-only run.
 
 ## Inspect two missing contacts
 
@@ -503,7 +503,7 @@ The [workspace case](studio_workspace.blood) requires **Plate 2** in the first t
 
 The runner compares saved bytes and conversion reports across CLI and MCP and replays each workspace through both interfaces. The two 30-layer programs must agree with the individual plate controls. An incorrect digest and the overlapping variant must each leave no workspace. With `--refit true` the overlapping posts must move and the separate post must retain its program.
 
-Read `studio_workspace` on case 28 (zero-based). With `--native` the runner also opens the saved workspace in an isolated window, checks the linked posts, runs Slice all and switches tabs. Both previews must match the individual CLI controls. A successful window check sets `native_replay` to true. The window starts from the converted workspace. Exercise the file chooser separately to verify the initial conversion.
+Read `studio_workspace` on case 28 (zero-based). With `--headless` the runner also opens the saved workspace in an isolated window, checks the linked posts, runs Slice all and switches tabs. Both previews must match the individual CLI controls. A successful window check sets `native_replay` to true. The window starts from the converted workspace. Exercise the file chooser separately to verify the initial conversion.
 
 ### Turn two linked posts together
 
@@ -556,13 +556,17 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening isolated native windows in sequence with the compiled slicer from Build 284 or later.
+Use headless mode for routine testing on a Mac. It exercises the app's document, drawing and live command loop with Blood's windowless surface and an in-memory desktop provider.
 
 ```sh
-BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
+BLOOD_THREADS=4 build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-five window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall), [tangent bracket](#inspect-the-horizontal-bore-tangent), [faceted rails](#inspect-the-faceted-rails), [support settings](#adjust-support-under-the-ledge), [support start](#inspect-the-support-start), [support placement](#restrict-support-to-the-build-plate) and [top interface](#inspect-the-top-support-interface) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
+The report identifies the surface as `headless`. Every live case requires a headless status reply before editing. An older build fails without falling back to visible windows. Use `--native` only for a deliberate on-screen run. It opens real macOS windows and can take keyboard focus. Headless results do not verify Cocoa presentation, native dialogs or physical gestures.
+
+[Case 62](blank.blood) starts without a model. It checks for zero assets, prevents an empty slice, sets both motion limits and four walls, then adds the rail and Post. Undo must restore the configured blank input and redo must restore both objects. The 400-layer result must match the program and ordered findings from a separate CLI export. Inspect `cases[61].blank`.
+
+Each instance uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-six live cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall), [tangent bracket](#inspect-the-horizontal-bore-tangent), [faceted rails](#inspect-the-faceted-rails), [support settings](#adjust-support-under-the-ledge), [support start](#inspect-the-support-start), [support placement](#restrict-support-to-the-build-plate) and [top interface](#inspect-the-top-support-interface) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -750,7 +754,7 @@ jq -e '.passed and .exact and .layers == 40 and .top_mm == 8 and
 
 The runner compares the new editable bytes with an offline MCP `export` using `thin_tips: true`. It saves the checked archive for the enabled copy only and reopens it for matching. See `cases[2].thin_tips` for its digests. The parent case keeps the original held program digest.
 
-With `--native` the isolated window opens the unmodified wedge, checks the hold and applies `set thin-tips=on` in Prepare. The changed settings list must show a single edit. Slice and check must match the enabled CLI program. After Undo, a new check must reproduce the original digest and block export again. The experiment checks generated motion only. Physical tip width and strength remain untested.
+With `--headless` the isolated window opens the unmodified wedge, checks the hold and applies `set thin-tips=on` in Prepare. The changed settings list must show a single edit. Slice and check must match the enabled CLI program. After Undo, a new check must reproduce the original digest and block export again. The experiment checks generated motion only. Physical tip width and strength remain untested.
 
 ### Cancel and retry angle checks on a mixed plate
 
@@ -830,4 +834,4 @@ The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 61 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-four passing cases and twenty-five skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 62 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-four passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.

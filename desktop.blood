@@ -5,15 +5,27 @@ fn announce(mut s:Workbench,mut w:ui.Scene<WindowAction>,mut sh:ui.Window,actor:
     if !among(["mirror-tool","mirror-axis","preview-mirror","mirror","check-cut","compare-cuts","apply-cut","list-faces","lay-flat","rotate-part","apply-axis","slice","check-project","open","add","prepare-project","apply-motion-limits","preflight","export","save","match","viewer"],op) {return}
     s.busy="$actor   /   $op …"
     w.invalidate()
-    let kind=w.step_host(s,mut sh)
-    let _=sh.present(mut w,kind,true)
+    present_scene(s,mut w,mut sh)
     s.busy=""
     w.invalidate()
 }
 
-fn desktop(opts:Options,starter:bool) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHost,ui.desktop.Host,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+fn present_scene(s:Workbench,mut w:ui.Scene<WindowAction>,mut sh:ui.Window) needs {ui.WindowHost} {
+    if s.headless {
+        let _=w.step(s,mut sh,ui.OutlineText{})
+    } else {
+        let kind=w.step_host(s,mut sh)
+        let _=sh.present(mut w,kind,true)
+    }
+}
+
+fn desktop(opts:Options,starter:bool,blank:bool,headless:bool=false) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHost,ui.desktop.Host,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
     let model=opt(opts,"model","examples/coupon.stl")
-    let s=if is_plates_file(model) {
+    let s=if blank {
+        let opened=Workbench{session_id:new_session_id()?,d:new_plate_desk()?,notice:"Add models or open a project"}
+        capture_process(mut opened,"Opened plate")
+        move opened
+    } else if is_plates_file(model) {
         let path=std.path.resolve(model)?
         let (data,digest)=open_plates_file(path)?
         let opened=Workbench{session_id:new_session_id()?,document_number:0,d:empty_import_desk(data.desks[data.active])}
@@ -26,6 +38,7 @@ fn desktop(opts:Options,starter:bool) -> u8 needs {std.sys.Threads,std.sys.Rando
         capture_process(mut opened,"Opened plate")
         move opened
     }
+    s.headless=headless
     s.recipes=load_recipes()
     let home=recipe_directory()
     if !home.is_empty() {s.recent_dir="$home/Recent"}
@@ -52,8 +65,11 @@ fn run_desktop(mut s:Workbench,start_path:str) -> u8 needs {ui.WindowHost,ui.des
     let listener=std.sys.Unix.listen_with_mode(path,4,384u32)?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener,true)?
-    let sh=ui.Window.open(1440.0,900.0,"Engineering Slicer · $DESKTOP_BUILD",.Light,.Standard{min_w_pt:1120.0,min_h_pt:720.0})
-    if !sh.is_open() {return 2}
+    // Headless runs must never open or hide a system window. They have
+    // no Cocoa handle and use the in-memory desktop provider from main.
+    let sh=if s.headless {ui.Window.headless(.Light)}
+        else {ui.Window.open(1440.0,900.0,"Engineering Slicer · $DESKTOP_BUILD",.Light,.Standard{min_w_pt:1120.0,min_h_pt:720.0})}
+    if s.headless {if sh.host_handle()!=0 {return 2}} else if !sh.is_open() {return 2}
     defer sh.close()
     remember_document(s,start_path)
     let w=ui.Scene.open<WindowAction>(840,1440.0,900.0)
@@ -69,7 +85,8 @@ fn run_desktop(mut s:Workbench,start_path:str) -> u8 needs {ui.WindowHost,ui.des
     while !s.d.quit {
         // The Mac host defers a window or app quit to the Blood document.
         // Drain edits queued before that event before testing dirty state.
-        if !sh.poll_inputs(if moving {4u64} else {18u64},mut events,mut w,mut s,ui.OutlineText{}) {
+        if s.headless {std.sys.Clock.sleep(std.time.millis(6))}
+        else if !sh.poll_inputs(if moving {4u64} else {18u64},mut events,mut w,mut s,ui.OutlineText{}) {
             s.events.push(LiveAction{action:"request-close"})
         }
         let tick=s.slice_job.elapsed_ms/100
@@ -121,8 +138,7 @@ fn run_desktop(mut s:Workbench,start_path:str) -> u8 needs {ui.WindowHost,ui.des
         }
         if w.wants_frame() {
             sync_device_images(mut s,mut sh)
-            let kind=w.step_host(s,mut sh)
-            let _=sh.present(mut w,kind,true)
+            present_scene(s,mut w,mut sh)
             focus_guide(mut s,mut w)
             focus_recent(mut s,mut w)
             focus_jump(mut s,mut w)
@@ -337,6 +353,18 @@ fn dispatch_window(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.
             let _=replacement_decision(mut s,LiveAction{action:"cancel-replacement"})
             request_close(mut s)
         } else {let _=replacement_decision(mut s,a)}
+        return
+    }
+    if op=="new-project" || op=="new-confirm" {new_project(mut s,op);return}
+    if s.confirm=="new-project" && op!="cancel" && op!="request-close" && op!="pause" {return}
+    if empty_plate(s) && !blank_window_command(op) && s.d.choice.bytes.is_empty() {
+        s.notice="Add a model to the plate first."
+        return
+    }
+    if op=="sample-project" && empty_plate(s) && guide_ready(s) {
+        let sample=starter_model() ?? ""
+        let path=std.path.resolve(sample) ?? ""
+        if sample.is_empty() || !queue_import(mut s,[move path],"add",false) {s.notice="Could not open the sample."}
         return
     }
     if op=="retry-recovery" {s.recovery.attempt="";return}

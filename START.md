@@ -19,6 +19,10 @@ For fast iteration, run the compiled executable directly. To install a selected 
 
 From Build 219 each build has its own live socket. Run one live window per build and use the matching executable for `live` and `live-mcp`. Verify the title and the `desktop_build` value from `live status`. A terminal environment variable may be unavailable when you start the app from Finder. Launch its executable from the terminal if you need a custom Studio path.
 
+## Start a new plate
+
+The app starts in Prepare with an empty bed. Choose **Add models** or paste a Finder selection with ⇧⌘V. **Open sample** adds the coupon. **New** (⌘N) resets the project while keeping the AI Pause setting. For the complete automated run, follow the [headless instructions](validation/everyday218/README.md#native-review-and-interruption).
+
 ## Check two parts
 
 Fresh STL and OBJ files launched directly in the ordinary X1C desktop default to Cool Plate SuperTack. Explicit plate and settings arguments take precedence. Opening a plain mesh from an existing window keeps its process. Saved 3MF projects restore their settings. The CLI and Studio comparison defaults are independent.
