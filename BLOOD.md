@@ -822,3 +822,13 @@ In a light 1440 × 900 pt test window, a simulated click and keyboard input name
 On an eight-object project, excluding five objects preserved the three remaining centers and matched a separate CLI removal of the same five parts. The three printable rows measured 98, 79 and 66 layers at 0.16, 0.20 and 0.24 mm respectively. At 0.20 mm the three-object slice warned of an isolated wall on part 1, layer 49 (15.392 mm). Undo restored the original 79-layer program and its warning on part 8, layer 2 (37.232 mm). No physical print was attempted.
 
 With four workers, local fixtures and installed X1C profiles, 1,377 uncached native tests passed in 66.93 s. The concurrent incremental release build took 8.832 s. All 44 workflow cases, 25 verifier tests and 31 offline kit checks passed. Shared-machine timings include contention.
+
+## Build 269 Object locks and alignment
+
+[Case 45](validation/everyday218/README.md#lock-a-linked-post) locks one linked post and reopens it. The lock changes the editable input identity. The checked program stays identical. The native app refused five edits without consuming a revision, then aligned two other parts against the reference. The CLI and MCP projects matched byte for byte. Explicit center coordinates yielded the same program. Undo restored the saved lock and both original centers.
+
+[The edit guard](object_lock.blood) compares the affected plan before publication. Deleting an earlier row can change an object's index and offsets. The check uses source, absolute placement and protected properties. On these plates it compares at most 64 objects with 64 candidate placements. Editable projects use version 3 for locks. Workspace history counts toward the version requirement. A separate run of Build 268 rejected a locked project. The lock flag is omitted from printer metadata.
+
+In a light Mac window, locking the fourth object on an eight-part assembly preserved the 44,638-move program. A live nudge failed without changing the revision. A live front alignment proposal with selection 2, 4, 5 held object 4. A simulated click applied it. The checked 79-layer program matched CLI replay at 44,578 moves. One Undo restored the locked input and a second restored the clean document. The isolated wall warning on part 8 remained. This is offline agreement, with no physical test.
+
+The first full run caught a compact sidebar click regression. Moving the single-part control beside Select all restored the existing reset action test. With four workers, the repeat passed all 1,385 uncached native tests in 57.202 s. The concurrent incremental release build took 9.341 s. All 45 integrated cases, 25 verifier tests and 31 Mac kit checks passed. These timings include shared-machine contention.

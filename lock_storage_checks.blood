@@ -1,0 +1,105 @@
+namespace engineering_slicer
+
+test "object lock storage requires v3 only for protected editable projects and keeps printer metadata unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let name=r#"Plate,"edit_locked":false"#
+        assert rename_object(mut s.d,name)?
+        assert set_arrange_pin(mut s.d,"on:2")?
+        let identity=input_identity(s.d)
+        let initial=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let plain=project_zip(s.d.board,s.d.plan,s.d.job,true)?
+        let printed=plain.to_bytes()
+        assert set_object_lock(mut s.d,"on:1")?
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(saved,.Some(save_plate(s.d)))?
+        assert identity!=input_identity(s.d) && saved!=initial
+        let reopened=checked_board("locked.3mf",saved,false)?
+        assert reopened.assets.len()==1 && reopened.items[0].name==name
+        assert reopened.items[0].edit_locked && !reopened.items[1].edit_locked
+        assert !reopened.items[0].arrange_fixed && reopened.items[1].arrange_fixed
+        let printer=project_zip(s.d.board,s.d.plan,s.d.job,true)?
+        assert printer.to_bytes()==printed
+        let incoming=zip.Archive.from_bytes(saved)?
+        assert project_info(incoming)?.version==3
+        let text=std.text.from_utf8(incoming.bytes(project_metadata(),zip.Options.default())?)?
+        for version in ["1","2"] {
+            let bad=zip.Archive.new()
+            bad.put(project_metadata(),text.replace(r#""version":3"#,"\"version\":$version"),.Deflated)?
+            let invalid:Option<Project>=try project_info(bad)
+            assert invalid.is_none()
+        }
+        assert set_object_lock(mut s.d,"off:1")?
+        assert input_identity(s.d)==identity && model_archive(s.d.board,s.d.plan,s.d.job)?==initial
+    }
+}
+
+test "object lock storage preserves dormant locks with excluded rows across workspace recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert set_print_members(mut s.d,"off:2")?
+        let .Some(original)=recovery_copy(s.d) else {assert false;return}
+        assert original.header.version==2
+        assert set_object_lock(mut s.d,"on:2,1")?
+        let locked=input_identity(s.d)
+        assert history_changes(s.d)[2].summary=="2 objects   ·   Unlocked → Locked"
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(saved,.Some(save_plate(s.d)))?
+        let reopened=checked_board("mixed.3mf",saved,false)?
+        assert reopened.items[1].print_excluded && locked_count(reopened.items)==2
+        history(mut s.d,true)?
+        let .Some(redo)=recovery_copy(s.d) else {assert false;return}
+        assert redo.header.version==3 && locked_count(redo.header.current.items)==0
+        let pair=PlatesCopy{active:1,names:["One","With history"],copies:[move original,redo.clone()]}
+        let restored=decode_plates(encode_plates(pair)?)?
+        history(mut restored.desks[1],false)?
+        assert input_identity(restored.desks[1])==locked
+        redo.header.version=2
+        let invalid:Option<Desk>=try decode_checkpoint(encode_checkpoint(redo)?)
+        assert invalid.is_none()
+        history(mut s.d,false)?
+        assert set_object_lock(mut s.d,"off:1,2")?
+        let .Some(undo)=recovery_copy(s.d) else {assert false;return}
+        assert undo.header.version==3 && locked_count(undo.header.current.items)==0
+        let d=decode_checkpoint(encode_checkpoint(undo)?)?
+        assert history_changes(d)[3].summary=="2 objects   ·   Locked → Unlocked"
+        history(mut d,true)?
+        assert input_identity(d)==locked
+    }
+}
+
+test "object lock storage rejects legacy reflow and targeted overrides without blocking unrelated edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert set_object_lock(mut s.d,"on:2")?
+        let tmp=std.r#test.TempDir.with_prefix("lock-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"locked.3mf")
+        std.sys.Fs.write_atomic(file,model_archive(s.d.board,s.d.plan,s.d.job)?)?
+        for key in ["copies","add","filament_ids","edits","overrides"] {
+            let opt=Options{data:Map.new<str,str>()}
+            let value=match key {
+                "copies"=>"2"
+                "add"=>r#"["examples/Post.obj"]"#
+                "filament_ids"=>"[1,2]"
+                "edits"=>r#"[{"part":2,"rotate":90,"scale":1.0,"x":0.0,"y":0.0}]"#
+                _=>r#"[{"part":2,"walls":4,"density":0.3}]"#
+            }
+            opt.data.insert(key.clone(),value)
+            let refused:Option<Board>=try open_board(file,opt,"")
+            assert refused.is_none()
+        }
+        let allowed=Options{data:Map.new<str,str>()}
+        allowed.data.insert("edits",r#"[{"part":1,"rotate":90,"scale":1.0,"x":0.0,"y":0.0}]"#)
+        let reflow:Option<Board>=try open_board(file,allowed,"")
+        assert reflow.is_none()
+        allowed.data.insert("edits",r#"[{"part":1,"rotate":0,"scale":1.0,"x":-3.0,"y":0.0}]"#)
+        allowed.data.insert("overrides",r#"[{"part":1,"walls":4,"density":0.3}]"#)
+        let b=open_board(file,allowed,"")?
+        assert b.items[0].dx== -3.0 && b.items[0].walls==4 && b.items[1].edit_locked && b.items[1].walls==s.d.board.items[1].walls
+        let job=s.d.job.clone()
+        job.experimental=true
+        let blocked:Option<Plan>=try arrange(b.assets,b.items,job)
+        assert blocked.is_none()
+    }
+}

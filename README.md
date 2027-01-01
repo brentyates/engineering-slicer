@@ -42,7 +42,7 @@ The starting reference is **Opened plate**. After applying a preset or importing
 
 To separate a model with several disconnected solids, select it in **Prepare → Process → Objects** and choose **Split to objects**. Every piece stays in place and inherits the original wall and infill settings. Select one of the new objects to edit it independently. Other copies of the source stay linked to each other.
 
-To lock several objects together, ⌘-click them and choose **Merge objects** in the same panel. The new mesh stores their current positions, rotations and scales. Splitting it later gives independent objects in those poses. **Undo** restores the original links, names and transform controls. Save an editable 3MF to keep the assembly.
+To combine several objects into one mesh, ⌘-click them and choose **Merge objects** in the same panel. The new mesh stores their current positions, rotations and scales. Splitting it later gives independent objects in those poses. **Undo** restores the original links, names and transform controls. Save an editable 3MF to keep the assembly.
 
 These edits support ordinary single-spool X1C plates with up to 64 objects. Match overrides before merging, including whether each setting inherits the global value. Each resulting object must sit on the bed and clear its neighbors. Touching or nested solids, repairs and ambiguous geometry can prevent the edit. See the [worked example](validation/everyday218/README.md#merge-and-split-disconnected-objects).
 
@@ -311,12 +311,20 @@ In Prepare, select a part and choose **Cut**. Enter the height above the bed and
 
 When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
 
+### Lock objects
+
+In **Prepare → Process → Objects**, select a part and choose **Lock object**. You can also right-click the part on the bed or select several parts and choose **Lock selected**. The row says **Locked**. Use **Unlock object** or **Unlock selected** to resume editing.
+
+A lock protects the instance's position, shape, name, print status and object settings. It prevents removal and changes to a linked mesh that would affect it. You can still select, hide or show the part, use it as an alignment reference and change global print settings. To hold a position during automatic layout while allowing manual moves, use **Pin for Arrange**. Unlocking restores any existing pin.
+
+Locks work on standard single-spool X1C plates. Save an editable project or workspace to retain them. Build 269 or newer is required for saved locks, including locks in workspace history. Changing a lock requires a new check before export. The lock itself has no effect on printer moves. [Try aligning two objects against a locked post](validation/everyday218/README.md#lock-a-linked-post).
+
 ### Align selected objects
 
-In **Prepare**, select a reference, then Command-click the other objects or use the checkboxes in **Objects**. Click **Align** above the bed or right-click the selection and choose **Align and distribute…**. If a selected part is [pinned for Arrange](#keep-parts-in-place-during-arrange), it becomes the reference even when selected later. With several pins, all must already agree on the chosen edge or center.
+In **Prepare**, select a reference, then Command-click the other objects or use the checkboxes in **Objects**. Click **Align** above the bed or right-click the selection and choose **Align and distribute…**. The first selected [locked](#lock-objects) or [pinned](#keep-parts-in-place-during-arrange) part becomes the reference even when selected later. With several fixed objects, all must already agree on the chosen edge or center.
 
 * To line up the ends of parts of different depths, choose **Y → Front**. **Y → Center** lines up their centers instead. Left and right use X. Front and back use Y. Camera rotation leaves these axes unchanged.
-* To even out the gaps between three or more parts, choose **Equal gaps** along X or Y. Each end stays put. A pinned object between the ends divides the row into spans, each with its own measured gap. Spacing uses the outside dimensions of each part on that axis.
+* To even out the gaps between three or more parts, choose **Equal gaps** along X or Y. Each end stays put. A pinned or locked object between the ends divides the row into spans, each with its own measured gap. Spacing uses the outside dimensions of each part on that axis.
 * Orange dots show the old centers. The green guide marks the matching edge or centerline. Check the proposed coordinates in the sidebar. Press Return to apply or Escape to cancel. If the layout conflicts with a neighbor or the plate boundary, choose another option. Undo reverses the entire alignment.
 
 This works on standard single-spool X1C plates. [Try it with two linked posts and a bridge](validation/everyday218/README.md#align-against-a-pinned-post) or [propose an alignment in the running app](LIVE.md#align-or-space-selected-objects).

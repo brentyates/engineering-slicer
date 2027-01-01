@@ -1,0 +1,143 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ObjectLockRun {
+    original_program_sha256:str,locked_program_sha256:str,aligned_program_sha256:str,manual_program_sha256:str
+    mcp_identical:bool,move_rejected:bool
+}
+
+@derive(std.Json)
+struct NativeObjectLock {
+    locked_input_sha256:str,reopened_input_sha256:str,restored_input_sha256:str,aligned_program_sha256:str
+    rejected_edits:Vec<str>,undo_steps:u64,unlock_restored:bool
+}
+
+// Start with the same asymmetric layout as the pin case. No instance
+// has an Arrange pin and only the first linked copy takes an edit lock.
+fn lock_rows(rows:std.json.Value,live:bool,locked:bool,aligned:bool=false) -> bool {
+    if !pin_flags(rows,live,false) {return false}
+    for i in 0..3u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        if field(item,"edit_locked").as_bool()!=.Some(locked && i==0) {return false}
+        if live {
+            if !yes(row,"included_in_slice") {return false}
+        } else if field(item,"print_excluded").as_bool()!=.Some(false) {return false}
+    }
+    if aligned {return assembly_geometry(rows,live,false,[98.0,173.0,128.0],[108.0,108.0,103.0])}
+    assembly_geometry(rows,live,false,[98.0,173.0,128.0],[108.0,117.0,153.0])
+}
+
+fn object_lock_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"lock-start.3mf")
+    let locked=std.path.join(dir,"locked.3mf")
+    let aligned=std.path.join(dir,"lock-front.3mf")
+    let manual=std.path.join(dir,"lock-absolute.3mf")
+    let remote=std.path.join(dir,"lock-mcp.3mf")
+    let setup=r#"[{"action":"select","value":"2"},{"action":"transform","value":"x=173,y=117"}]"#
+    outcome.reason="Could not place the two linked posts and bridge before locking."
+    if !ready(turn_export(app,std.path.join(dir,"turn-start.3mf"),setup,start)?) ||
+        !lock_rows(pin_rows(app,start)?,false,false) {return}
+    let lock=r#"[{"action":"object-lock","value":"on:1"}]"#
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"lock-start.3mf","plate_actions":STEPS,"output":"lock-mcp.3mf"}}}"#
+    outcome.reason="A locked post moved or the rejected edit left an output file."
+    let bad=lock.replace("]",r#",{"action":"place","value":"99,108"}]"#)
+    let rejected=turn_export(app,start,bad,locked)?
+    if rejected.code==0 || rejected.code>=254 || std.sys.Fs.exists(locked)? ||
+        !plate_tool(app,dir,request.replace("STEPS",bad),true)?.is_object() || std.sys.Fs.exists(remote)? {return}
+    outcome.reason="Locking the first instance changed a pose, pin, source link or override."
+    if !ready(turn_export(app,start,lock,locked)?) || !lock_rows(pin_rows(app,locked)?,false,true) {return}
+    outcome.reason="Locking the first instance changed the program."
+    let original=run(app,["check-project",start.clone(),"--plate","supertack"])?
+    let fixed=run(app,["check-project",locked.clone(),"--plate","supertack"])?
+    if !ready(original) || !exact(original.value) || !ready(fixed) || !exact(fixed.value) ||
+        count(fixed.value,"layers")!=30 || text(original.value,"program_sha256")!=text(fixed.value,"program_sha256") {return}
+    outcome.reason="The lock on the first post did not anchor its two neighbors after reopening."
+    let front=r#"[{"action":"align-parts","value":"front,2,1,3"}]"#
+    if !ready(turn_export(app,locked,front,aligned)?) || !lock_rows(pin_rows(app,aligned)?,false,true,true) {return}
+    let steps=lock.replace("]",r#",{"action":"align-parts","value":"front,2,1,3"}]"#)
+    outcome.reason="MCP and the reopened CLI project differed after alignment."
+    if !plate_tool(app,dir,request.replace("STEPS",steps))?.is_object() ||
+        std.sys.Fs.read(aligned)?!=std.sys.Fs.read(remote)? {return}
+    outcome.reason="Manual control placement or replay failed."
+    let positions=r#"[{"action":"select","value":"2"},{"action":"transform","value":"y=108"},{"action":"select","value":"3"},{"action":"transform","value":"y=103"}]"#
+    if !ready(turn_export(app,start,positions,manual)?) {return}
+    let absolute=run(app,["check-project",manual,"--plate","supertack"])?
+    if !ready(absolute) || !exact(absolute.value) || count(absolute.value,"layers")!=30 {return}
+    checked(app,aligned,std.path.join(dir,"lock-front.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The locked alignment did not produce the manual control program."
+    if outcome.program_sha256!=text(absolute.value,"program_sha256") ||
+        outcome.program_sha256==text(fixed.value,"program_sha256") {return}
+    outcome.object_lock=.Some(ObjectLockRun{original_program_sha256:text(original.value,"program_sha256"),
+        locked_program_sha256:text(fixed.value,"program_sha256"),aligned_program_sha256:outcome.program_sha256.clone(),
+        manual_program_sha256:text(absolute.value,"program_sha256"),mcp_identical:true,move_rejected:true})
+    if native {spawn_native(app,mut outcome,start,"object-lock")?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn live_lock_rows(peer:NativePeer,v:std.json.Value,locked:bool,aligned:bool=false) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if !yes(v,"ok") || !unchecked(v) || text(v,"mode")!="prepare" {return false}
+    let page=edit(peer,v,"inspect","1")
+    yes(page,"ok") && lock_rows(field(page,"objects"),true,locked,aligned)
+}
+
+fn check_native_lock(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.parent(project) ?? ""
+    let cli=run(app,["check-project",std.path.join(dir,"lock-front.3mf"),"--plate","supertack"])?
+    outcome.reason="The CLI could not replay the aligned lock control."
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="The window accepted an out-of-order lock or changed the original layout."
+    let pair=edit(peer,initial,"select-parts","2,1")
+    if !live_lock_rows(peer,pair,false) || !pin_refusal(peer,pair,"object-lock","on:1,2") {return}
+    outcome.reason="The edit lock changed another instance or its settings."
+    let one=edit(peer,pair,"select","1")
+    let fixed=process_edit(peer,one,"object-lock","on:1",0)
+    if !live_lock_rows(peer,fixed,true) || count(fixed,"undo")!=1 {return}
+    let rejected:Vec<str>=["place","rename-object","object-process","print-objects","remove"]
+    let values=["99,108","Changed","walls=4,infill=0","off:1",""]
+    for i in 0..rejected.len() {
+        outcome.reason="Locked object accepted ${rejected[i]} or refusal changed the document."
+        if !pin_refusal(peer,fixed,rejected[i],values[i]) {return}
+    }
+    outcome.reason="Undo did not restore the clean assembly before reopening."
+    let clean=edit(peer,fixed,"undo")
+    if !live_lock_rows(peer,clean,false) || text(clean,"input_sha256")!=text(initial,"input_sha256") ||
+        field(clean,"dirty").as_bool()!=.Some(false) || count(clean,"redo")!=1 {return}
+    outcome.reason="The saved lock was lost on reopen or permitted movement."
+    let opened=wait_open(peer,start_open(peer,clean,"open",std.path.join(dir,"locked.3mf")))
+    if !live_lock_rows(peer,opened,true) || text(opened,"input_sha256")!=text(fixed,"input_sha256") ||
+        field(opened,"dirty").as_bool()!=.Some(false) || count(opened,"selected")!=1 ||
+        !pin_refusal(peer,opened,"place","99,108") {return}
+    outcome.reason="Alignment changed the locked post or used the active post as reference."
+    let group=edit(peer,opened,"select-parts","2,1,3")
+    if !alignment_group(group) {return}
+    let front=process_edit(peer,group,"align-parts","front,2,1,3",0)
+    if !live_lock_rows(peer,front,true,true) || count(front,"undo")!=1 {return}
+    outcome.reason="The native checked program or findings differed from CLI alignment."
+    let preview=replay_layers(peer,front,30,mut outcome)
+    if !lock_rows(field(inspect_cli_match(peer,preview,cli.value),"objects"),true,true,true) {return}
+    outcome.reason="A single Undo failed to restore both neighbors and the saved lock."
+    let restored=edit(peer,preview,"undo")
+    if !live_lock_rows(peer,restored,true) || text(restored,"input_sha256")!=text(opened,"input_sha256") ||
+        field(restored,"dirty").as_bool()!=.Some(false) || count(restored,"redo")!=1 {return}
+    outcome.reason="Unlock did not restore the original editable object."
+    let selected=edit(peer,restored,"select","1")
+    let free=process_edit(peer,selected,"object-lock","off:1",0)
+    if !live_lock_rows(peer,free,false) || text(free,"input_sha256")!=text(initial,"input_sha256") {return}
+    let moved=process_edit(peer,free,"place","99,108",0)
+    let page=edit(peer,moved,"inspect","1")
+    if !yes(page,"ok") || !assembly_geometry(field(page,"objects"),true,false,[99.0,173.0,128.0],[108.0,117.0,153.0]) {return}
+    outcome.native_object_lock=.Some(NativeObjectLock{locked_input_sha256:text(fixed,"input_sha256"),
+        reopened_input_sha256:text(opened,"input_sha256"),restored_input_sha256:text(restored,"input_sha256"),
+        aligned_program_sha256:text(preview,"program_sha256"),rejected_edits:move rejected,undo_steps:count(front,"undo"),
+        unlock_restored:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

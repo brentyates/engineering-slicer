@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 268 coverage
+## Build 269 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -23,8 +23,9 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups and group spacing constraints during Arrange |
-| Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
-| Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | General edit locks |
+| Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected lock or pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
+| Lock in Objects | Lock object, Unlock object and selection variants in the sidebar and right-click menu. Locked parts can serve as alignment references. | Standard single-spool X1C. Global process changes still apply. | Independent protection for individual properties |
+| Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | Pin by axis |
 | Right-click in Prepare | Object, group and plate menus on the canvas, object menu on a name, Control-click, arrow keys, Escape, drag to pan | Idle Prepare only | Compare the remaining actions and ordering with Studio |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
@@ -222,3 +223,9 @@ In Prepare choose **Process → Objects** and select several rows. Click **Exclu
 Slice the plate. Check the included count in Slicing Result, the missing paths and the excluded labels. Inspect Coverage for a later included object. Undo in Prepare and slice the full plate again. Save and reopen an editable project with exclusions and compare the rows. Try to exclude the last printable object.
 
 Build 268 exercised a simulated multi-row button click and a separate live command on an eight-object project in a 1440 × 900 pt light window. Both paths selected the same printable layout. The original selection coloring was ambiguous, so the final build stripes excluded parts. Coverage showed part 6 as part 6 after rows 3–5 were excluded. The linked-post case covers reopening and refusal of an empty print selection. Human mouse and trackpad confirmation remains open.
+
+## Lock a reference and watch an AI alignment
+
+In the light Prepare window, go to **Process → Objects**. Pick the reference and click **Lock object** next to **Select all**. Check the Locked label and the **Unlock object** button. Select two more parts. Ask for a front alignment preview. The sidebar should name the locked reference and show the two proposed centers. Orange dots on the bed show the previous centers. Apply, inspect Preview, then Undo once. Both neighbors should return and the reference should stay locked.
+
+Build 269 exercised this in a 1440 × 900 pt Mac window with a simulated click and a live MCP proposal. The [light layout checks](edit_lock_ui_checks.blood) cover 1120 and 1440 pt widths. A first attempt placed Lock on its own row and pushed a reset control outside the compact window's clickable area. The single-part action now shares the selection row. A user's side-by-side walkthrough with Studio remains open.
