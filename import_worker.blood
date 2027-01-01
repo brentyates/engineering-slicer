@@ -22,6 +22,7 @@ fn import_matches(s:Workbench) -> bool {
     if j.file_count==0 {return true}
     if opening_file(j.kind) {return !j.ai || !s.dirty || j.kind=="plate-add"}
     if s.d.board.assets.len()!=s.import_source.base {return false}
+    if j.kind=="relink" {return !j.ai && s.d.active==s.import_source.part && relink_selection(s)}
     if reload_op(j.kind) && !reload_path_matches(s.d,s.import_source.paths) {return false}
     !replacing_mesh(j.kind) || (!multi(s) && s.d.active==s.import_source.part && can_replace_model(s.d))
 }
@@ -37,7 +38,8 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
         if studio_whole(op) && !studio_plate_block(index,item.source_plate).is_empty() {return false}
     }
     if op=="plate-add" && (plate_count(s)>=PLATE_LIMIT || !can_store_plate(s.d)) {return false}
-    if (!file_op(op) && !opening_file(op)) || paths.is_empty() || paths.len()>64 {return false}
+    if op=="relink" && (ai || !can_relink(s) || paths.len()!=1 || !relink_path(paths[0])) {return false}
+    if (!file_op(op) && !opening_file(op) && op!="relink") || paths.is_empty() || paths.len()>64 {return false}
     if slice_active(s) || document_draft(s) || jumping(s) || s.pending_group.is_some() || !s.confirm.is_empty() {return false}
     if member==s.d.choice.bytes.is_empty() || (ai && (!s.connected || !file_op(op) || (s.dirty && opening_file(op) && op!="plate-add"))) {return false}
     if op=="add" || op=="add-many" {
@@ -67,6 +69,12 @@ fn empty_import_desk(d:Desk) -> Desk {
 
 fn import_snapshot(mut s:Workbench) -> Desk {
     let d=s.d
+    if s.slice_job.kind=="relink" {
+        // Only the selected original is needed. Its other instances share this asset.
+        let copy=empty_import_desk(d)
+        copy.board.assets.push(d.board.assets[d.board.items[d.active].source].clone())
+        return move copy
+    }
     if !opening_file(s.slice_job.kind) {
         let copy=slice_snapshot(d)
         copy.plan=d.plan.clone()
@@ -94,7 +102,7 @@ fn import_progress(mut s:Workbench,n:u64) {
     s.slice_job.stage=match (n-1)%4 {
         0=>"Reading file"
         1=>"Loading model"
-        2=>if review_mesh(s.slice_job.kind) {"Comparing triangles"} else {"Arranging plate"}
+        2=>if s.slice_job.kind=="relink" || review_mesh(s.slice_job.kind) {"Comparing triangles"} else {"Arranging plate"}
         _=>"Finishing"
     }
 }
@@ -108,6 +116,18 @@ fn import_step(progress:std.sync.Shared<std.sync.Atomic<u64>>,cancel:std.tasks.C
 fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
     let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
     defer close_slice_progress(move signal)
+    if op=="relink" {
+        let path=source.paths[0]
+        import_step(progress,cancel,1)?
+        let bytes=std.sys.Fs.read(path)?
+        import_step(progress,cancel,2)?
+        let candidate=decode_model_control(std.text.lower(path),bytes,signal)?
+        import_step(progress,cancel,3)?
+        if !matching_source(d.board.assets[0],candidate,signal)? {fail std.Malformed{at:0}}
+        let hash=hex_digest(std.crypto.sha256(bytes))
+        import_step(progress,cancel,4)?
+        return move hash
+    }
     let digest=""
     let state=snapshot(d)
     for i in 0..source.paths.len() {
@@ -199,11 +219,15 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
             return WorkerReply{result:.Some(move d),problem:hint.clone()}
         }
         let file=ellipsis(leaf_name(source.paths[i]),28)
+        if kind=="relink" {
+            let hint=if n==3 {"Geometry differs. Use Review mesh… to compare changes."} else {"Cannot read $file. Choose an original STL or OBJ."}
+            return WorkerReply{problem:hint.clone()}
+        }
         if replacing_mesh(kind) {
             let painted=painted_replacement(d,kind.ends_with("-source"))
             if painted>0 {return WorkerReply{problem:"Clear support painting on object #$painted before replacing its mesh."}}
         }
-        if reload_op(kind) {return WorkerReply{problem:"Cannot reload $file. Check the file and fit, or use Review mesh…"}}
+        if reload_op(kind) {return WorkerReply{problem:"Cannot reload $file. Try Relink source… or Review mesh…"}}
         return WorkerReply{problem:"Could not load $file. Previous plate kept."}
     }}
     if cancel.is_cancelled() {return WorkerReply{}}
@@ -216,6 +240,12 @@ fn install_import(mut s:Workbench,move result:Desk,digest:str) {
     let source=s.import_source.paths[0].clone()
     let end=s.slice_job.file_count*4
     import_progress(mut s,end)
+    if op=="relink" {
+        let id=s.d.board.items[s.d.active].source
+        s.d.board.assets[id].disk=MeshDisk{path:move source,sha256:digest.clone()}
+        finish_slice(mut s,"completed","Source linked for this session. Geometry unchanged.")
+        return
+    }
     if reload_op(op) && !digest.is_empty() {
         if digest==s.d.board.assets[s.d.board.items[s.d.active].source].disk.sha256 {
             finish_slice(mut s,"completed","Source unchanged")

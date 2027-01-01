@@ -1,0 +1,197 @@
+namespace engineering_slicer
+
+test "relink a reopened project to a relocated OBJ, keep edits and review the next revision" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("relink-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project=std.path.join(tmp.path(),"assembly.3mf")
+        let source=std.path.join(tmp.path(),"Pièce 移動.obj")
+        let bytes=std.sys.Fs.read("examples/bolt-rail.obj")?
+        std.sys.Fs.write_atomic(source,bytes)?
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Bracket"},false)?
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=32.5"},false)?
+        save_window_file(mut s,"save",project)?
+        assert queue_import(mut s,[project.clone()],"open",false) && finish_test_trial(mut s)
+        assert !reload_info(s.d).available && s.d.board.items[0].name=="Bracket" && s.d.board.items[0].walls==4
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Redo me"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        let before=live_summary(s)
+        let plate=std.json.encode(s.d.board.items)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([source.clone()]))
+        window_command(mut s,LiveAction{action:"relink"})
+        assert importing(s) && finish_test_trial(mut s)
+        let after=live_summary(s)
+        assert after.reload.available && after.reload.file=="Pièce 移動.obj" && after.reload.copies==2
+        assert s.d.board.assets[0].disk.sha256==hex_digest(std.crypto.sha256(bytes))
+        assert after.content_revision==before.content_revision && after.target==before.target && after.revision==before.revision+2
+        assert after.input_sha256==before.input_sha256 && after.layers==before.layers && before.layers>0
+        assert std.json.encode(s.d.board.items)==plate && !s.dirty && after.undo==0 && after.redo==1
+        assert !inspect_live(s,1).contains(tmp.path())
+        let unchanged=test_reload_request(s,true)
+        assert desktop_action(mut s,unchanged,true)? && finish_test_trial(mut s) && s.notice=="Source unchanged"
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && s.d.board.items[0].name=="Redo me"
+        std.sys.Fs.write_atomic(source,std.sys.Fs.read("examples/step.obj")?)?
+        let revision=test_reload_request(s,true)
+        assert desktop_action(mut s,revision,true)? && finish_test_trial(mut s)
+        assert s.replacement.pending && s.replacement.reload && s.replacement.diff.copies==2
+        assert desktop_action(mut s,LiveAction{action:"cancel-replacement"},false)?
+        assert s.d.board.items[0].name=="Redo me" && s.d.board.items[0].walls==4 && s.dirty
+        save_window_file(mut s,"save",project)?
+        assert queue_import(mut s,[project.clone()],"open",false) && finish_test_trial(mut s)
+        assert !reload_info(s.d).available
+    }
+}
+
+test "relink checks original triangles including fine faces without grid rounding" {
+    provide {std.sys.Host} {
+        let s=proposal_test_plate()?
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let original=s.d.board.assets[0].clone()
+        original.fine.push(Tri{a:origin3(),b:V{x:1e-7,y:0.0,z:0.0},c:V{x:0.0,y:1.0,z:0.0}})
+        let candidate=original.clone()
+        assert matching_source(original,candidate,signal)?
+        candidate.fine[0].b.x+=1e-12
+        assert !matching_source(original,candidate,signal)?
+        candidate.fine[0]=original.fine[0]
+        candidate.faces[0].a.x+=1e-10
+        assert !matching_source(original,candidate,signal)?
+        candidate.faces[0]=original.faces[0]
+        candidate.shell_ends.push(4)
+        assert !matching_source(original,candidate,signal)?
+        candidate.shell_ends.clear()
+        candidate.skipped+=1
+        assert !matching_source(original,candidate,signal)?
+    }
+}
+
+test "relink failure, cancellation and selection changes preserve the existing source" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("relink-failure")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"bolt-rail.obj")
+        let s=proposal_test_plate()?
+        let prior=s.d.board.assets[0].disk.clone()
+        let before=input_identity(s.d)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        window_command(mut s,LiveAction{action:"relink"})
+        assert !slice_active(s) && s.d.board.assets[0].disk.path==prior.path
+        for op in ["relink","relink-start","unlink"] {
+            let request=LiveAction{action:op.clone(),value:path.clone(),revision:s.revision,target:live_target(s)}
+            assert !desktop_action(mut s,request,true)?
+        }
+        assert !queue_import(mut s,[path.clone()],"relink",true)
+        assert !queue_import(mut s,["relative.obj"],"relink",false)
+        assert !queue_import(mut s,["/tmp/model.3mf"],"relink",false)
+        for i in 0..3u64 {
+            if i==1 {std.sys.Fs.write_atomic(path,"invalid")?}
+            if i==2 {std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/step.obj")?)?}
+            assert queue_import(mut s,[path.clone()],"relink",false) && !finish_test_trial(mut s)
+            assert s.slice_job.phase=="failed" && !inspect_live(s,1).contains(tmp.path())
+            if i==2 {assert s.notice.contains("Review mesh")}
+            assert s.d.board.assets[0].disk.path==prior.path && s.d.board.assets[0].disk.sha256==prior.sha256
+        }
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        for cancel in [true,false] {
+            assert queue_import(mut s,[path.clone()],"relink",false)
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && !queue_import(mut s,[path.clone()],"relink",false)
+            window_command(mut s,LiveAction{action:"unlink"})
+            if cancel {assert cancel_slice(mut s,false)} else {s.d.active=1}
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase==(if cancel {"cancelled"} else {"superseded"})
+            assert s.d.board.assets[0].disk.path==prior.path && s.d.board.assets[0].disk.sha256==prior.sha256
+        }
+        assert input_identity(s.d)==before && !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "relink from the object menu follows an independent copy through undo and redo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("relink-menu")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Other.OBJ")
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        let s=proposal_test_plate()?
+        let first=s.d.board.assets[0].disk.path.clone()
+        s.d.active=1
+        assert make_independent(mut s.d,"2")?
+        let before=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"open-context",value:"2,400,90",revision:s.revision})
+        let item=context_row(s.context,"relink")
+        assert item>0
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+        window_command(mut s,LiveAction{action:"context-pick",value:"$item"})
+        assert finish_test_trial(mut s) && reload_info(s.d).copies==1
+        assert s.d.board.assets[1].disk.path==path && s.d.board.assets[0].disk.path==first
+        assert input_identity(s.d)==before && s.d.undo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert reload_info(s.d).copies==2 && s.d.board.assets[0].disk.path==first
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert s.d.active==1 && reload_info(s.d).file=="Other.OBJ"
+        window_command(mut s,LiveAction{action:"unlink"})
+        assert !reload_info(s.d).available && s.d.board.assets[0].disk.path==first
+        assert input_identity(s.d)==before && s.d.undo.len()==1
+    }
+}
+
+test "relink native controls stay reachable for linked and unlinked meshes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            s.page=2
+            let shell=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(898,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let row=workspace_root().child("work").child("settings").child("source-link")
+            for connected in [true,false] {
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(link)=scene.rect_of(row.child("-relink-")) else {assert false;return}
+                assert link.x+link.w<=366.0 && link.y+link.h<680.0
+                let unlink=scene.rect_of(row.child("-unlink-"))
+                assert connected==unlink.is_some()
+                if unlink is .Some(button) {assert link.x+link.w<button.x && button.x+button.w<=366.0}
+                scene.input(mut s,.Down{x:link.x+6.0,y:link.y+6.0})
+                scene.input(mut s,.Up{x:link.x+6.0,y:link.y+6.0})
+                assert s.events.len()==1 && s.events[0].action=="relink"
+                s.events.clear()
+                window_command(mut s,LiveAction{action:"unlink"})
+                assert !reload_info(s.d).available
+            }
+        }
+    }
+}
+
+test "relink a missing STL and keep the existing toolpaths byte for byte" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("relink-stl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let original=std.path.join(tmp.path(),"before.stl")
+        let moved=std.path.join(tmp.path(),"New location.STL")
+        let bytes=std.sys.Fs.read("examples/coupon.stl")?
+        std.sys.Fs.write_atomic(original,bytes)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[original.clone()],"open",false) && finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let spool=s.d.spool.clone()
+        assert !spool.is_empty() && !queue_import(mut s,[moved.clone()],"relink",false)
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        std.sys.Fs.remove(original)?
+        let missing=test_reload_request(s)
+        assert desktop_action(mut s,missing,true)? && !finish_test_trial(mut s)
+        assert s.notice.contains("Relink source")
+        std.sys.Fs.write_atomic(moved,bytes)?
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([moved.clone()]))
+        window_command(mut s,LiveAction{action:"relink"})
+        assert finish_test_trial(mut s) && reload_info(s.d).file=="New location.STL"
+        let unchanged=test_reload_request(s)
+        assert desktop_action(mut s,unchanged,true)? && finish_test_trial(mut s)
+        assert s.notice=="Source unchanged" && !s.dirty && s.d.undo.is_empty()
+        assert std.bytes.eq(spool.view_of(),s.d.spool.view_of())
+    }
+}

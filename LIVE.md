@@ -112,6 +112,8 @@ build/engineering-slicer live open-start "examples/bolt-rail.obj" "$revision" "$
 build/engineering-slicer live status
 ```
 
+If a source moved or the project reopened without a link, the user can choose [Relink source…](README.md#relink-a-moved-or-reopened-source) in Objects. Linking and unlinking are local window actions. Live callers cannot supply the new path. Wait for any `slice_job.kind="relink"` import to finish, then read the target, revision and `state.reload` again. The window revision advances even when the content revision and slice input stay the same.
+
 To revisit a known file, inspect `state.reload` on the selected object. `available` means a session link exists. It does not check that the file still exists. The other fields give the basename and linked instance count. In Prepare, send `reload` for just the selected instance or `reload-source` for all linked copies on this plate. The local CLI and live MCP accept these commands without a path. Use them as the last step of a batch. For example, after reading the current target and revision, run the following command.
 
 ```sh

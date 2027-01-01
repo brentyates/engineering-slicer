@@ -622,6 +622,8 @@ The [native reload case](reload.blood) opens a temporary OBJ by absolute path wi
 
 The runner checks that stale revisions and attempts to pass a file path are refused. Neither status nor inspection may disclose the temporary source directory. Live Apply and Cancel must fail and both original objects must remain 8 mm high until a person accepts the proposal. Read `cases[35].reload` for the revisions and comparison.
 
+Run `blood test --engine native --frozen -k relink` from the source root for the separate [picker and source tests](../../relink_checks.blood) in Build 296. They use headless scenes and in-memory dialogs. Case 36 still tests reload through the live protocol. Only the local user can establish a new link with Relink source.
+
 ### Replace linked meshes and branch from retained history
 
 The **native linked mesh history** case opens two linked rails and replaces their shared source 100 times. Each replacement uses the same filename, the same 8 × 8 mm footprint and 12 triangles. The height increases by 1 mm each time. The runner checks the target, input identity, revision, active and retained mesh counts, retained triangle count and undo and redo depths after each change.

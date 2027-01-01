@@ -192,7 +192,15 @@ After exporting an updated STL or OBJ to the same file, go to **Prepare → Proc
 
 For round parts, select a diameter change in **Horizontal rims** to mark it in both views. The numbers are fitted mesh diameters. An exterior lip also counts as a rim. A stepped hole may have several rims at different heights. A shifted center can appear as a removal and an addition. Check fit separately.
 
-Reload remembers the actual file you opened, added or chose for a replacement in this session. The link follows each original mesh through renaming, duplication and undo. Opening a saved project, restoring a recovery copy or creating new geometry through a cut or mirror leaves the mesh unlinked. Use **Review mesh…** to choose the source again. Filenames in a project cannot trigger reads from your disk.
+Reload remembers the actual file you opened, added or chose for a replacement in this session. The link follows each original mesh through renaming, duplication and undo. Opening a saved project, restoring a recovery copy or creating new geometry through a cut or mirror leaves the mesh unlinked. Filenames in a project cannot trigger reads from your disk.
+
+### Relink a moved or reopened source
+
+In **Prepare → Process → Objects**, select one unlocked object and choose **Relink source…**. You can also right-click the object or search for “relink” with ⌘F. Choose the original STL or OBJ, even if it has moved or changed names.
+
+The app compares the ordered triangles in the original model coordinates. If they match, the file becomes the source for all linked copies on this plate. Independent copies keep their own links. Placement, names, print settings, cached paths and undo history stay intact. **Unlink** clears the session link. Neither action changes the saved project.
+
+If CAD has already changed the shape or reordered the triangles, use **Review mesh…** to compare the revision. A failed or canceled relink keeps the previous link.
 
 ## Review a replacement mesh
 
