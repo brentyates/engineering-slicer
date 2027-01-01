@@ -1,0 +1,95 @@
+namespace engineering_slicer
+
+test "recovery io distinguishes absent, private, corrupt, truncated and discarded snapshots" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-io")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Application Support/Recovery"
+        let path="$dir/document.recovery"
+        assert read_recovery(dir)?.is_empty()
+        let orphan="$dir/.document.recovery.blood-tmp-127-456"
+        let unrelated="$dir/.document.recovery.blood-tmp-127-extra"
+        std.sys.Fs.write_atomic(orphan,"partial")?
+        std.sys.Fs.write_atomic(unrelated,"preserve")?
+        assert read_recovery(dir)?.is_empty()
+        assert !std.sys.Fs.exists(orphan)? && std.sys.Fs.exists(unrelated)?
+        write_recovery(dir,"original")?
+        assert std.sys.Fs.lstat(dir)?.mode.to_u32()%512u32==448u32
+        assert std.sys.Fs.lstat(path)?.mode.to_u32()%512u32==384u32
+        let rejected:Option<()>=try write_recovery(dir,"")
+        assert rejected.is_none() && std.bytes.eq(read_recovery(dir)?,"original")
+        write_recovery(dir,"replacement")?
+        assert std.bytes.eq(read_recovery(dir)?,"replacement")
+        let broken=std.sys.Fs.read(path)?
+        broken[0]=0u8
+        std.sys.Fs.write_atomic(path,broken)?
+        let corrupt:Option<Vec<u8>>=try read_recovery(dir)
+        assert corrupt.is_none()
+        broken.truncate(8)
+        std.sys.Fs.write_atomic(path,broken)?
+        let truncated:Option<Vec<u8>>=try read_recovery(dir)
+        assert truncated.is_none()
+        clear_recovery(dir)?
+        clear_recovery(dir)?
+        assert read_recovery(dir)?.is_empty()
+    }
+}
+
+test "recovery io rejects linked snapshots and directory components" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let other="$root/Other"
+        write_recovery(other,"untouched")?
+        prepare_recovery_directory(dir)?
+        std.sys.Fs.symlink("$other/document.recovery","$dir/document.recovery")?
+        let read:Option<Vec<u8>>=try read_recovery(dir)
+        let written:Option<()>=try write_recovery(dir,"replacement")
+        let cleared:Option<()>=try clear_recovery(dir)
+        assert read.is_none() && written.is_none() && cleared.is_none()
+        assert std.bytes.eq(read_recovery(other)?,"untouched")
+        std.sys.Fs.symlink(other,"$root/alias")?
+        let alias:Option<()>=try write_recovery("$root/alias/new","unwanted")
+        assert alias.is_none() && !std.sys.Fs.exists("$other/new")?
+    }
+}
+
+test "recovery io preserves the last snapshot on disk exhaustion" {
+    provide {std.sim.SimDisk(),std.sys.SimFs} {
+        let dir="/recovery"
+        write_recovery(dir,"original")?
+        std.sim.Disk.faults(std.sim.SimFsFaults{eio_at:0,space:56})
+        let saved:Option<()>=try write_recovery(dir,"replacement")
+        assert saved.is_none() && std.sys.Fs.list(dir)?.len()==1
+        assert std.bytes.eq(read_recovery(dir)?,"original")
+        std.sim.Disk.crash(0)
+        assert std.bytes.eq(read_recovery(dir)?,"original")
+    }
+}
+
+test "recovery io survives interruption before and after each replacement operation" {
+    provide {std.sim.SimDisk(),std.sys.SimFs} {
+        let dir="/recovery"
+        write_recovery(dir,"original")?
+        let _=std.sim.Disk.run(.Cut{at:0,before:false})?
+        write_recovery(dir,"replacement")?
+        let .Cut{edges,hit:_}=std.sim.Disk.run(.CutState)? else {fail std.Malformed{at:0}}
+        assert edges>=3
+        for edge in 1..=edges {
+            for before in [true,false] {
+                let _=std.sim.Disk.run(.Reset)?
+                write_recovery(dir,"original")?
+                let _=std.sim.Disk.run(.Cut{at:edge,before})?
+                let _:Option<()>=try write_recovery(dir,"replacement")
+                let .Cut{edges:_,hit}=std.sim.Disk.run(.CutState)? else {fail std.Malformed{at:0}}
+                assert hit
+                let _=std.sim.Disk.run(.CutCrash{seed:edge})?
+                let disk=read_recovery(dir)?
+                assert std.bytes.eq(disk,"original") || std.bytes.eq(disk,"replacement")
+            }
+        }
+    }
+}

@@ -4,13 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 224 coverage
+## Build 225 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Prepare and file controls | Open, add, replace, save, dirty close prompt, undo and redo | Import selected plates from Studio | Crash recovery, recent files, switching between multiple editable plates |
+| Prepare and file controls | Open, add, replace, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Selected Studio plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, arrange, XY move handles, scale, rotate, lay on face, cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |

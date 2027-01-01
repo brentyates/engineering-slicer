@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+// Keep the envelope stable across builds. A trailer lets us verify a single
+// bounded read in place and stream the payload to the staging file unchanged.
+const RECOVERY_PAYLOAD_LIMIT:u64=167772160
+const RECOVERY_TRAILER:u64=40
+
+fn recovery_directory() -> str needs {std.sys.Env} {
+    let base=recipe_directory()
+    if base.is_empty() {return ""}
+    std.path.join(base,"Recovery")
+}
+
+// Validate each component before descending into it. Only the private leaf
+// belongs exclusively to the recovery store. The application locks it before
+// reading, writing or discarding a document.
+fn prepare_recovery_directory(dir:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if !std.path.is_abs(dir) || dir=="/" || std.path.normalize(dir)!=dir {fail std.Malformed{at:0}}
+    let parent="/"
+    for part in dir.split("/") {
+        if part.is_empty() {continue}
+        let path=std.path.join(parent,part)
+        if save_destination(path)?.is_none() {
+            std.sys.Fs.create_dir_mode(path,448u32)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+        }
+        let info=std.sys.Fs.lstat(path)?
+        if !(info.kind is .Dir) {fail std.Malformed{at:0}}
+        if path==dir && info.mode.to_u32()%64u32!=0 {fail std.Malformed{at:0}}
+        parent=move path
+    }
+}
+
+fn recovery_stat(path:str) -> Option<std.sys.Stat> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let entry=save_destination(path)?
+    if entry is .Some(info) {
+        if !(info.kind is .File) || info.nlink>1 {fail std.Malformed{at:0}}
+    }
+    entry
+}
+
+fn verified_recovery_payload(path:str) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let disk=std.sys.Fs.read_regular_bounded_nofollow(path,RECOVERY_PAYLOAD_LIMIT+RECOVERY_TRAILER)?
+    let bytes=std.bytes.Bytes.into_vec(move disk)
+    if bytes.len()<=RECOVERY_TRAILER {fail std.Malformed{at:0}}
+    let n=bytes.len()-RECOVERY_TRAILER
+    if !std.bytes.eq(bytes.view_of()[n+32..],"ESRCV001") ||
+       !std.bytes.eq(bytes.view_of()[n..n+32],std.crypto.sha256(bytes.view_of()[..n])) {
+        fail std.Malformed{at:n}
+    }
+    bytes.truncate(n)
+    move bytes
+}
+
+fn write_recovery(dir:str,bytes:[u8]) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    if bytes.len()==0 || bytes.len()>RECOVERY_PAYLOAD_LIMIT {fail std.Malformed{at:0}}
+    prepare_recovery_directory(dir)?
+    let path="$dir/document.recovery"
+    let original=recovery_stat(path)?
+    let file={
+        let pending=std.sys.AtomicFile.create(path,384u32)?
+        errdefer std.sys.AtomicFile.abort(move pending)
+        std.sys.AtomicFile.write_all(pending,bytes)?
+        std.sys.AtomicFile.write_all(pending,std.crypto.sha256(bytes))?
+        std.sys.AtomicFile.write_all(pending,"ESRCV001")?
+        let temp=std.sys.AtomicFile.temp_path(pending).to_str()?
+        let verified=verified_recovery_payload(temp)?
+        if !std.bytes.eq(bytes,verified) || recovery_stat(path)?!=original {fail std.Malformed{at:0}}
+        move pending
+    }
+    // A directory sync error after publication can leave the new verified
+    // snapshot visible. Never unlink it in an attempt to roll back a rename.
+    std.sys.AtomicFile.commit_durable(move file,.Ordered)?
+}
+
+// A killed process can leave an unpublished staging file. The caller owns
+// the session lock here, so no other writer can still need this store's
+// AtomicFile names. Never consider staging data a substitute for publication.
+fn prune_recovery_staging(dir:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let prefix=".document.recovery.blood-tmp-"
+    for entry in std.sys.Fs.list(dir)? {
+        if !(entry.kind is .File) || !entry.name.starts_with(prefix) {continue}
+        let suffix=entry.name[prefix.len()..].clone()
+        let fields=suffix.split("-")
+        if fields.len()!=2 {continue}
+        let pid=std.num.parse_u64(fields[0]) ?? 0
+        let seed=std.num.parse_u64(fields[1]) ?? 0
+        if entry.name=="$prefix$pid-$seed" {std.sys.Fs.remove(std.path.join(dir,entry.name))?}
+    }
+}
+
+fn read_recovery(dir:str) -> Vec<u8> needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    prepare_recovery_directory(dir)?
+    let path="$dir/document.recovery"
+    // Failed cleanup must never hide a valid published snapshot.
+    let _:Option<()>=try prune_recovery_staging(dir)
+    if recovery_stat(path)?.is_none() {return []}
+    verified_recovery_payload(path)?
+}
+
+fn clear_recovery(dir:str) needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    prepare_recovery_directory(dir)?
+    let path="$dir/document.recovery"
+    if recovery_stat(path)?.is_some() {
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+}

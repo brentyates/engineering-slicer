@@ -20,6 +20,19 @@ fn desktop(opts:Options) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHo
     s.recipes=load_recipes()
     s.d.camera.orbit=true
     s.d.camera.whole=true
+    let dir=recovery_directory()
+    s.recovery.phase="unavailable"
+    let prepared:Option<()>=try prepare_recovery_directory(dir)
+    if prepared.is_some() {
+        let owner=std.sys.Fs.lock_path_within("$dir/session.lock",std.time.millis(100)) catch {_=>{return run_desktop(mut s)?}}
+        defer owner.release()
+        start_recovery(mut s,dir)
+        return run_desktop(mut s)?
+    }
+    run_desktop(mut s)?
+}
+
+fn run_desktop(mut s:Workbench) -> u8 needs {ui.WindowHost,ui.desktop.Host,std.sys.Threads,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
     let path=live_path()
     let lock=std.sys.Fs.lock_path_within("$path.lock",std.time.millis(100))?
     defer lock.release()
@@ -37,6 +50,7 @@ fn desktop(opts:Options) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHo
     let moving=false
     let timer=std.time.Timer.start()
     let worker:Option<SliceWorker>=.None
+    let save_worker:Option<RecoveryWorker>=.None
     while !s.d.quit {
         // The Mac host defers a window or app quit to the Blood document.
         // Drain edits queued before that event before testing dirty state.
@@ -69,6 +83,9 @@ fn desktop(opts:Options) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHo
         let before=s.revision
         let phase=s.slice_job.phase.clone()
         worker=poll_slice(mut s,move worker)
+        let recovery=s.recovery.phase.clone()
+        save_worker=poll_recovery(mut s,move save_worker)
+        if recovery!=s.recovery.phase {w.invalidate()}
         if before!=s.revision {changed=true}
         if s.slice_job.elapsed_ms/100!=tick || phase!=s.slice_job.phase {w.invalidate()}
         if moving && timer.elapsed_ms()>100 {moving=false;changed=true}
@@ -81,6 +98,8 @@ fn desktop(opts:Options) -> u8 needs {std.sys.Threads,std.sys.Random,ui.WindowHo
         if w.wants_frame() {let kind=w.step_host(s,mut sh);let _=sh.present(mut w,kind,true)}
     }
     close_slice(move worker)
+    close_recovery(move save_worker)
+    if !s.recovery.dir.is_empty() && !recovery_prompt(s) && s.recovery.phase!="deferred" {clear_checkpoint(mut s)}
     std.sys.Fs.remove(path)?
     0
 }
@@ -189,6 +208,8 @@ fn gesture(mut c:Camera,a:LiveAction) {
 
 fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
     let op=a.action
+    if recovery_prompt(s) {recovery_command(mut s,op);return}
+    if op=="retry-recovery" {s.recovery.attempt="";return}
     if op=="drag-frame" || op=="drag-end" {return}
     if op=="request-close" {request_close(mut s);return}
     if op=="pause" {s.connected= !s.connected;s.revision+=1;return}

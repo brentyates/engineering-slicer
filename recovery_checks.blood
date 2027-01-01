@@ -1,0 +1,144 @@
+namespace engineering_slicer
+
+test "recovery after linked replacement and split keeps exact slices of history offline" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("offline-plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"linked.obj")
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        let model="examples/step.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?
+        let original=input_identity(d)
+        import_models(mut d,[path.clone()],"replace-source")?
+        std.sys.Fs.remove(path)?
+        let linked=input_identity(d)
+        assert cut_part(mut d,"both-flip,3.8")?
+        let split=input_identity(d)
+        assert set_object_process(mut d,"walls=4,infill=32.5")?
+        let overridden=input_identity(d)
+        history(mut d,true)?
+        let copy=recovery_copy(d)
+        assert copy.is_some()
+        if move copy is .Some(c) {
+            assert c.assets.len()==4 && c.header.undo.len()==2 && c.header.redo.len()==1
+            assert !std.json.encode(c.header).contains(tmp.path())
+            let bytes=encode_checkpoint(c)?
+            let restored=decode_checkpoint(bytes)?
+            assert input_identity(restored)==split && restored.layers.is_empty() && !restored.project_check.passed
+            assert restored.job.mesh.is_empty() && restored.job.output.is_empty()
+            history(mut restored,true)?
+            assert input_identity(restored)==linked
+            history(mut restored,true)?
+            assert input_identity(restored)==original
+            history(mut restored,false,3)?
+            assert input_identity(restored)==overridden
+            history(mut restored,true)?
+            assert set_object_process(mut restored,"walls=5")?
+            assert restored.mark.number==4 && restored.redo.is_empty()
+        }
+    }
+}
+
+test "recovery validates revision order, schema and every history destination before opening" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/bolt-rail.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--copies","3","--orientation","z","--plate","supertack"])?)?
+        assert transform_part(mut d,"rotate=90,percent=80,x=54,y=85")?
+        let copy=recovery_copy(d)
+        assert copy.is_some()
+        if move copy is .Some(c) {
+            assert c.assets.len()==1
+            c.header.build=DESKTOP_BUILD-1
+            let valid=encode_checkpoint(c)?
+            assert input_identity(decode_checkpoint(valid)?)==input_identity(d)
+            let short:Option<Desk>=try decode_checkpoint(valid.view_of()[..valid.len()-1])
+            assert short.is_none()
+            valid.push(0u8)
+            let extra:Option<Desk>=try decode_checkpoint(valid)
+            assert extra.is_none()
+            let h=c.header.clone()
+            for issue in ["version","mark","source","job","name","script","path","count"] {
+                c.header=h.clone()
+                match issue {
+                    "version"=>c.header.version=2
+                    "mark"=>c.header.undo[0].mark.number=1
+                    "source"=>c.header.undo[0].items[0].source=99
+                    "job"=>c.header.undo[0].job.walls=123
+                    "name"=>c.header.name="../another.3mf"
+                    "script"=>c.header.current.change_script="M105"
+                    "path"=>c.header.current.job.output="outside"
+                    _=>c.header.asset_count=7
+                }
+                let bad=encode_checkpoint(c)?
+                let rejected:Option<Desk>=try decode_checkpoint(bad)
+                assert rejected.is_none()
+            }
+        }
+        d.studio_config="private"
+        assert recovery_copy(d).is_none()
+    }
+}
+
+test "recovery writer coalesces edits, restores a new document and drains before verified save" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("autosave")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let f="examples/step.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack"])?)?}
+        start_recovery(mut s,dir)
+        assert recovery_status(s)=="ready"
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4",revision:1},true)?
+        let worker=poll_recovery(mut s,.None)
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=30"},false) ?? false
+        let id=input_identity(s.d)
+        let timer=std.time.Timer.start()
+        while worker.is_some() && timer.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_recovery(mut s,move worker)
+        }
+        close_recovery(move worker)
+        assert recovery_status(s)=="protected" && input_identity(decode_checkpoint(read_recovery(dir)?)?)==id
+        let r=Workbench{d:workspace_for(f,arguments(["studio",f.clone()])?)?,project_path:"source",project_sha256:"old"}
+        start_recovery(mut r,dir)
+        assert recovery_prompt(r) && recovery_status(r)=="pending"
+        recovery_command(mut r,"recover-inspect")
+        assert r.recovery.inspect && r.d.undo.is_empty()
+        recovery_command(mut r,"recover-discard")
+        recovery_command(mut r,"recover-cancel")
+        recovery_command(mut r,"recover-restore")
+        assert r.dirty && r.document_number==2 && r.project_path.is_empty() && r.project_sha256.is_empty()
+        assert input_identity(r.d)==id && r.d.undo.len()==2 && recovery_status(r)=="protected"
+        assert desktop_action(mut r,LiveAction{action:"history-jump",value:"0"},false)?
+        assert r.dirty && recovery_status(r)=="saving"
+        let again=poll_recovery(mut r,.None)
+        let saved:Option<()>=try save_window_file(mut r,"save","$root/restored.3mf")
+        close_recovery(poll_recovery(mut r,move again))
+        assert saved.is_some() && !r.dirty && read_recovery(dir)?.is_empty() && recovery_status(r)=="ready"
+    }
+}
+
+test "recovery keeps unknown data until explicit confirmation even across a deferred session" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("deferred")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        write_recovery(dir,"unknown")?
+        let f="examples/step.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone()])?)?}
+        start_recovery(mut s,dir)
+        assert recovery_status(s)=="invalid"
+        recovery_command(mut s,"recover-restore")
+        recovery_command(mut s,"recover-delete")
+        assert recovery_prompt(s)
+        recovery_command(mut s,"recover-later")
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        close_recovery(poll_recovery(mut s,.None))
+        assert recovery_status(s)=="deferred" && std.bytes.eq(read_recovery(dir)?,"unknown")
+        start_recovery(mut s,dir)
+        recovery_command(mut s,"recover-discard")
+        recovery_command(mut s,"recover-delete")
+        assert read_recovery(dir)?.is_empty() && !recovery_prompt(s)
+    }
+}

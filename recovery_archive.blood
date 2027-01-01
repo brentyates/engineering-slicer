@@ -1,0 +1,129 @@
+namespace engineering_slicer
+
+// Separate from public 3MF exchange. One revision table and one binary
+// mesh per source, including sources needed only for undo and redo.
+@derive(std.Json)
+struct RecoveryHeader {
+    version:u64,build:u64,name:str,serial:u64,asset_count:u64
+    current:Revision,undo:Vec<Revision>=[],redo:Vec<Revision>=[]
+}
+
+struct RecoveryCopy {
+    header:RecoveryHeader,assets:Vec<Mesh>=[],sources:Map<u64,u64>,used:u64=0
+}
+
+fn recovery_supported(r:Revision) -> bool {
+    r.change_script.is_empty() && r.studio_config.is_empty() && !r.job.experimental && r.job.ams_profile.is_empty() &&
+        !r.job.record_roofs && r.job.sample_layers==0 && r.job.sample_support=="local" && r.job.nozzle_mm==0.4
+}
+
+fn collect_recovery(mut copy:RecoveryCopy,d:Desk,mut r:Revision) -> bool {
+    if !recovery_supported(r) {return false}
+    let bytes=copy.used
+    let unseen=Set.new<u64>()
+    for p in r.items {
+        if p.source>=d.board.assets.len() {return false}
+        if copy.sources.contains(p.source) || !unseen.insert(p.source) {continue}
+        let mesh=d.board.assets[p.source]
+        bytes+=72*(mesh.faces.len()+mesh.fine.len())+mesh.shell_ends.len()*4+4200
+        if bytes>134217728 || copy.assets.len()+unseen.len()>512 {return false}
+    }
+    copy.used=bytes
+    r.job.mesh=""
+    r.job.output=""
+    for i in 0..r.items.len() {
+        let id=r.items[i].source
+        if !copy.sources.contains(id) {
+            copy.sources.insert(id,copy.assets.len())
+            copy.assets.push(d.board.assets[id].clone())
+        }
+        r.items[i].source=copy.sources.get(id) ?? 0
+    }
+    true
+}
+
+fn recovery_copy(d:Desk) -> Option<RecoveryCopy> {
+    if d.detail.passed || d.board.items.is_empty() {return .None}
+    let copy=RecoveryCopy{sources:Map.new<u64,u64>(),header:RecoveryHeader{version:1,build:DESKTOP_BUILD,
+        name:ellipsis(leaf_name(d.model),100),serial:d.serial,asset_count:0,current:snapshot(d)}}
+    let current=copy.header.current.clone()
+    if !collect_recovery(mut copy,d,mut current) {return .None}
+    copy.header.current=move current
+    // Walk outwards, keeping the contiguous history nearest the current step.
+    // A protected Studio header in an earlier step cannot be restored.
+    for back in [true,false] {
+        let n=if back {d.undo.len()} else {d.redo.len()}
+        let stack=Vec.new<Revision>()
+        for k in 0..n {
+            let r=if back {d.undo[n-k-1].clone()} else {d.redo[n-k-1].clone()}
+            if !collect_recovery(mut copy,d,mut r) {break}
+            stack.push(move r)
+        }
+        for k in 0..stack.len() {
+            let r=stack[stack.len()-1-k].clone()
+            if back {copy.header.undo.push(move r)} else {copy.header.redo.push(move r)}
+        }
+    }
+    copy.header.asset_count=copy.assets.len()
+    .Some(move copy)
+}
+
+fn encode_checkpoint(copy:RecoveryCopy) -> Vec<u8> fails {std.Malformed,std.json.Bad} {
+    let meta=std.json.encode(copy.header)
+    if meta.len()>8388608 {fail std.Malformed{at:0}}
+    let raw=std.bytes.Bytes.with_capacity(copy.used+meta.len()+4)
+    raw.push_u32_le(meta.len().to_u32())
+    raw.push_bytes(std.bytes.of_str(meta))
+    for mesh in copy.assets {
+        let data=recovery_mesh_bytes(mesh)?
+        raw.push_u32_le(data.len().to_u32())
+        raw.push_bytes(data)
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+fn checkpoint_plan(assets:Vec<Mesh>,r:Revision) -> Plan needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if !recovery_supported(r) || !r.job.mesh.is_empty() || !r.job.output.is_empty() ||
+       r.mark.label.len()>512 {fail std.Malformed{at:0}}
+    checked_recovery_plan(assets,r)?
+}
+
+fn decode_checkpoint(raw:[u8]) -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if raw.len()<4 || raw.len()>167772160 {fail std.Malformed{at:0}}
+    let size=std.bytes.load_u32_le(raw,0).to_u64()
+    let pos=4+size
+    if size>8388608 || pos>raw.len() {fail std.Malformed{at:0}}
+    let h=std.json.decode_bytes<RecoveryHeader>(raw[4..pos])?
+    if h.version!=1 || h.build==0 || !recovery_label_ok(h.name) || h.name.len()>104 || h.name!=leaf_name(h.name) ||
+       h.asset_count==0 || h.asset_count>512 || h.serial>=std.u64.MAX-1000000 ||
+       h.current.mark.number>h.serial || h.undo.len()+h.redo.len()>48 {fail std.Malformed{at:0}}
+    let assets=Vec.with_capacity<Mesh>(h.asset_count)
+    for _ in 0..h.asset_count {
+        if pos+4>raw.len() {fail std.Malformed{at:pos}}
+        let length=std.bytes.load_u32_le(raw,pos).to_u64()
+        pos+=4
+        if length==0 || length>134217728 || length>raw.len()-pos {fail std.Malformed{at:pos}}
+        assets.push(decode_recovery_mesh(raw[pos..pos+length])?)
+        pos+=length
+    }
+    if pos!=raw.len() {fail std.Malformed{at:pos}}
+    // Each destination must be valid independently before the window can
+    // adopt the stack. Rebuild plans instead of trusting cached geometry.
+    for back in [true,false] {
+        let n=if back {h.undo.len()} else {h.redo.len()}
+        let previous=h.current.mark.number
+        for k in 0..n {
+            let r=if back {h.undo[n-k-1].clone()} else {h.redo[n-k-1].clone()}
+            let step=r.mark.number
+            if step>h.serial || (back && step>=previous) || (!back && step<=previous) {fail std.Malformed{at:k}}
+            let _=checkpoint_plan(assets,r)?
+            previous=step
+        }
+    }
+    let current=move h.current
+    let plan=checkpoint_plan(assets,current)?
+    let machine=current.job.machine.clone()
+    Desk{serial:h.serial,model:move h.name,machine:move machine,mark:move current.mark,active:current.active,
+        job:move current.job,board:Board{assets:move assets,items:move current.items},plan:move plan,
+        undo:move h.undo,redo:move h.redo,camera:Camera{whole:true,orbit:true},layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+}

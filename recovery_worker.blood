@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+struct RecoveryUI {
+    dir:str="",phase:str="off",attempt:str="",has_file:bool=false
+    pending:Option<Desk>=.None,inspect:bool=false
+}
+
+struct RecoveryRequest {dir:str,copy:RecoveryCopy}
+struct RecoveryWorker {thread:std.sys.Thread<bool>}
+
+fn recovery_prompt(s:Workbench) -> bool {s.confirm=="recover" || s.confirm=="discard-recovery"}
+
+fn start_recovery(mut s:Workbench,dir:str) needs {std.sys.Fs,std.sys.Stdio} {
+    s.recovery=RecoveryUI{dir:dir.clone(),phase:"invalid",has_file:true}
+    s.confirm="recover"
+    let bytes=read_recovery(dir) catch {_=>{return}}
+    if bytes.is_empty() {
+        s.recovery.has_file=false
+        s.recovery.phase="ready"
+        s.confirm=""
+        return
+    }
+    let d=decode_checkpoint(bytes) catch {_=>{return}}
+    s.recovery.pending=.Some(move d)
+    s.recovery.phase="pending"
+}
+
+fn recovery_key(s:Workbench) -> str {
+    "${s.document_number}-${s.d.mark.number}-${s.d.serial}"
+}
+
+fn recovery_status(s:Workbench) -> str {
+    let phase=s.recovery.phase
+    if among(["invalid","pending","deferred","off","unavailable"],phase) {return phase.clone()}
+    if !s.dirty && phase=="protected" {return "clearing"}
+    if s.dirty && s.recovery.attempt!=recovery_key(s) {return "saving"}
+    phase.clone()
+}
+
+fn recovery_command(mut s:Workbench,op:str) needs {std.sys.Fs} {
+    if op=="request-close" {s.d.quit=true;return}
+    if s.confirm=="discard-recovery" {
+        if op=="recover-cancel" {s.confirm="recover"}
+        if op=="recover-delete" {
+            clear_recovery(s.recovery.dir) catch {_=>{s.confirm="recover";s.recovery.phase="invalid";return}}
+            s.recovery=RecoveryUI{dir:s.recovery.dir.clone(),phase:"ready"}
+            s.confirm=""
+            s.notice="Discarded the recovery copy"
+            s.revision+=1
+        }
+        return
+    }
+    if op=="recover-discard" {s.confirm="discard-recovery";return}
+    if op=="recover-inspect" {s.recovery.inspect= !s.recovery.inspect;return}
+    if op=="recover-later" {
+        s.recovery.pending=.None
+        s.recovery.phase="deferred"
+        s.confirm=""
+        s.notice="Kept the recovery copy for next launch"
+        s.revision+=1
+        return
+    }
+    if op!="recover-restore" || s.recovery.pending.is_none() {return}
+    let pending=move s.recovery.pending
+    s.recovery.pending=.None
+    if move pending is .Some(d) {
+        s.d=move d
+        opened_project(mut s)
+        s.saved_step=std.u64.MAX
+        s.project_name="Recovered plate.3mf"
+        s.dirty=true
+        s.confirm=""
+        s.page=4
+        record(mut s,false,"Restored recovery copy")
+        s.notice="Restored copy. Save and check again before export."
+        s.recovery.phase="protected"
+        s.recovery.attempt=recovery_key(s)
+    }
+}
+
+// Validate the full payload on the worker before replacing a useful file.
+fn write_checkpoint(move req:RecoveryRequest) -> bool needs {std.sys.Fs,std.sys.Stdio} {
+    let raw=encode_checkpoint(req.copy) catch {_=>{return false}}
+    let _=decode_checkpoint(raw) catch {_=>{return false}}
+    write_recovery(req.dir,raw) catch {_=>{return false}}
+    true
+}
+
+fn clear_checkpoint(mut s:Workbench) needs {std.sys.Fs} {
+    if s.recovery.has_file {
+        clear_recovery(s.recovery.dir) catch {_=>{s.recovery.phase="failed";s.recovery.attempt="clear";return}}
+    }
+    s.recovery.has_file=false
+    s.recovery.attempt=""
+    s.recovery.phase="ready"
+}
+
+// One writer per session. Coalesce rapid edits and drain the writer before
+// removing a checkpoint, so a late completion cannot resurrect a saved plate.
+fn poll_recovery(mut s:Workbench,move pending:Option<RecoveryWorker>) -> Option<RecoveryWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio} {
+    if move pending is .Some(worker) {
+        if !worker.thread.is_finished() && s.dirty && !s.d.quit {return .Some(move worker)}
+        s.recovery.phase=if join_recovery(move worker) {"protected"} else {"failed"}
+    }
+    if s.recovery.dir.is_empty() || recovery_prompt(s) || s.recovery.phase=="deferred" {return .None}
+    if !s.dirty || s.d.quit {
+        if s.recovery.attempt!="clear" && s.recovery.phase!="ready" {clear_checkpoint(mut s)}
+        return .None
+    }
+    let key=recovery_key(s)
+    if key==s.recovery.attempt {return .None}
+    s.recovery.attempt=move key
+    if recovery_copy(s.d) is .Some(copy) {
+        let req=RecoveryRequest{dir:s.recovery.dir.clone(),copy:move copy}
+        let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Recover plate")},{move arg => write_checkpoint(move arg)})
+        match move started {
+            .Ok(thread)=>{
+                s.recovery.phase="saving"
+                s.recovery.has_file=true
+                return .Some(RecoveryWorker{thread:move thread})
+            }
+            .Err(_)=>s.recovery.phase="failed"
+        }
+    } else {s.recovery.phase="unsupported"}
+    .None
+}
+
+fn join_recovery(move worker:RecoveryWorker) -> bool {
+    let RecoveryWorker{thread}=move worker
+    std.sys.Thread.join(move thread)
+}
+
+fn close_recovery(move pending:Option<RecoveryWorker>) {
+    if move pending is .Some(worker) {let _=join_recovery(move worker)}
+}

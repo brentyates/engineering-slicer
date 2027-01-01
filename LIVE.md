@@ -10,6 +10,12 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find orientation
 ```
 
+## Check recovery status
+
+Read `recovery` on the live state. During `pending` or `invalid` the app accepts only status for that window. Its target still belongs to the startup plate. The recovery preview and its decisions stay in the native window. Read status again after a decision. Restoring creates a fresh document target and invalidates prior checks and export permissions.
+
+`ready` is idle. `saving` includes queued edits. Only `protected` confirms a checkpoint for the current committed input. `clearing` can appear after a save. `failed`, `unavailable`, `off`, `deferred` and `unsupported` give no assurance about current changes. A previous copy can remain on disk. Always let the user decide when and where to save.
+
 ## Bind a command to the intended plate
 
 Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and one editable plate per document.

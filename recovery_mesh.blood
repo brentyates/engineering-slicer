@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+// ESM1 is local undo geometry. Keep the original binary64 coordinates,
+// including signed zero, and the distinction between active and fine facets.
+// Project export can change both the precision and the asset numbering.
+const RECOVERY_MESH_LIMIT:u64=134217728
+
+fn recovery_put_vertex(mut out:std.bytes.Bytes,p:V) fails {std.Malformed} {
+    for x in [p.x,p.y,p.z] {
+        if !(x.abs()<=1e6) {fail std.Malformed{at:out.len()}}
+        let bits=std.f64.to_bits(x)
+        out.push_u32_le((bits & 0xffffffff).to_u32())
+        out.push_u32_le((bits >> 32).to_u32())
+    }
+}
+
+fn recovery_get_scalar(raw:[u8],offset:u64) -> f64 {
+    let low=std.bytes.load_u32_le(raw,offset).to_u64()
+    let high=std.bytes.load_u32_le(raw,offset+4).to_u64()
+    std.f64.from_bits(low | (high << 32))
+}
+
+fn recovery_get_vertex(raw:[u8],offset:u64) -> V fails {std.Malformed} {
+    let p=V{x:recovery_get_scalar(raw,offset),y:recovery_get_scalar(raw,offset+8),z:recovery_get_scalar(raw,offset+16)}
+    if !(p.x.abs()<=1e6 && p.y.abs()<=1e6 && p.z.abs()<=1e6) {fail std.Malformed{at:offset}}
+    p
+}
+
+fn recovery_mesh_size(faces:u64,fine:u64,skip:u64,shells:u64,report:u64) -> u64 fails {std.Malformed} {
+    if faces<4 || faces>4000000 || skip>4000000-faces || fine>skip || shells>128 || shells==1 || report>4096 ||
+        (shells>0 && skip!=0) {fail std.Malformed{at:4}}
+    let size=72+shells*4+(faces+fine)*72+report
+    if size>RECOVERY_MESH_LIMIT {fail std.Malformed{at:4}}
+    size
+}
+
+fn recovery_check_cleanup(c:Cleanup) fails {std.Malformed} {
+    if c.source_sha256.len()!=64 || c.result_sha256.len()!=64 || c.geometry_sha256.len()!=64 ||
+       c.examples.len()>12 || !(c.source_mm3.abs()<=1e26 && c.result_mm3.abs()<=1e26) {
+        fail std.Malformed{at:20}
+    }
+}
+
+fn recovery_mesh_bytes(m:Mesh) -> Vec<u8> fails {std.Malformed} {
+    if m.cleanup.len()>1 {fail std.Malformed{at:20}}
+    if !m.cleanup.is_empty() {recovery_check_cleanup(m.cleanup[0])?}
+    let report=if m.cleanup.is_empty() {""} else {std.json.encode(m.cleanup[0])}
+    let size=recovery_mesh_size(m.faces.len(),m.fine.len(),m.skipped,m.shell_ends.len(),report.len())?
+    let out=std.bytes.Bytes.with_capacity(size)
+    out.push_str("ESM1")
+    for n in [m.faces.len(),m.fine.len(),m.skipped,m.shell_ends.len(),report.len()] {out.push_u32_le(n.to_u32())}
+    recovery_put_vertex(mut out,m.lo)?
+    recovery_put_vertex(mut out,m.hi)?
+    let previous=0u64
+    for end in m.shell_ends {
+        if end<previous+4 || end>m.faces.len() {fail std.Malformed{at:out.len()}}
+        out.push_u32_le(end.to_u32())
+        previous=end
+    }
+    if previous!=0 && previous!=m.faces.len() {fail std.Malformed{at:16}}
+    for i in 0..m.faces.len()+m.fine.len() {
+        let t=joint_face(m,i)
+        recovery_put_vertex(mut out,t.a)?
+        recovery_put_vertex(mut out,t.b)?
+        recovery_put_vertex(mut out,t.c)?
+    }
+    out.push_str(report)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn decode_recovery_mesh(raw:[u8]) -> Mesh needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if raw.len()<72 || raw.len()>RECOVERY_MESH_LIMIT || std.bytes.load_u32_le(raw,0)!=0x314d5345 {fail std.Malformed{at:0}}
+    let faces=std.bytes.load_u32_le(raw,4).to_u64()
+    let fine=std.bytes.load_u32_le(raw,8).to_u64()
+    let skipped=std.bytes.load_u32_le(raw,12).to_u64()
+    let shells=std.bytes.load_u32_le(raw,16).to_u64()
+    let report=std.bytes.load_u32_le(raw,20).to_u64()
+    if recovery_mesh_size(faces,fine,skipped,shells,report)?!=raw.len() {fail std.Malformed{at:4}}
+    let lo=recovery_get_vertex(raw,24)?
+    let hi=recovery_get_vertex(raw,48)?
+    if !(lo.x<hi.x && lo.y<hi.y && lo.z<hi.z) {fail std.Malformed{at:24}}
+    let mesh=Mesh{faces:Vec.with_capacity<Tri>(faces),fine:Vec.with_capacity<Tri>(fine),skipped,lo,hi}
+    let offset=72u64
+    for _ in 0..shells {
+        mesh.shell_ends.push(std.bytes.load_u32_le(raw,offset).to_u64())
+        offset+=4
+    }
+    let lower=hi
+    let upper=lo
+    for i in 0..faces+fine {
+        let a=recovery_get_vertex(raw,offset)?
+        let b=recovery_get_vertex(raw,offset+24)?
+        let c=recovery_get_vertex(raw,offset+48)?
+        if i<faces {
+            lower=tilt_lo(lower,tilt_lo(a,tilt_lo(b,c)))
+            upper=tilt_hi(upper,tilt_hi(a,tilt_hi(b,c)))
+            mesh.faces.push(Tri{a,b,c})
+        } else {
+            if !(same_vertex(a,b) || same_vertex(b,c) || same_vertex(a,c)) ||
+                length(cross(sub(b,a),sub(c,a)))==0.0 {fail std.Malformed{at:offset}}
+            mesh.fine.push(Tri{a,b,c})
+        }
+        offset+=72
+    }
+    if lower.x!=lo.x || lower.y!=lo.y || lower.z!=lo.z || upper.x!=hi.x || upper.y!=hi.y || upper.z!=hi.z {
+        fail std.Malformed{at:24}
+    }
+    validate(mesh)?
+    if report>0 {
+        let history=std.json.decode_bytes<Cleanup>(raw[offset..])?
+        recovery_check_cleanup(history)?
+        restore_cleanup(mut mesh,history)?
+        mesh.cleanup[0].from_project=history.from_project
+    }
+    move mesh
+}

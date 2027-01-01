@@ -239,3 +239,17 @@ Repeat with the original editable bolt rail, both motion limits on, in an isolat
 4. Visit bottom, front, rear, left side, right side, top and iso in Preview. The input and program hashes, review and four undo steps were retained. Return to Prepare and undo twice. The three original centers and input hash returned. Jumping to history step zero restored the clean single rail.
 
 The uncached four-worker native run passed all 991 tests with local fixtures in 33.68 seconds. The five public acceptance cases passed, including the unchanged 24-part program. A separate 1200 × 800 visual check of the installed Studio Prepare workspace led to moving the cube to the bottom left. Neither the simulated inputs nor the screenshots establish physical device usability or hardware print quality.
+
+## Build 225 local recovery
+
+On the Mac with the pinned compiler and four workers, the uncached native run with local fixtures passed 1,004 of 1,004 tests in 47.04 seconds during a concurrent release and acceptance run. All five [public cases](validation/everyday218/README.md) passed. The 24-part replay agreed with the CLI. Run `blood test --engine native --frozen -k recovery` for the 23 focused cases, including the [worker and archive tests](recovery_checks.blood). The compiler caught a borrowed string escaping from the orphan-file scan and a test that could exit without consuming a live thread.
+
+### Repeat the interruption check
+
+1. Use an isolated HOME with a Library/Caches directory. Launch the native window with a disposable editable bolt rail on SuperTack, both motion limits on. Record the original file digest. Inspect the target and revision before edits.
+2. Use the live CLI to replace the selected model with a separate copy of `examples/bolt-rail.obj` named `linked.obj`. Compare cuts at `both,3.8`, then apply the reviewed `both-flip,3.8` via live MCP. Wait for `protected`. The checkpoint occupied 665,182 bytes with mode 0600.
+3. Force-quit only the test child. Move the linked OBJ offline. Relaunch with the same isolated home. Confirm the native preview shows both halves, that a live undo is refused, then restore a copy. The restored input matched `8C34AEE16B77901D90FABFF12D4489D480899D549224158E85ADB98ECC37A652`. The review was empty. Two undos matched the linked and initial input digests. Two redos restored the split.
+4. Slice and check. The 21-layer program replayed with digest `FA43A1A6FA3F5E2067682471E6ED1EADCC9EB161575DC336FB6B623A7474E4F4`. Use the Mac Save panel to save a new copy. Undo and confirm Replace on that disposable copy. Both saves cleared recovery. The original archive digest stayed unchanged. An automated filename entry led to a doubled .3mf suggestion once. Editing the stem allowed overwrite and the next panel showed one extension. Cancel kept the revision unchanged.
+5. Repeat the interruption and use Inspect history, Discard and Delete recovery copy. The native prompt showed both edits and removed the checkpoint only after confirmation.
+
+The worker encodes and verifies one copy at a time. The UI thread still copies referenced meshes and loads recovery at startup. Save and close can wait on a writer. Large-plate latency and peak memory remain unmeasured. The first schema checks version compatibility and refuses unknown versions. No older released schema exists for a migration test. This workflow provides offline evidence only.
