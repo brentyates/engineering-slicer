@@ -1,0 +1,106 @@
+namespace engineering_slicer
+
+fn shell_points(d:Desk,n:u64) -> Vec<V> {
+    let p=d.plan.parts[n]
+    let points=Vec.new<V>()
+    for t in d.board.assets[p.item.source].faces {
+        for v in [t.a,t.b,t.c] {points.push(locate(v,p))}
+    }
+    move points
+}
+
+fn same_shell_points(points:Vec<V>,expected:Vec<V>,start:u64=0) -> bool {
+    if points.len()<start+expected.len() {return false}
+    for i in 0..expected.len() {
+        if length(sub(points[start+i],expected[i]))>1e-7 {return false}
+    }
+    true
+}
+
+test "shell objects keep transformed vertices, linked siblings and overrides across 3MF and recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--machine","x1c","--copies","3","--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?
+        d.active=0
+        assert transform_part(mut d,"percent=50,rotate=90,x=80,y=95")?
+        assert set_object_process(mut d,"walls=4,infill=32.5")?
+        d.active=2
+        assert transform_part(mut d,"percent=125,rotate=180,x=174,y=96")?
+        assert set_object_process(mut d,"walls=4,infill=32.5")?
+        let a=shell_points(d,0)
+        let b=shell_points(d,1)
+        let c=shell_points(d,2)
+        let before=input_identity(d)
+        assert shell_edit(mut d,"merge-objects","3,1")?==""
+        assert d.active==1 && d.board.items.len()==2 && same_shell_points(shell_points(d,0),b)
+        let both=shell_points(d,1)
+        assert both.len()==a.len()+c.len() && same_shell_points(both,c) && same_shell_points(both,a,c.len())
+        let merged=input_identity(d)
+        let saved=model_archive(d.board,d.plan,d.job)?
+        assert shell_edit(mut d,"split-objects","2")?==""
+        let split=input_identity(d)
+        let .Some(copy)=recovery_copy(d) else {assert false;return}
+        let r=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(r)==split
+        history(mut r,true)?
+        assert input_identity(r)==merged
+        history(mut r,true)?
+        assert input_identity(r)==before && r.board.items[0].source==r.board.items[2].source
+        history(mut r,false,2)?
+        assert input_identity(r)==split
+        load_document(mut d,Upload{name:"merged.3mf",bytes:move saved},false,false,false)?
+        assert shell_edit(mut d,"split-objects","2")?==""
+        let next=model_archive(d.board,d.plan,d.job)?
+        load_document(mut d,Upload{name:"split.3mf",bytes:move next},false,false,false)?
+        assert d.board.assets.len()==3 && same_shell_points(shell_points(d,0),b)
+        assert same_shell_points(shell_points(d,1),c) && same_shell_points(shell_points(d,2),a)
+        for i in 1..3u64 {assert d.board.items[i].walls==4 && d.board.items[i].density==0.325}
+    }
+}
+
+test "shell actions reject mismatched selection and overrides with no new meshes or history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"select","1")?
+        assert !move_fixture(mut s,"split-objects","1")? && s.notice.contains("only one")
+        assert move_fixture(mut s,"object-process","walls=4")?
+        assert move_fixture(mut s,"select-parts","1,2")?
+        let id=input_identity(s.d)
+        let rev=s.revision
+        for bad in ["","all","1","1,2,2","01,2","2,1","0,1","1,3","1,2"] {
+            assert !move_fixture(mut s,"merge-objects",bad)?
+        }
+        assert s.notice.contains("matching")
+        assert !move_fixture(mut s,"split-objects","1")?
+        assert !desktop_action(mut s,LiveAction{action:"merge-objects",value:"1,2",revision:rev-1},true)?
+        assert s.revision==rev && s.d.board.assets.len()==1 && input_identity(s.d)==id && s.d.undo.len()==1
+    }
+}
+
+test "shell split handles a rotated linked source but refuses to lower a floating solid" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for height in [0.0f64,1.0] {
+            let s=proposal_test_plate()?
+            let mesh=topology_pair(V{x:12.0,y:0.0,z:height},0.5)
+            s.d.board.assets[0]=move mesh
+            s.d.board.items[0].turns=1
+            s.d.board.items[0].scale=1.5
+            s.d.plan=arrange(s.d.board.assets,s.d.board.items,s.d.job)?
+            let original=shell_points(s.d,0)
+            let peer=shell_points(s.d,1)
+            let start=input_identity(s.d)
+            let why=shell_edit(mut s.d,"split-objects","1")?
+            if height>0.0 {
+                assert why.contains("on the bed") && input_identity(s.d)==start
+                assert s.d.undo.is_empty() && s.d.board.assets.len()==1
+                continue
+            }
+            assert why.is_empty() && s.d.board.items.len()==3
+            assert same_shell_points(original,shell_points(s.d,0)) && same_shell_points(original,shell_points(s.d,1),12)
+            assert same_shell_points(shell_points(s.d,2),peer) && s.d.board.items[2].source==0
+            history(mut s.d,true)?
+            assert input_identity(s.d)==start && mesh_usage(s.d).active_sources==1
+        }
+    }
+}

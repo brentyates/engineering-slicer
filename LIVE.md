@@ -175,6 +175,8 @@ A processed request does not imply that project checks passed.
 | reset-object-name | Restore the selected instance's source label when `objects[].source_label` is nonempty. No value. Requires Prepare and the current revision and target. |
 | rename-object | Set one selected copy's name in Prepare. Send the current revision and target. Use 1–96 UTF-8 bytes on one line without path separators, control characters or surrounding spaces. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
+| split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
+| merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
@@ -261,7 +263,7 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, turn-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
@@ -341,6 +343,12 @@ With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respecti
 Read `selected_parts`, `selected` (anchor), `moving_parts` and the object centers before editing. Numbers are one-based. Use a fresh target and revision for each step. A single `place-selection` or `nudge` creates one undo step. The camera, Move tool and part selection change the window revision without changing the project. The selection is temporary. Recheck it after slicing, history changes, or edits to the plate. Select one part with `select` before editing its individual settings.
 
 On three stacked copies of the example rail, try `select-parts` with `1,2`, turn `move-mode` on and use `place-selection` with `78.25,72.75`. A second move to `128,128` would put part 2 on part 3. Inspect the rejection and confirm unchanged centers before continuing. A rejected batch leaves earlier successful edits intact.
+
+## Merge and split objects
+
+Inspect the target and revision before each edit. In Prepare, send `select-parts` with `1,2`. Read `selected_parts` and pass those same numbers in that order to `merge-objects`. Check the new object list and read the selected number again before sending `split-objects`. An edit can change every subsequent object number. Both actions invalidate the prior preview and each has its own Undo. They run as ordinary edits outside atomic groups.
+
+Headless plate actions take explicit one-based numbers independent of the live selection. The first listed object anchors the merged row. Split inserts the solids there in first-face order. For example, use `[{"action":"merge-objects","value":"1,2"},{"action":"split-objects","value":"1"}]` on the [linked posts](validation/everyday218/README.md#merge-and-split-disconnected-objects). Check each plate again after editing.
 
 ## Transfer selected parts to another plate
 

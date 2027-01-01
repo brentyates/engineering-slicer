@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 250 coverage
+## Build 251 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -18,6 +18,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
@@ -44,6 +45,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
+| Keep a pair aligned | ⌘-click the two posts → Objects → Merge objects → Split to objects | Check the [three centers](validation/everyday218/README.md#merge-and-split-disconnected-objects) after reopening, then undo both edits in the original session. |
 | Name a copy | Prepare → Process → Objects → select one → Rename | Confirm the other name survives. Reopen, check names and try Undo before a mesh replacement. |
 | Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |
 | Arrange and resize | Toolbar over the bed, then object settings | Command-click two parts, use Move handles and keyboard nudges, try a collision and undo. Verify keyboard behavior and toolbar icons against Studio. Try grabbing a ring edge-on and scaling a small part. Check Shift snapping and Escape. |
@@ -126,3 +128,9 @@ Build 249 passed this round trip in a 1440 × 900 pt light Mac window using live
 Click **Slice all** in the upper right. Follow the current plate and stage in the top strip. Verify the estimates and select a plate with a hold. Confirm the sidebar points to the affected object and layer and that Export is unavailable. Return to a checked plate and compare its previous layer. Choose **Manage plates** to return to the tab tools.
 
 Build 250 used the light 1440 × 900 pt Mac window. A synthesized click ran both plates in a reopened workspace. The four-plate run later showed separate clear, warning and blocked outcomes. Clicking the held tab revealed the missing tip on object 2 at layer 97. The [native acceptance case](validation/everyday218/README.md#slice-all-plates-and-reuse-checked-previews) compares three tabs with independent CLI controls. Compact and wide layouts have headless coverage. Human comparisons remain open.
+
+## Split to objects and Merge objects
+
+Build 251 opened the linked posts in a 1440 × 900 pt Mac window in light mode. With both posts selected, a click on **Merge objects** left one 72 × 20 × 6 mm object and the bridge. After checking the plate, a click on **Split to objects** in Prepare selected both posts again. Two live undo actions restored the clean document. Both buttons also received input at 1120 × 720 and 1660 × 900 in the headless UI test.
+
+For a human comparison, start from the same three items in Studio. Compare where you look for Split and Merge, how the selection changes, and how easily you can identify the independent objects after reopening. The app still lacks a volume tree and a separate Split to parts command.

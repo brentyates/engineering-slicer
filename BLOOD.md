@@ -577,3 +577,27 @@ For each timing pair, start on the checked workspace, run `live slice-all`, reop
 The window process had 486,096 KiB resident after these runs. This is a single sample. Peak memory with old and staged previews, 12 large plates and frame latency during snapshot creation remain unmeasured. The private workload is excluded from the repository.
 
 The final incremental build took 4.59 s. The uncached native run passed all 1,211 tests in 80.78 s with local fixtures and concurrent window use. The v24 runner passed 11 CLI and 16 native cases. The offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. These results cover offline behavior.
+
+## Build 251 splitting and merging objects
+
+[The acceptance case](validation/everyday218/README.md#merge-and-split-disconnected-objects) compares CLI and MCP editable files, the native window and checked programs. On the linked posts the merged and split projects each checked 30 layers. The split program matched its reopened version. Two undo steps restored the original input digest. Both arrangements showed three contact patches and 720 mm² of source area. Sampled bead coverage changed from 688.90 to 687.23 mm² and estimated duration fell by 41 seconds. The object boundaries can change toolpaths even when every vertex stays in place.
+
+The [topology pass](shell_topology.blood) connects paired directed edges, checks the fan at each vertex and rejects ambiguous contacts and containment between solids. It does not prove every surface is free of self-intersection. In Blood, moving a collection inside a loop over all objects failed ownership checking. Copying the neighbors before and after the anchor in two ranges makes the single transfer of new meshes explicit. [The edit](shell_objects.blood) validates placements before publishing any source to history.
+
+Generate the [history housing](validation/history238/README.md) with the release acceptance runner. Time three runs of each command with four workers and one fresh process per run. Read `elapsed_ms` and `plan.parts`. Use `/usr/bin/time -lp` for maximum resident bytes.
+
+```sh
+build/everyday-acceptance --history-obj > build/history-housing.obj
+for steps in '[{"action":"select","value":"1"}]' '[{"action":"merge-objects","value":"1,2"}]' '[{"action":"merge-objects","value":"1,2"},{"action":"split-objects","value":"1"}]'
+do
+  BLOOD_THREADS=4 /usr/bin/time -lp build/engineering-slicer plan build/history-housing.obj --machine x1c --plate supertack --orientation z --copies 2 --limit-flow true --limit-wipes true --plate-actions "$steps"
+done
+```
+
+| Plan with 163,240 placed faces | Elapsed ms, three runs | Largest resident bytes |
+|---|---|---:|
+| Select first copy | 27.12, 23.57, 23.56 | 34,177,024 |
+| Merge | 57.80, 55.17, 56.00 | 72,351,744 |
+| Merge then split | 84.39, 83.55, 83.90 | 88,293,376 |
+
+Both original centers returned with independent mesh sources. The window operation runs synchronously. These process measurements leave frame latency and large-mesh cancellation open.

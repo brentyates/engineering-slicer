@@ -1,0 +1,138 @@
+namespace engineering_slicer
+
+// Use the first occurrence of each vertex as its id. The micron grid must
+// agree with slicing, but it may never weld two distinct source positions.
+fn solid_corner(mesh:Mesh,id:u64) -> V {
+    let t=mesh.faces[id/3]
+    if id%3==0 {t.a} else if id%3==1 {t.b} else {t.c}
+}
+
+fn solid_next_corner(id:u64) -> u64 { id/3*3+(id+1)%3 }
+
+// Each directed edge owns its start corner. Traversing the opposite edge
+// then advancing one corner walks a fan around the same vertex.
+fn solid_components(mesh:Mesh) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed} {
+    let n=mesh.faces.len()
+    let ids=Map.with_capacity<Key,u64>(n/2+8)
+    let edges=Map.with_capacity<u64,u32>(3*n)
+    let around=Vec.filled<u32>(3*n,0)
+    let parent=Vec.with_capacity<u64>(n)
+    let pairs=0u64
+    let start=0u64
+    let range=0u64
+    for i in 0..n {
+        if range<mesh.shell_ends.len() && i==mesh.shell_ends[range] {start=i;range+=1}
+        parent.push(i)
+        let t=mesh.faces[i]
+        if !(length(cross(sub(t.b,t.a),sub(t.c,t.a)))>0.0) {reject_input("A collapsed triangle prevents splitting this object.")?}
+        let vs=[0u64,0u64,0u64]
+        for j in 0..3u64 {
+            let v=solid_corner(mesh,i*3+j)
+            if !(v.x.abs()<=1e6 && v.y.abs()<=1e6 && v.z.abs()<=1e6) {reject_input("Invalid shell coordinates.")?}
+            let key=section_key(v)
+            if ids.lookup(key) is .Some(id) {
+                let p=solid_corner(mesh,id)
+                if p.x!=v.x || p.y!=v.y || p.z!=v.z {reject_input("Distinct shell vertices coincide at slicing precision.")?}
+                vs[j]=id
+            } else {
+                vs[j]=i*3+j
+                ids.insert(key,vs[j])
+            }
+        }
+        for j in 0..3u64 {
+            let a=vs[j]
+            let b=vs[(j+1)%3]
+            let corner=i*3+j
+            if a==b || edges.contains(a*4294967296+b) {reject_input("Check winding and non-manifold edges before splitting.")?}
+            edges.insert(a*4294967296+b,corner.to_u32())
+            if edges.lookup(b*4294967296+a) is .Some(other) {
+                let mate=other.to_u64()
+                if mate/3<start {reject_input("An edge crosses a declared shell boundary.")?}
+                around[corner]=solid_next_corner(mate).to_u32()
+                around[mate]=solid_next_corner(corner).to_u32()
+                pairs+=1
+                let x=shell_root(mut parent,i)
+                let y=shell_root(mut parent,mate/3)
+                if x!=y {parent[std.num.max(x,y)]=std.num.min(x,y)}
+            }
+        }
+    }
+    if pairs*2!=n*3 {reject_input("Close open shell edges before splitting.")?}
+    // Paired edges guarantee a permutation. Extra cycles are point pinches
+    // that an edge count alone would mistake for a manifold mesh.
+    let fans=0u64
+    for i in 0..around.len() {
+        if around[i]==(3*n).to_u32() {continue}
+        fans+=1
+        let j=i
+        while around[j]!=(3*n).to_u32() {
+            let k=around[j].to_u64()
+            around[j]=(3*n).to_u32()
+            j=k
+        }
+    }
+    if fans!=ids.len() {reject_input("Several face fans meet at one vertex. Separate touching shells first.")?}
+    move parent
+}
+
+// For disjoint closed surfaces one sample suffices to detect containment.
+// Sum signed solid angles so a ray through an edge cannot hide a cavity.
+fn solid_nested(inner:Mesh,outer:Mesh) -> bool {
+    if inner.lo.x<outer.lo.x || inner.lo.y<outer.lo.y || inner.lo.z<outer.lo.z ||
+       inner.hi.x>outer.hi.x || inner.hi.y>outer.hi.y || inner.hi.z>outer.hi.z {return false}
+    let p=inner.faces[0].a
+    let angle=0.0f64
+    for t in outer.faces {
+        let a=sub(t.a,p)
+        let b=sub(t.b,p)
+        let c=sub(t.c,p)
+        let x=length(a)
+        let y=length(b)
+        let z=length(c)
+        let den=x*y*z+x*joint_dot(b,c)+y*joint_dot(c,a)+z*joint_dot(a,b)
+        angle+=2.0*std.f64.atan2(joint_dot(a,cross(b,c)),den)
+    }
+    !(angle.abs()<1e-5)
+}
+
+fn separate_solids(mesh:Mesh) -> Vec<Mesh> needs {std.sys.Stdio} fails {std.Malformed} {
+    if mesh.faces.len()<4 || mesh.faces.len()>4000000 || mesh.skipped!=0 || !mesh.fine.is_empty() || !mesh.cleanup.is_empty() {
+        reject_input("Split requires complete geometry without skipped, fine or repaired faces.")?
+    }
+    if !mesh.shell_ends.is_empty() {validate_shells(mesh)?}
+    let parent=solid_components(mesh)?
+    let groups=Map.new<u64,u64>()
+    let parts=Vec.new<Mesh>()
+    let volumes=Vec.new<f64>()
+    for i in 0..mesh.faces.len() {
+        let id=shell_root(mut parent,i)
+        let t=mesh.faces[i]
+        let box=joint_box(t)
+        if !groups.contains(id) {
+            if parts.len()>=64 {reject_input("Split supports at most 64 solids.")?}
+            groups.insert(id,parts.len())
+            parts.push(Mesh{lo:box.lo,hi:box.hi,faces:[],skipped:0})
+            volumes.push(0.0)
+        }
+        let k=groups.get(id) ?? 0
+        let bound=joint_union(JointBox{lo:parts[k].lo,hi:parts[k].hi},box)
+        parts[k].lo=bound.lo
+        parts[k].hi=bound.hi
+        parts[k].faces.push(t)
+        let p=mesh.faces[id].a
+        volumes[k]+=facet_volume(Tri{a:sub(t.a,p),b:sub(t.b,p),c:sub(t.c,p)})
+    }
+    for i in 0..parts.len() {
+        if !(volumes[i]>1e-9) {reject_input("Split requires outward-facing solids without internal cavities.")?}
+        for j in 0..i {
+            let a=JointBox{lo:parts[i].lo,hi:parts[i].hi}
+            let b=JointBox{lo:parts[j].lo,hi:parts[j].hi}
+            if box_distance_sq(a,b)>1e-6 {continue}
+            let hit=joint_distance(parts[i],parts[j],"","")
+            if hit.contact_faces>0 || solid_nested(parts[i],parts[j]) || solid_nested(parts[j],parts[i]) {
+                reject_input("Touching, crossing or nested shells cannot be split safely.")?
+            }
+        }
+    }
+    move parts
+}

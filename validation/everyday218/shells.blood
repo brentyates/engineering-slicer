@@ -1,0 +1,131 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeShells {
+    initial_input_sha256:str,merged_input_sha256:str,split_input_sha256:str,restored_input_sha256:str
+    merged_program_sha256:str,split_program_sha256:str,reopened_program_sha256:str
+    merged_layers:u64,split_layers:u64,undo_steps:u64,mcp_identical:bool,wrong_order_rejected:bool
+}
+
+// The original posts share a mesh. Once split, each must have its own
+// source even though both are the same size. The bridge stays on the bed.
+fn shell_geometry(rows:std.json.Value,live:bool,merged:bool,linked:bool=false) -> bool {
+    let n=if merged {2u64} else {3u64}
+    if rows.len()!=n {return false}
+    for i in 0..n {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        let size=field(row,if live {"size_mm"} else {"size"})
+        let bridge=i+1==n
+        let width=if bridge {24.0f64} else if merged {72.0} else {12.0}
+        let x=if bridge || merged {128.0f64} else if i==0 {98.0} else {158.0}
+        let y=if bridge {153.0f64} else {108.0}
+        if (bridge && text(item,"name")!="Bridge") || count(item,"filament")!=1 ||
+            measure(size,"x")!=width || measure(size,"y")!=(if bridge {10.0} else {20.0}) ||
+            measure(size,"z")!=(if bridge {4.0} else {6.0}) ||
+            (measure(row,if live {"center_x_mm"} else {"center_x"})-x).abs()>0.0001 ||
+            (measure(row,if live {"center_y_mm"} else {"center_y"})-y).abs()>0.0001 {return false}
+        if live {
+            if count(row,"number")!=i+1 || count(row,"source_instances")!=(if linked && !bridge {2u64} else {1u64}) {return false}
+        } else {
+            let source=field(item,"source")
+            if source.as_u64()==.None {return false}
+            for j in 0..i {
+                if field(field(rows.at(j) ?? .Null,"item"),"source").as_u64()==source.as_u64() {return false}
+            }
+        }
+    }
+    true
+}
+
+fn shell_control(app:str,dir:str,merged:bool,mut outcome:Case) -> std.json.Value
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let input=if merged {"plate.3mf"} else {"merged.3mf"}
+    let label=if merged {"merged"} else {"split"}
+    let steps=if merged {r#"[{"action":"merge-objects","value":"1,2"}]"#}
+        else {r#"[{"action":"split-objects","value":"1"}]"#}
+    let output=std.path.join(dir,"$label.3mf")
+    outcome.reason="CLI failed to save the $label objects."
+    if !ready(turn_export(app,std.path.join(dir,input),steps,output)?) {return .Null}
+    outcome.reason="MCP and CLI did not produce identical editable files for the $label objects."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"INPUT","plate_actions":STEPS,"output":"OUTPUT"}}}"#.replace("INPUT",input).replace("STEPS",steps).replace("OUTPUT","$label-mcp.3mf")
+    let mcp=plate_tool(app,dir,request)?
+    if !mcp.is_object() || std.sys.Fs.read(output)?!=std.sys.Fs.read(std.path.join(dir,"$label-mcp.3mf"))? {return .Null}
+    outcome.reason="Reopening the $label project lost a pose or independent mesh."
+    let plan=run(app,["plan",output.clone()])?
+    if !ready(plan) || !shell_geometry(field(field(plan.value,"plan"),"parts"),false,merged) {return .Null}
+    outcome.reason="CLI replay of the $label objects did not authorize the 30-layer program."
+    let check=run(app,["check-project",output,"--plate","supertack"])?
+    if !ready(check) || !exact(check.value) || count(check.value,"layers")!=30 {return .Null}
+    outcome.reason="MCP did not reproduce the checked $label program after reopening its saved project."
+    let verify=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"MODEL","plate":"supertack"}}}"#
+    let remote=plate_tool(app,dir,verify.replace("MODEL","$label-mcp.3mf"))?
+    if !exact(remote) || count(remote,"layers")!=30 || text(remote,"program_sha256")!=text(check.value,"program_sha256") ||
+        field(remote,"review").encode()!=field(check.value,"review").encode() {return .Null}
+    check.value.clone()
+}
+
+fn check_native_shells(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.parent(project) ?? ""
+    let joined=shell_control(app,dir,true,mut outcome)?
+    if !joined.is_object() {return}
+    let separate=shell_control(app,dir,false,mut outcome)?
+    if !separate.is_object() {return}
+
+    outcome.reason="The two linked posts could not be selected in order."
+    let selected=edit(peer,initial,"select-parts","1,2")
+    if !yes(selected,"ok") || field(selected,"selected_parts").encode()!="[1,2]" ||
+        field(selected,"undo").as_u64()!=.Some(0) || field(selected,"dirty").as_bool()!=.Some(false) ||
+        !shell_geometry(field(edit(peer,selected,"inspect","1"),"objects"),true,false,true) {return}
+    outcome.reason="The window accepted a merge in the wrong order or changed its state on refusal."
+    if field(edit(peer,selected,"merge-objects","2,1"),"ok").as_bool()!=.Some(false) {return}
+    let again=status(peer)
+    if !yes(again,"ok") {return}
+    for key in ["target","revision","content_revision","input_sha256","selected","selected_parts","undo","redo","dirty"] {
+        if field(again,key).encode()!=field(selected,key).encode() {return}
+    }
+
+    outcome.reason="The window did not merge the posts into a single selected object in one step."
+    let merged=process_edit(peer,selected,"merge-objects","1,2",0)
+    if !yes(merged,"ok") || field(merged,"selected_parts").encode()!="[1]" || count(merged,"parts")!=2 ||
+        !shell_geometry(field(edit(peer,merged,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="The live merged program or review differed from the CLI check."
+    let first=replay_layers(peer,merged,30,mut outcome)
+    if !yes(first,"ok") || !yes(inspect_cli_match(peer,first,joined),"ok") {return}
+    outcome.reason="Splitting failed to select two independent posts at their original positions."
+    let prepare=edit(peer,first,"prepare")
+    if !yes(prepare,"ok") || count(prepare,"undo")!=1 {return}
+    let split=process_edit(peer,prepare,"split-objects","1",0)
+    if !yes(split,"ok") || field(split,"selected_parts").encode()!="[1,2]" || count(split,"parts")!=3 ||
+        !shell_geometry(field(edit(peer,split,"inspect","1"),"objects"),true,false) {return}
+    outcome.reason="The live split program or review differed from the CLI check."
+    let second=replay_layers(peer,split,30,mut outcome)
+    if !yes(second,"ok") || !yes(inspect_cli_match(peer,second,separate),"ok") {return}
+
+    outcome.reason="Undoing the split failed to recover the merged input."
+    let back=edit(peer,second,"undo")
+    if !yes(back,"ok") || !unchecked(back) || count(back,"undo")!=1 || count(back,"redo")!=1 ||
+        text(back,"input_sha256")!=text(merged,"input_sha256") || !yes(back,"dirty") ||
+        !shell_geometry(field(edit(peer,back,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="Undoing the merge failed to recover the clean linked posts."
+    let restored=edit(peer,back,"undo")
+    if !yes(restored,"ok") || !unchecked(restored) || field(restored,"undo").as_u64()!=.Some(0) || count(restored,"redo")!=2 ||
+        text(restored,"input_sha256")!=text(initial,"input_sha256") || field(restored,"dirty").as_bool()!=.Some(false) ||
+        !shell_geometry(field(edit(peer,restored,"inspect","1"),"objects"),true,false,true) {return}
+    outcome.reason="The native window failed to reopen the split editable project."
+    let opened=wait_open(peer,start_open(peer,restored,"open",std.path.join(dir,"split.3mf")))
+    if !yes(opened,"ok") || !unchecked(opened) || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || !shell_geometry(field(edit(peer,opened,"inspect","1"),"objects"),true,false) {return}
+    outcome.reason="Rechecking the reopened split project changed the program or review."
+    let reopened=replay_layers(peer,opened,30,mut outcome)
+    if !yes(reopened,"ok") || !yes(inspect_cli_match(peer,reopened,separate),"ok") {return}
+    outcome.shells=.Some(NativeShells{initial_input_sha256:text(initial,"input_sha256"),merged_input_sha256:text(merged,"input_sha256"),
+        split_input_sha256:text(split,"input_sha256"),restored_input_sha256:text(restored,"input_sha256"),
+        merged_program_sha256:text(first,"program_sha256"),split_program_sha256:text(second,"program_sha256"),
+        reopened_program_sha256:text(reopened,"program_sha256"),merged_layers:count(first,"layers"),split_layers:count(second,"layers"),
+        undo_steps:count(split,"undo"),mcp_identical:true,wrong_order_rejected:true})
+    outcome.program_sha256=text(reopened,"program_sha256")
+    outcome.status="passed"
+    outcome.reason=""
+}

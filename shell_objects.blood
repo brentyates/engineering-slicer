@@ -1,0 +1,136 @@
+namespace engineering_slicer
+
+fn shell_object_ids(s:Workbench) -> str {
+    let names=Vec.new<str>()
+    for n in selected_parts(s) {names.push("$n")}
+    std.text.join(names,",")
+}
+
+fn shell_selection(op:str,value:str,count:u64) -> Vec<u64> fails {std.Malformed} {
+    if value=="all" {fail std.Malformed{at:0}}
+    let ids=parse_group(value,count)?
+    if (op=="split-objects" && ids.len()==1) || (op=="merge-objects" && ids.len()>=2) {return move ids}
+    fail std.Malformed{at:0}
+}
+
+// Compare the overrides themselves. An explicit value that happens to
+// match the plate today would otherwise change meaning on the next edit.
+fn shell_settings_match(d:Desk,ids:Vec<u64>) -> bool {
+    if ids.is_empty() || ids[0]==0 || ids[0]>d.board.items.len() {return false}
+    let anchor=d.board.items[ids[0]-1]
+    for n in ids {
+        if n==0 || n>d.board.items.len() {return false}
+        let p=d.board.items[n-1]
+        if p.filament!=anchor.filament || p.walls!=anchor.walls || p.density!=anchor.density {return false}
+    }
+    true
+}
+
+// Store the complete world pose of each selected solid. Keep shells distinct
+// in editable 3MF even when two objects used to share one source mesh.
+fn merged_solids(d:Desk,ids:Vec<u64>) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    let out=Mesh{lo:origin3(),hi:origin3(),faces:[],skipped:0}
+    for n in ids {
+        let p=d.plan.parts[n-1]
+        let islands=separate_solids(d.board.assets[p.item.source])?
+        if out.shell_ends.len()+islands.len()>64 {fail std.Malformed{at:n}}
+        for island in islands {
+            for t in island.faces {
+                let f=Tri{a:locate(t.a,p),b:locate(t.b,p),c:locate(t.c,p)}
+                let box=joint_box(f)
+                if !out.faces.is_empty() {box=joint_union(JointBox{lo:out.lo,hi:out.hi},box)}
+                out.lo=box.lo
+                out.hi=box.hi
+                out.faces.push(f)
+            }
+            out.shell_ends.push(out.faces.len())
+        }
+    }
+    validate_shells(out)?
+    move out
+}
+
+fn shell_edit(mut d:Desk,op:str,value:str) -> str needs {std.sys.Stdio} fails {std.Malformed} {
+    let split=op=="split-objects"
+    let label=if split {"Split"} else {"Merge"}
+    let count=d.board.items.len()
+    let ids=shell_selection(op,value,count) catch {_=>{return "$label needs explicit object numbers"}}
+    if d.preview || cut_preview_visible(d) || !transfer_ready(d) {return "$label needs a standard single-spool X1C plate in Prepare"}
+    if !shell_settings_match(d,ids) {return "Merge needs matching filament, wall loops and infill overrides"}
+    let anchor=ids[0]-1
+    let first=d.board.items[anchor]
+    let added=0u64
+    for n in ids {
+        let item=d.board.items[n-1]
+        added+=d.board.assets[item.source].faces.len()
+    }
+    if !fits_mesh_budget(d,added) {return "$label exceeds the mesh history limit"}
+    let pieces:Vec<Mesh>=if split {separate_solids(d.board.assets[first.source])?} else {[merged_solids(d,ids)?]}
+    if split && pieces.len()<2 {return "Split found only one connected solid"}
+    if count-ids.len()+pieces.len()>64 {return "Split would exceed 64 objects"}
+    let state=snapshot(d)
+    state.items.clear()
+    let parts=Vec.new<Placement>()
+    let base=d.board.assets.len()
+    let draft=slice_snapshot(d)
+    for i in 0..anchor {
+        if !in_group(ids,i+1) {
+            state.items.push(d.board.items[i].clone())
+            parts.push(d.plan.parts[i].clone())
+        }
+    }
+    state.active=parts.len()
+    for mesh in move pieces {
+        let source=draft.board.assets.len()
+        let p=d.plan.parts[anchor].clone()
+        if split {
+            let k=source-base+1
+            let name="${first.name} ($k)"
+            p.item=first.clone()
+            p.item.source=source
+            p.item.axis=p.axis
+            p.item.name=if valid_object_name(name) {name.clone()} else {"Object $k"}
+            p.item.custom_name=false
+            p.item.source_label=""
+        } else {
+            p.item=Piece{source:source,name:"Merged object",axis:0,keep_center:true,
+                walls:first.walls,density:first.density,filament:first.filament}
+            p.axis=0
+            p.translation=origin3()
+        }
+        // Placement axes are signed permutations. Arbitrary rotations
+        // have already been baked into the source triangles.
+        let a=locate(mesh.lo,p)
+        let b=locate(mesh.hi,p)
+        if a.z.min(b.z).abs()>1e-7 {return "$label needs every resulting object on the bed"}
+        p.size=V{x:(a.x-b.x).abs(),y:(a.y-b.y).abs(),z:(a.z-b.z).abs()}
+        p.center_x=(a.x+b.x)*0.5
+        p.center_y=(a.y+b.y)*0.5
+        state.items.push(p.item.clone())
+        parts.push(move p)
+        draft.board.assets.push(move mesh)
+    }
+    for i in (anchor+1)..count {
+        if !in_group(ids,i+1) {
+            state.items.push(d.board.items[i].clone())
+            parts.push(d.plan.parts[i].clone())
+        }
+    }
+    let plan=transfer_layout(draft,mut state,parts) catch {_=>{return "$label cannot keep the current positions and clearance"}}
+    for i in 0..parts.len() {
+        if length(sub(plan.parts[i].translation,parts[i].translation))>1e-7 {return "$label would change object positions"}
+    }
+    let message=if split {"Split into ${draft.board.assets.len()-base} objects"} else {"Merged ${ids.len()} objects"}
+    let j=0u64
+    for mesh in move draft.board.assets {
+        if j>=base {d.board.assets.push(move mesh)}
+        j+=1
+    }
+    commit_change(mut d,move state,move plan,message,true)
+    ""
+}
+
+fn shell_result(mut d:Desk,op:str,value:str) -> str needs {std.sys.Stdio} {
+    let label=if op=="split-objects" {"Split"} else {"Merge"}
+    shell_edit(mut d,op,value) ?? "$label needs separate closed solids without cavities or repairs"
+}
