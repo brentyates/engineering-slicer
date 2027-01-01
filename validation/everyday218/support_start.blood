@@ -1,0 +1,98 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SupportStartRun {
+    layer:u64,deposit:u64,model_mm:f64,unexplained_mm:f64,paired_miss_mm:f64
+    mcp_identical:bool,native_focus_deposit:Option<u64>=.None
+}
+
+fn support_start_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let project=std.path.join(dir,"support-step.3mf")
+    let archive=std.path.join(dir,"support-step.gcode.3mf")
+    let args=options("export","examples/support-step.obj")
+    args.push("--support")
+    args.push("-o")
+    args.push(project.clone())
+    outcome.reason="Could not save the supported step."
+    if !ready(run(app,move args)?) {return}
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The step's checked program differs from Build 275."
+    if outcome.program_sha256!="4D3E6A9E0A8708ADA33A332E2C3C408A4C84F0AF518F4D1AACC3459780EF05DD" {return}
+    let .Some(replay)=outcome.replay else {return}
+    let inspect=run(app,["inspect",archive,"--x1c-audit","true","--support-gap-mm","0.0"])?
+    outcome.reason="Expected a single support start at 2.2 mm above the 2 mm floor and eighteen paired planes."
+    if !ready(inspect) || !motion_matches(inspect.value,replay,outcome.program_sha256,40) {return}
+    let audit=field(inspect.value,"support_audit")
+    let landing=field(audit,"landing")
+    let starts=field(landing,"starts")
+    let row=starts.at(0) ?? .Null
+    let span=field(row,"longest")
+    if count(audit,"planes")!=19 || count(audit,"pairs")!=18 || measure(audit,"miss_mm")!=0.0 ||
+        !yes(landing,"checked") || measure(landing,"max_gap_mm")!=0.0 || count(landing,"restarts")!=1 ||
+        starts.len()!=1 || count(row,"layer")!=11 || measure(row,"bottom_z_mm")!=2.0 ||
+        measure(row,"z_mm")!=2.2 || count(row,"model_planes_scanned")!=1 ||
+        (measure(row,"length_mm")-102.66).abs()>0.001 || (measure(row,"model_mm")-92.881).abs()>0.001 ||
+        (measure(row,"unexplained_mm")-9.779).abs()>0.001 || count(span,"first_mark")!=1 || count(span,"last_mark")!=3 {return}
+
+    outcome.reason="The checked support start must match the archive and stay out of paired gap totals."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let support=field(cli.value,"support")
+    let start=field(support,"start")
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 ||
+        !yes(support,"checked") || count(support,"separate_planes")!=1 ||
+        measure(support,"separate_mm")!=measure(row,"length_mm") || count(support,"pairs")!=18 ||
+        measure(support,"miss_mm")!=0.0 || !yes(start,"checked") || count(start,"part")!=1 ||
+        count(start,"layer")!=11 || count(start,"deposit")!=2 || measure(start,"z_mm")!=2.2 ||
+        measure(start,"max_gap_mm")!=0.0 || (measure(start,"model_mm")-measure(row,"model_mm")).abs()>1e-6 ||
+        measure(start,"unexplained_mm")!=measure(row,"unexplained_mm") ||
+        measure(start,"longest_mm")!=measure(span,"length_mm") {return}
+    outcome.reason="The unresolved support start needs a separate finding at the first move of the exposed span."
+    let review=field(cli.value,"review")
+    let finding=field(review,"findings").at(0) ?? .Null
+    if text(review,"status")!="unknown" || count(review,"unknown")!=1 || text(finding,"id")!="support-separate" ||
+        text(finding,"severity")!="unknown" || text(finding,"feature")!="support" || count(finding,"count")!=1 ||
+        count(finding,"part")!=1 || count(finding,"layer")!=11 || count(finding,"deposit")!=2 ||
+        measure(finding,"measured")!=measure(row,"unexplained_mm") {return}
+    outcome.reason="MCP and CLI disagreed on the step's support start, findings or checked program."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"support-step.3mf","plate":"supertack"}}}"#)?
+    if !exact(remote) || text(remote,"program_sha256")!=outcome.program_sha256 ||
+        field(remote,"support").encode()!=support.encode() || field(remote,"review").encode()!=review.encode() {return}
+    outcome.support_start=.Some(SupportStartRun{layer:count(start,"layer"),deposit:count(start,"deposit"),
+        model_mm:measure(start,"model_mm"),unexplained_mm:measure(start,"unexplained_mm"),
+        paired_miss_mm:measure(support,"miss_mm"),mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"support-step")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_support_start(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.support_start.clone() else {return}
+    outcome.reason="Native step replay must retain the CLI program and review."
+    let base=replay_layers(peer,initial,40,mut outcome)
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if text(base,"program_sha256")!=outcome.program_sha256 || !ready(cli) || !exact(cli.value) ||
+        !yes(inspect_cli_match(peer,base,cli.value),"ok") {return}
+    outcome.reason="Show must select the step's second support move on layer 11 with the floor visible on layer 10."
+    let focused=edit(peer,base,"review-focus","support-separate")
+    if !same_review(base,focused,count(base,"revision")+1,report.layer,report.deposit) ||
+        text(focused,"review_focus")!="support-separate" || count(focused,"selected")!=1 {return}
+    let view=inspect_range(peer,focused,report.layer-1)
+    let detail=field(view,"deposit_detail")
+    if !yes(view,"ok") || field(view,"review").encode()!=field(cli.value,"review").encode() ||
+        field(view,"support_start").encode()!=field(field(cli.value,"support"),"start").encode() ||
+        count(detail,"number")!=report.deposit || count(detail,"part")!=1 || text(detail,"feature")!="support" ||
+        text(detail,"motion")!="G1" || (measure(field(detail,"from_mm"),"x")-124.63).abs()>0.001 ||
+        (measure(field(detail,"to_mm"),"x")-135.79).abs()>0.001 {return}
+    outcome.reason="Support settings must keep the selected start, checked program and undo history."
+    let settings=edit(peer,focused,"review-setting","support-separate")
+    if !same_review(base,settings,count(base,"revision")+2,report.layer,report.deposit) ||
+        text(settings,"review_focus")!="support-separate" || text(settings,"review_setting")!="supports" {return}
+    report.native_focus_deposit=.Some(count(detail,"number"))
+    outcome.support_start=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

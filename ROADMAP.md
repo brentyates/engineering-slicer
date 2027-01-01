@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 275
+## Evidence at Build 276
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Support starts](validation/everyday218/README.md#inspect-the-support-start) show the layer below, the longest unexplained span and a shortcut to Support settings. CLI, MCP and native Preview agree on the short floor. | Only one location per group. Nearby model paths cannot establish a reliable bond. |
 | Normal supports on the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) and [45° ramp](examples/SupportRamp.obj). Checked archives verify the top gap, lateral clearance, line spacing and angle response. One native Undo reproduced the original program. | The ledge still needs overhang review. The same settings increased support gaps on a different assembly. Interface controls, painting and physical removal tests are open. |
 | The [faceted rails](validation/everyday218/README.md#inspect-the-faceted-rails) retain both outer and inner walls on layer 2 in the checked archive. The longest isolated wall on the local belt dropped from 36.858 to 0.879 mm. | Three skipped inner loops and two outer loops on other layers still need review. Recheck actual fit and strength on hardware. |
 | The [horizontal bore fixture](validation/everyday218/README.md#inspect-the-horizontal-bore-tangent) checks a cut at the bottom of an opening. All 16 triangle orderings retain both halves. In the mirrored local frame the longest isolated wall fell from 16.749 to 1.386 mm. | The frame still warrants review at part 2, layer 68. |
@@ -146,7 +147,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **C8** Let the user mark seam preferences, local process regions and layer ranges on the model. Carry markings through rigid transforms. Invalidate misplaced markings on geometry change and show the first affected path.
 - [ ] **C9** Extend [first-layer inspection](island_review.blood) with patch-by-patch navigation, brim and support coverage, exclusion-zone measurements and an explanation of weak contact. Compare compensated and uncompensated measurements with physical results.
 - [ ] **C10** Show paths by role, object, filament, speed, flow, width, height, cooling and time with numeric legends. Inspect exact extrusion, travel, seam and retraction events using mouse, sliders and keys. Reconcile counts to emitted G-code.
-- [ ] **C11** Merge all findings into one queue with severity, source, part, feature, layer, move, measured value and limit. Jump from each finding to its geometry. Keep unknown, warning and blocked states distinct. Old results must remain visibly historical.
+- [ ] **C11** Merge all findings into one queue with severity, source, part, feature, layer, move, measured value and limit. Jump from each finding to its geometry. Keep unknown, warning and blocked states distinct. Old results must remain visibly historical. [Build 276](README.md#inspect-a-project-check) locates support starts above the bed.
 - [ ] **C12** Compare a baseline and a proposed change at the same world location and Z. Show time, mass, support, purge, first differing path, opening and contact deltas. Refuse misleading overlays when placements differ.
 - [ ] **C13** Break estimates down by plate, part, feature, startup, purge and finish. Track estimation error against measured jobs and expose the assumptions used for cost.
 - [ ] **C14** Open a sliced archive independently of its editable source. Inspect what was actually saved. Recover a reproducible review record with project, profile, warnings, G-code identity and verification result.

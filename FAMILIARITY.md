@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 275 coverage
+## Build 276 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -35,7 +35,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support, threshold angle, top Z distance with rounded layer count, support/object XY distance and base pattern spacing | Normal support on standard single-spool SuperTack PLA | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
-| Slicing Result | Review holds, unknowns and warnings including recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| Slicing Result | Review holds, unknowns and warnings including support starts, recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and six finding IDs with Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
 | Slicing Result → Coverage | Compare source and planned beads by part, show gaps and excess, fit the smallest patch, compare checked plate totals | 0.04 mm horizontal samples, finite difference overlay | Per-patch navigation, adhesion testing and exclusion-zone measurements |
 | Slicing Result → First layer | Fit all objects, locate missing model contact, step through islands and compare layers one and two in the same frame | Up to 64 reported locations. Bounds only for loops over 512 vertices | Adhesion prediction and physical tests |
@@ -188,6 +188,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Adjust support and inspect the gap
+
+On the [short floor](validation/everyday218/README.md#inspect-the-support-start), choose **Slicing Result → Support start → Show**. Check the red cross against the layer below, then choose **Support settings** to reveal **Process → Global → Support**. The two layer handles, move marker and checked result should stay put. Build 276 tested Show with a simulated click and opened the settings by live command on an eight-part plate in a 1440 × 900 pt light Mac window. The longest unexplained run began on part 8, layer 23, move 459. Browsing every start and a human comparison with Studio remain open.
 
 Choose **Support** in the Global process tabs. On the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge), try 0.31 mm for **Top Z distance** on a 0.20 mm plate. The caption should show two layers at 0.40 mm. Check the paths on layers 158 and 159. In **Changed** select the field and reset it. A live grouped edit of all four settings should appear once in History. Undo and check again.
 
