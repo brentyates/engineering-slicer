@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+// Counts describe the source XML, before assembly expansion or filtering.
+// One face can belong to multiple categories, but only once per category.
+// Root build counts include disabled items and explicit identity matrices.
+@derive(std.Json)
+struct StudioAttributes {
+    model_files:u64=0,unit_mm:f64=0.0,triangles:u64=0
+    instances:u64=0,transformed:u64=0,disabled:u64=0
+    components:u64=0,component_transforms:u64=0
+    color:u64=0,supports:u64=0,seam:u64=0,fuzzy:u64=0,properties:u64=0
+    reason:str=""
+}
+
+fn model_unit_mm(unit:str) -> f64 {
+    match unit {
+        "centimeter" => 10.0, "micron" => 0.001, "inch" => 25.4, "foot" => 304.8, "meter" => 1000.0,
+        "" | "millimeter" => 1.0, _ => 0.0
+    }
+}
+
+fn disabled_instance(t:xml.Token,buf:[u8]) -> bool {
+    let printable=attr(t,buf,"printable")
+    printable=="0" || printable=="false"
+}
+
+@derive(Copy)
+struct StudioFaceFlags {
+    color:bool=false,supports:bool=false,seam:bool=false,fuzzy:bool=false,properties:bool=false
+}
+
+// Shared with the mesh decoder. Scan attributes once, comparing namespace-local
+// names without allocating strings or decoding arbitrary-length paint data.
+fn studio_face_flags(t:xml.Token,buf:[u8]) -> StudioFaceFlags {
+    let flags=StudioFaceFlags{}
+    let attrs=t.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        if a.value_start==a.value_end {continue}
+        if a.named(buf,"v1") || a.named(buf,"v2") || a.named(buf,"v3") {continue}
+        if a.named(buf,"paint_color") || a.named(buf,"mmu_segmentation") {flags.color=true}
+        else if a.named(buf,"paint_supports") {flags.supports=true}
+        else if a.named(buf,"paint_seam") {flags.seam=true}
+        else if a.named(buf,"fuzzy_skin") {flags.fuzzy=true}
+        else if a.named(buf,"pid") || a.named(buf,"p1") || a.named(buf,"p2") || a.named(buf,"p3") {flags.properties=true}
+    }
+    flags
+}
+
+fn studio_face_count(count:u64) -> str {
+    if count==1 {"1 face"} else {"$count faces"}
+}
+
+fn studio_attribute_reason(a:StudioAttributes) -> str {
+    if !a.reason.is_empty() {return a.reason.clone()}
+    if a.disabled==1 {return "1 disabled build item. Enable or remove it in Studio."}
+    if a.disabled>1 {return "${a.disabled} disabled build items. Enable or remove them in Studio."}
+    if a.color>0 {return "Color paint on ${studio_face_count(a.color)}. Remove paint in Studio."}
+    if a.supports>0 {return "Support paint on ${studio_face_count(a.supports)}. Remove paint in Studio."}
+    if a.seam>0 {return "Seam paint on ${studio_face_count(a.seam)}. Remove paint in Studio."}
+    if a.fuzzy>0 {return "Fuzzy skin on ${studio_face_count(a.fuzzy)}. Remove paint in Studio."}
+    if a.properties>0 {return "Face properties on ${studio_face_count(a.properties)}. Export plain geometry."}
+    ""
+}
+
+fn scan_studio_attributes(data:[u8],root:bool,mut out:StudioAttributes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+    needs {std.sys.Stdio} fails {std.Malformed} {
+    let scan=xml.Scanner.with_options(xml.Options{max_buffer_bytes:128000000})
+    scan.try_push(data) catch {_=>{fail std.Malformed{at:0}}}
+    scan.finish()
+    let tokens=0u64
+    loop {
+        if tokens%256==0 {check_worker_cancel(signal)?}
+        tokens+=1
+        let step=scan.next() ?? xml.Step.NeedMore
+        if step is .Eof {break}
+        let .Token(t)=step else {reject("Invalid Studio model XML")?;break}
+        if t.kind!=.StartTag && t.kind!=.EmptyTag {continue}
+        let buf=scan.buffer()
+        if t.named(buf,"triangle") {
+            let flags=studio_face_flags(t,buf)
+            out.triangles+=1
+            if flags.color {out.color+=1}
+            if flags.supports {out.supports+=1}
+            if flags.seam {out.seam+=1}
+            if flags.fuzzy {out.fuzzy+=1}
+            if flags.properties {out.properties+=1}
+        } else if t.named(buf,"model") {
+            let scale=model_unit_mm(attr(t,buf,"unit"))
+            if scale==0.0 || (out.unit_mm!=0.0 && scale!=out.unit_mm) {
+                out.reason="Unknown or mixed 3MF units. Use one unit for all models."
+            }
+            if out.reason.is_empty() {out.unit_mm=scale} else {out.unit_mm=0.0}
+        } else if t.named(buf,"component") {
+            out.components+=1
+            if !attr(t,buf,"transform").trim().is_empty() {out.component_transforms+=1}
+        } else if root && t.named(buf,"item") {
+            out.instances+=1
+            if disabled_instance(t,buf) {out.disabled+=1}
+            if !attr(t,buf,"transform").trim().is_empty() {out.transformed+=1}
+        }
+    }
+}
+
+// The same ZIP limits and .model file set as assembly_mode_control, without
+// retaining vertices, topology, matrices or any strings from the model.
+fn studio_attributes_control(archive:zip.Archive,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+    -> StudioAttributes needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    check_worker_cancel(signal)?
+    let out=StudioAttributes{}
+    for f in archive.entries() {
+        if !f.path.ends_with(".model") {continue}
+        check_worker_cancel(signal)?
+        let raw=archive.bytes(f.path,zip.Options.default())?
+        check_worker_cancel(signal)?
+        out.model_files+=1
+        scan_studio_attributes(raw,f.path=="3D/3dmodel.model",mut out,signal)?
+    }
+    check_worker_cancel(signal)?
+    out.reason=studio_attribute_reason(out)
+    move out
+}

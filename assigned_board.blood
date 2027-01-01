@@ -1,6 +1,6 @@
 namespace engineering_slicer
 
-struct Assignment { unsupported:bool=false, name:str = "", slot:u64 = 1 }
+struct Assignment { reason:str="", unsupported:bool=false, name:str = "", slot:u64 = 1 }
 
 // Match Studio's model configuration to root build objects. The ids in
 // the component files name volumes and need not match the root ids.
@@ -24,7 +24,13 @@ fn studio_assignments(archive:zip.Archive,mut index:StudioIndex,choose:bool) -> 
     studio_assignments_control(archive,mut index,choose,signal)?
 }
 
-fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Map<str,Assignment> needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
+// Classify Open before the chooser. Keep unsupported volumes visible
+// here so the listing can explain why an individual item cannot convert.
+fn studio_summary_control(archive:zip.Archive,mut index:StudioIndex,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Map<str,Assignment> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    studio_assignments_control(archive,mut index,false,signal,true)?
+}
+
+fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,summary:bool=false) -> Map<str,Assignment> needs { std.sys.Stdio } fails { std.Malformed,zip.Error } {
     check_worker_cancel(signal)?
     let path = "Metadata/model_settings.config"
     let slots = Map.new<str,Assignment>()
@@ -35,6 +41,8 @@ fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:b
     let item = Assignment {}
     let key = ""
     let part = false
+    let part_slots=Vec.new<u64>()
+    let slot_seen=false
     let assigned = false
     let plate=false
     let member=false
@@ -76,6 +84,15 @@ fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:b
             if t.named(buf,"part") { part=false }
             if t.named(buf,"object") {
                 if slots.contains(key) { reject("Duplicate 3MF object configuration")? }
+                // Studio can write the object slot after its parts.
+                for slot in part_slots {
+                    if slot==item.slot {continue}
+                    if !choose && !summary {reject("Multi-material volumes in one object are unsupported")?}
+                    index.settings.mixed_volumes+=1
+                    if !item.unsupported {item.reason="Part uses a different filament slot."}
+                    item.unsupported=true
+                }
+                part_slots.clear()
                 slots.insert(key.clone(),item.clone())
                 key = ""
             }
@@ -121,17 +138,30 @@ fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:b
         if t.named(buf,"part") {
             part = t.kind==.StartTag
             let kind=attr(t,buf,"subtype")
-            if !kind.is_empty() && kind!="normal_part" { item.unsupported=true }
+            slot_seen=false
+            if !kind.is_empty() && kind!="normal_part" {
+                item.unsupported=true
+                index.settings.modifiers+=1
+                item.reason=match kind {
+                    "negative_part" => "Negative volume unsupported.",
+                    "support_blocker" => "Support blocker unsupported.",
+                    "support_enforcer" => "Support enforcer unsupported.",
+                    "modifier_part" | "parameter_modifier" => "Part modifier unsupported.",
+                    _ => "Unsupported part subtype."
+                }
+            }
         }
         if t.named(buf,"metadata") {
             let field = attr(t,buf,"key")
             let v = attr(t,buf,"value")
+            if choose || summary {studio_model_setting(mut index.settings,field,part)}
             if field=="name" && !part { item.name = v.clone() }
             if field=="extruder" {
                 let id = std.num.parse_u64(v) ?? 999
-                if part && id!=0 && id!=item.slot {
-                    if !choose {reject("Multi-material volumes in one object are unsupported")?}
-                    item.unsupported=true
+                if part {
+                    if slot_seen {reject("Ambiguous Studio part slot")?}
+                    slot_seen=true
+                    if id!=0 {part_slots.push(id)}
                 }
                 if !part && id!=0 { item.slot=id }
                 if id>1 { assigned=true }
@@ -145,6 +175,7 @@ fn studio_assignments_control(archive:zip.Archive,mut index:StudioIndex,choose:b
             row.name=info.name.clone()
             row.source_slot=info.slot
             row.unsupported_assignment=info.unsupported || info.slot>16
+            row.reason=if info.slot>16 {"Invalid object filament slot."} else {info.reason.clone()}
         }
     } else if !assigned { return Map.new<str,Assignment>() }
     move slots

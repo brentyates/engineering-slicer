@@ -1,0 +1,83 @@
+namespace engineering_slicer
+
+fn studio_inventory_fixture(profile:str,slot:str,kind:str) -> Vec<u8> fails {zip.Error} {
+    let original=zip.Archive.from_bytes(part_fixture("1",kind,"1","")?)?
+    let archive=zip.Archive.new()
+    let config=r#"<config><object id="7"><metadata key="name" value="Fixture"/>
+<metadata key="wall_loops" value="4"/><metadata key="private_extension" value="private_value"/>
+<part id="1" subtype="KIND"><metadata key="matrix" value="ignored"/>
+<metadata key="source_file" value="private_path"/><metadata key="extruder" value="SLOT"/>
+<metadata key="enable_support" value="1"/></part><metadata key="extruder" value="2"/></object>
+<plate><metadata key="plater_id" value="1"/>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/></model_instance>
+<model_instance><metadata key="object_id" value="7"/><metadata key="instance_id" value="1"/></model_instance>
+</plate></config>"#
+    archive.put("3D/3dmodel.model",original.bytes("3D/3dmodel.model",zip.Options.default())?,.Deflated)?
+    archive.put("Metadata/model_settings.config",config.replace("KIND",kind).replace("SLOT",slot),.Deflated)?
+    if !profile.is_empty() {archive.put("Metadata/project_settings.config",profile,.Deflated)?}
+    archive.to_bytes()
+}
+
+test "studio settings inventory counts keys once per definition and retains only allowlisted examples" {
+    provide {std.sys.Host} {
+        let raw=studio_inventory_fixture(r#" {"layer_height":"0.28","wall_loops":"8","filament_type":["private_material"],"private_key":{"inner":[1,2]}} "#,"2","normal_part")?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        let r=index.settings
+        assert r.project_readable && r.project_present && r.project_keys==4
+        assert r.object_keys==2 && r.part_keys==1 && r.modifiers==0 && r.mixed_volumes==0
+        assert r.examples.len()==4 && r.examples[0]=="layer_height" && r.examples[1]=="wall_loops"
+        assert among(r.examples,"enable_support") && among(r.examples,"filament_type")
+        assert !std.json.encode(index).contains("private_")
+        assert index.items.len()==2 && index.items[1].source_slot==2 && !index.items[0].unsupported_assignment
+        assert index.items[1].reason.is_empty()
+        let slots=object_slots(archive)?
+        assert slots.len()==1
+    }
+}
+
+test "studio settings inventory distinguishes absent, empty and unreadable profiles without losing the listing" {
+    provide {std.sys.Host} {
+        for profile in ["","{}","[1]","{} {}","{",r#"{"layer_height":1,"layer_height":2}"#,r#"{"layer_height":1,"foo":]}"#] {
+            let raw=studio_inventory_fixture(profile,"0","normal_part")?
+            let index=studio_index(zip.Archive.from_bytes(raw)?,raw)?
+            assert index.items.len()==2 && index.settings.project_present==!profile.is_empty()
+            assert index.settings.project_readable==(profile=="{}") && index.settings.project_keys==0
+            assert !among(index.settings.examples,"layer_height") && index.settings.examples.len()==2
+        }
+    }
+}
+
+test "studio settings inventory keeps mixed slots visible to Open and rejects direct import" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let raw=studio_inventory_fixture("","1","normal_part")?
+        let archive=zip.Archive.from_bytes(raw)?
+        let summary=StudioIndex{}
+        let _=studio_summary_control(archive,mut summary,signal)?
+        assert summary.settings.mixed_volumes==1 && summary.settings.object_keys==2 && summary.settings.part_keys==1
+        let index=studio_index(archive,raw)?
+        assert index.settings.mixed_volumes==1 && index.settings.modifiers==0
+        assert index.items[0].unsupported_assignment && index.items[1].reason.contains("different filament")
+        let slots:Option<Map<str,Assignment>>=try object_slots(archive)
+        assert slots.is_none()
+        let negative=studio_inventory_fixture("","2","negative_part")?
+        let modified=studio_index(zip.Archive.from_bytes(negative)?,negative)?
+        assert modified.settings.modifiers==1 && modified.settings.mixed_volumes==0
+        assert modified.items[0].reason.contains("Negative volume") && modified.items[1].unsupported_assignment
+    }
+}
+
+test "studio settings inventory caps skipped profile bytes before parsing" {
+    provide {std.sys.Host} {
+        let payload="x"
+        for _ in 0..21u64 {payload="$payload$payload"}
+        let big=zip.Archive.new()
+        big.put("Metadata/project_settings.config","{\"layer_height\":\"$payload\"}",.Stored)?
+        let report=StudioSettingsInventory{}
+        studio_settings_inventory(zip.Archive.from_bytes(big.to_bytes())?,mut report)?
+        assert report.project_present && !report.project_readable && report.project_keys==0
+        assert report.examples.is_empty()
+    }
+}

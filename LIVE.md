@@ -100,6 +100,14 @@ Follow the same session and `slice_job.id`. The job records the original target,
 
 Use `import-cancel` with the latest revision and target while the intended job is active. Live MCP can inspect and cancel an import. File selection stays with the local CLI and window. Cancellation is cooperative. An input edit, changing the selected replacement part or pausing an AI job discards the pending result. Export resumes on the original checked plate after cancellation or failure. A successful Add or Replace invalidates the previous check and commits one undo step.
 
+### Studio import inventory
+
+The standalone `studio-parts` CLI and `studio_parts` MCP tool return `attributes`, `settings` and `items[].reason`. In the native app read `state.studio_choice` from inspect or `studio_choice` from status. Its `item_block`, `whole_plate_block` and `all_plates_block` describe separate choices. A successful whole-plate import retains the source-wide inventory in the session's `studio_import`. Placement data belongs to that plate only.
+
+* `attributes` counts XML declarations once per model file. `instances` includes disabled root build items. `transformed` counts explicit nonempty root transforms, including identities. Component transforms are counted separately. `unit_mm` is zero for unknown or incompatible units. `triangles` counts source faces before expansion. `color`, `supports`, `seam`, `fuzzy` and `properties` can overlap. A nonempty `reason` blocks geometry conversion across the archive.
+* `settings.project_present` distinguishes an absent profile from an unreadable one. `project_readable` requires a JSON object within 2 MiB and 16,384 unique top-level fields. Duplicate keys, read errors or malformed JSON leave the count unavailable. `object_keys` and `part_keys` count metadata occurrences once per definition, excluding structural fields listed in [the reader](studio_settings_inventory.blood). Unknown extensions can contribute to the count. Only recognized names appear in `examples`. No profile values are included.
+* `modifiers` counts nonempty part subtypes other than normal parts. `mixed_volumes` counts parts with a nonzero slot different from the enclosing object's final slot. Inspect the member's reason to locate an affected object.
+
 ### When a Studio archive needs a choice
 
 Check `studio_choice` after Open. If present, the previous document is still active. The user can browse plate and item numbers in the window. A nonempty `whole_plate_block` explains a known constraint. An empty value still requires the geometry checks. A failed whole-plate conversion leaves the chooser available for another selection. Read status again after the user acts. Accept a new document only after checking its new target and revision.

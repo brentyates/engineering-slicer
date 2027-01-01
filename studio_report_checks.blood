@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+fn reviewed_single_studio(kind:str,paint:str,slot:str) -> Vec<u8> fails {std.Malformed,zip.Error} {
+    let original=zip.Archive.from_bytes(part_fixture("1",kind,"1",paint)?)?
+    let model=std.text.from_utf8(original.bytes("3D/3dmodel.model",zip.Options.default())?)?
+    let config=r#"<config><object id="7"><metadata key="name" value="Fixture"/>
+<metadata key="wall_loops" value="7"/><part id="1" subtype="KIND">
+<metadata key="extruder" value="SLOT"/></part></object>
+<plate><metadata key="plater_id" value="1"/><model_instance>
+<metadata key="object_id" value="7"/><metadata key="instance_id" value="0"/>
+</model_instance></plate></config>"#
+    let out=zip.Archive.new()
+    out.put("3D/3dmodel.model",model.replace(r#"<item objectid="7" printable="1"/>"#,""),.Deflated)?
+    out.put("Metadata/model_settings.config",config.replace("KIND",kind).replace("SLOT",slot),.Deflated)?
+    out.put("Metadata/project_settings.config",r#"{"layer_height":"0.07","wall_loops":"7","other":"hidden-value"}"#,.Deflated)?
+    out.to_bytes()
+}
+
+test "studio report asks before converting a single listed model with skipped settings and retains its source" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-single")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Drive.3mF")
+        let raw=reviewed_single_studio("normal_part","","1")?
+        std.sys.Fs.write_atomic(path,raw)?
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        let before=input_identity(s.d)
+        assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+        let .Some(info)=live_summary(s).studio_choice else {assert false;return}
+        assert live_target(s)==target && input_identity(s.d)==before && info.plates==1 && info.instances==1
+        assert info.settings.project_keys==3 && info.settings.object_keys==1 && info.item_block.is_empty()
+        assert info.attributes.transformed==1 && info.attributes.unit_mm==1.0 && info.attributes.triangles==4
+        assert !std.json.encode(info).contains("hidden-value") && studio_skipped_line(info.settings).contains("layer height, wall loops")
+        assert !studio_skipped_line(info.settings).contains("layer_height")
+        window_command(mut s,LiveAction{action:"studio-plate"})
+        assert finish_test_trial(mut s) && live_target(s)!=target && s.d.studio_import.source_plate==1
+        assert s.d.studio_import.settings.project_keys==3 && s.d.studio_import.attributes.triangles==4
+        assert s.d.plan.parts[0].size.x==8.0 && s.d.plan.parts[0].size.y==6.0
+        assert s.d.job.walls!=7 && s.d.job.build_plate=="supertack"
+        save_window_file(mut s,"save",path)?
+        assert std.sys.Fs.read(path)?==raw && s.notice.contains("original Studio")
+    }
+}
+
+test "studio report blocks painted, mixed and modifier single items without touching working history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"rename-object","Keep me")?
+        let before=input_identity(s.d)
+        let target=live_target(s)
+        let undo=std.json.encode(s.d.undo)
+        for bytes in [reviewed_single_studio("normal_part",r#"paint_supports="1""#,"1")?,
+                      reviewed_single_studio("support_blocker","","1")?,reviewed_single_studio("normal_part","","2")?] {
+            load_document(mut s.d,Upload{name:"Part.3mf",bytes:bytes.clone()},false,false,false)?
+            let .Some(info)=pending_studio(s) else {assert false;return}
+            assert !info.item_block.is_empty() && !info.whole_plate_block.is_empty()
+            assert !studio_conflict_line(info.attributes,info.settings).is_empty()
+            for action in ["member","axes","studio-plate","studio-refit","studio-all","studio-all-refit"] {
+                assert !queue_import(mut s,["Part.3mf"],action,false)
+            }
+            assert s.d.choice.bytes==bytes && !slice_active(s)
+            window_command(mut s,LiveAction{action:"cancel"})
+            assert s.d.choice.bytes.is_empty() && live_target(s)==target && input_identity(s.d)==before
+            assert std.json.encode(s.d.undo)==undo && s.dirty
+        }
+    }
+}
+
+test "studio report keeps conflict details and cancel on screen and removes unavailable controls" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let s=proposal_test_plate()?
+        load_document(mut s.d,Upload{name:"Paint.3mf",bytes:studio_layout_fixture("seam")?},false,false,false)?
+        let a=s.d.choice.index.attributes
+        assert a.seam==3 && studio_conflict_line(a,s.d.choice.index.settings).contains("Seam 3")
+        s.d.choice.index.settings=StudioSettingsInventory{project_present:true,project_readable:true,project_keys:16384,
+            object_keys:12345,part_keys:12345,modifiers:1234,mixed_volumes:1234,
+            examples:["layer_height","wall_loops","sparse_infill_density","enable_support","filament_type"]}
+        for width in [1120.0f32,1660.0f32] {
+            let scene=ui.Scene.open<WindowAction>(9262,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shell=ui.Window.headless(.Light)
+            let root=workspace_root()
+            let dialog=root.child("dialog")
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(work)=scene.rect_of(root.child("work")) else {assert false;return}
+            let .Some(footer)=scene.rect_of(root.child("footer")) else {assert false;return}
+            assert work.y+work.h<=footer.y+0.1 && footer.y+footer.h<=720.1
+            let y=0.0f32
+            for id in ["conversion","inventory","skipped","conflicts"] {
+                let .Some(line)=scene.rect_of(dialog.child(id)) else {assert false;return}
+                assert line.x>=0.0 && line.x+line.w<=width && line.y>=y && line.y+line.h<=work.y+0.1
+                y=line.y+line.h
+            }
+            let plate=dialog.child("plate-row")
+            assert scene.rect_of(plate.child("-studio-plate-")).is_none()
+            assert scene.rect_of(dialog.child("item-row").child("-member-")).is_none()
+            assert scene.rect_of(dialog.child("workspace-row").child("-studio-all-")).is_none()
+            let .Some(cancel)=scene.rect_of(plate.child("-cancel-")) else {assert false;return}
+            let x=cancel.x+cancel.w*0.5
+            y=cancel.y+cancel.h*0.5
+            scene.input(mut s,.Down{x,y})
+            scene.input(mut s,.Up{x,y})
+            assert s.events.len()==1 && s.events[0].action=="cancel"
+            s.events.clear()
+        }
+    }
+}
+
+test "studio report handles single filament in another slot while preserving genuine dual assignments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let raw=studio_inventory_fixture("{}","2","normal_part")?
+        let archive=zip.Archive.from_bytes(raw)?
+        let slots=object_slots(archive)?
+        assert one_studio_slot(slots)
+        slots.insert("different",Assignment{slot:1})
+        assert !one_studio_slot(slots)
+        load_document(mut s.d,Upload{name:"Slot2.3mf",bytes:move raw},false,false,false)?
+        let .Some(info)=pending_studio(s) else {assert false;return}
+        assert info.source_slot==2 && info.item_block.is_empty() && info.instances==2 && info.plates==1
+        assert info.settings.project_readable && info.attributes.instances==2
+    }
+}

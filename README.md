@@ -162,6 +162,18 @@ The app keeps the selected parts together. It tries their original XY centers, t
 
 Workspaces with shared moves use version 2 and need Build 249 or later. The app still reads version 1 and uses it for workspaces with independent histories.
 
+## Review a Studio import
+
+Choose **Open** in Prepare and select a Studio 3MF. The plate below the chooser is still your current work. Review the source units, number of build items and transforms, triangle count and skipped settings. Use **Next plate** and **Next item** to check the intended slot. Confirm with one of the available Open or pose buttons. **Cancel** keeps the current plate and history. The app reads the bytes you reviewed even if the source changes on disk.
+
+The chooser covers multi-plate files and a single plate with listed instances using one source slot, including one model in a later slot. It also catches conflicting volumes and unsupported part types. Existing Engineering Slicer projects and the separate assigned-material profile loader use their own paths. This report applies to Open and Add plate. It does not cover every Add, Replace or command-line slicing path.
+
+- **Skipped settings** counts top-level project fields and object or part metadata entries. These are inventory counts. They can include defaults. A short list names recognizable settings, such as layer height, wall loops and supports. A profile that cannot be inventoried is marked unreadable. Geometry conversion always uses fresh settings.
+- **Marked faces** counts source triangles carrying each supported diagnostic, before expanding copies. A face can have more than one mark. The current decoder reads every model file, so paint, face material properties, disabled build items or incompatible units can block the entire project.
+- **Volumes with conflicting slots** and unsupported part types affect the objects that use them. Other plates and items can remain available when Open all is blocked. A matching count alone cannot validate geometry, membership, placement or fit. Conversion and slice checks still have to pass.
+
+[Try a blocked and a convertible project](validation/everyday218/README.md#check-studio-import-diagnostics) or inspect the [CLI and MCP fields](LIVE.md#studio-import-inventory).
+
 ## Open all Studio plates
 
 In the running Mac app choose **Open** and select a multi-plate Studio 3MF. Use **Open all plates** to create a new unsaved workspace. Each source plate gets a tab in file order. Its label retains the Studio number and a short valid name when available. **Save project** writes an editable `.esplates` file. **Slice all** checks the result one plate at a time.
@@ -176,7 +188,7 @@ See the [reproducible two-plate example](validation/everyday218/README.md#import
 
 ## Open one Studio plate
 
-Use **Open** in the running app. For a Studio archive with multiple plates, choose **Previous plate** or **Next plate**, then **Open whole plate**. The chooser also handles ordinary one-slot projects with several listed items in slot 1. To isolate a component, use the item row and choose **Saved pose** or **Model axes**. Cancel keeps the existing document.
+Use **Open** in the running app. For a Studio archive with multiple plates, choose **Previous plate** or **Next plate**, then **Open whole plate**. The chooser also handles ordinary one-slot projects with a single listed item. To isolate a component, use the item row and choose **Saved pose** or **Model axes**. Cancel keeps the existing document.
 
 **Open whole plate** centers the layout as a group and keeps the relative spacing, orientations and scale. Copies of one root object with matching linear transforms share a mesh. **Process → Objects** shows the source plate, item and mesh counts, unit conversion and filament mapping. Save under a new name. This creates one editable plate.
 

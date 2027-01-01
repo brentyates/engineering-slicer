@@ -1,0 +1,103 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct StudioDiagnosticsRun {
+    blocked_source_sha256:str, settings_source_sha256:str, project_sha256:str
+    project_keys:u64, object_keys:u64, part_keys:u64
+    modifiers:u64, supports:u64, seam:u64, disabled:u64
+    mcp_identical:bool, refused_without_output:bool, control_identical:bool
+}
+
+// Keep the clean two-plate control untouched. Add nondefault process keys
+// to both variants, then give one variant four independent import hazards.
+fn studio_diagnostics_fixture(blocked:bool) -> Vec<u8> fails {zip.Error} {
+    let source=zip.Archive.from_bytes(studio_fixture()?)?
+    let out=zip.Archive.new()
+    for entry in ["[Content_Types].xml","_rels/.rels"] {
+        out.put(entry,source.bytes(entry,zip.Options.default())?,.Deflated)?
+    }
+    let settings=std.text.from_utf8(source.bytes("Metadata/model_settings.config",zip.Options.default())?) ?? ""
+    let model=std.text.from_utf8(source.bytes("3D/3dmodel.model",zip.Options.default())?) ?? ""
+    settings=settings.replace(r#"<part id="8" subtype="normal_part"/>"#,
+        r#"<metadata key="wall_loops" value="7"/><part id="8" subtype="normal_part"><metadata key="sparse_infill_density" value="65%"/></part>"#)
+    if blocked {
+        settings=settings.replace(r#"<part id="8" subtype="normal_part">"#,r#"<part id="8" subtype="modifier_part">"#)
+        model=model.replace(r#"<triangle v1="0" v2="2" v3="1"/>"#,r#"<triangle v1="0" v2="2" v3="1" paint_supports="1"/>"#)
+            .replace(r#"<triangle v1="4" v2="5" v3="6"/>"#,r#"<triangle v1="4" v2="5" v3="6" paint_seam="2"/>"#)
+            .replace("</build>",r#"<item objectid="8" printable="0"/></build>"#)
+    }
+    out.put("3D/3dmodel.model",model,.Deflated)?
+    out.put("Metadata/model_settings.config",settings,.Deflated)?
+    out.put("Metadata/project_settings.config",r#"{"layer_height":"0.12","wall_loops":"5"}"#,.Deflated)?
+    out.to_bytes()
+}
+
+fn diagnostic_counts(index:std.json.Value,blocked:bool) -> bool {
+    let settings=field(index,"settings")
+    let attrs=field(index,"attributes")
+    let keys=field(settings,"examples").encode()
+    let n=if blocked {1u64} else {0u64}
+    if !yes(settings,"project_present") || !yes(settings,"project_readable") || count(settings,"project_keys")!=2 ||
+        count(settings,"object_keys")!=1 || count(settings,"part_keys")!=1 || !keys.contains("layer_height") ||
+        !keys.contains("wall_loops") || field(settings,"modifiers").as_u64()!=.Some(n) {return false}
+    if count(attrs,"model_files")!=1 || count(attrs,"components")!=1 || count(attrs,"component_transforms")!=1 ||
+        count(attrs,"triangles")!=24 || count(attrs,"instances")!=4+n || measure(attrs,"unit_mm")!=10.0 ||
+        count(attrs,"transformed")!=4 || field(attrs,"disabled").as_u64()!=.Some(n) ||
+        field(attrs,"supports").as_u64()!=.Some(2*n) || field(attrs,"seam").as_u64()!=.Some(2*n) {return false}
+    let bridge=field(index,"items").at(2) ?? .Null
+    count(bridge,"object_id")==8 && field(bridge,"unsupported_assignment").as_bool()==.Some(blocked) &&
+        text(bridge,"reason").is_empty()!=blocked && text(attrs,"reason").is_empty()!=blocked &&
+        text(index,"all_plates_block").is_empty()!=blocked
+}
+
+fn studio_diagnostics_case(app:str,root:str,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let rejected:std.json.Value=.Null
+    for blocked in [true,false] {
+        let dir=std.path.join(root,if blocked {"blocked-settings"} else {"settings"})
+        std.sys.Fs.create_dir(dir)?
+        let input=std.path.join(dir,"Studio plates.3mf")
+        let file=std.path.join(dir,"plate.3mf")
+        let other=std.path.join(dir,"mcp.3mf")
+        let bytes=studio_diagnostics_fixture(blocked)?
+        std.sys.Fs.write_atomic(input,bytes)?
+        outcome.reason="The Studio listing missed settings, placement or unsupported attributes."
+        let listing=run(app,["studio-parts",input.clone()])?
+        let digest=text(listing.value,"source_sha256")
+        if !ready(listing) || digest.len()!=64 || !diagnostic_counts(listing.value,blocked) {return}
+        outcome.reason="MCP and CLI Studio listings differed or changed the source."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"Studio plates.3mf"}}}"#
+        if plate_tool(app,dir,request)?.encode()!=listing.value.encode() || std.sys.Fs.read(input)?!=bytes {return}
+        let cli=run(app,["studio-parts",input.clone(),"--source-plate","2","--whole-plate","true","--source-sha256",digest.clone(),"-o",file.clone()])?
+        let remote=studio_mcp(app,dir,digest,false,blocked)?
+        if blocked {
+            outcome.reason="An unsupported Studio conversion did not fail cleanly on both surfaces."
+            if cli.code==0 || cli.code>=254 || text(field(remote,"error"),"message")!=text(field(listing.value,"attributes"),"reason") ||
+                std.sys.Fs.exists(file)? || std.sys.Fs.exists(other)? || std.sys.Fs.read(input)?!=bytes {return}
+            rejected=listing.value.clone()
+            continue
+        }
+        outcome.reason="Geometry-only conversion lost the inventory or differed between MCP and CLI."
+        let blocked_digest=text(rejected,"source_sha256")
+        let saved=text(cli.value,"saved_sha256")
+        if !ready(cli) || !yes(cli.value,"saved") || saved.len()!=64 || blocked_digest.len()!=64 || digest==blocked_digest || remote.encode()!=cli.value.encode() ||
+            !diagnostic_counts(cli.value,false) || std.sys.Fs.read(file)?!=std.sys.Fs.read(other)? || std.sys.Fs.read(input)?!=bytes {return}
+        outcome.reason="Ignored Studio process settings changed the editable project or checked program."
+        let original=std.path.join(std.path.join(root,"saved"),"plate.3mf")
+        if std.sys.Fs.read(file)?!=std.sys.Fs.read(original)? {return}
+        let base=run(app,["check-project",original,"--plate","supertack"])?
+        let current=run(app,["check-project",file,"--plate","supertack"])?
+        if !ready(base) || !exact(base.value) || !ready(current) || !exact(current.value) ||
+            text(current.value,"program_sha256")!=text(base.value,"program_sha256") || count(current.value,"layers")!=30 {return}
+        outcome.program_sha256=text(current.value,"program_sha256")
+        let settings=field(rejected,"settings")
+        let attrs=field(rejected,"attributes")
+        outcome.studio_diagnostics=.Some(StudioDiagnosticsRun{blocked_source_sha256:blocked_digest,settings_source_sha256:digest,
+            project_sha256:saved,project_keys:count(settings,"project_keys"),object_keys:count(settings,"object_keys"),
+            part_keys:count(settings,"part_keys"),modifiers:count(settings,"modifiers"),supports:count(attrs,"supports"),
+            seam:count(attrs,"seam"),disabled:count(attrs,"disabled"),
+            mcp_identical:true,refused_without_output:true,control_identical:true})
+        outcome.status="passed"
+        outcome.reason=""
+    }
+}

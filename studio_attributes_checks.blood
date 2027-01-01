@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+test "studio inventory separates root placements from components and unexpanded triangles" {
+    provide {std.sys.Host} {
+        let bytes=studio_layout_fixture()?
+        let archive=zip.Archive.from_bytes(bytes)?
+        let a=studio_index(archive,bytes)?.attributes
+        assert a.model_files==1 && a.unit_mm==10.0 && a.triangles==4
+        assert a.instances==5 && a.transformed==5 && a.components==2 && a.component_transforms==2
+        assert a.disabled==0 && a.reason.is_empty()
+        let disabled=part_fixture("1","normal_part","false","")?
+        let b=studio_index(zip.Archive.from_bytes(disabled)?,disabled)?.attributes
+        assert b.instances==2 && b.transformed==1 && b.disabled==1 && b.reason.contains("disabled")
+        assert b.reason.len()<=72
+    }
+}
+
+test "studio inventory counts overlapping categories once per face across component files" {
+    provide {std.sys.Host} {
+        let archive=zip.Archive.new()
+        archive.put("3D/3dmodel.model",r#"<model unit="inch"><build><item objectid="5"/></build></model>"#,.Deflated)?
+        archive.put("3D/Objects/one.model",r#"<model unit="inch" xmlns:q="fixture">
+            <!-- <triangle paint_color="text"/> -->
+            <triangle paint_color="1" q:mmu_segmentation="2" paint_supports="2" q:paint_seam="1" q:fuzzy_skin="4" pid="0" p1="2" p2="3" p3="2"/>
+            <triangle q:paint_color="" paint_supports="" fuzzy_skin="" pid=""/>
+            <triangle paint_supports="4" q:p2="2"/>
+            </model>"#,.Deflated)?
+        archive.put("Metadata/reference.xml",r#"<model unit="meter"><triangle pid="1"/></model>"#,.Deflated)?
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let a=studio_attributes_control(archive,signal)?
+        assert a.unit_mm==25.4 && a.model_files==2 && a.instances==1 && a.triangles==3
+        assert a.color==1 && a.supports==2 && a.seam==1 && a.fuzzy==1 && a.properties==2
+        assert a.reason.contains("1 face") && !a.reason.contains("1 faces")
+    }
+}
+
+test "studio inventory and indexed decoder agree on unsupported triangle attributes" {
+    provide {std.sys.Host} {
+        for key in ["paint_color","mmu_segmentation","paint_supports","paint_seam","fuzzy_skin","pid","p1","p2","p3"] {
+            let raw=part_fixture("1","normal_part","1","$key=\"0\"")?
+            let archive=zip.Archive.from_bytes(raw)?
+            let report=studio_index(archive,raw)?.attributes
+            assert !report.reason.is_empty() && report.reason.len()<=72
+            assert report.color+report.supports+report.seam+report.fuzzy+report.properties==1
+            let model:Option<Assembly>=try assembly_mode(archive,true)
+            assert model.is_none()
+        }
+    }
+}
+
+test "studio inventory leaves absent units unknown and reports mixed units without guessing" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let archive=zip.Archive.new()
+        let empty=studio_attributes_control(archive,signal)?
+        assert empty.model_files==0 && empty.unit_mm==0.0
+        archive.put("3D/3dmodel.model","<model/>",.Deflated)?
+        assert studio_attributes_control(archive,signal)?.unit_mm==1.0
+        archive.put("3D/Objects/a.model",r#"<model unit="meter"/>"#,.Deflated)?
+        archive.put("3D/Objects/b.model",r#"<model unit="meter"/>"#,.Deflated)?
+        let mixed=studio_attributes_control(archive,signal)?
+        assert mixed.unit_mm==0.0 && mixed.reason.contains("mixed")
+        let rejected:Option<Assembly>=try assembly_mode(archive,true)
+        assert rejected.is_none()
+    }
+}
+
+test "studio inventory rejects broken XML and preserves the cancellation sentinel" {
+    provide {std.sys.Host} {
+        let archive=zip.Archive.new()
+        archive.put("3D/3dmodel.model","<model><triangle bad=", .Deflated)?
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let malformed:Option<StudioAttributes>=try studio_attributes_control(archive,signal)
+        assert malformed.is_none()
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        let _=studio_attributes_control(archive,stop) catch {
+            std.Malformed{at}=>{assert at==SLICE_CANCELLED_AT;return}
+            _=>{assert false;return}
+        }
+        assert false
+    }
+}
