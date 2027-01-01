@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 266 coverage
+## Build 267 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -20,9 +20,10 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
-| Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hidden objects still slice. A new plate can contain only the selected objects. | Print exclusion on the original plate and named groups |
+| Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hidden objects still slice. A new plate can contain only the selected objects. | Print exclusion on the original plate |
+| Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups and group spacing constraints during Arrange |
 | Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
-| Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | Named groups, visibility and exclusion from print |
+| Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | General edit locks and exclusion from print |
 | Right-click in Prepare | Object, group and plate menus on the canvas, object menu on a name, Control-click, arrow keys, Escape, drag to pan | Idle Prepare only | Compare the remaining actions and ordering with Studio |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
@@ -201,3 +202,14 @@ In another run the sidebar showed three intervals of 23.995 mm for four objects 
 In the light-mode Mac window, select parts 2, 1 and 6 on an eight-object project. Use **Isolate** above the object list. The bed should show three objects, with a reminder that Slice plate still includes all eight. Switch to Preview and check for eight objects. Return to Prepare, select the same three again and choose **Copy to new plate**. Check the new tab and use **Slice plate**. Expect just three objects. **Undo plate change** should return to the original plate with five objects still hidden. Use **Show all** under the bed.
 
 Build 266 passed this walkthrough at 1440 × 900 pt using live commands and simulated mouse clicks. A separate right-click on the second name opened its menu and Isolate left only that part visible. The [window tests](object_visibility_checks.blood) check row and recovery controls at 1120 and 1440 pt, plus a secondary click on the name. Manual comparison with Studio remains open.
+
+## Recall a selection after reopening
+
+1. In Prepare, open **Process → Objects**. Select two or more rows and press ⌘G. Cancel with Escape once, then enter a name and press Return.
+2. Select an unrelated part. Hide one member. Use **Select group** from a visible member. Check that the hidden member reappears and that the member you clicked is the anchor.
+3. Move the selection one millimeter. Check that linked copies outside it stay put. Undo. Use **Rename group…**, then **Ungroup**. Undo once to restore the name.
+4. Save and reopen the editable project. Check the name under each member and recall them in one step. Slice the plate. Check the object count in Preview. Naming a group should leave the print program unchanged.
+
+Check the right-click menu beside a long name and the keyboard shortcut at a compact window size. Compare with the user's usual Mac workflow before closing the familiarity gate.
+
+Build 267 reproduced the naming, recall and Undo flow on an eight-object plate in light mode. Simulated typing in a 1440 × 900 pt Mac window and live MCP produced the same saved input identity. The group labels appeared under objects 1, 2 and 6 in Preview and the result still showed eight objects. [Case 43](validation/everyday218/README.md#recall-a-named-selection) covers reopen, nudge and Undo on a three-object project.

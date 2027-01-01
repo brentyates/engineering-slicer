@@ -100,6 +100,14 @@ Right-click a member of a selection to keep its anchor and work on the group. Ri
 
 For a linked copy choose **Make independent** from the menu or the Objects panel. The part stays exactly where it is and keeps its settings, name and any session reload link. The copy now has a separate mesh. Replacing the other linked copies will leave it alone. Undo joins it back to the original source. Check the slice again after separating an object because the printer's object identifiers can change.
 
+### Recall a named group
+
+In **Prepare → Process → Objects**, select at least two ungrouped objects. Choose **Name group…** (⌘G), enter a name and press Return. Group names appear below the object rows. Saving an editable project keeps the membership. Each part retains its own mesh links and process overrides.
+
+Click one member and choose **Select group**. That member becomes the anchor. Hidden members reappear. You can now move the selection, align it, isolate it or copy it to another plate. Selecting a single part still lets you edit just that part. Arrange can reposition members independently.
+
+To rename, select the whole group and press ⌘G. To clear membership, choose **Ungroup** on a member. Undo restores the group. To change members, ungroup and select the new set. Each part can belong to one group per plate. Names are case-sensitive. A new individual duplicate starts ungrouped. When moving or copying between plates, an incoming group with a conflicting name gets a suffix such as “(2)”.
+
 ### Hide objects or slice a selection
 
 **Hide only changes the Prepare view.** In **Process → Objects**, click **Hide** beside a part, or select several parts and use **Isolate**. The right-click menu offers the same controls. Hidden objects no longer intercept clicks or measurement picks. Select a hidden name to reveal it, use **Show** beside a row or click **Show all** under the bed.

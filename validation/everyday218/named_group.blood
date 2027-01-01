@@ -1,0 +1,139 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NamedGroupRun {
+    name:str, members:Vec<u64>, original_program_sha256:str, grouped_program_sha256:str
+    overlap_rejected:bool, mcp_identical:bool, dissolved:bool
+}
+
+@derive(std.Json)
+struct NativeGroupRun {
+    original_input_sha256:str, named_input_sha256:str, renamed_input_sha256:str, reopened_input_sha256:str
+    recalled_parts:Vec<u64>, nudged_centers_x_mm:Vec<f64>, reopened_program_sha256:str
+    wrong_order_rejected:bool, recall_preserved_history:bool, dissolve_undo:bool
+}
+
+// Group Locator with the bridge. Its linked sibling must stay outside the
+// named selection even though it shares the same source as Locator.
+fn group_rows(rows:std.json.Value,live:bool,name:str,nudged:bool=false) -> bool {
+    if nudged {
+        if !assembly_geometry(rows,live,false,[98.0,159.0,129.0],[108.0,108.0,153.0]) {return false}
+    } else if !turn_geometry(rows,live,false) {return false}
+    for i in 0..3u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        if field(item,"selection_group").as_str()!=.Some(if i==0 {""} else {name.clone()}) {return false}
+    }
+    true
+}
+
+fn named_group_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"turn-start.3mf")
+    let first=std.path.join(dir,"locator-set.3mf")
+    let renamed=std.path.join(dir,"group.3mf")
+    let remote=std.path.join(dir,"group-mcp.3mf")
+    let free=std.path.join(dir,"dissolved.3mf")
+    let create=r#"[{"action":"group-objects","value":"2,3:Locator set"}]"#
+    let rename=r#"[{"action":"group-objects","value":"2,3:Brücke & post"}]"#
+    let both=r#"[{"action":"group-objects","value":"2,3:Locator set"},{"action":"group-objects","value":"2,3:Brücke & post"}]"#
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"turn-start.3mf","plate_actions":STEPS,"output":"group-mcp.3mf"}}}"#
+    outcome.reason="A partial group rename was accepted or left an editable project."
+    let bad=both.replace("2,3:Brücke","1,2:Brücke")
+    let refused=turn_export(app,start,bad,renamed)?
+    if refused.code==0 || refused.code>=254 || std.sys.Fs.exists(renamed)? ||
+        !plate_tool(app,dir,request.replace("STEPS",bad),true)?.is_object() || std.sys.Fs.exists(remote)? {return}
+    outcome.reason="Naming or renaming a group lost members, placement, links or overrides."
+    if !ready(turn_export(app,start,create,first)?) || !group_rows(pin_rows(app,first)?,false,"Locator set") ||
+        !ready(turn_export(app,first,rename,renamed)?) || !group_rows(pin_rows(app,renamed)?,false,"Brücke & post") {return}
+    outcome.reason="Grouping and renaming in MCP did not reproduce the saved CLI project."
+    if !plate_tool(app,dir,request.replace("STEPS",both))?.is_object() ||
+        std.sys.Fs.read(renamed)?!=std.sys.Fs.read(remote)? {return}
+    outcome.reason="Dissolving the group failed to restore the original assembly."
+    let dissolve=r#"[{"action":"select","value":"2"},{"action":"ungroup-objects","value":"2"}]"#
+    if !ready(turn_export(app,renamed,dissolve,free)?) || !group_rows(pin_rows(app,free)?,false,"") {return}
+    outcome.reason="The original assembly failed checked replay."
+    let before=run(app,["check-project",start.clone(),"--plate","supertack"])?
+    if !ready(before) || !exact(before.value) || count(before.value,"layers")!=30 {return}
+    checked(app,renamed,std.path.join(dir,"group.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Naming the selection changed the checked program."
+    if text(before.value,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.named_group=.Some(NamedGroupRun{name:"Brücke & post",members:[2,3],original_program_sha256:text(before.value,"program_sha256"),
+        grouped_program_sha256:outcome.program_sha256.clone(),overlap_rejected:true,mcp_identical:true,dissolved:true})
+    if native {spawn_native(app,mut outcome,start,"group-objects")?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn live_group_rows(peer:NativePeer,v:std.json.Value,name:str,nudged:bool=false) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if !yes(v,"ok") {return false}
+    let page=edit(peer,v,"inspect","1")
+    yes(page,"ok") && group_rows(field(page,"objects"),true,name,nudged)
+}
+
+fn check_native_group(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let path=std.path.join(std.path.parent(project) ?? "","group.3mf")
+    outcome.reason="The saved named selection did not replay from the CLI."
+    let cli=run(app,["check-project",path.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="An out-of-order naming request changed the document."
+    let pair=edit(peer,initial,"select-parts","2,3")
+    if !live_group_rows(peer,pair,"") || field(pair,"selected_parts").encode()!="[2,3]" ||
+        !pin_refusal(peer,pair,"group-objects","3,2:Locator set") {return}
+    outcome.reason="Grouping Locator and the bridge failed or changed the linked post."
+    let named=process_edit(peer,pair,"group-objects","2,3:Locator set",0)
+    if !live_group_rows(peer,named,"Locator set") {return}
+    outcome.reason="Renaming an incomplete group was allowed or changed history."
+    let mixed=edit(peer,named,"select-parts","1,2")
+    if !yes(mixed,"ok") || !pin_refusal(peer,mixed,"group-objects","1,2:Brücke & post") {return}
+    outcome.reason="The new group name did not cover both members."
+    let members=edit(peer,mixed,"select-parts","2,3")
+    let renamed=process_edit(peer,members,"group-objects","2,3:Brücke & post",0)
+    if !live_group_rows(peer,renamed,"Brücke & post") || count(renamed,"undo")!=2 {return}
+    outcome.reason="Two separate undo steps did not restore the old name and the original clean assembly."
+    let prior=edit(peer,renamed,"undo")
+    if !live_group_rows(peer,prior,"Locator set") || text(prior,"input_sha256")!=text(named,"input_sha256") {return}
+    let restored=edit(peer,prior,"undo")
+    if !live_group_rows(peer,restored,"") || text(restored,"input_sha256")!=text(initial,"input_sha256") ||
+        field(restored,"dirty").as_bool()!=.Some(false) || count(restored,"redo")!=2 {return}
+    outcome.reason="The CLI project lost group membership on reopening in the window."
+    let opened=wait_open(peer,start_open(peer,restored,"open",path))
+    if !live_group_rows(peer,opened,"Brücke & post") || text(opened,"input_sha256")!=text(renamed,"input_sha256") ||
+        field(opened,"dirty").as_bool()!=.Some(false) || field(opened,"undo").as_u64()!=.Some(0) {return}
+    outcome.reason="Recalling the bridge group did not preserve the active member, input and history."
+    let bridge=edit(peer,opened,"select","3")
+    if !yes(bridge,"ok") || field(bridge,"selected_parts").encode()!="[3]" {return}
+    let recalled=edit(peer,bridge,"select-group","3")
+    if !yes(recalled,"ok") || count(recalled,"revision")!=count(bridge,"revision")+1 ||
+        field(recalled,"selected_parts").encode()!="[3,2]" || count(recalled,"selected")!=3 {return}
+    for key in ["target","content_revision","input_sha256","undo","redo","dirty"] {
+        if field(recalled,key).encode()!=field(bridge,key).encode() {return}
+    }
+    outcome.reason="A one-millimeter nudge did not move just the recalled members or undo cleanly."
+    let moved=process_edit(peer,recalled,"nudge","x+",0)
+    if !live_group_rows(peer,moved,"Brücke & post",true) {return}
+    let back=edit(peer,moved,"undo")
+    if !live_group_rows(peer,back,"Brücke & post") || text(back,"input_sha256")!=text(opened,"input_sha256") {return}
+    outcome.reason="Ungroup did not clear both members or Undo lost the saved name."
+    let one=edit(peer,back,"select","2")
+    if !yes(one,"ok") || field(one,"selected_parts").encode()!="[2]" {return}
+    let free=process_edit(peer,one,"ungroup-objects","2",0)
+    if !live_group_rows(peer,free,"") || text(free,"input_sha256")!=text(initial,"input_sha256") {return}
+    let again=edit(peer,free,"undo")
+    if !live_group_rows(peer,again,"Brücke & post") || text(again,"input_sha256")!=text(opened,"input_sha256") ||
+        field(again,"dirty").as_bool()!=.Some(false) {return}
+    outcome.reason="The reopened group did not preserve the checked program, review and membership in Preview."
+    let verified=replay_layers(peer,again,30,mut outcome)
+    if !group_rows(field(inspect_cli_match(peer,verified,cli.value),"objects"),true,"Brücke & post") {return}
+    outcome.native_group=.Some(NativeGroupRun{original_input_sha256:text(initial,"input_sha256"),named_input_sha256:text(named,"input_sha256"),
+        renamed_input_sha256:text(renamed,"input_sha256"),reopened_input_sha256:text(opened,"input_sha256"),
+        recalled_parts:[3,2],nudged_centers_x_mm:[98.0,159.0,129.0],reopened_program_sha256:text(verified,"program_sha256"),
+        wrong_order_rejected:true,recall_preserved_history:true,dissolve_undo:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

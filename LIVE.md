@@ -430,6 +430,17 @@ Inspect the target and revision before each edit. In Prepare, send `select-parts
 
 Headless plate actions take explicit one-based numbers independent of the live selection. The first listed object anchors the merged row. Split inserts the solids there in first-face order. For example, use `[{"action":"merge-objects","value":"1,2"},{"action":"split-objects","value":"1"}]` on the [linked posts](validation/everyday218/README.md#merge-and-split-disconnected-objects). Check each plate again after editing.
 
+## Recall a named group
+
+Inspect `objects[].selection_group` in the running window. An empty string means the object is ungrouped. Use the current target and revision on every step.
+
+1. Send `select-parts` with `2,1`. Confirm the order in `selected_parts`.
+2. Send `group-objects` with `2,1:Front mounts`. Supply at least two ungrouped objects or one complete group to rename it. The first colon separates the explicit ordered numbers from the name (up to 96 UTF-8 bytes).
+3. After another selection, send `select-group` with `1`. This reveals the members, makes 1 the anchor and lists the rest in plate order. The selection is transient and adds no undo step.
+4. To dissolve the group, select one member or the entire group and send `ungroup-objects` with the active number. This clears every member's group name in one undo step.
+
+CLI and headless MCP `plate_actions` accept `group-objects` and `ungroup-objects` with explicit numbers. Check `plan.parts[].item.selection_group`. A live selection is specific to the window. Use explicit IDs for offline transforms. A named selection is separate from a `propose-group` batch of edits. [Replay the case](validation/everyday218/README.md#recall-a-named-selection).
+
 ## Inspect visibility and slice a selection
 
 Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. All current instances participate in slicing, including hidden ones. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
