@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 260 coverage
+## Build 261 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -20,8 +20,9 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Right-click in Prepare | Object, group and plate menus on the canvas, object menu on a name, Control-click, arrow keys, Escape, drag to pan | Idle Prepare only | Compare the remaining actions and ordering with Studio |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
-| Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
+| Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
@@ -48,6 +49,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
 | Keep a pair aligned | ⌘-click the two posts → Objects → Merge objects → Split to objects | Check the [three centers](validation/everyday218/README.md#merge-and-split-disconnected-objects) after reopening, then undo both edits in the original session. |
+| Separate a linked copy | Right-click a part → Make independent | Check each source count, settings, names and center. Undo and redo. Reopen and replace only the other linked copies. |
 | Reload a CAD export | Prepare → Process → Objects → Reload from disk (⌘R) or Reload all | Save to the same file in CAD, check the revised diameter and inspect both sides. Cancel and retry. Apply once, then undo. |
 | Check a CAD revision | Prepare → Process → Objects → select one → Review mesh or Review all | Compare Before and After on a revised bore. Cancel, repeat and apply. Confirm both placements, check the slice and undo once. |
 | Name a copy | Prepare → Process → Objects → select one → Rename | Confirm the other name survives. Reopen, check names and try Undo before a mesh replacement. |
@@ -59,6 +61,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 261 adds [context menus](README.md#object-shortcuts-in-prepare). In a Mac window a right-click selected a rail on the bed. A click outside on **Slice plate** dismissed the menu without starting a slice. Control-clicking the ninth object in the actuator assembly opened its menu. A concurrent agent edit was refused. After **Make independent**, the same nine objects retained their centers. The [gesture checks](context_gesture_checks.blood) cover the four-point threshold for panning. The [menu layout checks](object_menu_checks.blood) cover 1120 and 1440 point windows.
 
 Build 260 adds [Reload from disk](README.md#reload-from-disk) beside the selected part in Objects. Native and live controls both displayed the change from 8.4 to 10.8 mm at the two ends of a rail recess. Clicking the diameter located the selected instance. Reopening a project needs explicit source selection again.
 

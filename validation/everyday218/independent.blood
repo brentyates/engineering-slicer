@@ -1,0 +1,120 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct IndependentRun {
+    linked_program_sha256:str,independent_program_sha256:str,reopened_program_sha256:str
+    linked_input_sha256:str,independent_input_sha256:str,restored_input_sha256:str
+    changed_labels:u64,undo_steps:u64,mcp_identical:bool,wrong_part_rejected:bool
+    stale_rejected:bool,repeat_rejected:bool
+}
+
+fn rail_program(app:str,project:str,archive:str,hash:str) -> str
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let saved=run(app,["package-checked",project.clone(),"--plate","supertack","--expect-sha256",hash.clone(),"-o",archive.clone()])?
+    if !ready(saved) || !yes(saved.value,"saved") || text(saved.value,"program_sha256")!=hash ||
+        text(saved.value,"reopened_sha256")!=hash || text(saved.value,"archive_sha256").len()!=64 {return ""}
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(archive)?)?
+    std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+}
+
+// A duplicate instance gets label 16. The separate object needs another
+// model, settings, volume and annotation allocation, so its label is 30.
+// Preserve both full hashes and allow only this exact comment transition.
+fn changed_rail_labels(before:str,after:str) -> u64 {
+    let n=0u64
+    for line in before.lines() {
+        if line=="; OBJECT_ID: 16" {n+=1}
+        if line=="; OBJECT_ID: 30" {return 0}
+    }
+    if n!=40 || before.replace("\n; OBJECT_ID: 16\n","\n; OBJECT_ID: 30\n")!=after {return 0}
+    n
+}
+
+fn independent_geometry(peer:NativePeer,s:std.json.Value,linked:bool) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let page=edit(peer,s,"inspect","1")
+    if !yes(page,"ok") || count(s,"active_sources")!=(if linked {1u64} else {2u64}) ||
+        !rail_settings(page,"z",if linked {2u64} else {1u64}) {return false}
+    let rows=field(page,"objects")
+    for i in 0..2u64 {
+        let item=rows.at(i) ?? .Null
+        if !ruler_xyz(field(item,"size_mm"),54.0,18.0,8.0) || count(item,"triangles")!=2176 {return false}
+    }
+    true
+}
+
+fn refused_detach(peer:NativePeer,base:std.json.Value,part:str) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if field(edit(peer,base,"make-independent",part),"ok").as_bool()!=.Some(false) {return false}
+    let next=status(peer)
+    if !yes(next,"ok") {return false}
+    for key in ["target","revision","content_revision","input_sha256","active_sources","mesh_sources","selected_parts","undo","redo","dirty"] {
+        if field(next,key).encode()!=field(base,key).encode() {return false}
+    }
+    true
+}
+
+fn check_native_independent(app:str,dir:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let output=std.path.join(dir,"separate.3mf")
+    let steps=r#"[{"action":"select","value":"2"},{"action":"make-independent","value":"2"}]"#
+    outcome.reason="The linked control or CLI separation failed."
+    let before=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(before) || !exact(before.value) || count(before.value,"layers")!=40 ||
+        !ready(turn_export(app,project,steps,output)?) {return}
+    outcome.reason="The independent CLI and MCP saves differed."
+    let req=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"rails-start.3mf","plate_actions":STEPS,"output":"separate-mcp.3mf"}}}"#.replace("STEPS",steps)
+    if !plate_tool(app,dir,req)?.is_object() || std.sys.Fs.read(output)?!=std.sys.Fs.read(std.path.join(dir,"separate-mcp.3mf"))? {return}
+    outcome.reason="Checking the detached rail changed the review or differed between CLI and MCP."
+    let after=run(app,["check-project",output.clone(),"--plate","supertack"])?
+    let verify=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"separate-mcp.3mf","plate":"supertack"}}}"#
+    let remote=plate_tool(app,dir,verify)?
+    let original=text(before.value,"program_sha256")
+    let detached=text(after.value,"program_sha256")
+    if !ready(after) || !exact(after.value) || count(after.value,"layers")!=40 || !exact(remote) ||
+        text(remote,"program_sha256")!=detached || field(after.value,"review").encode()!=field(before.value,"review").encode() ||
+        field(remote,"review").encode()!=field(after.value,"review").encode() {return}
+    outcome.reason="The checked programs differed outside the expected 40 object label comments."
+    let first=rail_program(app,project,std.path.join(dir,"linked.gcode.3mf"),original) ?? ""
+    let second=rail_program(app,output,std.path.join(dir,"separate.gcode.3mf"),detached) ?? ""
+    let labels=changed_rail_labels(first,second)
+    if labels!=40 || original==detached {return}
+
+    outcome.reason="Selecting the second linked rail changed the plate or allowed an incorrect part number."
+    let selected=edit(peer,initial,"select","2")
+    if !yes(selected,"ok") || count(selected,"selected")!=2 || !independent_geometry(peer,selected,true) ||
+        text(selected,"input_sha256")!=text(initial,"input_sha256") || !refused_detach(peer,selected,"1") {return}
+    outcome.reason="Making rail 2 independent failed to retain both names, settings and poses in one edit."
+    let changed=process_edit(peer,selected,"make-independent","2",0)
+    if !yes(changed,"ok") || count(changed,"undo")!=1 || count(changed,"selected")!=2 ||
+        !independent_geometry(peer,changed,false) {return}
+    outcome.reason="An obsolete or repeated independence request was accepted."
+    let stale=edit(peer,selected,"make-independent","2")
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") ||
+        !refused_detach(peer,changed,"2") {return}
+    outcome.reason="Undo did not restore the original clean plate and its shared source."
+    let restored=edit(peer,changed,"undo")
+    if !yes(restored,"ok") || !unchecked(restored) || text(restored,"input_sha256")!=text(initial,"input_sha256") ||
+        field(restored,"dirty").as_bool()!=.Some(false) || count(restored,"redo")!=1 || !independent_geometry(peer,restored,true) {return}
+    outcome.reason="Redo did not restore separate sources or the reviewed CLI program."
+    let redo=edit(peer,restored,"redo")
+    if !yes(redo,"ok") || count(redo,"undo")!=1 || text(redo,"input_sha256")!=text(changed,"input_sha256") ||
+        !independent_geometry(peer,redo,false) {return}
+    let replay=replay_40_layers(peer,redo,mut outcome)
+    if !yes(replay,"ok") || !yes(inspect_cli_match(peer,replay,after.value),"ok") {return}
+    outcome.reason="The saved independent project lost a source, name, setting or checked toolpath on reopen."
+    let back=edit(peer,replay,"undo")
+    if !yes(back,"ok") || !unchecked(back) || text(back,"input_sha256")!=text(initial,"input_sha256") {return}
+    let opened=wait_open(peer,start_open(peer,back,"open",output))
+    if !yes(opened,"ok") || !unchecked(opened) || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || !independent_geometry(peer,opened,false) {return}
+    let checked=replay_40_layers(peer,opened,mut outcome)
+    if !yes(checked,"ok") || !yes(inspect_cli_match(peer,checked,after.value),"ok") {return}
+    outcome.independent=.Some(IndependentRun{linked_program_sha256:move original,independent_program_sha256:move detached,
+        reopened_program_sha256:text(checked,"program_sha256"),linked_input_sha256:text(initial,"input_sha256"),
+        independent_input_sha256:text(changed,"input_sha256"),restored_input_sha256:text(restored,"input_sha256"),
+        changed_labels:labels,undo_steps:count(changed,"undo"),mcp_identical:true,wrong_part_rejected:true,stale_rejected:true,repeat_rejected:true})
+    outcome.program_sha256=text(checked,"program_sha256")
+    outcome.status="passed"
+    outcome.reason=""
+}

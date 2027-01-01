@@ -92,6 +92,14 @@ For an isolated wall, use **Show** and inspect where the gap starts. On ordinary
 
 Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 
+## Object shortcuts in Prepare
+
+Right-click or Control-click a part on the plate or its name under **Process → Objects**. The menu opens at the pointer. Choose an action there, or use the arrow keys and Return. Escape or a click outside closes the menu. Drag with the right button to pan as usual.
+
+Right-click a member of a selection to keep its anchor and work on the group. Right-click another object to work on it alone. A click on empty space offers plate commands. The menus are available while Prepare is idle. An open menu holds live edits until you choose or dismiss it.
+
+For a linked copy choose **Make independent** from the menu or the Objects panel. The part stays exactly where it is and keeps its settings, name and any session reload link. The copy now has a separate mesh. Replacing the other linked copies will leave it alone. Undo joins it back to the original source. Check the slice again after separating an object because the printer's object identifiers can change.
+
 ## Reload from disk
 
 After exporting an updated STL or OBJ to the same file, go to **Prepare → Process → Objects**. Select the part and click **Reload from disk** (⌘R). Use **Reload all** to update every linked copy on this plate together. An identical file leaves history and cached layers alone. A changed file opens [the comparison](#review-a-replacement-mesh). You can apply it in one undo step or cancel. Reloading just one instance makes it independent of the other copies on Apply.

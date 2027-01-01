@@ -1,0 +1,140 @@
+namespace engineering_slicer
+
+struct MenuCommand {
+    op:str,label:str,hint:str="",value:str="",divider:bool=false
+}
+
+struct ObjectMenu {
+    open:bool=false,kind:str="",title:str="",x:f32=0.0,y:f32=0.0,
+    revision:u64=0,target:str="",selection:str="",focus:u64=0,items:Vec<MenuCommand>=[]
+}
+
+fn context_ready(s:Workbench) -> bool {
+    !s.context.open && !s.d.preview && !s.d.quit && !s.place_mode &&
+        !document_draft(s) && !cut_preview_visible(s.d) && !recovery_prompt(s) &&
+        !slice_active(s) && !jumping(s) && !s.layer_grab.active && !s.plates.renaming &&
+        !s.pending_group.is_some() && s.confirm.is_empty() && s.busy.is_empty() &&
+        s.d.choice.bytes.is_empty() && !s.d.board.items.is_empty()
+}
+
+fn menu_commands(s:Workbench,plate:bool) -> Vec<MenuCommand> {
+    let d=s.d
+    let rows=Vec.new<MenuCommand>()
+    let n=d.board.items.len()
+    if plate {
+        if n<64 {rows.push(MenuCommand{op:"add",label:"Add models…"})}
+        if plate_count(s)<PLATE_LIMIT && can_store_plate(d) {rows.push(MenuCommand{op:"plate-add",label:"Add plate…"})}
+        if n>1 {
+            rows.push(MenuCommand{op:"select-parts",value:"all",label:"Select all",hint:"⌘A",divider:true})
+            if !multi(s) {rows.push(MenuCommand{op:"arrange",label:"Arrange objects"})}
+        }
+        rows.push(MenuCommand{op:"bed",label:"View whole plate",divider:true})
+        rows.push(MenuCommand{op:"top",label:"Top view",hint:"1"})
+        rows.push(MenuCommand{op:"iso",label:"Isometric view",hint:"0"})
+        return move rows
+    }
+    let group=multi(s)
+    let ids=shell_object_ids(s)
+    if !group {
+        rows.push(MenuCommand{op:"fit-object",label:"Zoom to object"})
+        rows.push(MenuCommand{op:"name-start",label:"Rename…"})
+        rows.push(MenuCommand{op:"edit-process",label:"Edit object settings…"})
+    }
+    rows.push(MenuCommand{op:"move-tool",label:if group {"Move selection"} else {"Move"},hint:"M",divider:!group})
+    if can_turn_selection(s) || (!group && can_pose_part(d)) {
+        rows.push(MenuCommand{op:"edit-rotation",label:if group {"Rotate selection"} else {"Rotate"},hint:"R"})
+    }
+    if !group {
+        rows.push(MenuCommand{op:"edit-transform",label:"Scale",hint:"S"})
+        if can_pose_part(d) {rows.push(MenuCommand{op:"list-faces",label:"Lay on face",hint:"F"})}
+    }
+    if mirror_available(s) {rows.push(MenuCommand{op:"mirror-tool",label:"Mirror…"})}
+    if !group && can_cut(d) {rows.push(MenuCommand{op:"edit-cut",label:"Cut…"})}
+    if measure_ready(s) {rows.push(MenuCommand{op:"measure-tool",label:"Measure",hint:"U"})}
+    if !group && n<64 {
+        rows.push(MenuCommand{op:"duplicate",label:"Add copy and fit",divider:true})
+        if can_replace_model(d) {rows.push(MenuCommand{op:"edit-grid",label:"Arrange copies in grid…"})}
+    }
+    if !group && can_make_independent(d) {
+        rows.push(MenuCommand{op:"make-independent",value:ids.clone(),label:"Make independent"})
+    }
+    if transfer_ready(d) {
+        if !group {rows.push(MenuCommand{op:"split-objects",value:ids.clone(),label:"Split to objects"})}
+        else if shell_settings_match(d,s.group) {
+            rows.push(MenuCommand{op:"merge-objects",value:ids.clone(),label:"Merge objects",divider:true})
+        }
+        if plate_count(s)>1 && show_plate_strip(s) {rows.push(MenuCommand{op:"transfer-open",label:"Transfer to plate…"})}
+    }
+    if !group && can_replace_model(d) {
+        let source=reload_info(d)
+        if source.available {
+            rows.push(MenuCommand{op:"reload",label:"Reload from disk",hint:"⌘R",divider:true})
+            if source.copies>1 {rows.push(MenuCommand{op:"reload-source",label:"Reload all ${source.copies} copies"})}
+        }
+        rows.push(MenuCommand{op:"preview-replace",label:"Review replacement…",divider:!source.available})
+        let count=source_count(d,d.board.items[d.active].source)
+        if count>1 {rows.push(MenuCommand{op:"preview-replace-source",label:"Review all $count copies…"})}
+    }
+    if group {
+        rows.push(MenuCommand{op:"select",value:"${d.active+1}",label:"Keep only #${d.active+1} selected",divider:true})
+    } else if n>1 {rows.push(MenuCommand{op:"remove",label:"Delete object",divider:true})}
+    move rows
+}
+
+// Capture the action list with the target. Menu picks never accept an
+// arbitrary operation string or a different selection at dispatch time.
+fn open_context(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if !context_ready(s) || a.revision!=s.revision {return}
+    let parts=a.value.split(",")
+    if parts.len()!=3 {return}
+    let n=std.num.parse_u64(parts[0]) ?? std.u64.MAX
+    if n>s.d.board.items.len() {return}
+    let x=std.num.parse_u64(parts[1]) ?? 0
+    let y=std.num.parse_u64(parts[2]) ?? 0
+    if n>0 {
+        if !in_group(selected_parts(s),n) {
+            if !(desktop_action(mut s,LiveAction{action:"select",value:"$n",revision:s.revision},false) ?? false) {return}
+        }
+        s.page=2
+        s.search_text=""
+        s.setup_panel=""
+        s.show_changes=false
+    }
+    s.button=0
+    s.context_press=ContextPress{}
+    let kind=if n==0 {"plate"} else if multi(s) {"selection"} else {"object"}
+    let title=if n==0 {"Plate ${current_plate(s)}"} else if multi(s) {"${s.group.len()} objects selected"}
+        else {"#$n    ${ellipsis(s.d.board.items[n-1].name,18)}"}
+    s.revision+=1
+    s.context=ObjectMenu{open:true,kind:move kind,title:move title,x:x.to_f32(),y:y.to_f32(),
+        selection:shell_object_ids(s),target:live_target(s),revision:s.revision,items:menu_commands(s,n==0)}
+}
+
+fn context_choice(mut s:Workbench,a:LiveAction) -> Option<LiveAction> {
+    let op=a.action
+    if op=="pause" || op=="request-close" {
+        s.context=ObjectMenu{}
+        return .Some(LiveAction{action:op.clone()})
+    }
+    let m=s.context
+    if m.revision!=s.revision || m.target!=live_target(s) || m.selection!=shell_object_ids(s) {
+        s.context=ObjectMenu{}
+        s.revision+=1
+        return .None
+    }
+    if op=="context-down" || op=="context-up" {
+        let count=m.items.len()
+        s.context.focus=if op=="context-down" {if m.focus>=count {1u64} else {m.focus+1}}
+            else if m.focus<=1 {count} else {m.focus-1}
+        return .None
+    }
+    let n=if op=="context-enter" {m.focus} else if op=="context-pick" {std.num.parse_u64(a.value) ?? 0} else {0u64}
+    if n==0 && op!="context-dismiss" {return .None}
+    let command:Option<LiveAction>=if n>0 && n<=m.items.len() {
+        let item=m.items[n-1]
+        .Some(LiveAction{action:item.op.clone(),value:item.value.clone()})
+    } else {.None}
+    s.context=ObjectMenu{}
+    s.revision+=1
+    move command
+}

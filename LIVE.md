@@ -10,6 +10,12 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find orientation
 ```
 
+## Respect an open object menu
+
+Status reports `context_menu` as `object`, `selection`, `plate` or an empty string. Right-clicking another part can change the selection. While a menu is open, only status and inspection are available to live clients. Read the current target, revision and selected parts again after it closes.
+
+To separate a linked copy, select it and check `objects[].source_instances` in the corresponding inspection page. Send `make-independent` with its number. The equivalent offline `plate_actions` sequence is `[{"action":"select","value":"2"},{"action":"make-independent","value":"2"}]`. The operation rejects an unlinked mesh, a mismatched number or a multiselection. The session reload link still points to the same file until another replacement is applied.
+
 ## Inspect a layer interval
 
 After slicing, send `layer-view` with `range=5,10` and the latest target and revision. Status includes `layer_floor`, `layer` and `layer_single`. Both endpoints are positive, one-based integers. A range with equal endpoints keeps both handles available. Only `single` locks them together. Set `deposit` to a move number. Changing just the lower bound retains this marker. A different top layer clears it. During a user drag, read status and wait until the gesture ends before editing. Refresh the revision.
@@ -165,6 +171,7 @@ A processed request does not imply that project checks passed.
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
 | plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Check `undo_with_plate` and `redo_with_plate` before undo or redo. |
 | open, add, plate-add | Local CLI only. Pass a file path. Open accepts .esplates and refuses to replace unsaved edits. Use plate-add for a separate model or 3MF tab. Studio multi-plate choice stays with the user. |
+| make-independent | Select a single linked instance in Prepare first. Supply its current one-based object number as the value. This forks that mesh in one undo step. Recheck after applying. |
 | reload, reload-source | Review a bound STL or OBJ from this session. No value or path. Select one instance first. Append -start to queue without waiting. |
 | preview-replace, preview-replace-source | Local CLI only. Stage the single or linked mesh revision for review in the window. The import finishing does not apply the edit. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |

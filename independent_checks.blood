@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+test "independent copy keeps placement and raw spool exact through edit, recovery and 3MF" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        s.d.active=1
+        assert transform_part(mut s.d,"percent=80,rotate=90,x=70,y=94")?
+        assert rename_object(mut s.d,"Second bracket")?
+        assert set_object_process(mut s.d,"walls=4,infill=32.5")?
+        let before=input_identity(s.d)
+        let disk=s.d.board.assets[0].disk.clone()
+        let item=s.d.board.items[1].clone()
+        let settings=std.json.encode(s.d.job)
+        let original=shell_points(s.d,1)
+        let count=s.d.undo.len()
+        slice_plate(mut s.d)?
+        let raw=s.d.spool.clone()
+        assert !raw.is_empty() && !can_make_independent(s.d)
+        assert !make_independent(mut s.d,"2")? && std.bytes.eq(raw.view_of(),s.d.spool.view_of())
+        s.d.preview=false
+        assert make_independent(mut s.d,"2")?
+        let after=input_identity(s.d)
+        assert after!=before && s.d.active==1 && s.d.undo.len()==count+1 && s.d.layers.is_empty()
+        assert s.d.board.assets.len()==2 && source_count(s.d,0)==2 && source_count(s.d,1)==1
+        assert s.d.board.assets[1].disk.path==disk.path && s.d.board.assets[1].disk.sha256==disk.sha256
+        assert s.d.plan.parts[1].item.source==1 && s.d.board.items[1].source==1
+        item.source=1
+        assert std.json.encode(s.d.board.items[1])==std.json.encode(item) && std.json.encode(s.d.job)==settings
+        assert same_shell_points(shell_points(s.d,1),original)
+        assert !make_independent(mut s.d,"2")?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==after && mesh_usage(restored).active_sources==2
+        history(mut restored,true)?
+        assert input_identity(restored)==before && mesh_usage(restored).active_sources==1
+        history(mut restored,false)?
+        assert input_identity(restored)==after && mesh_usage(restored).active_sources==2
+        let archive=model_archive(s.d.board,s.d.plan,s.d.job)?
+        slice_plate(mut s.d)?
+        assert std.bytes.eq(raw.view_of(),s.d.spool.view_of())
+        load_document(mut s.d,Upload{name:"three.3mf",bytes:move archive},false,false,false)?
+        assert s.d.board.assets.len()==2 && s.d.board.items[0].source==s.d.board.items[2].source
+        assert s.d.board.items[1].source!=s.d.board.items[0].source && s.d.board.items[1].name=="Second bracket"
+        assert s.d.board.items[1].walls==4 && s.d.board.items[1].density==0.325
+        assert same_shell_points(shell_points(s.d,1),original)
+        slice_plate(mut s.d)?
+        assert std.bytes.eq(raw.view_of(),s.d.spool.view_of())
+    }
+}
+
+test "independent copy isolates a linked replacement and preserves the redo branch on rejection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let opts=arguments(["studio",path.clone(),"--machine","x1c","--plate","supertack","--orientation","z","--copies","3"])?
+        let s=Workbench{d:workspace_for(path,opts)?}
+        let initial=input_identity(s.d)
+        assert make_independent(mut s.d,"1")?
+        let forked=input_identity(s.d)
+        let points=shell_points(s.d,0)
+        s.d.active=1
+        replace_model(mut s.d,Upload{name:"step.obj",bytes:std.sys.Fs.read("examples/step.obj")?},true)?
+        assert same_shell_points(shell_points(s.d,0),points)
+        assert s.d.board.items[1].name=="step.obj" && s.d.board.items[2].name=="step.obj"
+        assert s.d.board.items[1].source==s.d.board.items[2].source && s.d.board.items[1].source!=s.d.board.items[0].source
+        history(mut s.d,true,2)?
+        assert input_identity(s.d)==initial && s.d.active==0 && s.d.redo.len()==2
+        for invalid in ["","0","01","01.0","2","1,2","all"," 1","1 ","65"] {
+            assert !make_independent(mut s.d,invalid)?
+        }
+        let size=s.d.board.assets[0].faces.len()
+        assert !fits_mesh_budget(s.d,size,2*size-1) && fits_mesh_budget(s.d,size,2*size)
+        s.d.job.experimental=true
+        assert !make_independent(mut s.d,"1")?
+        s.d.job.experimental=false
+        assert input_identity(s.d)==initial && s.d.redo.len()==2 && s.d.undo.is_empty()
+        history(mut s.d,false)?
+        assert input_identity(s.d)==forked && s.d.board.items[0].source!=s.d.board.items[2].source
+        history(mut s.d,true)?
+        assert make_independent(mut s.d,"1")?
+        assert input_identity(s.d)==forked && s.d.redo.is_empty() && s.d.board.assets.len()==2
+    }
+}
+
+test "independent copy agrees between plate actions, MCP and the native edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let steps=r#"[{"action":"select","value":"2"},{"action":"make-independent","value":"2"}]"#
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let plan=arrange(board.assets,board.items,job)?
+        s.d.active=1
+        assert make_independent(mut s.d,"2")?
+        assert model_archive(board,plan,job)?==model_archive(s.d.board,s.d.plan,s.d.job)?
+        let root=std.path.resolve(".")?
+        assert tools_list().contains(r#""make-independent""#)
+        let req=r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","machine":"x1c","orientation":"z","plate":"supertack","copies":2,"plate_actions":STEPS}}}"#.replace("STEPS",steps)
+        let result=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let parts=result.get("structuredContent")?.get("plan")?.get("parts")?
+        assert parts.len()==2
+        for i in 0..2u64 {
+            let p=parts.at(i)?
+            assert p.get("item")?.get("source")?.as_u64()==.Some(i)
+            assert p.get("label_id")?.as_u64()==.Some(plan.parts[i].label_id)
+            assert std.num.parse_f64(p.get("center_x")?.encode())?==plan.parts[i].center_x
+            assert std.num.parse_f64(p.get("center_y")?.encode())?==plan.parts[i].center_y
+        }
+        let wrong=req.replace(r#""select","value":"2""#,r#""select","value":"1""#)
+        assert rpc(wrong,root).contains(r#""isError":true"#)
+        assert rpc(req.replace(r#""copies":2"#,r#""copies":1"#),root).contains(r#""isError":true"#)
+    }
+}
+
+test "independent copy handles a full plate and compacts the unreachable redo assets" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/step.obj"
+        let opts=arguments(["studio",path.clone(),"--machine","x1c","--plate","supertack","--orientation","z","--copies","64"])?
+        let d=workspace_for(path,opts)?
+        let initial=d.plan.parts.clone()
+        for i in 1..64u64 {
+            d.active=i
+            assert make_independent(mut d,"${i+1}")?
+            assert d.board.assets.len()==i+1 && source_count(d,0)==64-i
+        }
+        d.active=0
+        assert !can_make_independent(d) && d.undo.len()==HISTORY_LIMIT
+        for i in 0..64u64 {assert matrix(initial[i])==matrix(d.plan.parts[i])}
+        history(mut d,true,HISTORY_LIMIT)?
+        assert d.redo.len()==HISTORY_LIMIT && mesh_usage(d).active_sources==64-HISTORY_LIMIT
+        d.active=63
+        assert make_independent(mut d,"64")?
+        assert d.redo.is_empty() && d.board.assets.len()==65-HISTORY_LIMIT
+        assert d.plan.parts[63].item.source==d.board.items[63].source
+        assert source_count(d,d.board.items[63].source)==1
+    }
+}

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 260 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 261 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v34`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifteen fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v35`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifteen fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -203,13 +203,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening twenty-six isolated native windows in sequence with the compiled slicer from Build 260 or later.
+On a logged-in Mac, opt in to opening twenty-seven isolated native windows in sequence with the compiled slicer from Build 261 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow) and [measurement](#measure-two-placed-posts) cases without opening windows. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow) and [measurement](#measure-two-placed-posts) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -246,6 +246,12 @@ The [merge and split case](shells.blood) starts from the imported Studio plate b
 The window selects posts 1 and 2. A merge request in reverse order must fail without changing the selection or document. Merging in order should select one object spanning 72 × 20 × 6 mm. Splitting it must select two independent objects at the original positions. One undo restores the merged input. A second undo restores the clean plate and the original source link.
 
 CLI and MCP must save byte-identical editable files at each step. Both reopen and check their respective files at each step. Both start the split by reopening the merged file. The window slices and checks 30 layers after each edit and again after reopening the split file. Each program and review must match the corresponding CLI check. The merged and split programs can order toolpaths differently. Read `shells` on case 27 (zero-based) for the input and program digests, layer counts and undo depth.
+
+### Make one rail independent
+
+The [independent-copy case](independent.blood) starts with two linked rails. The second is named Drive rail & guide and has four walls and 32.5% infill. Select part 2, send `make-independent` with value `2`, undo and redo. The window must preserve positions, dimensions, names, per-object settings and the skirt. Wrong selections, stale revisions and a second attempt on the detached rail must fail without editing the plate. Undo restores the original input digest and linked source. Redo and reopening the saved 3MF both give two independent sources.
+
+CLI and headless MCP must save identical editable projects. The independent plate must reproduce the same review and complete program digest in CLI, MCP and the window, including after reopening. Compare the original and independent printer programs separately. Creating a new source assigns the second rail object label 30 in place of 16. Exactly 40 `; OBJECT_ID` comments change, one per layer. All other bytes must match. Read both full program digests and the changed comment count in `cases[36].independent`.
 
 ### Review linked rails with unchanged dimensions
 
@@ -419,4 +425,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 36 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, fourteen passing cases and twenty skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 37 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, fourteen passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
