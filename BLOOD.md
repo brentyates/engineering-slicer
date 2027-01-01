@@ -2,6 +2,14 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 208
+
+On the same M4 Max and Blood 0.0.28 toolchain, a four-job incremental release build after adjusting the preview layout took 4.175 s. The native suite with four workers, installed Studio profiles, the private fixture kit and the fascia model ran 827 tests in 30.119 s with verdict caching off and no failures. Timing includes compilation and is a single observation. The private files are excluded from the public repository. Use the commands below for a local run.
+
+[Move-by-move validation](validation/preview208/README.md) checked all 10,698 rail deposits against the packaged program. Reusing the emitter's stroke counter adds one count per layer. The cursor stores array offsets without copying the path geometry. Seeking scans from the start of the layer, so seek cost can still grow with move count. Interactive frame times have not been measured.
+
+A separate 614-layer local part reproduced the previous program digest. On layer 563 the agent navigated from the first support move through move 612 to the last sparse infill at move 1,224. A request for 1,225 was refused without a revision change. Returning to the edge warning restored the full layer. The warning remains unresolved.
+
 ## Build 207
 
 The test machine was an Apple M4 Max with 128 GiB RAM on arm64 macOS 27.2. The compiler was Blood 0.0.28, with the packages pinned in [package.lock](package.lock). Installed Studio 02.08.02.61 supplied local profile resources. The main checkout's incremental release build took 12.451 s with four compiler jobs. Compilation costs are separate from the following slicer measurements.

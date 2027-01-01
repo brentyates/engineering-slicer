@@ -31,7 +31,8 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move XY** switches to a top view for positioning.
 2. Choose **Objects → duplicate**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
-4. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
+4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
+5. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
 ## Use an agent
 

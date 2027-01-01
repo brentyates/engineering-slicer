@@ -33,7 +33,10 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Jump to the largest span change or increase in isolated wall length when the corresponding target exists and placement checks pass. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
-| difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. |
+| difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
+| deposit | One-based extrusion move in this preview layer. Use the current revision. |
+| deposit-prev, deposit-next | Step one extrusion backward or forward. From the full layer, next starts at the first move and prev backs up from the end. |
+| full-layer | Remove the move marker and restore every path on this layer. |
 | set | One assignment such as walls=3, infill=25 (percent), height=0.20 (mm), top-shell=4, bottom-shell=3 or speed-limit=60 |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
@@ -46,6 +49,8 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | prepare, slice, prepare-project, check-project, apply-motion-limits, preflight | Prepare, preview or review the plate |
 | fit, bed, top, front, left, right, zin, zout | Camera controls |
 | next, prev, type, flow, speed, seams, travel, retract, contact, wall-layer, outline-layer | Inspect toolpaths and available warnings |
+
+In a single-spool preview, read `state.deposits` for the number of extrusion moves on the current layer. A value of zero means stepping is unavailable. `state.deposit` is zero for a full layer or the one-based selected move. Supply a revision for all move actions. `slicer_inspect` also returns `deposit_detail` with the part number, feature, motion, seam flag, planned endpoints, length and width in mm. The moving part may differ from the selected object. Endpoint coordinates use the plate frame. X1C G-code Y is 2 mm lower. Selecting a move changes the view and revision, leaving undo and export approval alone. [Example and validation](validation/preview208/README.md).
 
 Read `objects[].process` in `slicer_inspect` for the effective wall count, infill percentage and per-field override flags. The short status always shows plate defaults. When `process_pending` is true, allow the user to finish editing in the window. A committed change consumes one undo step, invalidates the slice and clears the prior review. After slicing, `objects[].usage` reports planned material volumes and peak infill layer. A missing usage record means no current measurements. `focused_object` is one-based or zero for a general camera view. See the [two-rail example](validation/process207/README.md).
 

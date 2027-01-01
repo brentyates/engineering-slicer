@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+// One-based ordinal in emit_transfer order. Zero shows the complete layer.
+// Keep the two array offsets so neither painting nor inspection has to seek.
+@derive(Copy)
+struct PreviewCursor { number:u64=0, object_index:u64=0, line_index:u64=0 }
+
+@derive(std.Json)
+struct DepositInfo {
+    number:u64, part:u64, feature:str, motion:str, seam:bool
+    from_mm:XY, to_mm:XY, length_mm:f64, width_mm:f64
+}
+
+fn deposit_count(d:Desk) -> u64 {
+    if !d.preview || d.plan.tools.preview_only || d.current>=d.layers.len() {return 0}
+    d.layers[d.current].deposits
+}
+
+fn seek_deposit(mut d:Desk,n:u64) -> bool {
+    if n==0 || n>deposit_count(d) {return false}
+    let ordinal=0u64
+    let plate=d.layers[d.current]
+    for k in 0..plate.objects.len() {
+        let obj=plate.objects[k]
+        for j in 0..obj.lines.len() {
+            if obj.lines[j].dry {continue}
+            ordinal+=1
+            if ordinal==n {
+                d.cursor=PreviewCursor{number:n,object_index:k,line_index:j}
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn step_deposit(mut d:Desk,op:str,n:u64) -> bool {
+    let count=deposit_count(d)
+    if count==0 {return false}
+    let at=d.cursor.number
+    if op=="full-layer" {d.cursor=PreviewCursor{};return true}
+    if op=="deposit-prev" {
+        let end=if at==0 {count} else {at}
+        if end<=1 {return false}
+        return seek_deposit(mut d,end-1)
+    }
+    if op=="deposit-next" {return seek_deposit(mut d,at+1)}
+    if op=="deposit" {return seek_deposit(mut d,n)}
+    false
+}
+
+fn deposit_info(d:Desk) -> Option<DepositInfo> {
+    let c=d.cursor
+    if c.number==0 || c.number>deposit_count(d) {return .None}
+    let layer=d.layers[d.current].objects[c.object_index]
+    let line=layer.lines[c.line_index]
+    let length=dist(line.a,line.b)
+    let motion="G1"
+    if line.arc!=0 {
+        let arc=layer.arcs[line.arc.to_u64()-1]
+        length=arc.radius*arc.sweep.abs()
+        motion=if arc.sweep<0.0 {"G2"} else {"G3"}
+    }
+    let width=stroke_width(d.job,line.kind,d.current,d.plan.parts[layer.part].layers,path_width(line,layer.solid_width))
+    .Some(DepositInfo{number:c.number,part:layer.part+1,feature:label(line.kind),motion:move motion,seam:line.seam,
+        from_mm:line.a,to_mm:line.b,length_mm:length,width_mm:width})
+}
+
+// Apply identical boundaries to deposits, travel estimates and seam overlays.
+fn visible_lines(c:PreviewCursor,k:u64,layer:Layer) -> u64 {
+    if c.number==0 || k<c.object_index {return layer.lines.len()}
+    if k==c.object_index {return c.line_index+1}
+    0
+}
+
+fn deposit_marker(mut canvas:Canvas,cam:Viewport,d:Desk) {
+    let c=d.cursor
+    let obj=d.layers[d.current].objects[c.object_index]
+    let line=obj.lines[c.line_index]
+    let p=screen_point(cam,line.b.x,line.b.y)
+    let unit=canvas.width.to_f64()/1440.0
+    view_stroke(mut canvas,cam,line,obj.arcs,5.0*unit,0xffffff)
+    stroke(mut canvas,p,p,24.0*unit,0x101a21)
+    stroke(mut canvas,p,p,17.0*unit,0xffe476)
+    stroke(mut canvas,p,p,7.0*unit,0x101a21)
+}
+
+// The strict byte verdict is already known. Link its supplemental locator
+// to a drawing only if every positive extrusion on this layer lines up.
+// In particular, a rounded zero E can shift ordinals after that move.
+fn comparison_cursor(d:Desk,program:[u8]) -> PreviewCursor {
+    let diff=d.difference
+    let none=PreviewCursor{}
+    if diff.layer==0 || diff.layer>d.layers.len() || diff.index==0 || diff.actual_move.is_empty() ||
+        d.machine!="x1c" || d.plan.tools.preview_only {return none}
+    let spans=layer_spans(program)
+    if diff.layer>spans.len() {return none}
+    let span=spans[diff.layer-1]
+    let bytes=program[span.begin..span.end]
+    let scan=DepositionCursor{}
+    let plate=d.layers[diff.layer-1]
+    let found=none
+    let n=0u64
+    for k in 0..plate.objects.len() {
+        let obj=plate.objects[k]
+        for j in 0..obj.lines.len() {
+            let line=obj.lines[j]
+            if line.dry {continue}
+            if !next_deposition(bytes,mut scan) {return none}
+            let row=bytes[scan.begin..scan.end]
+            let w=motion_words(row[2..])
+            let end=printed_point(line.b,2.0)
+            let op=if line.arc==0 {49u8} else if obj.arcs[line.arc.to_u64()-1].sweep<0.0 {50u8} else {51u8}
+            if row[1]!=op || w.malformed || !w.has_x || !w.has_y ||
+                micron(w.x.to_f64())!=micron(end.x) || micron(w.y.to_f64())!=micron(end.y) {return none}
+            n+=1
+            if n==diff.index && std.bytes.eq(row,diff.actual_move) {
+                found=PreviewCursor{number:n,object_index:k,line_index:j}
+            }
+        }
+    }
+    if n!=plate.deposits || next_deposition(bytes,mut scan) {return none}
+    found
+}

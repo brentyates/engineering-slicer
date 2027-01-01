@@ -1,0 +1,94 @@
+namespace engineering_slicer
+
+test "preview cursor clips all overlays and rejects invalid or stale edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?}
+        let first=LiveAction{action:"deposit",value:"1",revision:1}
+        assert !desktop_action(mut s,first,true)?
+        for raw in [r#"{"action":"deposit"}"#,r#"{"action":"deposit","value":"0"}"#,r#"{"action":"deposit","value":"1.2"}"#,r#"{"action":"full-layer","value":"1"}"#] {
+            let rejected:Option<LiveAction>=try parse_live_step(std.json.Value.parse(raw)?,1)
+            assert rejected.is_none()
+        }
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert !desktop_action(mut s,first,true)?
+        assert !desktop_action(mut s,LiveAction{action:"deposit",value:"3"},true)?
+        let count=deposit_count(s.d)
+        assert count>2 && !desktop_action(mut s,LiveAction{action:"deposit",value:"${count+1}",revision:2},true)?
+        s.d.show_seams=true
+        s.d.show_travel=true
+        s.d.show_retract=true
+        let full=render_frame(s.d)
+        let next=parse_live_step(std.json.Value.parse(r#"{"action":"deposit-next"}"#)?,2)?
+        assert desktop_action(mut s,next,true)?
+        assert s.d.cursor.number==1 && s.d.cursor.object_index==0
+        assert !desktop_action(mut s,LiveAction{action:"deposit-prev"},false)?
+        assert s.revision==3 && !s.dirty && s.d.undo.is_empty()
+        let partial=render_frame(s.d)
+        assert !std.bytes.eq(partial,full)
+        // A future object must not leak travels, seams or paths into the frame.
+        let k=s.d.current
+        let later=s.d.layers[k].objects[1].lines.clone()
+        assert !later.is_empty()
+        s.d.layers[k].objects[1].lines.clear()
+        assert std.bytes.eq(partial,render_frame(s.d))
+        s.d.layers[k].objects[1].lines=move later
+        assert desktop_action(mut s,LiveAction{action:"deposit",value:"$count",revision:3},true)?
+        assert s.d.cursor.object_index==1 && !desktop_action(mut s,LiveAction{action:"deposit-next"},false)?
+        assert desktop_action(mut s,LiveAction{action:"full-layer"},false)?
+        assert std.bytes.eq(full,render_frame(s.d))
+        assert desktop_action(mut s,LiveAction{action:"deposit-prev"},false)?
+        assert live_summary(s).deposit==count-1
+        assert desktop_action(mut s,LiveAction{action:"next"},false)?
+        assert deposit_info(s.d).is_none() && s.d.cursor.number==0
+        assert desktop_action(mut s,LiveAction{action:"deposit-next"},false)?
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        assert deposit_count(s.d)==0 && s.d.cursor.number==0 && s.d.undo.len()==1
+    }
+}
+
+test "preview cursor follows every X1C rail deposit in the saved program including reversed part order and arcs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let edits=r#"[{"part":1,"rotate":0,"scale":1,"x":-41.75,"y":-22.25},{"part":2,"rotate":0,"scale":1,"x":30.25,"y":5.75}]"#
+        let local=r#"[{"part":2,"walls":4,"density":0.325}]"#
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack","--edits",edits,"--overrides",local,"--limit-flow","true","--limit-wipes","true"])?)?
+        slice_plate(mut d)?
+        let scripts=x1c_scripts()?
+        let before=preview_archive(d,scripts)?
+        let file=checked_plate(before.clone())?
+        assert hex_digest(std.crypto.sha256(file))=="8F40F4DD5D5BF1D93975C20A0D56719F0F1D56E2D52FE5617F5CEE7AAF62E129"
+        let spans=layer_spans(file)
+        assert spans.len()==40
+        let total=0u64
+        let arcs=0u64
+        let reversed=false
+        for i in 0..spans.len() {
+            d.current=i
+            let offset=spans[i].begin
+            let count=0u64
+            while offset<spans[i].end {
+                let end=std.num.min(spans[i].end,std.bytes.find(file,offset,spans[i].end,"\n"))
+                let row=file.view_of()[offset..end]
+                offset=end+1
+                if row.len()<4 || row[0]!=71 || row[1]<49 || row[1]>51 || row[2]!=32 {continue}
+                let w=motion_words(row[3..])
+                if !w.has_x || !w.has_y || !w.has_e || w.e<=0.0 {continue}
+                count+=1
+                assert seek_deposit(mut d,count)
+                let .Some(p)=deposit_info(d) else {assert false;return}
+                assert p.number==count && p.part==if w.x<120.0f32 {1u64} else {2u64}
+                if p.part==2 && count==1 {reversed=true}
+                assert (p.to_mm.x-w.x.to_f64()).abs()<0.00052
+                assert (p.to_mm.y-2.0-w.y.to_f64()).abs()<0.00052
+                assert p.motion==if row[1]==49 {"G1"} else if row[1]==50 {"G2"} else {"G3"}
+                if row[1]!=49 {arcs+=1}
+            }
+            assert count==deposit_count(d)
+            total+=count
+        }
+        assert total==d.stats.strokes && arcs==d.stats.arc_moves && arcs>0 && reversed
+        assert std.bytes.eq(before,preview_archive(d,scripts)?)
+    }
+}
