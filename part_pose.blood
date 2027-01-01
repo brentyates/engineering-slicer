@@ -1,0 +1,145 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct FaceReview {
+    part:u64=0, manual:bool=false, pick:FacePick=FacePick{}, choices:Vec<FlatChoice>=[]
+    size_mm:V=origin3(), warning:str="", axis:str="z", degrees:str="45"
+}
+
+fn can_pose_part(d:Desk) -> bool {
+    can_replace_model(d) && !d.plan.tools.preview_only && d.board.items[d.active].filament==1
+}
+
+fn rotation_input(value:str) -> (str,f64) fails {std.Malformed} {
+    let fields=value.split(",")
+    if value.len()>48 || fields.len()!=2 || !among(["x","y","z"],fields[0]) {fail std.Malformed{at:0}}
+    let degrees=std.num.parse_f64(fields[1])?
+    if !(degrees.abs()>=0.001 && degrees.abs()<360.0) {fail std.Malformed{at:0}}
+    (fields[0].clone(),degrees)
+}
+
+// Reclassify sub-micron triangles exactly as an editable 3MF reopen does.
+// A rigid change of basis can both split and merge micron-grid keys.
+// Never discard a facet or weaken the edge-pairing checks to get a fit.
+fn reindex_pose(move mesh:Mesh) -> Mesh fails {std.Malformed} {
+    let reindex= !mesh.fine.is_empty()
+    if !reindex {
+        for t in mesh.faces {
+            if same_vertex(t.a,t.b) || same_vertex(t.b,t.c) || same_vertex(t.c,t.a) {reindex=true;break}
+        }
+    }
+    if !reindex {return move mesh}
+    if !mesh.shell_ends.is_empty() || !paired_source(mesh) {fail std.Malformed{at:0}}
+    let faces=move mesh.faces
+    let fine=move mesh.fine
+    mesh.faces=Vec.with_capacity<Tri>(faces.len())
+    mesh.fine=[]
+    mesh.skipped-=std.num.min(mesh.skipped,fine.len())
+    mesh.lo=V{x:1e9,y:1e9,z:1e9}
+    mesh.hi=V{x: -1e9,y: -1e9,z: -1e9}
+    for i in 0..faces.len()+fine.len() {
+        let t=if i<faces.len() {faces[i]} else {fine[i-faces.len()]}
+        if same_vertex(t.a,t.b) || same_vertex(t.b,t.c) || same_vertex(t.c,t.a) {
+            if length(cross(sub(t.b,t.a),sub(t.c,t.a)))==0.0 {fail std.Malformed{at:0}}
+            mesh.fine.push(t)
+            mesh.skipped+=1
+        } else {
+            mesh.faces.push(t)
+            mesh.lo=tilt_lo(mesh.lo,tilt_lo(t.a,tilt_lo(t.b,t.c)))
+            mesh.hi=tilt_hi(mesh.hi,tilt_hi(t.a,tilt_hi(t.b,t.c)))
+        }
+    }
+    if mesh.faces.len()<4 {fail std.Malformed{at:0}}
+    if !mesh.cleanup.is_empty() {
+        let digest=mesh_digest(mesh)
+        for report in mut mesh.cleanup {report.geometry_sha256=digest.clone()}
+    }
+    move mesh
+}
+
+fn pose_mesh(d:Desk,op:str,value:str) -> Mesh fails {std.Malformed} {
+    if !can_pose_part(d) {fail std.Malformed{at:0}}
+    let p=d.plan.parts[d.active]
+    let m=d.board.assets[p.item.source]
+    if op=="lay-flat" {
+        let face=std.num.parse_u64(value) ?? 0
+        if face==0 || face>m.faces.len() {fail std.Malformed{at:0}}
+        let t=m.faces[face-1]
+        if locate(t.a,p).z.abs().max(locate(t.b,p).z.abs()).max(locate(t.c,p).z.abs())<1e-7 {fail std.Malformed{at:0}}
+        return reindex_pose(flat_mesh(m,p,face)?)?
+    }
+    if op!="rotate-part" {fail std.Malformed{at:0}}
+    let (axis,degrees)=rotation_input(value)?
+    reindex_pose(angled_mesh(m,p,axis,degrees)?)?
+}
+
+fn pose_size(mesh:Mesh,scale:f64) -> V {
+    let v=sub(mesh.hi,mesh.lo)
+    V{x:v.x*scale,y:v.y*scale,z:v.z*scale}
+}
+
+fn pose_warning(d:Desk,size:V) -> str {
+    if !(size.z>d.job.initial_height*0.5 && size.z<=d.job.height) {return "Outside printable height"}
+    let p=d.plan.parts[d.active].clone()
+    p.size=size
+    footprint_warning(d,d.active,p,XY{x:p.center_x,y:p.center_y})
+}
+
+// Each changed instance gets its own immutable mesh. The old source stays
+// available for the other instances and for undo. Keep the scale separate.
+fn pose_part(mut d:Desk,op:str,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let rotated:Option<Mesh>=try pose_mesh(d,op,value)
+    let .Some(mesh)=move rotated else {return false}
+    let i=d.active
+    let size=pose_size(mesh,d.board.items[i].scale)
+    if !pose_warning(d,size).is_empty() {return false}
+    let n=d.board.assets.len()
+    let state=snapshot(d)
+    state.items[i].source=n
+    state.items[i].axis=0
+    state.items[i].turns=0
+    state.items[i].keep_center=false
+    let parts=d.plan.parts.clone()
+    parts[i].size=size
+    rebase_centers(d,mut state.items,parts)?
+    retain_mesh(mut d,move mesh)?
+    errdefer d.board.assets.truncate(n)
+    let description=if op=="lay-flat" {"Face $value on bed"} else {"Rotation $value°"}
+    apply_change(mut d,move state,"Part ${i+1}   /   $description   /   Check contact before slicing",true,true)?
+    true
+}
+
+fn face_review(mut s:Workbench,op:str,value:str,ai:bool) -> bool {
+    if !can_pose_part(s.d) {return false}
+    if op=="dismiss-faces" {
+        if s.faces.part==0 {return false}
+        s.faces=FaceReview{}
+        return true
+    }
+    let i=s.d.active
+    let p=s.d.plan.parts[i]
+    let mesh=s.d.board.assets[p.item.source]
+    let face=std.num.parse_u64(value) ?? 0
+    if op=="highlight-face" && (face==0 || face>mesh.faces.len()) {return false}
+    if s.faces.part!=i+1 || op=="list-faces" {
+        s.faces=FaceReview{part:i+1,choices:flat_choices(mesh,p)}
+    }
+    s.faces.manual= !ai
+    s.page=2
+    s.place_mode=false
+    if op=="highlight-face" {
+        s.faces.pick=FacePick{part:i+1,face}
+        let candidate:Option<Mesh>=try pose_mesh(s.d,"lay-flat",value)
+        if candidate is .Some(m) {
+            s.faces.size_mm=pose_size(m,p.item.scale)
+            s.faces.warning=pose_warning(s.d,s.faces.size_mm)
+        } else {
+            s.faces.size_mm=origin3()
+            let t=mesh.faces[face-1]
+            s.faces.warning=if locate(t.a,p).z.abs().max(locate(t.b,p).z.abs()).max(locate(t.c,p).z.abs())<1e-7 {"Face is already on the bed"}
+                else if rigid_support(mesh,t,p.item.scale).is_none() {"Recessed or degenerate face"}
+                else {"Check mesh precision"}
+        }
+    }
+    true
+}

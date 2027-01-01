@@ -1,0 +1,144 @@
+namespace engineering_slicer
+
+@derive(Copy,std.Json)
+struct FlatChoice {face:u64,area_mm2:f64,normal:V}
+
+@derive(Copy,Eq,Hash)
+struct FlatKey {x:i64,y:i64,z:i64,d:i64}
+
+@derive(Copy)
+struct FlatSeed {key:FlatKey,face:u64,total:f64,largest:f64}
+
+// Candidate generation only. Bin relative to the mesh, independent of plate
+// translation and winding. The final check uses the original triangle.
+fn flat_key(n:V,t:Tri,origin:V,scale:f64) -> FlatKey {
+    let lead=if n.x.abs()>1e-6 {n.x} else if n.y.abs()>1e-6 {n.y} else {n.z}
+    let sign=if lead<0.0 {-1.0f64} else {1.0f64}
+    let q=sign*100000.0
+    FlatKey{x:(q*n.x).round().to_i64(),y:(q*n.y).round().to_i64(),z:(q*n.z).round().to_i64(),
+        d:(sign*scale*1000.0*tilt_dot(n,sub(t.a,origin))).round().to_i64()}
+}
+
+// Bound the candidate table even on a tessellated curved surface. When
+// full, retain the heavier half, keeping the earlier bins for equal areas.
+fn compact_flat(mut bins:Vec<FlatSeed>,mut ids:Map<FlatKey,u64>) {
+    let areas=Vec.with_capacity<f64>(bins.len())
+    for b in bins {areas.push(b.total)}
+    areas.sort()
+    let cut=areas[areas.len()/2]
+    let ties=areas.len()/2
+    for a in areas {if a>cut {ties-=1}}
+    ids=Map.new<FlatKey,u64>()
+    let kept=0u64
+    for i in 0..bins.len() {
+        let b=bins[i]
+        if b.total<cut || (b.total==cut && ties==0) {continue}
+        if b.total==cut {ties-=1}
+        ids.insert(b.key,kept)
+        bins[kept]=b
+        kept+=1
+    }
+    bins.truncate(kept)
+}
+
+fn flat_candidates(mesh:Mesh,scale:f64) -> Vec<FlatSeed> {
+    let bins=Vec.new<FlatSeed>()
+    let ids=Map.new<FlatKey,u64>()
+    for i in 0..mesh.faces.len() {
+        let t=mesh.faces[i]
+        let v=cross(sub(t.b,t.a),sub(t.c,t.a))
+        let size=length(v)
+        if !(size>1e-12) {continue}
+        let n=V{x:v.x/size,y:v.y/size,z:v.z/size}
+        let key=flat_key(n,t,mesh.lo,scale)
+        if ids.lookup(key) is .Some(j) {
+            bins[j].total+=size
+            // Use the best-conditioned triangle as the selectable face.
+            if size>bins[j].largest {bins[j].largest=size;bins[j].face=i+1}
+        } else {
+            if bins.len()==8192 {compact_flat(mut bins,mut ids)}
+            ids.insert(key,bins.len())
+            bins.push(FlatSeed{key,face:i+1,total:size,largest:size})
+        }
+    }
+    move bins
+}
+
+// A fast rejection sample stops interior planes (e.g. recesses) from
+// consuming the full validation budget. It can never accept a face.
+fn flat_possible(mesh:Mesh,t:Tri,scale:f64) -> bool {
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    let tol=length(n)*0.001/scale
+    let pos=false
+    let neg=false
+    let count=std.num.min(32u64,mesh.faces.len())
+    for k in 0..count {
+        let f=mesh.faces[k*mesh.faces.len()/count]
+        let a=tilt_dot(n,sub(f.a,t.a))
+        let b=tilt_dot(n,sub(f.b,t.a))
+        let c=tilt_dot(n,sub(f.c,t.a))
+        pos=pos || a.max(b).max(c)>tol
+        neg=neg || a.min(b).min(c)< -tol
+        if pos && neg {return false}
+    }
+    true
+}
+
+// Recount projected contact from the actual triangles, including disconnected
+// feet. Don't count the empty space inside a hole or a bounding rectangle.
+fn flat_area(mesh:Mesh,a:V,n:V,scale:f64) -> f64 {
+    let tol=0.001/scale
+    let total=0.0f64
+    for k in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=if k<mesh.faces.len() {mesh.faces[k]} else {mesh.fine[k-mesh.faces.len()]}
+        total+=contact_projection(t,a,n,tol)
+    }
+    total*0.5*scale*scale
+}
+
+fn flat_choices(mesh:Mesh,p:Placement) -> Vec<FlatChoice> {
+    let scale=p.item.scale
+    if !(scale>=0.05 && scale<=10.0) || mesh.faces.is_empty() {return []}
+    let bins=flat_candidates(mesh,scale)
+    let out=Vec.new<FlatChoice>()
+    // Large meshes get fewer full scans. This is a shortlist, not an
+    // exhaustive convex hull. Every result passes the actual lay-on-face test.
+    let budget=std.num.clamp(36000000u64/(mesh.faces.len()+mesh.fine.len()),8u64,64u64)
+    for j in 0..bins.len() {
+        if !flat_possible(mesh,mesh.faces[bins[j].face-1],scale) {bins[j].total=0.0}
+    }
+    for _ in 0..std.num.min(bins.len(),budget) {
+        let best=0u64
+        for j in 1..bins.len() {
+            if bins[j].total>bins[best].total || (bins[j].total==bins[best].total && bins[j].face<bins[best].face) {best=j}
+        }
+        if bins[best].total<=0.0 {break}
+        let face=bins[best].face
+        bins[best].total=0.0
+        let t=mesh.faces[face-1]
+        let .Some(n)=rigid_support(mesh,t,scale) else {continue}
+        let q=rigid_direction(n,p)
+        let normal=V{x:-q.x,y:-q.y,z:-q.z}
+        let duplicate=false
+        for prev in out {
+            if tilt_dot(prev.normal,normal)<1.0-5e-9 {continue}
+            // Different triangles on one broad CAD face can disagree by a
+            // few thousandths of a degree after conversion to binary32.
+            let other=mesh.faces[prev.face-1]
+            if contact_projection(other,t.a,n,0.001/scale)>0.0 {duplicate=true;break}
+        }
+        if duplicate {continue}
+        let area=flat_area(mesh,t.a,n,scale)
+        if area<=0.0 {continue}
+        let choice=FlatChoice{face,area_mm2:area,normal}
+        let i=out.len()
+        out.push(choice)
+        while i>0 && (out[i-1].area_mm2<area || (out[i-1].area_mm2==area && out[i-1].face>face)) {
+            out[i]=out[i-1]
+            i-=1
+        }
+        out[i]=choice
+        if out.len()==8 {break}
+    }
+    move out
+}

@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+// A supporting triangle may be wound either way. Return the unit normal
+// pointing into the material, in source coordinates. Include even the
+// facets omitted from slicing when testing which side holds the mesh.
+fn rigid_support(mesh:Mesh,t:Tri,scale:f64) -> Option<V> {
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    let len=length(n)
+    if !(len>1e-12 && scale>0.0) {return .None}
+    let unit=V{x:n.x/len,y:n.y/len,z:n.z/len}
+    let tol=0.001/scale
+    let low=0.0f64
+    let high=0.0f64
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let q=if i<mesh.faces.len() {mesh.faces[i]} else {mesh.fine[i-mesh.faces.len()]}
+        let a=tilt_dot(unit,sub(q.a,t.a))
+        let b=tilt_dot(unit,sub(q.b,t.a))
+        let c=tilt_dot(unit,sub(q.c,t.a))
+        low=low.min(a).min(b).min(c)
+        high=high.max(a).max(b).max(c)
+        if low< -tol && high>tol {return .None}
+    }
+    if high>tol {return .Some(unit)}
+    if low< -tol {return .Some(V{x: -unit.x,y: -unit.y,z: -unit.z})}
+    .None
+}
+
+fn rigid_direction(v:V,p:Placement) -> V {
+    let q=rotate(v,p.axis)
+    for _ in 0..p.item.turns {q=V{x: -q.y,y:q.x,z:q.z}}
+    q
+}
+
+// Shortest rotation from the inward normal to +Z. The rotation axis
+// (v,-u,0) lies in the bed. Exact antipodes use a half turn about X.
+fn rigid_flat_frame(n:V) -> TiltFrame {
+    let s=(n.x*n.x+n.y*n.y).sqrt()
+    let u=if s>0.0 {n.x/s} else {0.0f64}
+    let v=if s>0.0 {n.y/s} else {1.0f64}
+    let k=1.0-n.z
+    TiltFrame{x:V{x:1.0-k*u*u,y: -k*u*v,z: -n.x},
+              y:V{x: -k*u*v,y:1.0-k*v*v,z: -n.y},up:n}
+}
+
+// Compose once, outside the vertex loops. The current scale and XY
+// offsets belong to the instance and must not be applied to the asset.
+fn rigid_compose(p:Placement,f:TiltFrame) -> TiltFrame {
+    let a=tilt_point(f,rigid_direction(V{x:1.0,y:0.0,z:0.0},p))
+    let b=tilt_point(f,rigid_direction(V{x:0.0,y:1.0,z:0.0},p))
+    let c=tilt_point(f,rigid_direction(V{x:0.0,y:0.0,z:1.0},p))
+    TiltFrame{x:V{x:a.x,y:b.x,z:c.x},y:V{x:a.y,y:b.y,z:c.y},up:V{x:a.z,y:b.z,z:c.z}}
+}
+
+fn rigid_coord(v:V,origin:V) -> V {
+    // Quantize only after recentering. OBJ, STL and 3MF imports all
+    // store binary32 source positions, including on a project reopen.
+    let q=sub(v,origin)
+    V{x:q.x.to_f32().to_f64(),y:q.y.to_f32().to_f64(),z:q.z.to_f32().to_f64()}
+}
+
+fn rigid_asset(mesh:Mesh,f:TiltFrame) -> Mesh fails {std.Malformed} {
+    if mesh.faces.is_empty() {fail std.Malformed{at:0}}
+    let lo=tilt_point(f,mesh.faces[0].a)
+    let hi=lo
+    for t in mesh.faces {
+        let a=tilt_point(f,t.a)
+        let b=tilt_point(f,t.b)
+        let c=tilt_point(f,t.c)
+        lo=tilt_lo(lo,tilt_lo(a,tilt_lo(b,c)))
+        hi=tilt_hi(hi,tilt_hi(a,tilt_hi(b,c)))
+    }
+    let origin=V{x:(lo.x+hi.x)*0.5,y:(lo.y+hi.y)*0.5,z:lo.z}
+    let out=Mesh{faces:Vec.with_capacity<Tri>(mesh.faces.len()),fine:Vec.with_capacity<Tri>(mesh.fine.len()),
+        skipped:mesh.skipped,cleanup:mesh.cleanup.clone(),shell_ends:mesh.shell_ends.clone(),
+        lo:rigid_coord(lo,origin),hi:rigid_coord(hi,origin)}
+    if !(out.lo.x<out.hi.x && out.lo.y<out.hi.y && out.hi.z>0.0) {fail std.Malformed{at:0}}
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=if i<mesh.faces.len() {mesh.faces[i]} else {mesh.fine[i-mesh.faces.len()]}
+        let q=Tri{a:rigid_coord(tilt_point(f,t.a),origin),b:rigid_coord(tilt_point(f,t.b),origin),c:rigid_coord(tilt_point(f,t.c),origin)}
+        if i<mesh.faces.len() {out.faces.push(q)} else {out.fine.push(q)}
+    }
+    if !out.cleanup.is_empty() {
+        if !paired_source(out) {fail std.Malformed{at:0}}
+        let digest=mesh_digest(out)
+        for report in mut out.cleanup {report.geometry_sha256=digest.clone()}
+    }
+    move out
+}
+
+fn flat_mesh(mesh:Mesh,p:Placement,face:u64) -> Mesh fails {std.Malformed} {
+    if face==0 || face>mesh.faces.len() || p.axis<0 || p.axis>5 || p.item.turns>3 {fail std.Malformed{at:0}}
+    let .Some(normal)=rigid_support(mesh,mesh.faces[face-1],p.item.scale) else {fail std.Malformed{at:0}}
+    let f=rigid_flat_frame(rigid_direction(normal,p))
+    rigid_asset(mesh,rigid_compose(p,f))?
+}
+
+fn angled_mesh(mesh:Mesh,p:Placement,axis:str,degrees:f64) -> Mesh fails {std.Malformed} {
+    if !among(["x","y","z"],axis) || !(degrees.abs()<=360.0) || p.axis<0 || p.axis>5 || p.item.turns>3 {fail std.Malformed{at:0}}
+    let (s,c)=std.f64.sin_cos(degrees*std.f64.PI/180.0)
+    if degrees.abs()==90.0 || degrees.abs()==270.0 {c=0.0}
+    if degrees==0.0 || degrees.abs()==180.0 || degrees.abs()==360.0 {s=0.0}
+    let f=match axis {
+        "x"=>TiltFrame{x:V{x:1.0,y:0.0,z:0.0},y:V{x:0.0,y:c,z: -s},up:V{x:0.0,y:s,z:c}},
+        "y"=>TiltFrame{x:V{x:c,y:0.0,z:s},y:V{x:0.0,y:1.0,z:0.0},up:V{x: -s,y:0.0,z:c}},
+        _=>TiltFrame{x:V{x:c,y: -s,z:0.0},y:V{x:s,y:c,z:0.0},up:V{x:0.0,y:0.0,z:1.0}}
+    }
+    rigid_asset(mesh,rigid_compose(p,f))?
+}

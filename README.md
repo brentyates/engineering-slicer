@@ -42,6 +42,10 @@ Use **History** to review both human and AI edits and restore an earlier step. M
 
 In Prepare, use **Transform** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
 
+In Prepare, select a part and choose **Lay on face / Rotate** on the right. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. For an exact turn, select X, Y or Z, enter signed degrees and choose **Rotate**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
+
+Both commands keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
+
 For mixed parts, try **Objects → Auto arrange**. Select a minimum gap with fixed rotations or allow quarter turns. The search fits rectangular footprints, checks the X1C boundaries and preserves object settings. It may miss a feasible layout. Undo restores every previous position.
 
 Use **+ Add** to import several models and arrange the whole plate in one step. To keep placement when a CAD model changes, choose **Objects → Replace mesh**. Select one revised STL or OBJ for the selected part or all linked copies. The up axis, rotation, scale, center, filament and local process settings stay with each instance. Undo restores the previous geometry.

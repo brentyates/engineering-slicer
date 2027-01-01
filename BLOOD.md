@@ -2,6 +2,14 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 213 development batch
+
+Three parallel tasks developed the rigid transform, visible triangle selection and contact-plane search. Integration covered native controls, history, shared actions, headless plans and archive replay. Blood flagged an unhandled integer overflow during the first check. A rendering test initially looked for counterbores on the wrong side of the rail. The corrected fixture explicitly faces the original Z=0 side upward and checks both the recessed triangle and surrounding raised surface. The final native run passed 890 of 890 tests in 34.556 s on the M4 Max with the Build 210 command, profiles and private fixtures below. This measures local test turnaround.
+
+The [angled rail exercise](validation/face213/README.md) is reproducible with the shipped model. A second exercise used two private parts with sloping contact surfaces. Starting at 48.259 and 32.338 mm high, both became 5.000 mm high to three decimals. The native window and checked CLI project agreed on 25 layers, 8,391 deposits and 2,263 arcs. The CLI check took 127 ms in one run. The initial layer had 611 moves. Three Studio slices with fixed placement agreed with each other and matched the measured Z, layer count, wall extents and zero isolated wall length. Each differed from Engineering Slicer at byte 24, instruction 1 and extrusion 1 on layer 1. Those parts and their programs remain private.
+
+A private 86,118-triangle case showed why the slicing grid cannot inherit the old list of tiny triangles after rotation. A change of basis moved edges across micron rounding boundaries. The first three poses failed mesh validation. Reclassifying without dropping facets and checking exact edge pairing allowed all three editable exports. One orientation failed solid fill validation at layer 812. Two had matching replay bytes but deposited 497 of 498 and 495 of 497 scheduled layers. Checked export stayed blocked. For the former part, 0.16 and 0.24 mm trials also failed. Changing orientation remains necessary. Angle edits store a newly oriented binary32 mesh. Repeated edits can accumulate rounding error and retained meshes cost memory. Undo returns the original mesh directly.
+
 ## Build 212 development batch
 
 Three parallel tasks covered the native comparison, project metadata and archive validation. Integration covered job eligibility, per-part slicing, shared actions and the CLI and MCP interfaces. The first integrated implementation could pass internal checks while adding an extra layer. [Independent Studio runs](validation/height212/README.md) exposed the half-layer boundary. Tests now cover both sides of the boundary and the exact tie.

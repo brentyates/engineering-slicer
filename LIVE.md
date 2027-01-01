@@ -49,6 +49,11 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
+| list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
+| highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
+| lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
+| dismiss-faces | Leave the face panel without changing geometry. A manual selection must be completed in the window. |
+| rotate-part | Use a plate axis and signed degrees, e.g. `z,-22.5`. Magnitude must be at least 0.001° and below 360°. |
 | transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
 | shift-inside | In Prepare, translate all parts together when `clearance.can_shift` is true. Read signed margins and `dx_mm`, `dy_mm` first. |
 | compare-heights | No value. Supply the current revision. Read `comparison_height` in inspection. |
@@ -109,6 +114,14 @@ For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Se
 Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
 
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
+
+## Choose a contact face
+
+Use `list-faces` then `highlight-face` on an ordinary single-spool plate in Prepare. Inspect `face_review` before applying. The user can also pick a triangle directly in the window. The list includes up to eight candidate planes. The search has a bounded budget and may omit a useful face on a dense model. Each entry gives a representative triangle number, estimated coplanar area in mm² and an outward normal in plate coordinates. These areas exclude empty space inside holes. They describe mesh geometry, not first-layer plastic coverage or adhesion.
+
+The window refuses AI edits during a manual selection. Use `dismiss-faces` to close an AI selection without committing. After an edit, refresh the choices with the latest revision. Triangle numbers can change as the mesh is rotated or reloaded. Each new mesh consumes part of the retained geometry budget. Save and reopen the editable project to drop unreferenced meshes if you reach the limit.
+
+Headless `plan` takes `--face-choices 1` or MCP `face_choices: 1` for part 1 after any requested edits. Use `lay-flat` and `rotate-part` in `plate_actions` for plan and editable export. Reproduce the same input and preceding actions when using a returned face number. See the [angled rail example](validation/face213/README.md).
 
 ## Compare layer heights
 
