@@ -293,9 +293,9 @@ Check **Current** against **Preview**. **Reset sizes** restores the starting dim
 
 ### Mirror and arrange
 
-To make an opposite-hand part, clone the original and select the copy. Choose **Mirror** above the bed, then **X** for left/right or **Y** for front/back. Use **Z** to reverse top and bottom. These are plate axes even when you orbit the camera. Choosing an axis applies one undoable edit. Escape cancels before you choose. **Flip part** rotates the object and keeps its handedness.
+To make an opposite-hand part, clone the original and select the copy. Choose **Mirror** above the bed, then **X** for left/right or **Y** for front/back. Use **Z** to reverse top and bottom. These are plate axes even when you orbit the camera. The colored frame shows the reflection plane. Click **Show original** and **Show reflection** to compare from the same camera angle. Choose **Apply mirror** or press Return while viewing the reflection. Escape cancels. Undo restores the whole selection in one step. **Flip part** rotates the object and keeps its handedness.
 
-For several objects, ⌘-click the members first. X and Y mirror their layout around the center of the selection bounds. Z keeps every base on the plate. Unselected copies stay as they were. Check the first layer and supports again, especially after Z. Try the [linked elbow example](validation/everyday218/README.md#mirror-one-linked-elbow).
+For several objects, ⌘-click the members first. X and Y mirror their layout around the center of the selection bounds. Z keeps every base on the plate. Orange dots mark the previous centers of moved parts. If the reflection cannot fit, the original stays visible and you can try another axis. Unselected copies stay as they were. Check the first layer and supports again, especially after Z. Try the [linked elbow example](validation/everyday218/README.md#mirror-one-linked-elbow) or [review a live proposal](LIVE.md#preview-a-mirror).
 
 **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. The layout commands under Objects apply to the whole plate. Use **Align** above the bed to edit a selection. Each operation takes one undo step.
 

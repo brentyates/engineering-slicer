@@ -226,6 +226,7 @@ A processed request does not imply that project checks passed.
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
 | merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
+| preview-mirror | Use `x,2` or `y,2,1` in Prepare. Supply the exact ordered selection, current revision and target. Inspect `mirror_targets` and leave Apply or Cancel to the user. |
 | mirror | Reflect one or several meshes in Prepare. Use `x,2`, `y,2,1` or `z,all`. The first object becomes active. X and Y mirror the group around its bounds center. Z reflects each object through its own mid-height. Requires the current target and revision. Adds a mesh, so use one ordinary action outside atomic edit groups. |
 | align-parts | [Align or space selected objects](#align-or-space-selected-objects) in Prepare. Use `front,2,1,3` or `space-x,2,1,3`. The list must match `selected_parts` in order. One undo step. |
 | preview-align-parts | Same value. Open the alignment draft for the user to adjust and apply or cancel. Read `alignment_pending`, `alignment_problem` and `alignment_targets` in inspection. |
@@ -326,6 +327,14 @@ For on-screen picks, send `measure-pick` with a mode, X and Y on the 1440 × 108
 
 Measure advances the window revision and leaves the document history intact. The agent can finish its own measurement with `measure-clear`. A manual pick or mode change hands the measurement to the person at the window. Wait for them to finish before editing. Pause and the usual target and revision checks still apply.
 
+## Preview a mirror
+
+Select the visible, unlocked objects in Prepare. With `selected_parts` equal to `[2,1]`, end a live batch with `{"action":"preview-mirror","value":"x,2,1"}`. Use the actual numbers even when every object is selected. A wrong order or a collision rejects the proposal. Direct `mirror` remains available for immediate edits and offline replay.
+
+Check `mirror_pending` in status. In inspection, read `mirror_proposed`, `mirror_axis`, `mirror_original`, `mirror_problem` and `mirror_targets`. Targets are paged with the object list. Match each target by `number` to compare its `center_x_mm` and `center_y_mm` with the current object. A single reflected object keeps its center. Z reflections also preserve XY.
+
+The user can orbit, compare views and switch axes. Choosing a different axis makes it a manual draft. The live connection can inspect but cannot apply, cancel, undo or modify the plate during review. After the user applies or cancels, refresh the target and revision. Apply changes the editable input and needs a fresh slice. Cancel leaves the document and history intact.
+
 ## Preview a transform together
 
 Select one part in Prepare. Read its target and current revision. To show a proposal, end a live batch with `{"action":"preview-rotate","value":"z,75"}` or `{"action":"preview-transform","value":"percent=130"}`. The preview actions use the same input formats as the immediate edits `rotate-part` and `transform`. Keep the immediate actions for changes you intend to commit directly.
@@ -336,7 +345,7 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, align-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, group-objects, ungroup-objects, print-objects, object-lock, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `object-lock`, `arrange-pin` and `align-parts` take explicit object numbers independent of selection. The first member of `align-parts` becomes active. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `alignment_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, align-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, group-objects, ungroup-objects, print-objects, object-lock, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `object-lock`, `arrange-pin` and `align-parts` take explicit object numbers independent of selection. The first member of `align-parts` becomes active. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `mirror_pending`, `transform_pending`, `alignment_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'

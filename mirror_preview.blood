@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+// The live document never owns a provisional source between events.
+// Keep only new meshes, plus the exact checked plan for one-step Apply.
+struct MirrorDraft {
+    pending:bool=false,proposed:bool=false,original:bool=false
+    axis:str="",problem:str="",members:Vec<u64>=[],placed:Vec<Placement>=[]
+    target:str="",step:u64=0,base:u64=0
+    meshes:Vec<Mesh>=[],trial:Option<(Revision,Plan)>=.None
+}
+
+fn mirror_candidate(mut d:Desk,ids:Vec<u64>,axis:str,mut draft:MirrorDraft) needs {std.sys.Stdio} {
+    let base=d.board.assets.len()
+    defer d.board.assets.truncate(base)
+    let reason="Check the mesh history limit."
+    let result:Option<(Revision,Plan)>=try stage_mirror(mut d,ids,axis,mut reason)
+    let .Some((state,plan))=move result else {draft.problem="Mirror unavailable. $reason";return}
+    let locked=changed_lock(d,plan)
+    if locked>0 {draft.problem=lock_notice(locked);return}
+    // Preserve source order. Only the newly appended entries move.
+    while d.board.assets.len()>base {
+        let mesh=d.board.assets.remove(base) ?? {draft.problem="Could not stage the reflected geometry.";return}
+        draft.meshes.push(move mesh)
+    }
+    draft.placed=plan.parts.clone()
+    draft.trial=.Some((move state,move plan))
+}
+
+fn show_mirror_candidate(mut s:Workbench,axis:str,ai:bool) -> bool needs {std.sys.Stdio} {
+    let ids=selected_parts(s)
+    let draft=MirrorDraft{pending:true,axis:axis.clone(),proposed:ai,target:live_target(s),step:s.d.mark.number,
+        base:s.d.board.assets.len(),members:ids.clone()}
+    mirror_candidate(mut s.d,ids,axis,mut draft)
+    if !draft.problem.is_empty() && ai {s.notice=draft.problem.clone();return false}
+    s.notice=if draft.problem.is_empty() {"Preview only   ·   Return applies one edit   ·   Esc cancels"} else {draft.problem.clone()}
+    s.mirror=move draft
+    s.revision+=1
+    true
+}
+
+fn begin_mirror(mut s:Workbench,proposal:str) -> bool needs {std.sys.Stdio} {
+    if !context_ready(s) || !mirror_available(s) || selection_lock_count(s)>0 {return false}
+    let ai= !proposal.is_empty()
+    let ids=shell_object_ids(s)
+    if ai && !among(["x,$ids","y,$ids","z,$ids"],proposal) {return false}
+    for n in selected_parts(s) {
+        if prepare_hidden(s.d,n-1) {s.notice="Mirror needs visible objects. Show the selection first.";return false}
+    }
+    let axis=if ai {proposal[..1].clone()} else {"x"}
+    if !show_mirror_candidate(mut s,axis,ai) {return false}
+    s.page=2
+    s.button=0
+    s.setup_panel=""
+    s.search_text=""
+    s.show_changes=false
+    true
+}
+
+fn mirror_current(s:Workbench) -> bool {
+    s.mirror.pending && s.mirror.target==live_target(s) && s.mirror.step==s.d.mark.number &&
+        s.mirror.base==s.d.board.assets.len() && can_mirror(s.d) && selection_lock_count(s)==0 &&
+        std.json.encode(s.mirror.members)==std.json.encode(selected_parts(s))
+}
+
+// Called only by a local Apply. The meshes and plan are moved together
+// after all fallible validation, without rerunning the reflection.
+fn accept_mirror(mut s:Workbench) -> bool {
+    if !mirror_current(s) || !mirror_apply_visible(s) {return false}
+    let draft=move s.mirror
+    s.mirror=MirrorDraft{}
+    let .Some((state,plan))=move draft.trial else {return false}
+    if changed_lock(s.d,plan)>0 {return false}
+    for mesh in move draft.meshes {s.d.board.assets.push(move mesh)}
+    publish_mirror(mut s.d,move state,move plan,draft.members,draft.axis)
+    true
+}
+
+fn mirror_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if !s.mirror.pending {
+        if op=="mirror-tool" {let _=begin_mirror(mut s,"")}
+        return
+    }
+    if op=="cancel" || op=="mirror-tool" {
+        s.mirror=MirrorDraft{}
+        s.notice="Kept current plate"
+        s.revision+=1
+        return
+    }
+    if !mirror_current(s) {s.notice="Plate or selection changed. Cancel and select again.";return}
+    if among(["orbit","pan","zoom"],op) {gesture(mut s.d.camera,a);s.revision+=1;return}
+    if among(desktop_views(),op) {let _=desktop_action(mut s,a,false) ?? false;return}
+    if op=="mirror-axis" && among(["x","y","z"],a.value) {
+        if a.value==s.mirror.axis {
+            if s.mirror.original {s.mirror.original=false;s.notice="Showing reflection";s.revision+=1}
+            return
+        }
+        // Choosing another axis replaces the proposal with a manual edit.
+        s.mirror=MirrorDraft{}
+        let _=show_mirror_candidate(mut s,a.value,false)
+        return
+    }
+    if op=="mirror-compare" && s.mirror.trial.is_some() {
+        s.mirror.original= !s.mirror.original
+        s.notice=if s.mirror.original {"Showing original   ·   Show reflection to apply"} else {"Showing reflection   ·   Return to apply"}
+        s.revision+=1
+        return
+    }
+    if op=="apply-mirror" {
+        if !mirror_apply_visible(s) {return}
+        s.proposed=s.mirror.proposed
+        let applied=desktop_action(mut s,a,false) ?? false
+        s.proposed=false
+        if !applied {s.notice="Mirror unchanged. Check the selection and try again."}
+        return
+    }
+    s.notice="Apply or cancel the mirror preview first."
+}

@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v43`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-three fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v44`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-three fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -25,7 +25,7 @@ The runner reports one JSON record with corpus version `everyday218/v43`. Per-ca
 | Tapered feet | Locate both missing first-layer contacts between two broad piers. Match their coordinates, vertex, width and area. Check two outer wall loops at layer 1 and four at layer 2. Verify 99.20 mm² of source area and two separate planned contact patches. |
 | Studio workspace | Import source plates 2 and 5 together and check both against separately saved 3MFs. Require CLI and MCP agreement, reject a stale input and verify that refitting overlapping posts leaves plate 5 unchanged. |
 | Angled relief | Preserve the ordinary first layer, recover one full-width outer loop on layers 2–10 and show a layer 2 warning. Require matching CLI and MCP projects, wall probes, review and exact replay. |
-| Mirrored elbows | Mirror just the second elbow on X. Preserve the centers, detach the copy and locate the long arms on opposite sides in the checked archive. Require identical CLI and MCP projects and matching replay. |
+| Mirrored elbows | Mirror just the second elbow on X. Preserve the centers, detach the copy and locate the long arms on opposite sides in the checked archive. Require identical CLI and MCP projects and matching replay. In the native window, preview a group reflection and reject edits until the user decides. |
 | Independent elbow dimensions | Narrow the second elbow to 50 mm and double its height. Check both outer wall spans and heights in the saved archive. Reopen and require the same reviewed program via CLI and MCP. |
 | Placed post measurements | Read a side, a 90° angle, the horizontal gap and the diagonal between two linked posts. Match CLI and MCP results. In the native window, verify the plane gap, camera behavior and unchanged edit history. |
 | Studio conversion diagnostics | List skipped settings and unsupported source features before import. Refuse the blocked archive without writing either output. Check the other conversion against the unmodified plate. |
@@ -177,6 +177,8 @@ build/engineering-slicer check-project "$dir/mirror.3mf" --plate supertack
 In the first layer of the checked X1C archive, only the long arms reach Y 150 mm. The midpoints of the outer walls across these arms should fall at X 66.4 and 189.6 mm. An unchanged second elbow would have its arm at X 138.4 mm. Read `mirror.arm_x_mm` on case 31 (zero-based).
 
 With `--native`, the runner selects part 2 in the linked pair and applies `mirror` with `x,2`. The window must show two independent meshes at their starting centers. Check all six layers, then undo once to recover the linked input and clear the check. Reopen the mirrored CLI project in the same window and repeat the check. Both programs and reviews must match the CLI result. Read `mirror.live` for input and program digests.
+
+The runner then returns to Prepare and renames an elbow so Undo has a real edit to reverse. Select parts 2 and 1 in that order. A `preview-mirror` request with `x,1,2` must fail. The matching request with `x,2,1` proposes moving part 2 to X 92 mm and part 1 to X 164 mm. Both stay at Y 128 mm. Inspect `cases[31].mirror.preview` for the proposed X centers in selection order. The original centers, input digest and history must remain unchanged. Direct live Mirror and Undo must both fail while this proposal awaits a decision. The runner leaves Apply and Cancel to the person in the window.
 
 ## Inspect the restored outer wall
 
