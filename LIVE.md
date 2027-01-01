@@ -211,6 +211,9 @@ A processed request does not imply that project checks passed.
 | lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
 | dismiss-faces | Leave the face panel without changing geometry. A manual selection must be completed in the window. |
 | preview-rotate | Stage a rotation such as `x,-22.5` for the user to review. Requires the current revision. |
+| measure | Show two or three exact placed vertices in Prepare, for example `1:3:2,1:3:1,1:4:3`. |
+| measure-pick | Append a visible pick, for example `surface,720,540`. Use auto, vertex, midpoint, edge, surface or circle. |
+| measure-clear | Finish the agent's measurement and return to editing. |
 | resize | Set absolute dimensions of the active part in plate mm, e.g. `x=50,z=2.4`. Omitted axes retain full precision. Detaches the selected copy and can distort holes. Use in Prepare with a single selection and current target and revision. |
 | preview-resize | Stage the same dimensions in **Scale → Independent**. The user can adjust, apply or cancel in the window. |
 | preview-transform | Stage a transform such as `percent=130` for the user to review. Requires the current revision. |
@@ -264,6 +267,19 @@ Read `comparison.reference_sha256` for a single reference program. When both rep
 After **Compare G-code** or `live compare-file`, inspect `comparison` using `live inspect` or `slicer_inspect`. An empty status means there is no comparison for this preview. Check `status` for byte equality (`exact`) before looking at layer and deposit. Decimal strings preserve small extrusion differences. Missing axis words stay blank. The locator uses positive XY extrusion moves in marked relative-extrusion layers. It can miss changes in unmarked programs. No file path, arbitrary feature comment or G-code line is sent to MCP. A slice-changing edit clears the result. Switching tabs without editing preserves it.
 
 After a manual export or verification, `slicer_inspect` and `live inspect` show the latest `file_check`. The status is empty before any check, `archive` for the exact 3MF saved from this review, `program` for matching G-code without a confirmed archive match, and `failed` for rejected files. Inspect the hashes and `viewer_verified` separately. These results describe the last readback. Later changes on disk require another check. Review geometry warnings even when the saved file matches. File destinations and confirmation stay in the window.
+
+## Measure in Prepare
+
+Read the current target and revision first. The live `measure` action and the `measure` string on the headless MCP `plan` tool accept the same one-based `part:triangle:corner` references as the CLI. Corners 1–3 follow the mesh triangle order. Verify the same input and placement before replaying references. Reloading or editing a mesh may renumber its triangles.
+
+```sh
+build/engineering-slicer plan examples/Post.obj --orientation z --plate supertack \
+  --measure '1:3:2,1:3:1,1:4:3' | jq .measurement
+```
+
+For on-screen picks, send `measure-pick` with a mode, X and Y on the 1440 × 1080 model canvas, measured from the top left. The next pick after C restarts at A. Coordinates depend on the camera. Use **Circle** near a visible circular edge, on the material side. Read `state.measurement` in inspection. It contains the placed coordinates, snap kind and triangle for each point, B minus A in `delta_mm`, A–B distance, angle at B, parallel plane spacing or angle, and the nearest gap for parallel circles when available. Each circle has a fitted `diameter_mm`. The geometry describes the model before extrusion.
+
+Measure advances the window revision and leaves the document history intact. The agent can finish its own measurement with `measure-clear`. A manual pick or mode change hands the measurement to the person at the window. Wait for them to finish before editing. Pause and the usual target and revision checks still apply.
 
 ## Preview a transform together
 

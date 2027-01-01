@@ -1,0 +1,152 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct MeasurementRun {
+    side_mm:f64,angle_deg:f64,bed_gap_mm:f64,diagonal_mm:f64,delta_z_mm:f64
+    mcp_identical:bool,live:Option<NativeMeasurement>=.None
+}
+
+@derive(std.Json)
+struct NativeMeasurement {
+    initial_revision:u64,final_revision:u64,input_sha256:str
+    camera_preserved_points:bool,stale_rejected:bool,invalid_rejected:bool,plane_gap_mm:f64
+}
+
+fn ruler_values() -> Vec<str> {
+    ["1:3:2,1:3:1,1:4:3","1:1:3,2:1:2","1:3:2,2:3:3"]
+}
+
+fn ruler_xyz(v:std.json.Value,x:f64,y:f64,z:f64) -> bool {
+    measure(v,"x")==x && measure(v,"y")==y && measure(v,"z")==z
+}
+
+// Calculate expected vertices independently of the slicer. The first
+// post spans X88–104 and Y120–136. A quarter turn after halving the
+// second puts its +X,+Y source corner at X160 Y120 on the plate.
+fn ruler_geometry(m:std.json.Value,index:u64) -> bool {
+    let points=field(m,"points")
+    let delta=field(m,"delta_mm")
+    let keys=ruler_values()[index].split(",")
+    if points.len()!=keys.len() {return false}
+    for i in 0..keys.len() {
+        let point=points.at(i) ?? .Null
+        let part=count(point,"part")
+        let face=count(point,"face")
+        let corner=count(point,"corner")
+        if text(point,"kind")!="vertex" || "$part:$face:$corner"!=keys[i] {return false}
+    }
+    let a=field(points.at(0) ?? .Null,"position")
+    let b=field(points.at(1) ?? .Null,"position")
+    let mm=measure(m,"distance_mm")
+    if index==0 {
+        let c=field(points.at(2) ?? .Null,"position")
+        return ruler_xyz(a,104.0,120.0,80.0) && ruler_xyz(b,88.0,120.0,80.0) && ruler_xyz(c,88.0,136.0,80.0) &&
+            ruler_xyz(delta,-16.0,0.0,0.0) && mm==16.0 && (measure(m,"angle_deg")-90.0).abs()<1e-8
+    }
+    if field(m,"angle_deg").encode()!="null" {return false}
+    if index==1 {
+        return ruler_xyz(a,104.0,120.0,0.0) && ruler_xyz(b,160.0,120.0,0.0) &&
+            ruler_xyz(delta,56.0,0.0,0.0) && mm==56.0
+    }
+    ruler_xyz(a,104.0,120.0,80.0) && ruler_xyz(b,160.0,120.0,40.0) &&
+        ruler_xyz(delta,56.0,0.0,-40.0) && mm>0.0 && (mm*mm-4736.0).abs()<1e-7
+}
+
+fn measurement_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let project=std.path.join(dir,"measure-posts.3mf")
+    outcome.reason="Failed to save the two placed posts."
+    let args=options("export","examples/Post.obj")
+    args.push("--copies")
+    args.push("2")
+    args.push("--plate-actions")
+    args.push(r#"[{"action":"place","value":"96,128"},{"action":"select","value":"2"},{"action":"transform","value":"percent=50,rotate=90,x=164,y=116"}]"#)
+    args.push("-o")
+    args.push(project.clone())
+    if !ready(run(app,move args)?) {return}
+    let readings=Vec.new<std.json.Value>()
+    for key in ruler_values() {
+        outcome.reason="CLI measurement $key did not report the expected placed vertices and distances."
+        let cli=run(app,["plan",project.clone(),"--measure",key.clone()])?
+        let m=field(cli.value,"measurement")
+        if !ready(cli) || !ruler_geometry(m,readings.len()) {return}
+        outcome.reason="Headless MCP measurement $key differed from CLI."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"measure-posts.3mf","measure":"KEY"}}}"#.replace("KEY",key)
+        let remote=plate_tool(app,dir,request)?
+        if field(remote,"measurement").encode()!=m.encode() {return}
+        readings.push(move m)
+    }
+    outcome.reason="CLI accepted a nonexistent post face."
+    let bad=run(app,["plan",project.clone(),"--measure","1:3:2,2:13:1"])?
+    if bad.code==0 || bad.code>=254 {return}
+    outcome.measurement=.Some(MeasurementRun{side_mm:measure(readings[0],"distance_mm"),angle_deg:measure(readings[0],"angle_deg"),
+        bed_gap_mm:measure(readings[1],"distance_mm"),diagonal_mm:measure(readings[2],"distance_mm"),
+        delta_z_mm:measure(field(readings[2],"delta_mm"),"z"),mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"measure")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn preserved_posts(initial:std.json.Value,current:std.json.Value,rev:u64) -> bool {
+    if !yes(current,"ok") || count(current,"revision")!=rev || text(current,"mode")!="prepare" {return false}
+    for key in ["target","input_sha256","content_revision","undo","redo","dirty","selected_parts"] {
+        if field(current,key).encode()!=field(initial,key).encode() {return false}
+    }
+    true
+}
+
+fn check_native_measurement(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.measurement.clone() else {return}
+    let base=count(initial,"revision")
+    let state=initial.clone()
+    let index=0u64
+    for key in ruler_values() {
+        outcome.reason="Live measurement $key did not preserve the plate or show the expected placed geometry."
+        let measured=edit(peer,state,"measure",key)
+        let m=field(measured,"measurement")
+        if !preserved_posts(initial,measured,count(state,"revision")+1) || !ruler_geometry(m,index) {return}
+        state=move measured
+        if index==0 {
+            outcome.reason="Changing to the top view changed a live measurement."
+            let top=edit(peer,state,"top")
+            if !preserved_posts(initial,top,count(state,"revision")+1) || field(top,"measurement").encode()!=m.encode() {return}
+            outcome.reason="A stale or out-of-range measurement changed the active reading."
+            let stale=edit(peer,state,"measure-clear")
+            if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") {return}
+            let invalid=edit(peer,top,"measure","1:3:2,2:13:1")
+            if field(invalid,"ok").as_bool()!=.Some(false) {return}
+            let current=status(peer)
+            if !preserved_posts(initial,current,count(top,"revision")) || field(current,"measurement").encode()!=m.encode() {return}
+            state=move current
+        }
+        outcome.reason="Clearing live measurement $key changed the document or left a stale reading."
+        let cleared=edit(peer,state,"measure-clear")
+        if !preserved_posts(initial,cleared,count(state,"revision")+1) || field(cleared,"measurement").encode()!="null" {return}
+        state=move cleared
+        index+=1
+    }
+    // The fitted top view shows the two post centers at approximately
+    // (305,488) and (1187,644) on the 1440 x 1080 reference canvas.
+    outcome.reason="Top-view surface hits did not return the 40 mm separation of parallel planes."
+    let first=edit(peer,state,"measure-pick","surface,306,487")
+    if !preserved_posts(initial,first,count(state,"revision")+1) || field(field(first,"measurement"),"points").len()!=1 {return}
+    let last=edit(peer,first,"measure-pick","surface,1187,644")
+    if !preserved_posts(initial,last,count(first,"revision")+1) {return}
+    let surface=field(last,"measurement")
+    let points=field(surface,"points")
+    let a=points.at(0) ?? .Null
+    let b=points.at(1) ?? .Null
+    let gap=measure(surface,"plane_gap_mm")
+    if points.len()!=2 || text(a,"kind")!="surface" || text(b,"kind")!="surface" ||
+        count(a,"part")!=1 || count(b,"part")!=2 || (measure(field(a,"position"),"z")-80.0).abs()>1e-7 ||
+        (measure(field(b,"position"),"z")-40.0).abs()>1e-7 || measure(surface,"plane_angle_deg").abs()>1e-7 ||
+        (gap-40.0).abs()>1e-7 || measure(surface,"distance_mm")<=gap {return}
+    state=edit(peer,last,"measure-clear")
+    if !preserved_posts(initial,state,count(last,"revision")+1) || field(state,"measurement").encode()!="null" {return}
+    report.live=.Some(NativeMeasurement{plane_gap_mm:gap,initial_revision:base,final_revision:count(state,"revision"),input_sha256:text(state,"input_sha256"),
+        camera_preserved_points:true,stale_rejected:true,invalid_rejected:true})
+    outcome.measurement=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

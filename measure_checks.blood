@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "measure core signed spatial distance and three-point angle stay in millimeters" {
+    let a=MeasurePoint{part:1,face:1,kind:"surface",position:V{x:13.5,y:4.25,z:0.0},normal:V{x:0.0,y:0.0,z:1.0}}
+    let b=MeasurePoint{part:2,face:6,kind:"surface",position:V{x:10.5,y:8.25,z:12.0},normal:V{x:0.0,y:0.0,z: -1.0}}
+    let c=MeasurePoint{part:2,face:7,kind:"vertex",position:V{x:14.5,y:11.25,z:12.0}}
+    let none=measure_points([])
+    assert none.distance_mm.is_none() && none.angle_deg.is_none()
+    let one=measure_points([a.clone()])
+    assert one.points.len()==1 && one.distance_mm.is_none() && one.plane_gap_mm.is_none()
+    let m=measure_points([a.clone(),b.clone(),c.clone()])
+    assert m.distance_mm==.Some(13.0) && m.delta_mm.x== -3.0 && m.delta_mm.y==4.0 && m.delta_mm.z==12.0
+    assert ((m.angle_deg ?? 0.0)-90.0).abs()<1e-9
+    assert m.plane_angle_deg==.Some(0.0) && m.plane_gap_mm==.Some(12.0)
+    assert measure_points([a.clone(),b.clone(),a.clone()]).angle_deg.is_none()
+    assert measure_points([b.clone(),b.clone(),c.clone()]).angle_deg.is_none()
+    let tilted=b.clone()
+    tilted.normal=V{x:1.0,y:0.0,z: -1.0}
+    let n=measure_points([a.clone(),tilted.clone()])
+    assert ((n.plane_angle_deg ?? 0.0)-45.0).abs()<1e-9 && n.plane_gap_mm.is_none()
+    tilted.kind="edge"
+    assert measure_points([a.clone(),tilted.clone()]).plane_angle_deg.is_none()
+}
+
+test "measure core posed vertex references round trip through an oblique camera" {
+    provide {std.sys.Host} {
+        let file="examples/Post.obj"
+        let edits=r#"[{"part":2,"rotate":90,"scale":0.75,"x":1,"y":0}]"#
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack",
+            "--copies","2","--edits",edits])?)?
+        d.camera=Camera{yaw:0.36,tilt:1.32,pan_x:22.0,pan_y: -19.0}
+        let p=d.plan.parts[1]
+        let cam=camera_projection(d)
+        let q=V{x:p.center_x+3.125,y:p.center_y+3.5,z:60.0}
+        let pt=screen(cam,q)
+        let .Some(hit)=measure_at(d,pt.x,pt.y,"surface") else {assert false;return}
+        assert hit.part==2 && hit.face==3 && hit.kind=="surface" && hit.corner==0
+        assert length(sub(hit.position,q))<1e-9 && hit.normal.z==1.0
+        let .Some(vertex)=measure_at(d,pt.x,pt.y,"vertex") else {assert false;return}
+        let .Some(ref)=measure_vertex(d.board,d.plan,vertex.part,vertex.face,vertex.corner) else {assert false;return}
+        assert vertex.corner==2 && angle_same_vertex(ref.position,vertex.position)
+        assert vertex.position.x==p.center_x+6.0 && vertex.position.y==p.center_y+6.0 && vertex.position.z==60.0
+        assert measure_vertex(d.board,d.plan,0,1,1).is_none() && measure_vertex(d.board,d.plan,3,1,1).is_none()
+        assert measure_vertex(d.board,d.plan,1,0,2).is_none() && measure_vertex(d.board,d.plan,2,13,1).is_none()
+        assert measure_vertex(d.board,d.plan,1,1,0).is_none() && measure_vertex(d.board,d.plan,1,1,4).is_none()
+        assert d.undo.is_empty() && d.active==0
+    }
+}
+
+test "measure core skips coplanar diagonals and snaps to real edges at reference resolution" {
+    provide {std.sys.Host} {
+        let file="examples/Post.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack"])?)?
+        d.camera=plate_camera()
+        d.camera.zoom=7.0
+        let cam=camera_projection(d)
+        let p=d.plan.parts[0]
+        let a=screen_point(cam,p.center_x,p.center_y)
+        let .Some(flat)=measure_at(d,a.x,a.y,"auto") else {assert false;return}
+        assert flat.kind=="surface" && flat.position.z==80.0
+        let .Some(edge)=measure_at(d,a.x,a.y,"edge") else {assert false;return}
+        assert edge.kind=="edge" && (length(sub(edge.position,flat.position))-8.0).abs()<1e-8
+        let .Some(mid)=measure_at(d,a.x+2.0,a.y+8.0*cam.scale-1.0,"auto") else {assert false;return}
+        assert mid.kind=="midpoint" && mid.position.x==p.center_x && mid.position.y==p.center_y-8.0
+        let .Some(along)=measure_at(d,a.x+3.25*cam.scale,a.y+8.0*cam.scale-2.0,"auto") else {assert false;return}
+        assert along.kind=="edge" && (along.position.x-p.center_x-3.25).abs()<1e-8 && along.position.y==p.center_y-8.0
+        let .Some(end)=measure_at(d,a.x+8.0*cam.scale-2.0,a.y+8.0*cam.scale-2.0,"auto") else {assert false;return}
+        assert end.kind=="vertex" && end.corner==2
+        assert measure_at(d,a.x,a.y,"bogus").is_none()
+        assert measure_at(d,0.0,0.0,"surface").is_none() && measure_at(d,1440.0,1080.0,"auto").is_none()
+        d.preview=true
+        assert measure_at(d,a.x,a.y,"auto").is_none()
+    }
+}
+
+test "measure core chooses front geometry and refuses a hidden rear snap" {
+    provide {std.sys.Host} {
+        let file="examples/Post.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack","--copies","2"])?)?
+        assert move_center(mut d,0,XY{x:110.0,y:60.0})?
+        assert move_center(mut d,1,XY{x:110.0,y:160.0})?
+        d.camera=Camera{yaw:0.0,tilt:0.0}
+        let cam=camera_projection(d)
+        let q=V{x:114.0,y:52.0,z:20.0}
+        let p=screen(cam,q)
+        let .Some(front)=measure_at(d,p.x,p.y,"surface") else {assert false;return}
+        assert front.part==1 && front.face==5 && length(sub(front.position,q))<1e-9
+        assert measure_visible(d,cam,q) && !measure_visible(d,cam,V{x:114.0,y:152.0,z:20.0})
+    }
+}
+
+test "measure parallel rims handle nested, disjoint, crossing and skew openings" {
+    let a=MeasurePoint{part:1,face:1,kind:"circle",position:origin3(),normal:V{x:0.0,y:0.0,z:1.0},diameter_mm:8.0}
+    let b=a.clone()
+    b.diameter_mm=4.0
+    b.normal.z= -1.0
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm==.Some(2.0)
+    b.position.x=8.0
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm==.Some(2.0)
+    b.position.x=5.0
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm==.Some(0.0)
+    b.position.z=4.0
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm==.Some(4.0)
+    b.position.x=9.0
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm==.Some(5.0)
+    b.normal=V{x:1.0,y:0.0,z:0.0}
+    assert measure_points([a.clone(),b.clone()]).rim_gap_mm.is_none()
+}

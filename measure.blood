@@ -1,0 +1,173 @@
+namespace engineering_slicer
+
+// Positions and normals are in the current plate frame, including each
+// copy's selected up axis, turns, uniform scale and translation.
+@derive(std.Json)
+struct MeasurePoint {
+    part:u64,face:u64,kind:str,position:V,normal:V=origin3(),diameter_mm:f64=0.0,corner:u64=0
+}
+
+@derive(std.Json)
+struct Measurement {
+    points:Vec<MeasurePoint>=[],distance_mm:Option<f64>=.None,delta_mm:V=origin3()
+    rim_gap_mm:Option<f64>=.None
+    angle_deg:Option<f64>=.None,plane_angle_deg:Option<f64>=.None,plane_gap_mm:Option<f64>=.None
+}
+
+fn measure_points(points:Vec<MeasurePoint>) -> Measurement {
+    let out=Measurement{points:points.clone()}
+    if points.len()<2 {return move out}
+    let a=points[0]
+    let b=points[1]
+    let delta=sub(b.position,a.position)
+    out.delta_mm=delta
+    out.distance_mm=.Some(length(delta))
+    // Project parallel rings onto the same plane. Separate, nested and
+    // intersecting circles have different shortest in-plane distances.
+    if a.kind=="circle" && b.kind=="circle" && length(cross(a.normal,b.normal))<1e-7 {
+        let axial=joint_dot(delta,a.normal).abs()
+        let spacing=length(cross(delta,a.normal))
+        let outer=spacing-0.5*(a.diameter_mm+b.diameter_mm)
+        let inner=0.5*(a.diameter_mm-b.diameter_mm).abs()-spacing
+        let radial=outer.max(inner).max(0.0)
+        out.rim_gap_mm=.Some((axial*axial+radial*radial).sqrt())
+    }
+    // The orientation of a triangle at an edge or a corner is ambiguous.
+    // Report the smaller angle between planes only for surface picks.
+    if a.kind=="surface" && b.kind=="surface" {
+        let n=length(a.normal)
+        let m=length(b.normal)
+        if n>0.0 && m>0.0 {
+            let sine=length(cross(a.normal,b.normal))
+            let cosine=joint_dot(a.normal,b.normal).abs()
+            out.plane_angle_deg=.Some(std.f64.atan2(sine,cosine)*180.0/std.f64.PI)
+            if sine<=1e-7*n*m {out.plane_gap_mm=.Some(joint_dot(delta,a.normal).abs()/n)}
+        }
+    }
+    if points.len()==3 {
+        let c=points[2].position
+        let ba=sub(a.position,b.position)
+        let bc=sub(c,b.position)
+        if length(ba)>1e-9 && length(bc)>1e-9 && length(sub(a.position,c))>1e-9 {
+            out.angle_deg=.Some(std.f64.atan2(length(cross(ba,bc)),joint_dot(ba,bc))*180.0/std.f64.PI)
+        }
+    }
+    move out
+}
+
+fn measure_triangle(d:Desk,pick:FacePick) -> Tri {
+    let p=d.plan.parts[pick.part-1]
+    let t=d.board.assets[p.item.source].faces[pick.face-1]
+    Tri{a:locate(t.a,p),b:locate(t.b,p),c:locate(t.c,p)}
+}
+
+fn measure_normal(t:Tri) -> V {
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    let mag=length(n)
+    if !(mag>0.0) {return origin3()}
+    V{x:n.x/mag,y:n.y/mag,z:n.z/mag}
+}
+
+fn measure_vertex(board:Board,plan:Plan,part:u64,face:u64,corner:u64) -> Option<MeasurePoint> {
+    if part==0 || part>plan.parts.len() || face==0 || corner==0 || corner>3 {return .None}
+    let p=plan.parts[part-1]
+    if p.item.source>=board.assets.len() || face>board.assets[p.item.source].faces.len() {return .None}
+    let f=board.assets[p.item.source].faces[face-1]
+    let t=Tri{a:locate(f.a,p),b:locate(f.b,p),c:locate(f.c,p)}
+    let position=if corner==1 {t.a} else if corner==2 {t.b} else {t.c}
+    .Some(MeasurePoint{part,face,kind:"vertex",position,corner,normal:measure_normal(t)})
+}
+
+// face_at already selected the nearest triangle. Orthographic barycentric
+// coordinates give the same point in the model as in the rendered facet.
+fn measure_surface_hit(cam:Viewport,t:Tri,x:f64,y:f64) -> V {
+    let a=screen(cam,t.a)
+    let b=screen(cam,t.b)
+    let c=screen(cam,t.c)
+    let det=(b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)
+    let u=(((x-a.x)*(c.y-a.y)-(y-a.y)*(c.x-a.x))/det).clamp(0.0,1.0)
+    let v=(((y-a.y)*(b.x-a.x)-(x-a.x)*(b.y-a.y))/det).clamp(0.0,1.0-u)
+    joint_step(joint_step(t.a,sub(t.b,t.a),u),sub(t.c,t.a),v)
+}
+
+// A screen-space snap can move the hit beneath a closer surface even
+// though the pointer itself was unobstructed. Recheck the candidate.
+fn measure_visible(d:Desk,cam:Viewport,q:V) -> bool {
+    let p=screen(cam,q)
+    let hit=face_at(d,p.x,p.y)
+    if hit.part==0 {return false}
+    let near=measure_surface_hit(cam,measure_triangle(d,hit),p.x,p.y)
+    length(sub(near,q))<1e-6
+}
+
+// Classify the three source edges in one linear pass without indexing or
+// copying the mesh. Hide seams between coplanar triangles of the same part.
+fn measure_boundaries(mesh:Mesh,face:u64) -> [bool;3] {
+    let t=mesh.faces[face-1]
+    let normal=measure_normal(t)
+    let show=[true,true,true]
+    for i in 0..mesh.faces.len() {
+        if i==face-1 {continue}
+        let f=mesh.faces[i]
+        let a=angle_same_vertex(t.a,f.a) || angle_same_vertex(t.a,f.b) || angle_same_vertex(t.a,f.c)
+        let b=angle_same_vertex(t.b,f.a) || angle_same_vertex(t.b,f.b) || angle_same_vertex(t.b,f.c)
+        if !a && !b {continue}
+        let c=angle_same_vertex(t.c,f.a) || angle_same_vertex(t.c,f.b) || angle_same_vertex(t.c,f.c)
+        if !c && !(a && b) {continue}
+        if length(cross(normal,measure_normal(f)))>1e-6 {continue}
+        if a && b {show[0]=false}
+        if b && c {show[1]=false}
+        if c && a {show[2]=false}
+    }
+    show
+}
+
+fn measure_at(d:Desk,x:f64,y:f64,mode:str) -> Option<MeasurePoint> {
+    if !among(["surface","vertex","edge","midpoint","auto","circle"],mode) {return .None}
+    let hit=face_at(d,x,y)
+    if hit.part==0 {return .None}
+    if mode=="circle" {return measure_circle(d,hit,x,y)}
+    let cam=camera_projection(d)
+    let t=measure_triangle(d,hit)
+    let surface=measure_surface_hit(cam,t,x,y)
+    let point=MeasurePoint{part:hit.part,face:hit.face,kind:"surface",position:surface,normal:measure_normal(t)}
+    if mode=="surface" {return .Some(move point)}
+    let verts=[t.a,t.b,t.c]
+    let cursor=XY{x,y}
+    let show=[true,true,true]
+    for kind in ["vertex","midpoint","edge"] {
+        if mode!="auto" && kind!=mode {continue}
+        if kind!="vertex" && (kind=="midpoint" || mode=="edge") {
+            show=measure_boundaries(d.board.assets[d.plan.parts[hit.part-1].item.source],hit.face)
+        }
+        let limit=if mode!="auto" {1e30f64} else if kind=="vertex" {12.0} else if kind=="midpoint" {10.0} else {8.0}
+        let choice=surface
+        let corner=0u64
+        let nearest=1e30f64
+        for i in 0..3u64 {
+            let q=verts[i]
+            if kind!="vertex" {
+                if !show[i] {continue}
+                let r=verts[(i+1)%3]
+                let a=screen(cam,q)
+                let b=screen(cam,r)
+                let dx=b.x-a.x
+                let dy=b.y-a.y
+                let den=dx*dx+dy*dy
+                if den<1e-12 {continue}
+                let k=if kind=="midpoint" {0.5f64} else {(((x-a.x)*dx+(y-a.y)*dy)/den).clamp(0.0,1.0)}
+                q=joint_step(q,sub(r,q),k)
+            }
+            let v=screen(cam,q)
+            let gap=dist(cursor,XY{x:v.x,y:v.y})
+            if gap<nearest {nearest=gap;choice=q;corner=i+1}
+        }
+        if nearest<=limit && nearest<1e30 && measure_visible(d,cam,choice) {
+            point.kind=kind.clone()
+            if kind=="vertex" {point.corner=corner}
+            point.position=choice
+            return .Some(move point)
+        }
+    }
+    if mode=="auto" {.Some(move point)} else {.None}
+}

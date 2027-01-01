@@ -191,6 +191,18 @@ Select one part in **Prepare**. Use the toolbar above the bed or press **R** for
 
 Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
 
+### Measure a model
+
+In Prepare, choose **Measure** above the plate or press **U**. Click points A and B to see their 3D distance and signed changes along the plate axes. Add C to read the angle ABC at B. You can cross between objects, drag to orbit, pan and zoom between picks. **Remove last** corrects one pick. **Clear** starts over. **Done** or Escape leaves Measure without editing the plate or adding undo steps.
+
+* **Auto** tries a vertex, midpoint or edge near the pointer and falls back to a point on the visible surface. Use **Vertex**, **Midpoint** or **Edge** to choose explicitly on the triangle under the pointer. Flat triangulation seams are excluded from edge picks.
+* **Surface** shows the smaller angle between the two selected planes. For parallel faces the perpendicular separation can be shorter than the distance between your clicks.
+* **Circle** fits a complete circular rim and marks its center. Click the material beside the rim. Zoom in or orbit slightly to expose the edge of a recess. Two picks show center distance. **Nearest rims** gives the shortest 3D distance between two parallel fitted circles. For concentric circles on the same face this is the shoulder width.
+
+Try [bolt-rail.obj](examples/bolt-rail.obj) with −Z up. Look down from Top. The two outer counterbores have 8.4 mm rims with 36 mm between centers and 27.6 mm between rims. On the middle opening compare the 8.4 mm entry and the recessed 4.4 mm passage. Expect 4 mm along Z. These are model measurements. Review actual deposited paths in Preview and check printed fit separately.
+
+[Repeat a measurement](validation/everyday218/README.md#measure-two-placed-posts) with `plan --measure` or [show it in the app](LIVE.md#measure-in-prepare).
+
 ### Set independent dimensions
 
 Select one part and press **S**. **Uniform** keeps the proportions. Choose **Independent** to type X, Y and Z sizes in mm or drag a red, green or blue grip. Shift snaps a drag to whole millimeters. Each percentage compares the proposed dimension to the current part. An edge-on axis may have no visible grip. Orbit the view or type its size.

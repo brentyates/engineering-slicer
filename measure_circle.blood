@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+// A circle snap measures the vertices of a complete planar mesh boundary.
+// It reports neither a guaranteed inscribed diameter nor a printed clearance.
+@derive(Copy)
+struct RimFit {center:V,radius:f64}
+
+fn fit_measure_rim(ring:Vec<V>,n:V) -> Option<RimFit> {
+    if ring.len()<16 {return .None}
+    // Solve x²+y² = 2cx*x + 2cy*y + constant on a centroid-relative
+    // plane. A least squares fit tolerates nonuniform tessellation.
+    let mean=origin3()
+    let inv=1.0/ring.len().to_f64()
+    for v in ring {mean=joint_step(mean,v,inv)}
+    let frame=rigid_flat_frame(n)
+    let xx=0.0f64
+    let yy=0.0f64
+    let xy=0.0f64
+    let rx=0.0f64
+    let ry=0.0f64
+    for v in ring {
+        let q=tilt_point(frame,sub(v,mean))
+        if q.z.abs()>0.001 {return .None}
+        xx+=q.x*q.x
+        yy+=q.y*q.y
+        xy+=q.x*q.y
+        rx+=q.x*(q.x*q.x+q.y*q.y)
+        ry+=q.y*(q.x*q.x+q.y*q.y)
+    }
+    let det=2.0*(xx*yy-xy*xy)
+    if !(det>1e-15) {return .None}
+    let cx=(yy*rx-xy*ry)/det
+    let cy=(xx*ry-xy*rx)/det
+    let center=joint_step(joint_step(mean,frame.x,cx),frame.y,cy)
+    let radius=((xx+yy)*inv+cx*cx+cy*cy).sqrt()
+    if !(radius>=0.05 && radius<=500.0) {return .None}
+    let tolerance=(radius*0.0001).clamp(0.0001,0.002)
+    // Reject partial arcs closed with a chord, double traversals, coarse
+    // polygons and stretched holes. Each turn has to advance the same way.
+    let prior=sub(ring[ring.len()-1],center)
+    let sweep=0.0f64
+    for v in ring {
+        let q=sub(v,center)
+        if (length(q)-radius).abs()>tolerance {return .None}
+        let step=std.f64.atan2(tilt_dot(n,cross(prior,q)),tilt_dot(prior,q))
+        if step.abs()>std.f64.PI/6.0+1e-5 || step.abs()<1e-9 || sweep*step<0.0 {return .None}
+        sweep+=step
+        prior=q
+    }
+    if (sweep.abs()-std.f64.TAU).abs()>1e-5 {return .None}
+    .Some(RimFit{center,radius})
+}
+
+@derive(Copy)
+struct RimEdge {a:V,b:V,near:V}
+
+fn rim_boundary(m:Mesh,p:Placement,t:Tri,n:V,cam:Viewport,x:f64,y:f64,mut links:Map<Key,V>) -> Option<RimEdge> {
+    // Key edges in source space so translating a copy can never weld
+    // adjacent loops. Cancel only oppositely directed triangulation edges.
+    let edges=Map.new<PlaneEdge,u64>()
+    let tol=0.001/p.item.scale
+    for i in 0..m.faces.len() {
+        let f=m.faces[i]
+        if tilt_dot(n,sub(f.a,t.a)).abs()>tol || tilt_dot(n,sub(f.b,t.a)).abs()>tol ||
+           tilt_dot(n,sub(f.c,t.a)).abs()>tol {continue}
+        let unit=measure_normal(f)
+        if tilt_dot(n,unit)<0.99999 {continue}
+        let a=source_key(f.c)
+        for v in [f.a,f.b,f.c] {
+            let b=source_key(v)
+            let edge=PlaneEdge{a,b}
+            if edges.contains(edge) || edges.len()>=196608 {return .None}
+            edges.insert(edge,i)
+            a=b
+        }
+    }
+    let entry=Set.new<Key>()
+    let nearest:Option<RimEdge>=.None
+    let best=20.0f64
+    for edge in edges.keys_view() {
+        if edges.contains(PlaneEdge{a:edge.b,b:edge.a}) {continue}
+        let i=edges.get(edge) ?? {return .None}
+        let f=m.faces[i]
+        let a=if source_key(f.a)==edge.a {f.a} else if source_key(f.b)==edge.a {f.b} else {f.c}
+        let b=if source_key(f.a)==edge.b {f.a} else if source_key(f.b)==edge.b {f.b} else {f.c}
+        if links.contains(edge.a) || !entry.insert(edge.b) {return .None}
+        links.insert(edge.a,b)
+        let u=screen(cam,locate(a,p))
+        let v=screen(cam,locate(b,p))
+        let dx=v.x-u.x
+        let dy=v.y-u.y
+        let len=dx*dx+dy*dy
+        if len<=1e-12 {continue}
+        let k=(((x-u.x)*dx+(y-u.y)*dy)/len).clamp(0.0,1.0)
+        let distance=dist(XY{x,y},XY{x:u.x+dx*k,y:u.y+dy*k})
+        if distance<best {
+            best=distance
+            nearest=.Some(RimEdge{a,b,near:joint_step(a,sub(b,a),k)})
+        }
+    }
+    nearest
+}
+
+fn measure_circle(d:Desk,pick:FacePick,x:f64,y:f64) -> Option<MeasurePoint> {
+    if d.preview || pick.part==0 || pick.part>d.plan.parts.len() || pick.face==0 ||
+        !(x>=0.0 && x<1440.0 && y>=0.0 && y<1080.0) {return .None}
+    let p=d.plan.parts[pick.part-1]
+    let m=d.board.assets[p.item.source]
+    if pick.face>m.faces.len() {return .None}
+    let cam=projection(d.camera,d.job,d.plan,false)
+    let t=m.faces[pick.face-1]
+    // Clicking the cylinder wall may select a thin side strip. Also try
+    // its nearest neighboring cap, but never follow a chain of faces.
+    for attempt in 0..2u64 {
+        let n=measure_normal(t)
+        if length(n)<0.99 {return .None}
+        let links=Map.new<Key,V>()
+        let .Some(edge)=rim_boundary(m,p,t,n,cam,x,y,mut links) else {return .None}
+        let ring=Vec.new<V>()
+        let a=edge.a
+        let start=source_key(a)
+        loop {
+            if ring.len()>=4096 {return .None}
+            ring.push(locate(a,p))
+            a=links.get(source_key(a)) ?? {return .None}
+            if source_key(a)==start {break}
+        }
+        let normal=rigid_direction(n,p)
+        if fit_measure_rim(ring,normal) is .Some(fit) {
+            if !measure_visible(d,cam,locate(edge.near,p)) {return .None}
+            return .Some(MeasurePoint{part:pick.part,face:pick.face,kind:"circle",
+                position:fit.center,normal,diameter_mm:2.0*fit.radius})
+        }
+        if attempt>0 {break}
+        let other:Option<Tri>=.None
+        let end=source_key(edge.b)
+        for f in m.faces {
+            if (source_key(f.a)==end && source_key(f.b)==start) ||
+               (source_key(f.b)==end && source_key(f.c)==start) ||
+               (source_key(f.c)==end && source_key(f.a)==start) {
+                other=.Some(f)
+                break
+            }
+        }
+        t=other ?? {return .None}
+    }
+    .None
+}

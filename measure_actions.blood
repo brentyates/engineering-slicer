@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+// Reusable references are tied to ordered triangles of the placed meshes.
+// Verify the plate identity before replaying them on a different revision.
+@derive(Copy)
+struct MeasureRef {part:u64,face:u64,corner:u64}
+
+fn measurement_refs(raw:str) -> Vec<MeasureRef> fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>96 || raw.starts_with(",") || raw.ends_with(",") || raw.contains(",,") {fail std.Malformed{at:0}}
+    let refs=Vec.new<MeasureRef>()
+    for word in raw.split(",") {
+        let fields=word.split(":")
+        if fields.len()!=3 {fail std.Malformed{at:0}}
+        let part=std.num.parse_u64(fields[0]) ?? 0
+        let face=std.num.parse_u64(fields[1]) ?? 0
+        let corner=std.num.parse_u64(fields[2]) ?? 0
+        if part==0 || part>64 || face==0 || corner==0 || corner>3 || word!="$part:$face:$corner" {fail std.Malformed{at:0}}
+        refs.push(MeasureRef{part,face,corner})
+    }
+    if refs.len()<2 || refs.len()>3 {fail std.Malformed{at:0}}
+    move refs
+}
+
+fn measure_refs(board:Board,plan:Plan,raw:str) -> Measurement fails {std.Malformed} {
+    let points=Vec.new<MeasurePoint>()
+    for r in measurement_refs(raw)? {
+        let .Some(point)=measure_vertex(board,plan,r.part,r.face,r.corner) else {fail std.Malformed{at:0}}
+        points.push(move point)
+    }
+    measure_points(points)
+}
+
+fn measure_mode(mode:str) -> bool {
+    among(["auto","surface","vertex","edge","midpoint","circle"],mode)
+}
+
+fn parse_measure_pick(value:str) -> (str,f64,f64) fails {std.Malformed} {
+    let fields=value.split(",")
+    if fields.len()!=3 || !measure_mode(fields[0]) || value.ends_with(",") {fail std.Malformed{at:0}}
+    let x=std.num.parse_f64(fields[1])?
+    let y=std.num.parse_f64(fields[2])?
+    if !(x>=0.0 && x<1440.0 && y>=0.0 && y<1080.0) {fail std.Malformed{at:0}}
+    (fields[0].clone(),x,y)
+}
+
+fn measure_command(op:str) -> bool {
+    among(["measure","measure-pick","measure-clear","measure-tool","measure-back","measure-reset","measure-mode"],op)
+}
+
+fn measure_ready(s:Workbench) -> bool {
+    !s.d.preview && !slice_active(s) && !cut_preview_visible(s.d) && !jumping(s) &&
+        s.d.choice.bytes.is_empty() && s.confirm.is_empty() && !s.d.plan.parts.is_empty() &&
+        (s.measurement.is_some() || !document_draft(s))
+}
+
+fn measure_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool {
+    if !measure_ready(s) || (ai && (a.revision==0 || (s.measurement.is_some() && !s.measure_ai))) {return false}
+    let op=a.action
+    if ai && !among(["measure","measure-pick","measure-clear"],op) {return false}
+    let note=""
+    if op=="measure-clear" || (op=="measure-tool" && s.measurement.is_some()) {
+        if s.measurement.is_none() || !a.value.is_empty() {return false}
+        s.measurement=.None
+        s.measure_mode="auto"
+        s.measure_ai=false
+        note="Closed Measure"
+    } else {
+        let data=s.measurement.clone() ?? Measurement{}
+        if op=="measure" {
+            data=measure_refs(s.d.board,s.d.plan,a.value) catch {_=>{return false}}
+            s.measure_mode="vertex"
+        } else if op=="measure-pick" {
+            let (mode,x,y)=parse_measure_pick(a.value) catch {_=>{return false}}
+            let .Some(p)=measure_at(s.d,x,y,mode) else {return false}
+            if data.points.len()>=3 {data.points.clear()}
+            data.points.push(move p)
+            data=measure_points(data.points)
+            s.measure_mode=mode.clone()
+        } else if op=="measure-mode" {
+            if !measure_mode(a.value) || s.measurement.is_none() {return false}
+            s.measure_mode=a.value.clone()
+        } else if op=="measure-back" {
+            if data.points.is_empty() {return false}
+            data.points.truncate(data.points.len()-1)
+            data=measure_points(data.points)
+        } else if op=="measure-reset" || op=="measure-tool" {
+            data=Measurement{}
+        } else {return false}
+        if data.distance_mm is .Some(distance) {note="A–B   ${mm3dp(distance)} mm"}
+        else {note=if data.points.is_empty() {"Pick a point on the model"} else {"Pick B to measure distance"}}
+        if data.angle_deg is .Some(angle) {note="$note   ·   ABC   ${mm3dp(angle)}°"}
+        s.measurement=.Some(move data)
+        s.measure_ai=ai
+        s.place_mode=false
+        s.button=0
+    }
+    s.notice=if ai {"AI   /   $note"} else {note.clone()}
+    s.revision+=1
+    true
+}
