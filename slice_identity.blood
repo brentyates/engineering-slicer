@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+// Read the printer's slice description independently of the editable project.
+// This is the single-spool archive contract, not a general Studio importer.
+struct SliceIdentity {
+    names:Vec<str>=[],objects:Vec<u64>=[],grams:f64=0.0,seconds:u64=0,support:bool=false
+}
+
+fn slice_info_property(key:str,value:str,mut result:SliceIdentity) -> bool fails {std.Malformed} {
+    match key {
+        "index" | "filament_maps" => value=="1"
+        "extruder_type" | "nozzle_volume_type" | "timelapse_type" => value=="0"
+        "printer_model_id" => value=="BL-P001"
+        "nozzle_diameters" => value=="0.4"
+        "outside" | "label_object_enabled" => value=="false"
+        "support_used" => {
+            result.support=value=="true"
+            result.support || value=="false"
+        }
+        "prediction" => {
+            result.seconds=std.num.parse_u64(value) ?? 0
+            result.seconds>0 && value=="${result.seconds}"
+        }
+        "weight" => {
+            result.grams=std.num.parse_f64(value) ?? -1.0
+            result.grams.is_finite() && result.grams>=0.0 && result.grams<1000000.0 && fixed2(result.grams)==value
+        }
+        _ => false
+    }
+}
+
+fn slice_info_filament(t:xml.Token,buf:[u8],result:SliceIdentity) -> bool fails {std.Malformed} {
+    if t.attr_count!=12 || attr(t,buf,"id")!="1" || attr(t,buf,"tray_info_idx")!="GFL99" ||
+        attr(t,buf,"type")!="PLA" || attr(t,buf,"color")!="#00AE42" || attr(t,buf,"group_id")!="0" ||
+        attr(t,buf,"nozzle_diameter")!="0.40" || attr(t,buf,"volume_type")!="Standard" ||
+        attr(t,buf,"used_for_object")!="true" || attr(t,buf,"directly_used")!="true" ||
+        attr(t,buf,"used_for_support")!=std.json.encode(result.support) || attr(t,buf,"used_g")!=fixed2(result.grams) {return false}
+    // PLA is 1.24 g/cm³ with a 1.75 mm diameter. Length is rounded to the
+    // nearest mm and mass to the nearest 0.01 g, independently.
+    let metres=std.num.parse_f64(attr(t,buf,"used_m")) ?? -1.0
+    metres.is_finite() && metres>=0.0 && (metres*std.f64.PI*0.875*0.875*1.24-result.grams).abs()<=0.0065
+}
+
+fn audit_slice_info(data:[u8],layers:u64) -> SliceIdentity needs {std.sys.Stdio} fails {std.Malformed} {
+    if layers==0 {reject("Expected at least one layer in slice information")?}
+    let scan=xml.Scanner.with_options(xml.Options{max_buffer_bytes:2000000,max_attributes:12})
+    scan.try_push(data) catch {_=>{fail std.Malformed{at:0}}}
+    scan.finish()
+    let result=SliceIdentity{}
+    let header=Set.new<str>()
+    let keys=Set.new<str>()
+    let ids=Set.new<u64>()
+    let phase="root"
+    loop {
+        let step=scan.next() ?? xml.Step.NeedMore
+        if step is .Eof {break}
+        let .Token(t)=step else {reject("Invalid slice information XML")?;break}
+        let buf=scan.buffer()
+        if t.kind==.Text && std.text.from_utf8_slice(t.content(buf))?.trim().is_empty() {continue}
+        if (t.kind==.Pi || t.kind==.Declaration) && t.start==0 && std.bytes.eq(buf[t.start..t.end],r#"<?xml version="1.0" encoding="UTF-8"?>"#) {continue}
+        if t.prefix(buf).len()!=0 {reject("Unexpected namespace in slice information")?}
+        let attrs=t.attrs(buf)
+        while attrs.next(buf) is .Some(a) {
+            if a.prefix(buf).len()!=0 {reject("Unexpected qualified attribute in slice information")?}
+        }
+        let start=t.kind==.StartTag && t.attr_count==0
+        let end=t.kind==.EndTag
+        let empty=t.kind==.EmptyTag
+        if phase=="root" && start && t.named(buf,"config") {phase="config"}
+        else if phase=="config" && start && t.named(buf,"header") {phase="header"}
+        else if phase=="header" && empty && t.named(buf,"header_item") && t.attr_count==2 {
+            let key=attr(t,buf,"key")
+            let value=attr(t,buf,"value")
+            if !header.insert(key.clone()) || !((key=="X-BBL-Client-Type" && value=="slicer") ||
+                (key=="X-BBL-Client-Version" && value=="00.05.00.00")) {reject("Invalid slice information header")?}
+        } else if phase=="header" && end && t.named(buf,"header") && header.len()==2 {phase="plate"}
+        else if phase=="plate" && start && t.named(buf,"plate") {phase="settings"}
+        else if phase=="settings" && empty && t.named(buf,"metadata") && t.attr_count==2 {
+            let key=attr(t,buf,"key")
+            if !keys.insert(key.clone()) || !slice_info_property(key,attr(t,buf,"value"),mut result)? {
+                reject("Invalid or repeated X1C slice property")?
+            }
+        } else if phase=="settings" && keys.len()==12 && empty && t.named(buf,"object") && t.attr_count==3 {
+            let text=attr(t,buf,"identify_id")
+            let id=std.num.parse_u64(text) ?? 0
+            if id==0 || text!="$id" || !ids.insert(id) || attr(t,buf,"skipped")!="false" || attr(t,buf,"name").is_empty() {
+                reject("Invalid, skipped or repeated X1C object")?
+            }
+            result.names.push(attr(t,buf,"name"))
+            result.objects.push(id)
+        } else if phase=="settings" && !result.objects.is_empty() && empty && t.named(buf,"filament") {
+            if !slice_info_filament(t,buf,result)? {reject("Inconsistent Generic PLA slice information")?}
+            phase="nozzle"
+        } else if phase=="nozzle" && empty && t.named(buf,"nozzle") && t.attr_count==4 &&
+            attr(t,buf,"id")=="0" && attr(t,buf,"extruder_id")=="1" && attr(t,buf,"nozzle_diameter")=="0.4" &&
+            attr(t,buf,"volume_type")=="Standard" {phase="lists"}
+        else if phase=="lists" && start && t.named(buf,"layer_filament_lists") {phase="range"}
+        else if phase=="range" && empty && t.named(buf,"layer_filament_list") && t.attr_count==2 &&
+            attr(t,buf,"filament_list")=="0" && attr(t,buf,"layer_ranges")=="0 ${layers-1}" {phase="end-lists"}
+        else if phase=="end-lists" && end && t.named(buf,"layer_filament_lists") {phase="end-plate"}
+        else if phase=="end-plate" && end && t.named(buf,"plate") {phase="end-config"}
+        else if phase=="end-config" && end && t.named(buf,"config") {phase="done"}
+        else {reject("Missing or unexpected X1C slice information near $phase")?}
+    }
+    if phase!="done" {reject("Incomplete X1C slice information")?}
+    move result
+}

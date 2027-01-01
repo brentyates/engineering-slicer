@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "Device file handoff accepts an actual disk copy, detects a different program and never replaces work" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("device-file")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"saved.gcode.3mf")
+        let path="examples/Post.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","y","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.handoff_pixels.len()==65536 && s.d.project_check.handoff.checked
+        save_window_file(mut s,"export",file)?
+        let receipt=s.d.project_check.clone()
+        let rev=s.revision
+        window_command(mut s,LiveAction{action:"device-guide"})
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+        window_command(mut s,LiveAction{action:"guide-inspect"})
+        assert s.guide.file.phase=="queued"
+        let worker=poll_device_file(mut s,.None)
+        assert s.guide.file.phase=="reading"
+        let timer=std.time.Timer.start()
+        while worker.is_some() && timer.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_device_file(mut s,move worker)
+        }
+        close_device_file(move worker)
+        let f=s.guide.file.clone()
+        assert f.phase=="complete" && f.pixels.len()==65536 && f.identity.layers==80
+        assert std.bytes.eq(f.pixels,s.d.handoff_pixels)
+        assert f.name=="saved.gcode.3mf" && f.path.is_empty() && file_relation(receipt,f).starts_with("Exact")
+        for width in [1120.0f32,1440.0f32] {
+            let scene=ui.Scene.open<WindowAction>(840,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            s.plate_image_hash=""
+            s.file_image_hash=""
+            sync_device_images(mut s,mut sh)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let panel=ui.Id.root().child("guide").child("device")
+            let .Some(a)=scene.rect_of(panel.child("current").child("identity").child("thumbnail")) else {assert false;return}
+            let .Some(b)=scene.rect_of(panel.child("identity").child("thumbnail")) else {assert false;return}
+            let .Some(chooser)=scene.rect_of(panel.child("separate").child("-guide-inspect-")) else {assert false;return}
+            assert a.y+a.h<chooser.y && chooser.y+chooser.h<b.y && a.w==106.0 && b.h==106.0
+            assert b.y+b.h<720.0 && chooser.x+chooser.w<width
+            scene.input(mut s,.Down{x:chooser.x+4.0,y:chooser.y+5.0})
+            scene.input(mut s,.Up{x:chooser.x+4.0,y:chooser.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="guide-inspect"
+            s.events.clear()
+        }
+        let other=receipt.clone()
+        other.archive_sha256="other"
+        assert file_relation(other,f).starts_with("Different archive")
+        other.program_sha256="other"
+        assert file_relation(other,f).starts_with("Different G-code")
+        assert file_relation(ProjectCheck{},f).starts_with("Inspected separately")
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["editable.3mf"]))
+        window_command(mut s,LiveAction{action:"guide-inspect"})
+        assert s.guide.file.phase=="extension" && s.guide.file.pixels.is_empty()
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+        window_command(mut s,LiveAction{action:"guide-inspect"})
+        let pending=poll_device_file(mut s,.None)
+        window_command(mut s,LiveAction{action:"guide-close"})
+        window_command(mut s,LiveAction{action:"device-guide"})
+        let wait=std.time.Timer.start()
+        while pending.is_some() && wait.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            pending=poll_device_file(mut s,move pending)
+        }
+        close_device_file(move pending)
+        assert s.guide.file.phase.is_empty() && s.revision==rev && s.d.undo.is_empty()
+        assert std.json.encode(s.d.project_check)==std.json.encode(receipt)
+    }
+}
+
+test "printer handoff rejects altered archive metadata while the original G-code still matches" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","y","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?
+        assert rename_object(mut d,"Clip & slot <A>")?
+        command(mut d,"slice")?
+        command(mut d,"check-project")?
+        let r=d.project_check
+        assert r.handoff.checked && r.handoff.objects_sha256.len()==64 && !std.json.encode(r).contains("Clip & slot")
+        let bytes=checked_download(d,r.program_sha256,r.plate)?
+        let archive=zip.Archive.from_bytes(bytes)?
+        let scripts=x1c_scripts()?
+        let raw=archive_plate(archive)?
+        let info="Metadata/slice_info.config"
+        for row in [
+            [info.clone(),"BL-P001","Other"],
+            [info.clone(),"Clip &amp; slot","Other"],
+            [info.clone(),"prediction\" value=\"${r.handoff.seconds}\"",r#"prediction" value="100"#],
+            ["Metadata/plate_1.json","\"id\":15","\"id\":99"],
+            ["Metadata/filament_sequence.json","[1]","[2]"],
+            ["Metadata/plate_1_small.png","",""],
+            ["Metadata/model_settings.config","plate_1.gcode","plate_9.gcode"]
+        ] {
+            let bad=link_change(archive,row[0],row[1],row[2])?
+            assert std.bytes.eq(raw,archive_plate(bad)?)
+            let result:Option<()>=try verify_reviewed_archive(bad.to_bytes(),scripts,r,r.program_sha256)
+            assert result.is_none()
+        }
+    }
+}

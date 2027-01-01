@@ -14,6 +14,8 @@ build/engineering-slicer live find orientation
 
 When `state.feature_guide` is true, status and inspect remain available. Wait for the user to return to the workspace and read the target and revision again. Saving a checked archive and verifying a transferred copy are local window actions. The live interface cannot send a job or change printer settings.
 
+The active project's `handoff` record in live inspect shows the archive identity and hashes checked during project replay. An open Device file is local to the person using the window. Its path, name and pixels are excluded from live inspection. To check an archive independently, call offline MCP `inspect` with `{"model":"plate.gcode.3mf","handoff":true}` under the authorized root. Read `handoff.checked` and `x1c_audit.program_sha256`. This operation does not confer an export approval.
+
 ## Respect an open object menu
 
 Status reports `context_menu` as `object`, `selection`, `plate` or an empty string. Right-clicking another part can change the selection. While a menu is open, only status and inspection are available to live clients. Read the current target, revision and selected parts again after it closes.

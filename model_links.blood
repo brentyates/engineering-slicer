@@ -1,0 +1,123 @@
+namespace engineering_slicer
+
+// This is the closed XML vocabulary of our checked single-plate export.
+// Match each complete tag, allowing whitespace between tags. Reject extra
+// attributes, duplicate keys, external targets and trailing XML. General
+// Studio imports use the more permissive XML scanner in assigned_board.
+fn link_tag(text:str,mut pos:u64,tag:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    while pos<text.len() {
+        let b=text.byte(pos)
+        if b!=32 && b!=9 && b!=10 && b!=13 {break}
+        pos+=1
+    }
+    if !text[pos..].starts_with(tag) {reject("Unexpected X1C package relationship or model setting")?}
+    pos+=tag.len()
+}
+
+fn link_field(text:str,mut pos:u64,key:str,value:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    link_tag(text,mut pos,"<metadata key=\"$key\" value=\"$value\"/>")?
+}
+
+fn link_document(archive:zip.Archive,path:str) -> str fails {std.Malformed,zip.Error} {
+    let raw=archive.bytes(path,zip.Options.default())?
+    if raw.len()>1048576 {fail std.Malformed{at:0}}
+    std.text.from_utf8(raw)?
+}
+
+fn link_end(text:str,pos:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !text[pos..].trim().is_empty() {reject("Unexpected content after the X1C package metadata")?}
+}
+
+fn audit_opc_types(archive:zip.Archive) needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    let text=link_document(archive,"[Content_Types].xml")?
+    let pos=0u64
+    link_tag(text,mut pos,r#"<?xml version="1.0" encoding="UTF-8"?>"#)?
+    link_tag(text,mut pos,r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)?
+    link_tag(text,mut pos,r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="json" ContentType="application/json"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="png" ContentType="image/png"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="gcode" ContentType="text/x.gcode"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="config" ContentType="application/xml"/>"#)?
+    link_tag(text,mut pos,r#"<Default Extension="md5" ContentType="text/plain"/>"#)?
+    link_tag(text,mut pos,"</Types>")?
+    link_end(text,pos)?
+}
+
+fn audit_opc_links(archive:zip.Archive,root:bool) needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    let path=if root {"_rels/.rels"} else {"Metadata/_rels/model_settings.config.rels"}
+    let text=link_document(archive,path)?
+    let pos=0u64
+    link_tag(text,mut pos,r#"<?xml version="1.0" encoding="UTF-8"?>"#)?
+    link_tag(text,mut pos,r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#)?
+    if root {
+        link_tag(text,mut pos,r#"<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>"#)?
+        link_tag(text,mut pos,r#"<Relationship Target="/Metadata/plate_1.png" Id="rel1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"/>"#)?
+        link_tag(text,mut pos,r#"<Relationship Target="/Metadata/plate_1.png" Id="rel2" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-middle"/>"#)?
+        link_tag(text,mut pos,r#"<Relationship Target="/Metadata/plate_1_small.png" Id="rel3" Type="http://schemas.bambulab.com/package/2021/cover-thumbnail-small"/>"#)?
+    } else {
+        link_tag(text,mut pos,r#"<Relationship Target="/Metadata/plate_1.gcode" Id="rel-1" Type="http://schemas.bambulab.com/package/2021/gcode"/>"#)?
+    }
+    link_tag(text,mut pos,"</Relationships>")?
+    link_end(text,pos)?
+}
+
+// Cross-check the XML against the project source order and the independently
+// read slice_info IDs. The first occurrence names the shared object. Later
+// copies may each have their own name and consecutive zero-based instance.
+fn audit_model_links(archive:zip.Archive,ids:[u64],boxes:[ArchiveObjectGrid]=[],bed:str="",step:f64=0.0) needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    for path in ["3D/3dmodel.model","Metadata/plate_1.png","Metadata/plate_1_small.png","Metadata/plate_1.gcode"] {
+        if archive.find(path).is_none() {reject("Missing X1C relationship target")?}
+    }
+    audit_opc_types(archive)?
+    audit_opc_links(archive,true)?
+    audit_opc_links(archive,false)?
+    let parsed:Option<Project>=try project_info(archive)
+    let .Some(project)=parsed else {reject("Missing or invalid X1C project identity")?;return}
+    if ids.len()!=project.items.len() {reject("X1C object count differs from the sliced plate")?}
+    if !bed.is_empty() {
+        let j=project.settings
+        if j.build_plate!=bed || j.nozzle_mm!=0.4 || j.layer!=step || j.machine!="x1c" || !j.stock_pla || boxes.len()!=ids.len() {
+            reject("Embedded printer settings disagree with the X1C plate")?
+        }
+        for i in 0..boxes.len() {
+            if boxes[i].name!=project.items[i].name {reject("Embedded object name differs from the X1C plate")?}
+        }
+    }
+    let text=link_document(archive,"Metadata/model_settings.config")?
+    let pos=0u64
+    link_tag(text,mut pos,r#"<?xml version="1.0" encoding="UTF-8"?>"#)?
+    link_tag(text,mut pos,"<config>")?
+    let counts=Vec.new<u64>()
+    for item in project.items {
+        if item.source>counts.len() || item.print_excluded || item.filament!=1 {reject("Invalid X1C model assignment")?}
+        if item.source<counts.len() {continue}
+        counts.push(0)
+        link_tag(text,mut pos,"<object id=\"${counts.len()}\">")?
+        link_field(text,mut pos,"name",safe(item.name))?
+        link_field(text,mut pos,"extruder","1")?
+        link_tag(text,mut pos,"</object>")?
+    }
+    link_tag(text,mut pos,"<plate>")?
+    link_field(text,mut pos,"plater_id","1")?
+    link_field(text,mut pos,"plater_name","Engineering Slicer")?
+    link_field(text,mut pos,"locked","false")?
+    link_field(text,mut pos,"filament_maps","1")?
+    link_field(text,mut pos,"gcode_file","Metadata/plate_1.gcode")?
+    link_field(text,mut pos,"thumbnail_file","Metadata/plate_1.png")?
+    let seen=Set.new<u64>()
+    for i in 0..ids.len() {
+        let source=project.items[i].source
+        if ids[i]==0 || !seen.insert(ids[i]) {reject("Invalid X1C plate instance identity")?}
+        link_tag(text,mut pos,"<model_instance>")?
+        link_field(text,mut pos,"object_id","${source+1}")?
+        link_field(text,mut pos,"instance_id","${counts[source]}")?
+        link_field(text,mut pos,"identify_id","${ids[i]}")?
+        link_tag(text,mut pos,"</model_instance>")?
+        counts[source]+=1
+    }
+    link_tag(text,mut pos,"</plate>")?
+    link_tag(text,mut pos,"<assemble/>")?
+    link_tag(text,mut pos,"</config>")?
+    link_end(text,pos)?
+}

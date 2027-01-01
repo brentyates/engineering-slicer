@@ -40,9 +40,23 @@ In **Preview**, open the **Color scheme** selector in **Slicing Result**. The le
 
 Open **Device** to see the active plate and its next action. **Slice plate** opens Preview. Inspect the paths, **Check project** and resolve any holds. **Export 3MF** asks for confirmation and saves a local `.gcode.3mf` with the G-code, plate metadata and thumbnails. Keep your editable project separately with **Save project**.
 
+**Device → Inspect a saved file** works even after restarting the app. Choose an Engineering Slicer `.gcode.3mf`. The file opens for read-only inspection in the background. The panel shows its embedded small thumbnail, printer model, nozzle, plate, material, object count, support use, layers, estimated time, mass and digest prefixes. You can inspect a file without opening its source project.
+
+With a checked plate open, the panel compares the file with the current review. Read the result carefully. Two files can share a picture but use different toolpaths. An exact archive match also requires the current saved export receipt. Clear the file or close the guide to dismiss it. No file inspection can approve a held project.
+
 After saving, return to **Device → Verify copy** to compare a transferred file, including one on a mounted microSD card, with that verified export. This checks the SHA-256 of the entire archive while the matching review remains current. A changed archive can contain the same instructions. Check the source and copy again if it differs.
 
 Bambu documents [remote authorization and SD-card starts](https://blog.bambulab.com/firmware-update-introducing-new-authorization-control-system-2/) and [Bambu Connect and optional LAN Developer Mode](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/). Possible manual routes are opening the sliced file separately in Bambu Connect or reviewing a copy on microSD. Neither has been qualified with this app on an X1C. Engineering Slicer performs no printer discovery, transfer, control or print start. No firmware change or account is needed for the offline checks.
+
+Pairing a status accessory does not establish a printer's LAN Only or Developer Mode settings. They must be checked on the printer. The Device page never reads pairing credentials.
+
+### Check a sliced file offline
+
+```sh
+build/engineering-slicer inspect plate.gcode.3mf --handoff true
+```
+
+This includes the X1C motion replay and checks the single-plate identity, display metadata, ordered object references, assigned material and both thumbnail decodes. The JSON `handoff` section omits object names. Use `check-project` with the editable source for the geometry and export decision. A valid PNG alone cannot establish which part it depicts. General Studio files and mixed-height experiments are outside this particular archive check. [Reproduce the offline handoff comparison](validation/handoff286/README.md).
 
 ## Try it
 

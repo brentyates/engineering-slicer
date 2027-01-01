@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+// A file opened in Device is read-only and independent of the active
+// document. The chooser and the path stay local to the window. A background
+// read cannot arm export or change the current ProjectCheck.
+struct DeviceFile {
+    phase:str="",path:str="",name:str="",archive:str="",program:str=""
+    identity:Handoff=Handoff{},pixels:Vec<u8>=[],over_limit:bool=false
+}
+
+struct DeviceRead {path:str,scripts:MachineScripts}
+struct DeviceWorker {thread:std.sys.Thread<DeviceFile>}
+
+fn choose_device_file(mut s:Workbench) needs {ui.desktop.Host} fails {ui.desktop.Error} {
+    let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some("Inspect a sliced Engineering Slicer .gcode.3mf"),allowed_extensions:["3mf"]})?
+    if files is .Some(paths) && paths.len()==1 {
+        let name=leaf_name(paths[0])
+        if !std.text.lower(name).ends_with(".gcode.3mf") {
+            s.guide.file=DeviceFile{phase:"extension"}
+            return
+        }
+        s.guide.file=DeviceFile{phase:"queued",path:paths[0].clone(),name:move name}
+    }
+}
+
+fn read_device_file(move request:DeviceRead) -> DeviceFile needs {std.sys.Stdio,std.sys.Fs} {
+    let name=leaf_name(request.path)
+    let result:Option<DeviceFile>=try {
+        let data=std.sys.Fs.read(request.path)?
+        let digest=hex_digest(std.crypto.sha256(data))
+        let scene=SupportScene{}
+        let (report,_)=read_x1c_program(move data,request.scripts,false,"",mut scene,true)?
+        let a=report.x1c_audit
+        let limits=a.motion.flow.above_nominal>0 || a.motion.wipes.above_limit>0
+        DeviceFile{phase:"complete",name:name.clone(),identity:report.handoff.clone(),pixels:move scene.handoff_pixels,
+            program:a.program_sha256.clone(),archive:move digest,over_limit:limits}
+    }
+    result ?? DeviceFile{phase:"failed",name:move name}
+}
+
+fn poll_device_file(mut s:Workbench,move pending:Option<DeviceWorker>) -> Option<DeviceWorker> needs {std.sys.Threads,std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    if move pending is .Some(worker) {
+        if !worker.thread.is_finished() {return .Some(move worker)}
+        let read=join_device_file(move worker)
+        // Reopening the guide always creates a new selection with an empty
+        // or queued phase. Never attach a previous session's result.
+        if s.guide.open && s.guide.file.phase=="reading" {s.guide.file=move read}
+    }
+    if !s.guide.open || s.guide.file.phase!="queued" {return .None}
+    let scripts:Option<MachineScripts>=try x1c_scripts()
+    let .Some(profile)=scripts else {s.guide.file=DeviceFile{phase:"profiles"};return .None}
+    let req=DeviceRead{path:move s.guide.file.path,scripts:profile.clone()}
+    s.guide.file.path=""
+    let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Inspect sliced file")},{move arg => read_device_file(move arg)})
+    match move started {
+        .Ok(thread)=>{
+            s.guide.file.phase="reading"
+            .Some(DeviceWorker{thread:move thread})
+        }
+        .Err(_)=>{s.guide.file=DeviceFile{phase:"failed"};.None}
+    }
+}
+
+fn join_device_file(move worker:DeviceWorker) -> DeviceFile {
+    let DeviceWorker{thread}=move worker
+    std.sys.Thread.join(move thread)
+}
+
+fn close_device_file(move pending:Option<DeviceWorker>) {
+    if move pending is .Some(worker) {let _=join_device_file(move worker)}
+}
+
+fn file_relation(r:ProjectCheck,f:DeviceFile) -> str {
+    if f.phase!="complete" || !f.identity.checked {return ""}
+    if f.over_limit {return "Held   ·   Flow or wipe requests exceed the checked limits."}
+    if !r.handoff.checked || !r.checked_export_available || !r.passed {return "Inspected separately   ·   No current checked export to compare."}
+    if f.program!=r.program_sha256 {return "Different G-code   ·   This file does not match the current plate."}
+    if std.json.encode(f.identity)!=std.json.encode(r.handoff) {return "Different plate details or images   ·   G-code matches."}
+    if !r.saved || r.archive_sha256.is_empty() {return "G-code and plate details match   ·   No saved archive to compare."}
+    if f.archive!=r.archive_sha256 {return "Different archive   ·   G-code and plate details match."}
+    "Exact match   ·   Same bytes as the saved archive."
+}
+
+fn sync_device_images(mut s:Workbench,mut sh:ui.Window) needs {ui.WindowHost} {
+    if !s.guide.open || s.guide.section!="Handoff" {return}
+    let h=s.d.project_check.handoff
+    if h.checked && s.d.handoff_pixels.len()==65536 && h.small_png_sha256!=s.plate_image_hash {
+        s.plate_image=sh.replace_image(s.plate_image,s.d.handoff_pixels.clone(),128,128)
+        s.plate_image_hash=h.small_png_sha256.clone()
+    }
+    let f=s.guide.file
+    if f.phase=="complete" && f.pixels.len()==65536 && f.identity.small_png_sha256!=s.file_image_hash {
+        s.file_image=sh.replace_image(s.file_image,f.pixels.clone(),128,128)
+        s.file_image_hash=f.identity.small_png_sha256.clone()
+    }
+}
+
+fn device_identity(mut v:ui.View<WindowAction>,id:Handoff,picture:ui.ImageId,digest:str,program:str) {
+    v.row("identity",ui.Box{align:.Center,gap:16.0}) {mut v =>
+        if digest==id.small_png_sha256 && !digest.is_empty() {v.image("thumbnail",ui.Size{w:106.0,h:106.0},picture)}
+        v.col("label",ui.Box{gap:6.0}) {mut v =>
+            caption(mut v,"machine","X1 Carbon   ·   ${id.model_id}   /   ${short_num(id.nozzle_mm)} mm   /   ${setup_plate_label(id.plate)}   /   ${id.material}",15.0,0x193d2a)
+            let objects=if id.object_ids.len()==1 {"1 object"} else {"${id.object_ids.len()} objects"}
+            caption(mut v,"object","$objects   ·   ${id.layers} layers   ·   Supports ${toggle_text(id.support)}",14.0)
+            caption(mut v,"usage","${duration_text(id.seconds.to_f64())}   /   ${fixed2(id.grams)} g   ·   G-code   ${ellipsis(program,12)}",13.0,0x435750)
+            caption(mut v,"proof","Plate links, filament assignment and both thumbnails checked offline",12.0,0x39654d)
+        }
+    }
+}
+
+fn device_file_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let f=s.guide.file
+    let busy=f.phase=="queued" || f.phase=="reading"
+    v.row("separate",ui.Box{align:.Center,gap:16.0}) {mut v =>
+        caption(mut v,"title","Inspect a saved file",17.0,0x192e25)
+        if !busy {action_button(mut v,"guide-inspect","Choose .gcode.3mf…")}
+        if !f.phase.is_empty() {action_button(mut v,"guide-forget",if busy {"Dismiss"} else {"Clear"})}
+        caption(mut v,"name",ellipsis(f.name,45),13.0)
+    }
+    if f.phase=="complete" {
+        device_identity(mut v,f.identity,s.file_image,s.file_image_hash,f.program)
+        let relation=file_relation(s.d.project_check,f)
+        let warning=relation.starts_with("Different") || f.over_limit
+        caption(mut v,"relation","$relation   ·   3MF   ${ellipsis(f.archive,12)}",14.0,if warning {0x96460bu32} else {0x254433})
+    } else {
+        let note=match f.phase {
+            "queued" | "reading"=>"Reading the archive and checking its X1C program…"
+            "extension"=>"Choose a sliced .gcode.3mf. Save project creates an editable file."
+            "profiles"=>"The installed X1C templates could not be verified. Check the local Studio profiles."
+            "failed"=>"Cannot verify this archive. Check the file and use a single-spool Engineering Slicer export."
+            _=>"Read a local or microSD copy without replacing this plate. This does not check project geometry or operate the printer."
+        }
+        caption(mut v,"purpose",note,13.0,if busy || f.phase.is_empty() {0x435750u32} else {0x96460b})
+    }
+}

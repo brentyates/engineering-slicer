@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+// This is a readback of our single-spool archive contract. No device was
+// contacted. In particular, success cannot imply firmware acceptance.
+@derive(std.Json)
+struct Handoff {
+    checked:bool=false,model_id:str="",plate:str="",nozzle_mm:f64=0.0,material:str=""
+    layers:u64=0,support:bool=false,seconds:u64=0,grams:f64=0.0
+    object_ids:Vec<u64>=[],objects_sha256:str=""
+    large_png_sha256:str="",small_png_sha256:str=""
+}
+
+fn handoff_members(archive:zip.Archive) needs {std.sys.Stdio} fails {std.Malformed} {
+    // Reject secondary plates, case aliases and unreferenced programs even
+    // if the primary code and its MD5 still agree.
+    let allowed=["[Content_Types].xml","_rels/.rels","3D/3dmodel.model",
+        "Metadata/model_settings.config","Metadata/slice_info.config","Metadata/_rels/model_settings.config.rels",
+        "Metadata/filament_sequence.json","Metadata/plate_1.json","Metadata/plate_1.gcode","Metadata/plate_1.gcode.md5",
+        "Metadata/plate_1.png","Metadata/plate_1_small.png","Metadata/engineering-slicer-motion.json",
+        "Metadata/engineering-slicer-generator.txt","Metadata/positive-shells.json",project_metadata(),paint_entry()]
+    for member in archive.entries() {
+        if !among(allowed,member.path) {reject("Unexpected component in the single-spool printer archive")?}
+    }
+}
+
+// The G-code time formatter floors seconds. slice_info rounds to nearest.
+fn handoff_header(code:[u8],id:SliceIdentity) needs {std.sys.Stdio} fails {std.Malformed} {
+    let end=std.bytes.find(code,0,code.len(),"; HEADER_BLOCK_END\n")
+    if end>16384 || end>=code.len() || id.seconds==0 || id.seconds>31536000 {
+        reject("Missing or invalid X1C handoff header")?
+    }
+    let header=std.text.from_utf8_slice(code[..end])?
+    let weight=0u64
+    let time=0u64
+    for row in header.split("\n") {
+        if row.starts_with("; total filament weight") {
+            if row!="; total filament weight [g] : ${fixed2(id.grams)}" {reject("Handoff weight differs from the G-code")?}
+            weight+=1
+        }
+        if row.starts_with("; model printing time:") {
+            if !row.ends_with("; total estimated time: ${duration_text(id.seconds.to_f64())}") &&
+               !row.ends_with("; total estimated time: ${duration_text((id.seconds-1).to_f64())}") {
+                reject("Handoff time differs from the G-code")?
+            }
+            time+=1
+        }
+    }
+    if weight!=1 || time!=1 {reject("Expected one weight and time estimate")?}
+}
+
+fn audit_handoff(archive:zip.Archive,config:Options,a:FinalAudit,code:[u8],mut scene:SupportScene) -> Handoff needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error} {
+    handoff_members(archive)?
+    let small=zip.Options{max_entry_bytes:1048576,max_inflate_bytes:1048576}
+    let raw=archive.bytes("Metadata/slice_info.config",small)?
+    // Slice info describes the emitted interval. A missing top layer
+    // must retain the narrow-tip hold and its independent planned count.
+    let id=audit_slice_info(raw,a.layer_changes)?
+    let order=archive.bytes("Metadata/filament_sequence.json",small)?
+    if !std.bytes.eq(order,r#"{"plate_1":{"nozzle_sequence":[0],"optimal_assignment":[0],"sequence":[1]}}"#) ||
+        opt(config,"filament_colors","")!=r##"["#00AE42"]"## || opt(config,"version","")!="2" {
+        reject("Expected single-spool X1C plate and filament mapping")?
+    }
+    let objects=std.json.decode<Vec<ArchiveObjectGrid>>(opt(config,"bbox_objects","[]"))?
+    if objects.len()!=id.objects.len() {reject("Mismatched X1C object count")?}
+    for i in 0..objects.len() {
+        let o=objects[i]
+        if o.id!=id.objects[i] || o.name!=id.names[i] || o.bbox.len()!=4 ||
+           !(o.bbox[0]<o.bbox[2] && o.bbox[1]<o.bbox[3]) {
+            reject("X1C object identity or footprint mismatch")?
+        }
+    }
+    audit_model_links(archive,id.objects,objects,a.plate,a.layer_mm)?
+    if id.support!=(a.motion.support_feed.checked>0) {reject("Support use differs from the machine program")?}
+    handoff_header(code,id)?
+    scene.handoff_pixels=audit_handoff_images(archive)?
+    let large=archive.bytes("Metadata/plate_1.png",zip.Options.default())?
+    let thumb=archive.bytes("Metadata/plate_1_small.png",small)?
+    Handoff{checked:true,model_id:"BL-P001",plate:a.plate.clone(),nozzle_mm:0.4,material:"Generic PLA",
+        object_ids:id.objects.clone(),objects_sha256:hex_digest(std.crypto.sha256(std.json.encode(objects))),layers:a.layer_changes,support:id.support,
+        grams:id.grams,seconds:id.seconds,large_png_sha256:hex_digest(std.crypto.sha256(large)),
+        small_png_sha256:hex_digest(std.crypto.sha256(thumb))}
+}
+
+fn handoff_replay(move data:Vec<u8>,scripts:MachineScripts) -> Evidence needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error,std.json.Bad} {
+    let scene=SupportScene{}
+    let (report,_)=read_x1c_program(move data,scripts,false,"",mut scene,true)?
+    move report
+}

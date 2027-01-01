@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 285
+## Evidence at Build 286
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Archive handoff](validation/handoff286/README.md) checks X1C identifiers, nozzle, plate, support, one spool, instance links, two images and machine program. Device can read a saved file without replacing the active plate. | Bambu Studio CLI read the part geometry. No Bambu Connect transfer, microSD recognition or physical X1C validation has been demonstrated. |
 | [Wall order and infill direction](validation/everyday218/README.md#compare-wall-order-and-infill-direction) change saved X1C motion. The same Post program came from CLI, MCP and native edits. Undo restored the baseline. | Verify dimensional fit, finish and overhang behavior on printed parts. |
 | [Active layer picking](validation/everyday218/README.md#pick-a-wall-and-step-through-seams) shares the same selection across the mouse, bottom slider, keyboard and live commands. Seam navigation can reach later starts beyond the slider. | Coincident paths need filters or a numbered jump. Compare with human mouse and trackpad use on dense parts. |
 | [Travel and retraction](validation/everyday218/README.md#follow-the-nozzle-between-extrusions) use the emitted X1C commands in Preview and an independent read of the saved program. The slider, arrow keys and typed event entry keep the extrusion numbers intact. | Single-spool only. Startup and shutdown paths are outside the layer trace. |
@@ -181,7 +182,7 @@ Keep offline slicing independent of printer control. Qualify the manual file rou
 - [ ] **E2** Resolve and fingerprint local machine resources. Report missing or changed profiles and show the exact effect of a profile upgrade. Never silently swap a machine template or distribute local profiles.
 - [ ] **E3** Independently decode startup, leveling, priming, layer transitions, progress, timelapse, end and parking stages. Mutate each stage in a fixture and reject missing, reordered or incompatible commands.
 - [ ] **E4** Audit deposited and travel coordinates, arc extrema, tool envelopes, exclusions, layer heights, extrusion modes, flow, wipe and feed transitions against the selected setup. Check boundary values immediately inside and outside each limit.
-- [ ] **E5** Verify the editable project, saved machine archive and extracted G-code independently. Detect stale settings, incorrect plate selection, altered metadata, wrong hashes, truncated archives, incomplete slices and missing layers.
+- [ ] **E5** Verify the editable project, saved machine archive and extracted G-code independently. Detect stale settings, incorrect plate selection, altered metadata, wrong hashes, truncated archives, incomplete slices and missing layers. [Build 286](handoff.blood) validates the single-spool metadata and thumbnails against the reviewed output. A standalone inspection cannot prove that the rendered images depict the intended geometry.
 - [ ] **E6** Provide explicit outcomes for unsupported, failed, incomplete, warning and checked states. Require a new check after any relevant change. No edit, CLI switch or automated action may silently turn a failed check into a pass.
 - [ ] **E7** Pin Studio build, profiles, input, placement, process and reference hashes independently. For each comparison case collect at least three independent Studio exports. Keep repeat variability, first byte, first motion difference, section and path metrics separately.
 - [ ] **E8** Grow the exact comparison set through named milestones for a coupon, stepped part, bored rail, mixed plate, supported ledge and color job. Track exact matches over total attempted by case and version. Preserve mismatches and explain known divergences. Only identical complete programs earn the full byte-match label.
