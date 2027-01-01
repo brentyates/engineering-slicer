@@ -601,3 +601,5 @@ done
 | Merge then split | 84.39, 83.55, 83.90 | 88,293,376 |
 
 Both original centers returned with independent mesh sources. The window operation runs synchronously. These process measurements leave frame latency and large-mesh cancellation open.
+
+The [local release build](https://github.com/brentyates/engineering-slicer/commit/58ff74b2347592138c691e5fdac644e1209547e5) took 6.08 seconds incrementally. The final uncached native run passed all 1,220 tests in 55.67 seconds with local fixtures. The v25 acceptance runner passed 11 CLI and 17 native cases. The independent offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. The checkout executable reproduced both checked programs from the editable files. These checks made no printer connection.
