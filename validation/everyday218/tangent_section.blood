@@ -1,0 +1,104 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct TangentSectionRun {
+    finding:str, layer:u64, loops:u64, prior_mm2:f64, recovered_mm2:f64
+    cut_areas_mm2:Vec<f64>, probe_identical:bool, mcp_identical:bool, native_focus_layer:Option<u64>=.None
+}
+
+fn tangent_section_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"TangentBracket.obj")
+    let project=std.path.join(dir,"tangent.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/TangentBracket.obj")?)?
+    outcome.reason="The tangent bracket needs two Classic walls on the 0.20 mm X1C process."
+    let args=options("export",input)
+    args.push("-o")
+    args.push(project.clone())
+    let exported=run(app,move args)?
+    let settings=field(exported.value,"settings")
+    if !ready(exported) || text(settings,"machine")!="x1c" || text(settings,"build_plate")!="supertack" ||
+        measure(settings,"nozzle_mm")!=0.4 || measure(settings,"layer")!=0.2 || count(settings,"walls")!=2 ||
+        !yes(settings,"classic_walls") || field(settings,"experimental").as_bool()!=.Some(false) ||
+        !yes(settings,"stock_pla") || !yes(settings,"limit_flow") || !yes(settings,"limit_wipes") {return}
+    outcome.reason="The MCP tangent bracket differed from the CLI project bytes."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"TangentBracket.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"output":"tangent-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"tangent-mcp.3mf"))? {return}
+
+    outcome.reason="Layer 13 should restore one loop and leave no isolated wall in the checked bracket."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let records=field(cli.value,"section_repairs")
+    let row=records.at(0) ?? .Null
+    let walls=field(cli.value,"walls")
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=50 || count(cli.value,"moves")!=1531 ||
+        !yes(walls,"checked") || measure(walls,"isolated_mm")!=0.0 || measure(walls,"longest_mm")!=0.0 ||
+        !records.is_array() || records.len()!=1 || count(row,"part")!=1 || count(row,"layer")!=13 ||
+        count(row,"loops")!=1 || measure(row,"prior_mm2").abs()>0.00001 ||
+        (measure(row,"recovered_mm2")-72.0).abs()>0.00001 {return}
+
+    outcome.reason="The three probes should preserve the complete tangent section and open the hole one layer above it."
+    let probe=run(app,["probe-walls",project.clone(),"--layers","12,13,14"])?
+    let cuts=field(probe.value,"layers")
+    if !ready(probe) || cuts.len()!=3 {return}
+    let expected=[72.0f64,72.0f64,69.6f64]
+    let areas=Vec.new<f64>()
+    for i in 0..cuts.len() {
+        let cut=cuts.at(i) ?? .Null
+        let contours=field(cut,"contours")
+        let repair=field(cut,"section_repair")
+        if count(cut,"layer")!=12+i || count(cut,"omitted_contours")!=0 || contours.len()==0 {return}
+        if i==1 {
+            if repair.encode()!=row.encode() || !yes(cut,"recovered_section") {return}
+        } else if repair.is_object() || yes(cut,"recovered_section") {return}
+        let area=0.0f64
+        for n in 0..contours.len() {
+            let size=measure(contours.at(n) ?? .Null,"signed_area_mm2")
+            if size<=0.0 {return}
+            area+=size
+        }
+        if (area-expected[i]).abs()>0.00001 {return}
+        areas.push(area)
+    }
+    outcome.reason="The MCP wall probe differed from the bracket cuts on the CLI."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_walls","arguments":{"model":"tangent-mcp.3mf","layers":"12,13,14"}}}"#)?
+    if field(remote,"layers").encode()!=cuts.encode() {return}
+
+    outcome.reason="Review must identify the recovered section on the correct object and layer."
+    let review=field(cli.value,"review")
+    let finding=warning(field(review,"findings"),"tangent-1-13")
+    if text(review,"status")!="warning" || count(review,"warnings")!=1 || count(finding,"layer")!=13 ||
+        count(finding,"part")!=1 || count(finding,"count")!=1 || text(finding,"title")!="Recovered section" {return}
+    outcome.reason="The MCP program, repair record or warning differed from the CLI."
+    let check=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"tangent-mcp.3mf","plate":"supertack"}}}"#)?
+    if !exact(check) || text(check,"program_sha256")!=text(cli.value,"program_sha256") ||
+        field(check,"section_repairs").encode()!=records.encode() || field(check,"walls").encode()!=walls.encode() || field(check,"review").encode()!=review.encode() {return}
+    checked(app,project,std.path.join(dir,"tangent.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The archived tangent bracket differed from the original replay."
+    if outcome.program_sha256!=text(cli.value,"program_sha256") {return}
+    outcome.tangent_section=.Some(TangentSectionRun{finding:text(finding,"id"),layer:count(row,"layer"),loops:count(row,"loops"),cut_areas_mm2:move areas,
+        prior_mm2:measure(row,"prior_mm2"),recovered_mm2:measure(row,"recovered_mm2"),probe_identical:true,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"tangent-section")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_tangent_section(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.tangent_section.clone() else {return}
+    outcome.reason="The native tangent program and review must match the CLI."
+    let base=replay_layers(peer,initial,50,mut outcome)
+    if text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"checked_export_available") {return}
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || !yes(inspect_cli_match(peer,base,cli.value),"ok") {return}
+    outcome.reason="The recovered section warning must focus layer 13 without changing the checked plate."
+    let focused=edit(peer,base,"review-focus",report.finding)
+    if !same_review(base,focused,count(base,"revision")+1,13,0) || !yes(focused,"layer_single") ||
+        count(focused,"selected")!=1 || text(focused,"review_focus")!=report.finding || text(focused,"review_status")!="warning" {return}
+    report.native_focus_layer=.Some(count(focused,"layer"))
+    outcome.tangent_section=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}
