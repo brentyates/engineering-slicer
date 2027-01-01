@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+test "plate from selection keeps links, remaps reverse selection and preserves the source and its visibility" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(file,arguments(["studio",file.clone(),"--add","examples/Post.obj",
+            "--machine","x1c","--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"duplicate")?
+        assert move_fixture(mut s,"rename-object","Locator")?
+        assert move_fixture(mut s,"object-process","walls=4,infill=32.5")?
+        assert move_fixture(mut s,"arrange-pin","on:3")?
+        assert move_fixture(mut s,"select-parts","3,2")?
+        assert move_fixture(mut s,"object-visibility","only:3,2")? && prepare_hidden(s.d,0)
+        let before=input_identity(s.d)
+        let source=live_target(s)
+        let prior=s.d.plan.parts.clone()
+        let edits=s.d.undo.len()
+        let rev=s.revision
+        assert can_subset_plate(s) && move_fixture(mut s,"plate-from-selection","3,2")?
+        assert current_plate(s)==2 && s.revision==rev+1 && live_target(s)!=source && s.dirty
+        assert s.d.hidden.is_empty() && s.d.active==1 && std.json.encode(selected_parts(s))=="[2,1]"
+        assert s.d.board.assets.len()==1 && s.d.board.items.len()==2 && s.d.plan.parts.len()==2
+        assert s.d.undo.is_empty() && !s.d.project_check.passed && s.d.layers.is_empty()
+        assert s.d.board.items[1].name=="Locator" && s.d.board.items[1].arrange_fixed
+        assert s.d.board.items[1].walls==4 && s.d.board.items[1].density==0.325
+        for i in 0..2u64 {
+            let a=prior[i+1]
+            let b=s.d.plan.parts[i]
+            assert b.item.source==0 && a.axis==b.axis && a.item.turns==b.item.turns
+            assert (a.center_x-b.center_x).abs()<1e-7 && (a.center_y-b.center_y).abs()<1e-7
+        }
+        assert can_undo_plate(s) && !can_subset_plate(s)
+        let smaller=input_identity(s.d)
+        assert move_fixture(mut s,"plate-select","1")?
+        assert s.d.undo.len()==edits && input_identity(s.d)==before && live_target(s)==source && prepare_hidden(s.d,0)
+        assert move_fixture(mut s,"plate-select","2")? && input_identity(s.d)==smaller
+        assert can_undo_plate(s) && can_subset_plate(s) && !multi(s)
+        assert move_fixture(mut s,"plate-undo")?
+        assert plate_count(s)==1 && live_target(s)==source && input_identity(s.d)==before && s.d.undo.len()==edits
+        assert prepare_hidden(s.d,0)
+    }
+}
+
+test "plate from selection saves independent histories and checks only the selected part" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"rename-object","Right rail")?
+        let before=input_identity(s.d)
+        assert move_fixture(mut s,"plate-from-selection","2")?
+        assert s.d.board.items.len()==1 && s.d.active==0 && s.d.board.items[0].name=="Right rail"
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            assert move_fixture(mut s,"slice")? && move_fixture(mut s,"check-project")?
+            assert plate_checked(s,2) && !plate_checked(s,1) && can_undo_plate(s)
+            assert move_fixture(mut s,"plate-undo")? && input_identity(s.d)==before
+            assert move_fixture(mut s,"plate-from-selection","2")?
+        }
+        assert move_fixture(mut s,"rename-object","Trial rail")? && !can_undo_plate(s)
+        let trial=input_identity(s.d)
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let loaded=decode_plates(encode_plates(copy)?)?
+        assert loaded.links.is_empty() && loaded.desks.len()==2
+        install_plates(mut s,move loaded,false)
+        assert current_plate(s)==2 && s.d.undo.len()==1 && input_identity(s.d)==trial
+        assert move_fixture(mut s,"undo")? && s.d.board.items[0].name=="Right rail"
+        assert move_fixture(mut s,"plate-select","1")?
+        assert s.d.undo.len()==1 && input_identity(s.d)==before && !s.d.project_check.passed
+    }
+}
+
+test "plate from selection rejects stale, malformed, hidden and unsupported requests atomically" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert move_fixture(mut s,"select-parts","2,1")?
+        let before=input_identity(s.d)
+        let rev=s.revision
+        let target=live_target(s)
+        let bad=LiveAction{action:"plate-from-selection",value:"2,1",revision:rev-1,target}
+        assert !desktop_action(mut s,bad,true)?
+        assert !desktop_action(mut s,LiveAction{action:"plate-from-selection",value:"2,1"},true)?
+        for value in ["","all","1,2","2,2","02,1","2,1,","0,2","2,4","2","2,1,3"] {
+            assert !move_fixture(mut s,"plate-from-selection",value)?
+        }
+        s.d.hidden=[1]
+        assert !can_subset_plate(s) && !move_fixture(mut s,"plate-from-selection","2,1")?
+        s.d.hidden=[]
+        s.d.preview=true
+        assert !can_subset_plate(s) && !move_fixture(mut s,"plate-from-selection","2")?
+        s.d.preview=false
+        s.d.job.experimental=true
+        assert !can_subset_plate(s) && !move_fixture(mut s,"plate-from-selection","2,1")?
+        s.d.job.experimental=false
+        assert rev==s.revision && !s.dirty && input_identity(s.d)==before && !can_undo_plate(s)
+        assert s.plates.parked.is_empty() && plate_count(s)==1 && s.d.undo.is_empty()
+        assert move_fixture(mut s,"select-parts","all")?
+        assert !can_subset_plate(s) && !move_fixture(mut s,"plate-from-selection","1,2,3")?
+    }
+}
+
+test "plate from selection respects the tab limit and preserves a checked neighbor through plate undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let check=std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some()
+        if check {assert move_fixture(mut s,"slice")? && move_fixture(mut s,"check-project")?}
+        let program=s.d.project_check.program_sha256.clone()
+        let target=live_target(s)
+        assert move_fixture(mut s,"plate-copy")?
+        for _ in 2..PLATE_LIMIT-1 {assert move_fixture(mut s,"plate-copy")?}
+        assert plate_count(s)==PLATE_LIMIT-1 && move_fixture(mut s,"plate-from-selection","1")?
+        assert plate_count(s)==PLATE_LIMIT && move_fixture(mut s,"plate-select","2")?
+        let rev=s.revision
+        assert !can_subset_plate(s) && !move_fixture(mut s,"plate-from-selection","1")?
+        assert s.revision==rev && plate_count(s)==PLATE_LIMIT && can_undo_plate(s)
+        assert move_fixture(mut s,"plate-undo")? && plate_count(s)==PLATE_LIMIT-1
+        assert move_fixture(mut s,"plate-select","1")? && live_target(s)==target
+        if check {
+            assert !program.is_empty() && s.d.project_check.program_sha256==program && s.d.project_check.passed && s.d.preview
+        }
+    }
+}

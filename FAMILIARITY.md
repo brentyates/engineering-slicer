@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 265 coverage
+## Build 266 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -20,6 +20,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hidden objects still slice. A new plate can contain only the selected objects. | Print exclusion on the original plate and named groups |
 | Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
 | Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | Named groups, visibility and exclusion from print |
 | Right-click in Prepare | Object, group and plate menus on the canvas, object menu on a name, Control-click, arrow keys, Escape, drag to pan | Idle Prepare only | Compare the remaining actions and ordering with Studio |
@@ -194,3 +195,9 @@ Build 264 opened in light mode on macOS at 1440 × 900 pt. A simulated right-cli
 In Build 265 a native light-mode window at 1440 × 900 pt received an AI proposal to center three mounts on Y. One selected mount was pinned. The two orange marks showed the original positions of the other two. A second live edit was refused while the proposal was visible. A simulated click changed Center to Front. The different part depths produced different center coordinates and one common front edge at 124.381 mm. Apply moved only objects 2 and 5. Undo restored the original placements and kept the pin on object 4.
 
 In another run the sidebar showed three intervals of 23.995 mm for four objects of different sizes. After applying, all three edge gaps agreed with the readout. The [window tests](alignment_ui_checks.blood) exercise the toolbar and Return at 1120 × 720 and 1440 × 900 pt. Physical pointing devices and a side-by-side check against Studio remain open.
+
+### From eight objects to a three-part plate
+
+In the light-mode Mac window, select parts 2, 1 and 6 on an eight-object project. Use **Isolate** above the object list. The bed should show three objects, with a reminder that Slice plate still includes all eight. Switch to Preview and check for eight objects. Return to Prepare, select the same three again and choose **Copy to new plate**. Check the new tab and use **Slice plate**. Expect just three objects. **Undo plate change** should return to the original plate with five objects still hidden. Use **Show all** under the bed.
+
+Build 266 passed this walkthrough at 1440 × 900 pt using live commands and simulated mouse clicks. A separate right-click on the second name opened its menu and Isolate left only that part visible. The [window tests](object_visibility_checks.blood) check row and recovery controls at 1120 and 1440 pt, plus a secondary click on the name. Manual comparison with Studio remains open.

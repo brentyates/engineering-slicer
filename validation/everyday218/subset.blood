@@ -1,0 +1,145 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SubsetControl {
+    full_program_sha256:str, posts_program_sha256:str, mcp_identical:bool
+}
+
+@derive(std.Json)
+struct NativeSubset {
+    original_input_sha256:str,isolated_input_sha256:str,restored_input_sha256:str
+    isolated_program_sha256:str,subset_input_sha256:str,subset_program_sha256:str
+    isolated_parts:Vec<u64>,full_count:u64,subset_count:u64
+    wrong_order_rejected:bool,last_visible_rejected:bool,full_selection_rejected:bool
+    undo_restored_view:bool
+}
+
+fn subset_posts(rows:std.json.Value,live:bool) -> bool {
+    assembly_members(rows,live,false,[98.0,158.0],[108.0,108.0],2)
+}
+
+// The independent two-object control removes the bridge explicitly. No
+// visibility flag should affect a project file or a printer program.
+fn subset_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let source=std.path.join(dir,"turn-start.3mf")
+    let posts=std.path.join(dir,"posts-only.3mf")
+    let remote=std.path.join(dir,"posts-only-mcp.3mf")
+    let steps=r#"[{"action":"select","value":"3"},{"action":"remove"}]"#
+    let mcp=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"turn-start.3mf","plate_actions":STEPS,"output":"posts-only-mcp.3mf"}}}"#.replace("STEPS",steps)
+    outcome.reason="The checked assembly or two-post control failed to retain its source geometry."
+    let full=run(app,["check-project",source.clone(),"--plate","supertack"])?
+    if !ready(full) || !exact(full.value) || count(full.value,"layers")!=30 ||
+        !turn_geometry(pin_rows(app,source)?,false,false) ||
+        !ready(turn_export(app,source,steps,posts)?) || !subset_posts(pin_rows(app,posts)?,false) {return}
+    outcome.reason="Removing the bridge by CLI and MCP produced different editable projects."
+    if !plate_tool(app,dir,mcp)?.is_object() || std.sys.Fs.read(posts)?!=std.sys.Fs.read(remote)? {return}
+    checked(app,posts,std.path.join(dir,"posts-only.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Removing the bridge did not change the checked program."
+    let full_hash=text(full.value,"program_sha256")
+    if outcome.program_sha256==full_hash {return}
+    outcome.subset=.Some(SubsetControl{full_program_sha256:full_hash,posts_program_sha256:outcome.program_sha256.clone(),mcp_identical:true})
+    if native {spawn_native(app,mut outcome,source,"plate-from-selection")?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn hidden_rows(page:std.json.Value,ids:[u64],posts:bool=false) -> bool {
+    let rows=field(page,"objects")
+    let hidden=field(field(page,"state"),"hidden_parts")
+    if !yes(page,"ok") || !hidden.is_array() || hidden.len()!=ids.len() {return false}
+    if posts {
+        if !subset_posts(rows,true) {return false}
+    } else if !turn_geometry(rows,true,false) {return false}
+    let j=0u64
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        let masked=j<ids.len() && ids[j]==i+1
+        if !yes(row,"included_in_slice") || field(row,"hidden_in_prepare").as_bool()!=.Some(masked) {return false}
+        if masked {
+            if (hidden.at(j) ?? .Null).as_u64()!=.Some(i+1) {return false}
+            j+=1
+        }
+    }
+    j==ids.len()
+}
+
+fn hide_step(peer:NativePeer,base:std.json.Value,value:str,ids:[u64]) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let next=edit(peer,base,"object-visibility",value)
+    if !yes(next,"ok") || count(next,"revision")!=count(base,"revision")+1 ||
+        text(next,"mode")!="prepare" || !hidden_rows(edit(peer,next,"inspect","1"),ids) {return .Null}
+    for key in ["target","content_revision","input_sha256","undo","redo","dirty","check_passed","program_sha256"] {
+        if field(next,key).encode()!=field(base,key).encode() {return .Null}
+    }
+    move next
+}
+
+fn check_native_subset(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let posts=std.path.join(std.path.parent(project) ?? "","posts-only.3mf")
+    let full=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let control=run(app,["check-project",posts,"--plate","supertack"])?
+    outcome.reason="The full plate or the two-post control failed CLI replay."
+    if !ready(full) || !exact(full.value) || !ready(control) || !exact(control.value) ||
+        text(control.value,"program_sha256")!=outcome.program_sha256 || count(control.value,"layers")!=30 ||
+        !hidden_rows(edit(peer,initial,"inspect","1"),[]) {return}
+    outcome.reason="A full-plate subset request or wrong-order visibility change was accepted."
+    let all=edit(peer,initial,"select-parts","1,2,3")
+    if !pin_refusal(peer,all,"plate-from-selection","1,2,3") {return}
+    let pair=edit(peer,all,"select-parts","2,1")
+    if !pin_refusal(peer,pair,"object-visibility","hide:1,2") ||
+        !pin_refusal(peer,pair,"object-visibility","only:1,2") {return}
+    outcome.reason="Hiding both posts changed the input, left a hidden selection or allowed an empty bed."
+    let bridge=hide_step(peer,pair,"hide:2,1",[1,2])
+    if count(bridge,"selected")!=3 || !pin_refusal(peer,bridge,"object-visibility","hide:3") {return}
+    outcome.reason="Show one or Show all lost an instance or changed the document."
+    let one=hide_step(peer,bridge,"show:1",[2])
+    let visible=hide_step(peer,one,"all",[])
+    if !yes(visible,"ok") || !pin_refusal(peer,visible,"object-visibility","all") {return}
+    outcome.reason="Isolate did not preserve both selected posts in order and hide just the bridge."
+    let selected=edit(peer,visible,"select-parts","2,1")
+    let isolated=hide_step(peer,selected,"only:2,1",[3])
+    let identity=text(initial,"input_sha256")
+    if text(isolated,"input_sha256")!=identity || field(isolated,"selected_parts").encode()!="[2,1]" ||
+        field(isolated,"dirty").as_bool()!=.Some(false) || field(isolated,"undo").as_u64()!=.Some(0) {return}
+    outcome.reason="A hidden bridge was omitted from the full slice or the Prepare view changed during review."
+    let whole=replay_layers(peer,isolated,30,mut outcome)
+    if !hidden_rows(inspect_cli_match(peer,whole,full.value),[3]) {return}
+    let before=edit(peer,whole,"prepare")
+    if !hidden_rows(edit(peer,before,"inspect","1"),[3]) {return}
+    outcome.reason="A subset changed the selection order or was allowed to copy the wrong members."
+    let group=edit(peer,before,"select-parts","2,1")
+    if !pin_refusal(peer,group,"plate-from-selection","1,2") {return}
+    let copy=edit(peer,group,"plate-from-selection","2,1")
+    outcome.reason="The new plate lost post order, source links, overrides or independent history."
+    if !plate_step(group,copy,2) || field(copy,"plates").len()!=2 || text(copy,"target")==text(group,"target") ||
+        !unchecked(copy) || count(copy,"parts")!=2 || text(copy,"input_sha256")==identity ||
+        field(copy,"undo").as_u64()!=.Some(0) || field(copy,"redo").as_u64()!=.Some(0) ||
+        count(copy,"selected")!=2 || field(copy,"selected_parts").encode()!="[2,1]" ||
+        !hidden_rows(edit(peer,copy,"inspect","1"),[],true) {return}
+    outcome.reason="Slicing the selection did not reproduce removal of the bridge."
+    let verified=replay_layers(peer,copy,30,mut outcome)
+    if !hidden_rows(inspect_cli_match(peer,verified,control.value),[],true) {return}
+    outcome.reason="Undoing the new plate did not restore the clean original with its bridge still hidden."
+    let restored=edit(peer,verified,"plate-undo")
+    if !yes(restored,"ok") || text(restored,"target")!=text(initial,"target") || count(restored,"plate_number")!=1 ||
+        field(restored,"plates").len()!=1 || text(restored,"mode")!="prepare" ||
+        field(restored,"dirty").as_bool()!=.Some(false) || text(restored,"input_sha256")!=identity ||
+        field(restored,"undo").as_u64()!=.Some(0) || !hidden_rows(edit(peer,restored,"inspect","1"),[3]) {return}
+    outcome.reason="Selecting the hidden bridge did not reveal it."
+    let revealed=edit(peer,restored,"select","3")
+    if !yes(revealed,"ok") || count(revealed,"selected")!=3 || !hidden_rows(edit(peer,revealed,"inspect","1"),[]) ||
+        text(revealed,"input_sha256")!=identity || field(revealed,"dirty").as_bool()!=.Some(false) {return}
+    outcome.native_subset=.Some(NativeSubset{original_input_sha256:identity,
+        isolated_input_sha256:text(isolated,"input_sha256"),restored_input_sha256:text(restored,"input_sha256"),
+        isolated_program_sha256:text(whole,"program_sha256"),subset_input_sha256:text(copy,"input_sha256"),
+        subset_program_sha256:text(verified,"program_sha256"),isolated_parts:[2,1],
+        full_count:count(whole,"parts"),subset_count:count(verified,"parts"),wrong_order_rejected:true,
+        last_visible_rejected:true,full_selection_rejected:true,undo_restored_view:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

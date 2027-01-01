@@ -100,6 +100,16 @@ Right-click a member of a selection to keep its anchor and work on the group. Ri
 
 For a linked copy choose **Make independent** from the menu or the Objects panel. The part stays exactly where it is and keeps its settings, name and any session reload link. The copy now has a separate mesh. Replacing the other linked copies will leave it alone. Undo joins it back to the original source. Check the slice again after separating an object because the printer's object identifiers can change.
 
+### Hide objects or slice a selection
+
+**Hide only changes the Prepare view.** In **Process → Objects**, click **Hide** beside a part, or select several parts and use **Isolate**. The right-click menu offers the same controls. Hidden objects no longer intercept clicks or measurement picks. Select a hidden name to reveal it, use **Show** beside a row or click **Show all** under the bed.
+
+Hidden objects still occupy space. **Arrange** can move them. **Slice plate** includes every object, and Preview reports how many were hidden in Prepare. Preview path filters are separate. Cut and replacement comparisons can show the full plate. Visibility stays with an open tab. Adding, deleting or changing sources can clear it. Saved and recovered projects open with all objects visible.
+
+**To slice only some objects**, select those objects on a standard single-spool X1C plate, then choose **Copy to new plate**. Choose at least one and leave at least one outside the selection. The app switches to a separate plate with the selected objects at their original coordinates. Check the new object count and use **Slice plate**. **Slice all** includes the original plate too.
+
+The copy retains the plate settings, object overrides, names, pins and links between selected copies. Editing the new plate leaves the source alone. Before editing the new plate, use **Undo plate change** to remove it. To keep both layouts, save a workspace. [Repeat the two-post check](validation/everyday218/README.md#hide-objects-and-copy-a-selection).
+
 ## Reload from disk
 
 After exporting an updated STL or OBJ to the same file, go to **Prepare → Process → Objects**. Select the part and click **Reload from disk** (⌘R). Use **Reload all** to update every linked copy on this plate together. An identical file leaves history and cached layers alone. A changed file opens [the comparison](#review-a-replacement-mesh). You can apply it in one undo step or cancel. Reloading just one instance makes it independent of the other copies on Apply.

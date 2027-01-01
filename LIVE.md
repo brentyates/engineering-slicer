@@ -52,7 +52,7 @@ Read `recovery` on the live state. During `pending` or `invalid` the app accepts
 
 Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and up to 12 editable plates in a [workspace](README.md#work-with-several-plates).
 
-Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-copy`, `plate-select`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
+Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-from-selection`, `plate-copy`, `plate-select`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
 
 * `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
 * `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
@@ -185,6 +185,8 @@ A processed request does not imply that project checks passed.
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
 | slice-all, slice-all-start | Slice and replay every supported plate, reusing unchanged successful checks. Follow one job ID. Cancel with `slice-cancel`. |
+| object-visibility | Prepare only. Send `hide:2,1` or `only:2,1` in the exact order of `selected_parts`. Use `show:1,3` or `all` to reveal. Hiding never excludes an instance from the slice. |
+| plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
 | plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
@@ -427,6 +429,12 @@ On three stacked copies of the example rail, try `select-parts` with `1,2`, turn
 Inspect the target and revision before each edit. In Prepare, send `select-parts` with `1,2`. Read `selected_parts` and pass those same numbers in that order to `merge-objects`. Check the new object list and read the selected number again before sending `split-objects`. An edit can change every subsequent object number. Both actions invalidate the prior preview and each has its own Undo. They run as ordinary edits outside atomic groups.
 
 Headless plate actions take explicit one-based numbers independent of the live selection. The first listed object anchors the merged row. Split inserts the solids there in first-face order. For example, use `[{"action":"merge-objects","value":"1,2"},{"action":"split-objects","value":"1"}]` on the [linked posts](validation/everyday218/README.md#merge-and-split-disconnected-objects). Check each plate again after editing.
+
+## Inspect visibility and slice a selection
+
+Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. All current instances participate in slicing, including hidden ones. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
+
+On a three-object plate select the two you want, for example `select-parts` with `2,1`. Preview their layout using `object-visibility` with `only:2,1`. To make a project containing just those parts, end a batch with `{"action":"plate-from-selection","value":"2,1"}`. Confirm the new tab, target, part count, coordinates and empty hidden list before requesting `slice` and `check-project`. The new IDs follow the original object list, with the first selected object active. The new plate owns its mesh copies and history. If no edits have been made, use `plate-undo` when available to return to the original plate. The original selection returns to its single active object.
 
 ## Transfer selected parts to another plate
 
