@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+struct ScaleSelection {
+    request:GroupScale=GroupScale{},target:str="",step:u64=0
+    placed:Vec<Placement>=[],warning:str=""
+}
+
+fn scaling_parts(s:Workbench) -> bool {s.transform.pending && !s.transform.selection.request.members.is_empty()}
+
+fn scale_request(q:GroupScale) -> str {
+    let size=if q.mode=="percent" {q.amount.clone()} else {"${q.mode}=${q.amount}"}
+    "$size,${q.pivot},${selection_ids(q.members)}"
+}
+
+// Invalid entries keep the original geometry and its usable corner grips.
+fn group_scale_target(s:Workbench) -> PartTarget {
+    let draft=s.transform.selection
+    let q=draft.request
+    let c=group_turn_pivot(s.d,q.members,"center")
+    let at=group_turn_pivot(s.d,q.members,q.pivot)
+    let k=if draft.placed.is_empty() {1.0f64} else {group_scale_factor(s.d,q)}
+    let size=preview_group_size(s.d.plan.parts,q.members)
+    PartTarget{axis:0,turns:0,scale:k,center:XY{x:at.x+(c.x-at.x)*k,y:at.y+(c.y-at.y)*k},
+        size:V{x:size.x*k,y:size.y*k,z:size.z*k}}
+}
+
+fn refresh_group_scale(mut s:Workbench) needs {std.sys.Stdio} {
+    let q=s.transform.selection.request
+    s.transform.selection.placed.clear()
+    let raw=scale_request(q)
+    let parsed:Option<GroupScale>=try parse_group_scale(raw,s.d.board.items.len())
+    if q.amount.contains(",") || q.amount.contains("=") || parsed.is_none() {
+        s.transform.selection.warning="Enter 5–1000% or a positive size in mm."
+    } else {
+        let trial:Option<(Revision,Plan)>=try plan_group_scale(s.d,q)
+        if move trial is .Some(pair) {
+            let (_,plan)=move pair
+            s.transform.selection.placed=move plan.parts
+            s.transform.selection.warning=""
+        } else {s.transform.selection.warning=scale_failure(s.d,raw)}
+    }
+    let warning=s.transform.selection.warning
+    s.notice=if warning=="No change" {"Drag a corner or enter a target size."}
+        else if warning.is_empty() {"Preview only   ·   Return applies one edit   ·   Esc cancels"}
+        else {warning.clone()}
+    s.revision+=1
+}
+
+fn begin_group_scale(mut s:Workbench,proposal:str) -> bool needs {std.sys.Stdio} {
+    if document_draft(s) || slice_active(s) || cut_preview_visible(s.d) ||
+        s.d.machine!="x1c" || !single_plate_parts(s.d.plan.parts) || !pack_available(s.d) {return false}
+    let q=if proposal.is_empty() {GroupScale{members:selected_parts(s),amount:"100"}}
+        else {parse_group_scale(proposal,s.d.board.items.len()) ?? GroupScale{}}
+    if q.members.len()<2 || locked_member(s.d,q.members)>0 {return false}
+    for n in q.members {if prepare_hidden(s.d,n-1) {return false}}
+    open_handles(mut s,false)
+    s.transform.selection=ScaleSelection{request:move q,target:live_target(s),step:s.d.mark.number}
+    s.proposed= !proposal.is_empty()
+    refresh_group_scale(mut s)
+    true
+}
+
+fn group_scale_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if op=="apply-transform" {
+        if s.transform.selection.placed.is_empty() {s.notice=s.transform.selection.warning.clone();return}
+        if s.transform.selection.target!=live_target(s) || s.transform.selection.step!=s.d.mark.number {
+            s.notice="The plate changed. Cancel and select the parts again."
+            return
+        }
+        let value=scale_request(s.transform.selection.request)
+        let original=move s.transform
+        s.transform=TransformDraft{}
+        if !(desktop_action(mut s,LiveAction{action:"scale-parts",value},false) ?? false) {
+            s.transform=move original
+            s.notice="Scale rejected. Check placement and clearance."
+            return
+        }
+        s.proposed=false
+        return
+    }
+    if op=="transform-mode" && among(["percent","x","y","z"],a.value) {
+        let t=group_scale_target(s)
+        let n=if a.value=="percent" {100.0*t.scale} else if a.value=="x" {t.size.x} else if a.value=="y" {t.size.y} else {t.size.z}
+        s.transform.selection.request.mode=a.value.clone()
+        s.transform.selection.request.amount=std.json.encode(n)
+    } else if op=="scale-pivot" && among(["center","plate","anchor"],a.value) {
+        s.transform.selection.request.pivot=a.value.clone()
+    } else if op=="transform-size" || op=="grip-frame" {
+        if op=="grip-frame" {s.transform.selection.request.mode="percent"}
+        s.transform.selection.request.amount=a.value.clone()
+    } else {s.notice="Apply or cancel the scale first.";return}
+    refresh_group_scale(mut s)
+}
+
+fn group_scale_panel(s:Workbench,mut v:ui.View<WindowAction>,spec:ui.FieldSpec) {
+    let draft=s.transform.selection
+    let q=draft.request
+    let n=q.members[0]
+    let at=group_turn_pivot(s.d,q.members,q.pivot)
+    heading(mut v,"scale-selection","SCALE   /   ${q.members.len()} OBJECTS")
+    caption(mut v,"scale-hint","Resize parts and spacing together.",13.0)
+    v.row("size-mode",ui.Box{gap:5.0}) {mut v =>
+        for mode in ["percent","x","y","z"] {
+            action_button(mut v,"transform-mode",if mode=="percent" {"%"} else {std.text.upper(mode)},q.mode==mode,mode)
+        }
+    }
+    v.row("size-row",ui.Box{gap:7.0,align:.Center}) {mut v =>
+        v.field("transform-number","Selection size",q.amount.clone(),spec,|move val| .Command("transform-size",move val))
+        caption(mut v,"size-units",if q.mode=="percent" {"% of current selection"} else {"mm overall   ·   ${std.text.upper(q.mode)}"})
+    }
+    heading(mut v,"pivot-title","PIVOT")
+    v.row("pivots",ui.Box{gap:6.0}) {mut v =>
+        action_button(mut v,"scale-pivot","Selection center",q.pivot=="center","center")
+        action_button(mut v,"scale-pivot","Object #$n",q.pivot=="anchor","anchor")
+        action_button(mut v,"scale-pivot","Plate center",q.pivot=="plate","plate")
+    }
+    caption(mut v,"pivot-xy","X ${mm3dp(at.x)}    Y ${mm3dp(at.y)} mm",13.0,0x505d62)
+    let t=group_scale_target(s)
+    heading(mut v,"size","SELECTION   /   X × Y × Z")
+    caption(mut v,"mm",target_dimensions(t),15.0)
+    if !draft.warning.is_empty() && draft.warning!="No change" {
+        caption(mut v,"scale-blocked","Scale blocked   ·   Original shown",14.0,0xb22e17)
+        caption(mut v,"scale-reason",draft.warning,12.5)
+    }
+    v.row("scale-options",ui.Box{gap:8.0}) {mut v =>
+        if !draft.placed.is_empty() {action_button(mut v,"apply-transform","Apply scale",true)}
+        action_button(mut v,"cancel-transform","Cancel")
+    }
+    heading(mut v,"members","OBJECTS   /   SCALE AND CENTER IN MM")
+    for id in q.members {
+        let p=if draft.placed.is_empty() {s.d.plan.parts[id-1]} else {draft.placed[id-1]}
+        caption(mut v,"part-$id","#$id    ${mm3dp(100.0*p.item.scale)}%    ·    ${mm3dp(p.center_x)}, ${mm3dp(p.center_y)}",13.0)
+    }
+}

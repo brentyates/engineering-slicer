@@ -397,6 +397,14 @@ Select one part in **Prepare**. Use the toolbar above the bed or press **R** for
 
 Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
 
+### Scale several objects together
+
+In Prepare, ⌘-drag a box around two or more parts, then press **S** or choose **Scale** above the bed. Drag a corner, hold Shift for 5% increments, or enter a percentage of the current selection. **X**, **Y** and **Z** set one overall dimension in millimeters. All three dimensions and the spacing between centers scale by the same factor. Each base stays on the bed.
+
+Choose **Selection center** to keep the group centered, **Object #** to hold the first selected object's center, or **Plate center** to scale around the middle of the bed. The sidebar lists the resulting scale and XY center of each part. Check the preview and press Return to apply everything in one undo step. Escape cancels.
+
+On the [two-post example](validation/everyday218/README.md#scale-linked-posts), the original span is 72 mm. Enter **108** under X to make both posts 50% larger while keeping the separate bridge fixed. The posts keep their source link and individual wall and infill settings. A lock, insufficient spacing, excess height or a bed conflict can block the edit. Adjust the value or cancel to change the selection.
+
 ### Measure a model
 
 In Prepare, choose **Measure** above the plate or press **U**. Click points A and B to see their 3D distance and signed changes along the plate axes. Add C to read the angle ABC at B. You can cross between objects, drag to orbit, pan and zoom between picks. **Remove last** corrects one pick. **Clear** starts over. **Done** or Escape leaves Measure without editing the plate or adding undo steps.

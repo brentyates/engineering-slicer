@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 300 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 304 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v65`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-seven fixture cases. With `--headless`, twenty-six additional cases run for a total of 64.
+The runner reports one JSON record with corpus version `everyday218/v66`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
 
 | Case | Pass condition |
 |---|---|
+| [Scale linked posts](scale_selection.blood) | Compare the editable bytes from a CLI target width and MCP percentage. Match the checked program against individual transforms. Check live Undo and Redo with `--headless`. |
 | [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
 | X1C preflight | The app's own preflight succeeds with the installed templates. |
 | Rail | Compare four cut poses, check the 3.8 mm and 4.2 mm split and isolated-wall improvement, then save and independently read back the selected program. |
@@ -849,9 +850,17 @@ Read `cases[62].copies`. The five-part archive must replay exactly. Deleting the
 
 [Case 64](nested_clone.blood) starts with a single 160 mm Z-up elbow at (128, 128) mm. The second copy must fit at (162, 162) mm. The 32 mm arms leave a 2 mm gap. Compare the editable bytes from `clone-near`, `clone-selection` and a separate MCP export, then reopen and check the packaged program. In `--headless`, inspect the linked source count and one projected pair. Undo and redo must restore the original and copied input hashes. Check the live 15-layer program against the CLI digest. Read `cases[63].nested_clone` for the result. Live checks stay false and the pair count stays zero in a CLI-only run.
 
+### Scale linked posts
+
+[Case 65](scale_selection.blood) opens the same assembly as the linked group turn. The two 12 mm wide posts have centers 60 mm apart, so the initial selection spans 72 mm. Their combined center is (128, 108) mm. The separate bridge stays at (128, 153) mm. Use **Scale → X** with a target of **108 mm** about the selection center.
+
+The CLI applies `[{"action":"scale-parts","value":"x=108,center,2,1"}]` and offline MCP supplies `150,center,2,1`. The runner compares editable files byte for byte and reopens the assembly. The posts must measure 18 × 30 × 9 mm with X centers at 83 and 173 mm. Locator keeps three walls and 25% infill. The independent control sets each post to 150% at the expected position and checks the result. The 45-layer programs must match. An oversized 500% attempt must leave no file.
+
+Read `cases[64].scale_selection` for the control digest, bounds rejection and MCP comparison. With `--headless`, a rejected edit must leave the revision unchanged. Verify the live selection order 2, 1, inspect all three parts, undo and redo, then reproduce the checked program. The [native interaction tests](../../group_scale_checks.blood) exercise the S key, toolbar, corner grip, Shift snap, Escape, proposal review and all three pivots separately.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 64 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 65 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

@@ -1,0 +1,185 @@
+namespace engineering_slicer
+
+test "group scale supports three pivots and four size modes without changing a linked neighbor" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for pivot in ["center","plate","anchor"] {
+            for amount in ["125","x=95","y=20","z=100"] {
+                let d=alignment_fixture([60.0,120.0,202.0],[96.0,96.0,175.0])?
+                let before=d.plan.parts[2].clone()
+                let size=preview_group_size(d.plan.parts,[1,2])
+                assert size.x==76.0 && size.y==16.0 && size.z==80.0
+                let history=d.undo.len()
+                assert scale_parts(mut d,"$amount,$pivot,2,1")?
+                assert d.active==1 && d.undo.len()==history+1 && d.board.assets.len()==1
+                let a=d.plan.parts[0]
+                let b=d.plan.parts[1]
+                let c=d.plan.parts[2]
+                assert c.item.scale==before.item.scale && c.center_x==before.center_x && c.center_y==before.center_y
+                assert a.item.scale==1.25 && b.item.scale==1.25 && b.size.z==100.0 && b.center_x-a.center_x==75.0
+                if pivot=="anchor" {assert b.center_x==120.0 && b.center_y==96.0}
+                if pivot=="center" {assert a.center_x==52.5 && b.center_x==127.5 && b.center_y==96.0}
+                if pivot=="plate" {assert a.center_x==43.0 && b.center_x==118.0 && b.center_y==88.0}
+            }
+        }
+    }
+}
+
+test "group scale rejects malformed membership, collisions, locked members, height and bed violations atomically" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=Workbench{d:alignment_fixture([64.0,120.0,155.0],[112.0,112.0,112.0])?}
+        let before=input_identity(s.d)
+        let old=s.d.undo.len()
+        for value in ["100,center,all","150,anchor,1,2","400,center,all","250,plate,all","x=0,center,all",
+            "y=,center,all","x=1,anchor,1,1","nan,center,all","5,anchor,2,3","125,center,1,4","125,center,1"] {
+            assert !scale_parts(mut s.d,value)?
+            assert input_identity(s.d)==before && s.d.undo.len()==old
+        }
+        assert scale_failure(s.d,"150,anchor,1,2").contains("too close")
+        assert scale_failure(s.d,"400,center,all").contains("height")
+        let boundary=alignment_fixture([64.0,120.0,155.0],[112.0,112.0,112.0])?
+        assert scale_parts(mut boundary,"5,anchor,1,2")?
+        let a=boundary.plan.parts[0]
+        let b=boundary.plan.parts[1]
+        assert (b.center_x-a.center_x-0.5*(a.size.x+b.size.x)-2.0).abs()<1e-7
+        assert set_object_lock(mut s.d,"on:2")?
+        let locked=input_identity(s.d)
+        for op in ["scale-parts","preview-scale-parts"] {
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:"110,anchor,1,2",revision:s.revision},true)?
+        }
+        assert !scale_parts(mut s.d,"110,anchor,1,2")?
+        assert input_identity(s.d)==locked && !handle_editor(s)
+    }
+}
+
+test "group scale live preview allows local edits only and rejects stale apply" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        let request=LiveAction{action:"preview-scale-parts",value:"x=67.5,anchor,2,1",target:live_target(s),revision:s.revision}
+        assert desktop_action(mut s,request,true)?
+        let h=handle_preview(s)
+        assert h.tool=="scale-parts" && h.proposed && h.value==request.value && h.size_mm.x==67.5 && h.warning.is_empty()
+        assert visible_drag(s).members==[2u64,1u64] && input_identity(s.d)==before && !s.dirty
+        assert !desktop_action(mut s,LiveAction{action:"scale-parts",value:"120,center,all",revision:s.revision},true)?
+        window_command(mut s,LiveAction{action:"transform-size",value:"10,plate,all"})
+        assert !handle_preview(s).warning.is_empty() && visible_drag(s).copies.is_empty()
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert scaling_parts(s) && !s.dirty
+        window_command(mut s,LiveAction{action:"transform-size",value:"81"})
+        window_command(mut s,LiveAction{action:"scale-pivot",value:"plate"})
+        window_command(mut s,LiveAction{action:"transform-mode",value:"percent"})
+        assert handle_preview(s).size_mm.x==81.0 && s.transform.selection.request.pivot=="plate"
+        s.transform.selection.target="another-plate"
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert scaling_parts(s) && !s.dirty && s.notice.contains("plate changed")
+        window_command(mut s,LiveAction{action:"cancel-transform"})
+        assert !handle_editor(s) && input_identity(s.d)==before
+        assert !desktop_action(mut s,request,true)?
+        let again=LiveAction{action:request.action.clone(),value:request.value.clone(),revision:s.revision,target:live_target(s)}
+        assert desktop_action(mut s,again,true)?
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert !handle_editor(s) && s.dirty && s.d.undo.len()==1 && selected_parts(s)==[2u64,1u64]
+        assert s.d.plan.parts[1].center_y==141.0 && s.d.plan.parts[0].center_y==108.5
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert !s.dirty && input_identity(s.d)==before
+    }
+}
+
+test "group scale grips snap in light Prepare and cancel without writing history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let scene=ui.Scene.open<WindowAction>(1104,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let work=workspace_root().child("work")
+            window_command(mut s,LiveAction{action:"select-parts",value:"2,1"})
+            window_command(mut s,LiveAction{action:"bed"})
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let tool=work.child("stage").child("bed-tools").child("tool-edit-transform-")
+            let .Some(button)=scene.rect_of(tool) else {assert false;return}
+            assert button.x>=366.0 && button.x+button.w<=width
+            if width==1120.0 {scene.input(mut s,.Key{key:.Char{ch:'s'}})}
+            else {
+                scene.input(mut s,.Down{x:button.x+6.0,y:button.y+5.0})
+                scene.input(mut s,.Up{x:button.x+6.0,y:button.y+5.0})
+            }
+            assert s.events.len()==1 && s.events[0].action=="edit-transform"
+            let open=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,open)
+            assert scaling_parts(s) && !s.proposed && s.transform.selection.placed.is_empty()
+            window_command(mut s,LiveAction{action:"scale-pivot",value:"anchor"})
+            let cam=camera_projection(s.d)
+            let at=screen_point(cam,128.0,141.0)
+            let points=scale_grips(cam,group_scale_target(s))
+            let p=points[0]
+            assert begin_handle(mut s,p.x,p.y)
+            handle_sample(mut s,p.x+0.24*(p.x-at.x),p.y+0.24*(p.y-at.y),true)
+            assert s.events.len()==1
+            let frame=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,frame)
+            assert handle_preview(s).dragging && handle_preview(s).size_mm.x==67.5
+            end_handle(mut s,true)
+            assert s.transform.selection.placed.is_empty() && !s.dirty
+            s.events.clear()
+            window_command(mut s,frame)
+            let image=desktop_frame(s,true)
+            assert image.width==720 && image.height==540
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let side=work.child("handle-settings")
+            let .Some(last)=scene.rect_of(side.child("pivots").child("-scale-pivot-plate")) else {assert false;return}
+            assert last.x+last.w<=366.0 && last.y+last.h<720.0
+            let .Some(apply)=scene.rect_of(side.child("scale-options").child("-apply-transform-")) else {assert false;return}
+            assert apply.y+apply.h<720.0
+            scene.input(mut s,.Key{key:.Escape})
+            assert s.events.len()==1 && s.events[0].action=="cancel-transform"
+            let cancel=s.events[0].clone()
+            window_command(mut s,cancel)
+            assert !scaling_parts(s) && s.d.undo.is_empty() && !s.dirty
+        }
+    }
+}
+
+test "group scale is relative across mixed previous scales with exact ordered atomic replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert transform_part(mut s.d,"percent=75")?
+        let initial=input_identity(s.d)
+        let steps=r#"[{"action":"scale-parts","value":"120,anchor,2,1"},{"action":"rename-object","value":"Sized rail"}]"#
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let plan=arrange(board.assets,board.items,job)?
+        let depth=s.d.undo.len()
+        let rejected=atomic_test_request(s,steps.replace("rename-object","scale-parts").replace("Sized rail","500,plate,all"))
+        assert !live_ok(atomic_reply(mut s,rejected)) && input_identity(s.d)==initial && s.d.undo.len()==depth
+        let request=atomic_test_request(s,steps)
+        assert live_ok(atomic_reply(mut s,request))
+        assert s.d.undo.len()==depth+1 && s.d.board.items[1].name=="Sized rail"
+        assert std.json.encode(plan.parts)==std.json.encode(s.d.plan.parts)
+        assert (plan.parts[0].item.scale-0.9).abs()<1e-9 && plan.parts[1].item.scale==1.2
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert input_identity(s.d)==initial
+    }
+}
+
+test "group scale selection bounds and live discovery cover every row and keep preview local" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let names=Vec.new<str>()
+        for i in 1..=64u64 {names.push("$i")}
+        let raw="x=123.456789,anchor,${std.text.join(names,",")}"
+        assert parse_group_scale(raw,64)?.members.len()==64
+        assert find_live("scale-parts").contains("x=90,anchor,all")
+        assert live_tools().contains("preview-scale-parts") && tools_list().contains("scale-parts") && !tools_list().contains("preview-scale-parts")
+        for op in ["scale-parts","preview-scale-parts"] {
+            let step=std.json.Value.parse("{\"action\":\"$op\",\"value\":\"$raw\"}")?
+            assert parse_live_step(step,7)?.value==raw
+            let stale:Option<LiveAction>=try parse_live_step(step,0)
+            assert stale.is_none()
+            let atomic:Option<LiveAction>=try atomic_step(step,1)
+            assert atomic.is_some()==(op=="scale-parts")
+        }
+    }
+}

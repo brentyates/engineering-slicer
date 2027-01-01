@@ -279,6 +279,8 @@ A processed request does not imply that project checks passed.
 | mirror | Reflect one or several meshes in Prepare. Use `x,2`, `y,2,1` or `z,all`. The first object becomes active. X and Y mirror the group around its bounds center. Z reflects each object through its own mid-height. Requires the current target and revision. Adds a mesh, so use one ordinary action outside atomic edit groups. |
 | align-parts | [Align or space selected objects](#align-or-space-selected-objects) in Prepare. Use `front,2,1,3` or `space-x,2,1,3`. The list must match `selected_parts` in order. One undo step. |
 | preview-align-parts | Same value. Open the alignment draft for the user to adjust and apply or cancel. Read `alignment_pending`, `alignment_problem` and `alignment_targets` in inspection. |
+| scale-parts | [Resize a selection](#scale-several-objects-together) with `150,center,2,1` or `x=108,center,2,1`. |
+| preview-scale-parts | Same values. Show a draft in Prepare for the user to adjust, apply or cancel. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. A [box drawn in Prepare](README.md#navigate-the-bed) lists hits in Objects order. Extending it appends new rows after the existing selection. Read `selected_parts` again if the revision changes. |
@@ -590,6 +592,14 @@ For example, suppose part 1 is pinned for Arrange, with parts 2 and 3 on either 
 For a visible proposal, end a live batch with `{"action":"preview-align-parts","value":"front,2,1,3"}`. Read `alignment_pending`, `alignment_mode`, `alignment_reference`, `alignment_proposed` and `alignment_problem` in inspection. During spacing, `alignment_spans` reports bounding member numbers, gap count and measured edge gap in mm for each interval on the selected axis. The committed centers remain in `objects`. A valid draft lists selected centers in `alignment_targets` on the same object pages. Match each by `number`. Wait for the user's decision in the window and inspect again.
 
 For a direct change, send `align-parts`. Success retains the selection and creates one Undo entry. A collision, incompatible pins or unchanged positions leave the document intact. Use an ordinary live action or batch. Atomic batches and named group proposals do not accept these actions. Slice and check the changed plate again before export.
+
+## Scale several objects together
+
+Use the current target and revision. Send `{"action":"preview-scale-parts","value":"x=108,center,2,1"}` as the last step to show a 108 mm wide selection. Read `state.handle_preview` for the ordered request, resulting dimensions in `size_mm` and any warning. When an edit is blocked the original dimensions stay visible. Leave Apply and Cancel to the user.
+
+The first field is a percentage of current sizes or one overall dimension in mm (`x=`, `y=`, `z=`). The factor and each resulting object scale must be within 5–1000%. The pivot is `center` for the selection bounds, `anchor` for the first listed part or `plate` for the bed center. End with 2–64 distinct one-based part numbers or `all`. Every selected size and XY offset from that pivot scales together. Object overrides and linked sources survive.
+
+Use `scale-parts` for a direct live edit, a named edit group, CLI plate actions or offline MCP. A direct live edit sets `selected_parts` in the requested order. Inside a batch of plate edits, subsequent single-object changes address the first listed member. Scaling is relative, so reapplying 150% twice gives 225% of the starting size.
 
 ## Turn several objects together
 
