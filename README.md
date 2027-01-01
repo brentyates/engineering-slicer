@@ -32,6 +32,10 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 
 The native workspace defaults to light mode. The [everyday coverage table](FAMILIARITY.md) lists the controls available in each area and the gaps that remain.
 
+In **Prepare**, click the printer or plate at upper left. Pick a build plate to keep your process and update the bed temperature. The **Apply with** buttons replace global settings with X1 Carbon, 0.4 mm nozzle, Generic PLA and 0.20 mm Standard. Part overrides and previously applied wipe and flow limits stay in place. Undo restores the previous setup. Check any setup notes before slicing.
+
+Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
+
 Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** compares the 19 numeric settings with the plate as opened or the last preset or settings import you applied. **Reset** restores one number and can be undone. Saving keeps this comparison until you reopen the plate. Object overrides stay separate.
 
 **Speed** groups first-layer and other speeds. The X1C profile fixes the outer wall target at 200 mm/s. Flow and cooling can reduce actual speeds. Run **Check project** after slicing to verify output eligibility.

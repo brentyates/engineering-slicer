@@ -73,6 +73,11 @@ A processed request does not imply that project checks passed.
 | deposit | One-based extrusion move in this preview layer. Use the current revision. |
 | deposit-prev, deposit-next | Step one extrusion backward or forward. From the full layer, next starts at the first move and prev backs up from the end. |
 | full-layer | Remove the move marker and restore every path on this layer. |
+| setup-view | printer, filament or close in Prepare. Read setup and setup_panel from inspection. |
+| build-plate | supertack or textured-pei. Changes the bed and its temperature together while keeping the process. |
+| x1c-preset | supertack or textured-pei. Replaces global settings with X1 Carbon, 0.4 mm, Generic PLA and 0.20 mm Standard. |
+| spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
+| filament | No value. Show the sliced paths by filament in Preview. |
 | set | One numeric assignment in the displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. See process_fields in inspect. |
 | reset-setting | One changed numeric key such as walls. Restores that value from the captured reference and adds an undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
@@ -196,6 +201,12 @@ For headless MCP use `plan` with `compare_heights: true` and the same settings. 
 Read `comparison_height.choices`. Check `measured` and `reason` before using a row. Each measured row contains an `estimate` with program hash, time, material and warning, plus a `parts` list. A positive `residual_mm` means the final planned layer sits above the model top. This value excludes real-world shrinkage and printer error.
 
 With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respectively. At 0.24 mm the last plane is at 7.88 mm. The result keeps five top and three bottom layers by default. The separate [Studio study](validation/height212/README.md) varies the shell counts too. To change the live plate, use `apply-height`, then `slice` and `check-project` with successive revisions. Compare `state.program_sha256` to the chosen estimate and review warnings. One undo restores the previous height.
+
+## Inspect the printer and material
+
+In Prepare inspect `setup` for effective machine, nozzle, plate, temperature, material, flow, motion limits, display color and early compatibility notes. Check `can_set_bed`, `can_set_standard` and `can_colour` before sending a new value. An empty notes list leaves the full project checks outstanding. The plate and preset actions clear an imported Studio header. They use one undo entry each and invalidate the previous check. The preset preserves per-part overrides, display color and existing wipe and flow limits. It refuses a change in pose or position. Applying it starts a new numeric comparison reference.
+
+Use `spool-color` on ordinary editable single-spool projects. Protected imports and AMS configurations keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
 
 ## Edit numeric process settings
 

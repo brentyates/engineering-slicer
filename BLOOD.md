@@ -209,3 +209,18 @@ In an isolated window, start with the original two-wall bolt rail at 15% infill.
 Both restored states matched the opening input digest. Resetting left 14 undo entries and zero numeric differences. Returning to step zero restored the clean save position. This is an internal replay check. Studio comparisons and hardware qualification remain separate.
 
 The uncached native suite passed 972 tests with local fixtures and four workers in 45.42 seconds during concurrent development. The public runner passed all five cases including cancel, supersede and complete in an isolated window. The 24-part CLI and desktop checks agreed on `4D045C07DBFF9C42E1245E32F1C123B6ED205D84ABDC41A47896F1A5B600AB67`. These are single-run observations.
+
+## Build 223 printer, plate and filament setup
+
+The native [setup sidebar](setup_sidebar.blood) and live inspection use the same job and [compatibility report](setup_report.blood). The [compact test](printer_setup_checks.blood) exercises the actual buttons at 1120 × 720. The [color test](spool_colour_checks.blood) checks undo, redo, editable 3MF persistence and equal program bytes after reloading two copies. The [report tests](setup_report_checks.blood) compare individual conflicts with X1C bounds and include an opt-in experiment that passes its own checks.
+
+A preset built from the default job initially lost the rail's wipe and flow limits. The visible process numbers all matched while the program digest changed. Moving the existing project limits into the replacement job preserved them. The regression test now compares the full input identity and the per-object choices. This was a state ownership error in the application. Static typing alone could not distinguish a project preference from a process default.
+
+Repeat on the original editable two-wall bolt rail with wipe and flow limits enabled. Inspect before editing and follow each batch with the latest revision. Use the desktop live MCP actions in [LIVE.md](LIVE.md#inspect-the-printer-and-material).
+
+1. Set display color EA722B and height 0.16. Switch to Textured PEI with `build-plate`. Expect 55 °C and the note to choose SuperTack or use 0.20 mm.
+2. Apply `x1c-preset` with textured-pei. Check both limits are still active and the note has cleared. Slice and check. The recorded program SHA-256 was `C1CB9009EA29BCBF21EF46ABC95088377EC445B3C04399DC0B14F1A680EF890F`.
+3. Return to Prepare, switch to SuperTack with `build-plate`, slice and check. Inspect the orange paths with `filament`. The recorded program SHA-256 was `81AA0EABC6522B5E3EC359C36A44681638087FD10E1C0704109C0E34AF59991F`.
+4. Return to history step zero and replay. The opening input hash returned and the original blue rail matched the orange SuperTack program. Both warned about isolated walls on layer 21. These offline comparisons do not establish physical print quality.
+
+The uncached four-worker native run passed 981 tests with local fixtures in 45.64 seconds during concurrent development. All five public acceptance cases passed. The interrupted 24-part native replay and CLI agreed on the Build 222 program digest.

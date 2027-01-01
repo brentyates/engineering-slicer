@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+// Keep the CLI and profile comparison defaults independent of the desktop.
+// The starter and plain meshes have no saved plate to restore.
+fn desktop_plate_default(mut opts:Options) {
+    let path=std.text.lower(opt(opts,"model",""))
+    if (path.ends_with(".obj") || path.ends_with(".stl")) && opt(opts,"machine","x1c")=="x1c" &&
+       !opts.data.contains("load_settings") && !opts.data.contains("plate") && !opts.data.contains("build_plate") &&
+       !opts.data.contains("experimental") {opts.data.insert("plate","supertack")}
+}
+
+fn setup_plate_label(id:str) -> str {
+    if id=="supertack" {"Cool Plate SuperTack"} else if id=="textured-pei" {"Textured PEI Plate"} else {"Other plate"}
+}
+
+fn setup_material(j:Job) -> str {
+    if j.stock_pla {"Generic PLA"} else {"Project material"}
+}
+
+fn single_setup(d:Desk) -> bool {
+    if d.preview || d.plan.tools.preview_only || d.job.experimental || d.plan.band.blocks>0 ||
+       !d.change_script.is_empty() || !d.job.ams_profile.is_empty() || d.job.palette.colours.len()>1 ||
+       !d.job.palette.matrix.is_empty() || d.job.sample_layers>0 || d.detail.passed {return false}
+    for p in d.board.items {if p.filament!=1 {return false}}
+    !d.board.items.is_empty()
+}
+
+fn can_set_bed(d:Desk) -> bool {
+    single_setup(d) && d.machine=="x1c" && d.job.nozzle_mm==0.4 && d.job.stock_pla &&
+        among(["supertack","textured-pei"],d.job.build_plate)
+}
+
+fn can_set_standard(d:Desk) -> bool {
+    single_setup(d) && can_replace_model(d) && !d.job.strength && !d.job.intent.review.confirmed
+}
+
+fn set_build_plate(mut d:Desk,id:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !can_set_bed(d) || !among(["supertack","textured-pei"],id) || d.job.build_plate==id {return false}
+    let next=snapshot(d)
+    next.job.build_plate=id.clone()
+    next.job.bed_temp=plate_heat(id)
+    next.studio_config=""
+    apply_change(mut d,move next,"${setup_plate_label(id)}   ·   ${plate_heat(id)} °C",false)?
+    true
+}
+
+// This is an explicit global process replacement. Keep part-level choices and
+// refuse any change in orientation or placement before writing history.
+fn standard_setup(mut d:Desk,id:str) -> bool needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if !can_set_standard(d) || !among(["supertack","textured-pei"],id) {return false}
+    let opts=Options{data:Map.new<str,str>()}
+    opts.data.insert("model",d.job.mesh.clone())
+    opts.data.insert("output",d.job.output.clone())
+    opts.data.insert("machine","x1c")
+    opts.data.insert("plate",id.clone())
+    let next=snapshot(d)
+    next.job=to_job(opts,"slice","balanced")?
+    // Limits are an explicit project review decision, independent of the
+    // selected printer preset. Do not silently remove or enable them.
+    next.job.limit_flow=d.job.limit_flow
+    next.job.limit_wipes=d.job.limit_wipes
+    next.job.orientation=d.job.orientation
+    next.job.palette=d.job.palette.clone()
+    next.studio_config=""
+    if d.studio_config.is_empty() && std.json.encode(next.job)==std.json.encode(d.job) {return false}
+    if next.items.len()>1 && (margin_mm(next.job)!=margin_mm(d.job) || d.job.bed!=next.job.bed) {
+        let centers=automatic_centers(d.plan.parts,next.job)?
+        for k in 0..next.items.len() {
+            if next.items[k].keep_center {continue}
+            next.items[k].dx=d.plan.parts[k].center_x-centers[k].x
+            next.items[k].dy=d.plan.parts[k].center_y-centers[k].y
+        }
+    }
+    check_adhesion(d,next,false)?
+    apply_change(mut d,move next,"X1 Carbon   ·   0.4 mm   ·   Generic PLA   ·   0.20 mm",false)?
+    true
+}
+
+@derive(std.Json)
+struct PrinterSetup {
+    printer:str,nozzle_mm:f64,plate:str,plate_c:u64,material:str,nozzle_c:u64,flow_mm3_s:f64,flow_ratio:f64
+    limit_flow:bool,limit_wipes:bool,display_rgb:str,can_colour:bool,can_set_bed:bool,can_set_standard:bool,studio_header:bool,notes:Vec<str>
+}
+
+fn printer_setup(d:Desk) -> PrinterSetup {
+    let j=d.job
+    PrinterSetup{printer:d.machine.clone(),nozzle_mm:j.nozzle_mm,plate:j.build_plate.clone(),plate_c:j.bed_temp,
+        material:setup_material(j),nozzle_c:j.nozzle_temp,flow_mm3_s:j.flow,flow_ratio:j.flow_ratio,
+        limit_flow:j.limit_flow,limit_wipes:j.limit_wipes,display_rgb:if d.plan.tools.preview_only {""} else {spool_hex(d)},can_colour: !d.preview && can_colour(d),
+        can_set_bed:can_set_bed(d),can_set_standard:can_set_standard(d),studio_header: !d.studio_config.is_empty(),
+        notes:setup_issues(d)}
+}

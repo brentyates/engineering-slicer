@@ -1,0 +1,105 @@
+namespace engineering_slicer
+
+test "printer setup uses SuperTack for plain desktop meshes only" {
+    provide {std.sys.Host} {
+        for path in ["part.STL","model.obj","model.3mf","plate.3MF"] {
+            let opts=arguments(["studio",path.clone()])?
+            desktop_plate_default(mut opts)
+            assert opt(opts,"plate","")==if std.text.lower(path).ends_with(".3mf") {""} else {"supertack"}
+        }
+        for key in ["load_settings","build_plate","plate","experimental","machine"] {
+            let opts=arguments(["studio","part.stl"])?
+            opts.data.insert(key.clone(),if key=="machine" {"p1s"} else {"textured-pei"})
+            desktop_plate_default(mut opts)
+            assert opt(opts,"plate","")==if key=="plate" {"textured-pei"} else {""}
+        }
+    }
+}
+
+test "printer setup preset and plate changes preserve review limits, positions and per-object overrides" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--copies","2","--orientation","z","--limit-wipes","true","--limit-flow","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=37.5"},false)?
+        let x=s.d.plan.parts[0].center_x
+        let y=s.d.plan.parts[1].center_y
+        let identity=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"set",value:"height=0.16",revision:s.revision},true)?
+        let old=s.revision
+        assert desktop_action(mut s,LiveAction{action:"build-plate",value:"textured-pei",revision:s.revision},true)?
+        let conflict=input_identity(s.d)
+        assert s.d.job.bed_temp==55 && s.d.job.layer==0.16 && !setup_issues(s.d).is_empty()
+        for op in ["x1c-preset","build-plate","spool-color","setup-view"] {
+            let value=if op=="spool-color" {"AA3322"} else if op=="setup-view" {"printer"} else {"supertack"}
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value,revision:old},true)?
+        }
+        assert !desktop_action(mut s,LiveAction{action:"build-plate",value:"invalid",revision:s.revision},true)?
+        assert input_identity(s.d)==conflict && s.d.undo.len()==3
+        assert desktop_action(mut s,LiveAction{action:"x1c-preset",value:"supertack",revision:s.revision},true)?
+        assert s.d.job.layer==0.20 && s.d.job.bed_temp==45 && setup_issues(s.d).is_empty()
+        assert s.d.job.limit_flow && s.d.job.limit_wipes && s.d.undo.len()==4 && changed_numbers(s).is_empty()
+        assert s.d.plan.parts[0].center_x==x && s.d.plan.parts[1].center_y==y
+        assert s.d.board.items[0].walls==4 && s.d.board.items[0].density==0.375
+        assert input_identity(s.d)==identity
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert input_identity(s.d)==conflict
+        assert desktop_action(mut s,LiveAction{action:"redo",revision:s.revision},true)?
+        assert input_identity(s.d)==identity
+        let tmp=std.r#test.TempDir.with_prefix("setup-plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"editable.3mf")
+        assert desktop_action(mut s,LiveAction{action:"build-plate",value:"textured-pei",revision:s.revision},true)?
+        save_window_file(mut s,"save",path)?
+        load_file(mut s,path,false,false)?
+        assert s.d.job.bed_temp==55 && s.d.job.build_plate=="textured-pei" && s.d.job.limit_wipes && s.d.job.limit_flow
+        assert s.d.board.items[0].walls==4 && !s.dirty
+    }
+}
+
+test "printer setup rejects edits outside Prepare and across pending drafts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        let a=LiveAction{action:"build-plate",value:"textured-pei",revision:s.revision}
+        s.d.job.experimental=true
+        assert !can_set_standard(s.d) && !can_set_bed(s.d)
+        s.d.job.experimental=false
+        s.draft.pending=true
+        assert !desktop_action(mut s,a,true)?
+        s.draft.pending=false
+        s.connected=false
+        assert !desktop_action(mut s,a,true)?
+        s.connected=true
+        slice_plate(mut s.d)?
+        assert !desktop_action(mut s,a,true)? && !printer_setup(s.d).can_colour
+        assert desktop_action(mut s,LiveAction{action:"filament",revision:s.revision},true)?
+        assert s.d.shading=="filament" && s.d.preview && !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "printer setup compact native panel changes plate and project color" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        let shell=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let panel=ui.Id.root().child("root").child("work").child("settings")
+        for id in [panel.child("model").child("-setup-view-printer"),panel.child("surfaces").child("-build-plate-textured-pei"),
+                   panel.child("slot-1").child("-setup-view-filament"),panel.child("palette-0").child("pick-EA722B")] {
+            scene.invalidate()
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(r)=scene.rect_of(id) else {assert false;return}
+            assert r.w>12.0 && r.x+r.w<366.0 && r.y+r.h<690.0
+            scene.input(mut s,.Down{x:r.x+6.0,y:r.y+6.0})
+            scene.input(mut s,.Up{x:r.x+6.0,y:r.y+6.0})
+            assert s.events.len()==1
+            let e=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,e)
+        }
+        assert s.d.job.build_plate=="textured-pei" && s.d.job.bed_temp==55
+        assert spool_hex(s.d)=="EA722B" && s.d.undo.len()==2 && s.dirty
+    }
+}

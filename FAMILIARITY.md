@@ -4,15 +4,15 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 222 coverage
+## Build 223 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
 | Prepare and file controls | Open, add, replace, save, dirty close prompt, undo and redo | Import selected plates from Studio | Crash recovery, recent files, switching between multiple editable plates |
-| Printer | X1C setup check and active plate and nozzle readout | Machine switching | Combined printer, plate and nozzle preset selection |
-| Project Filaments | Assigned slot and material display | Color preview | Everyday material editor and checked AMS output |
+| Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
+| Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, arrange, move, scale, rotate, lay on face and cut | Numeric transforms and picking | Multi-select manipulation handles and clickable view cube |
 | Process → Global | Five familiar categories, local presets, search across 25 settings, direct entry and reset for 19 numbers | Comparison is limited to numbers | Compare choices and inherited values, migrate profiles |
 | Process → Objects | Selection, individual wall and infill overrides | Per-object setting coverage | Full object, part and modifier tree |
@@ -31,7 +31,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
 | Open and inspect a plate | Prepare, with a whole-bed view and the active model name under the bed | Finder open and drop, recent files, view cube, shortcuts and multi-plate behavior |
-| Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | A realistic printer and plate selector, compatible presets, modified values and conflict feedback. The current nozzle and material readouts describe the loaded job. |
+| Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |
 | Change layer height or seam | Process → Global → Quality | Search for a seam setting, edit a number, inspect Changed, then reset. Check preset picking, help and object scope. |
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
@@ -44,6 +44,6 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 ## Evidence and exit decision
 
-The [native scene test](studio_workspace_checks.blood) checks navigation, process categories, object access and slider input at several widths. The [numeric field test](number_editor_checks.blood) types a search, opens Wall loops, applies a value and resets it through Changed. The [public acceptance runner](validation/everyday218/README.md) verifies the review program and intervening edits. Neither proves a human found the controls naturally.
+The [native scene test](studio_workspace_checks.blood) checks navigation, process categories, object access and slider input at several widths. A [compact layout test](printer_setup_checks.blood) opens the printer and filament controls and selects a bed and display color. The [numeric field test](number_editor_checks.blood) types a search, opens Wall loops, applies a value and resets it through Changed. The [public acceptance runner](validation/everyday218/README.md) verifies the review program and intervening edits. Neither proves a human found the controls naturally.
 
 For each walkthrough, keep the reference version, fixture, display size, input device, first unexpected action, affected control, correction and repeat result. Keep personal screenshots and projects private. Treat any lost edit, incorrect scope, accidental action or misleading export state as a blocker. Fix repeated search or relearning in the ordinary path before treating this gate as passed. Ask the user to evaluate a runnable milestone before making deliberate changes to the layout. The user walkthrough is still open.

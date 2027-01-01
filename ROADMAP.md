@@ -33,17 +33,18 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 222
+## Evidence at Build 223
 
 | Demonstrated offline | What is still open |
 |---|---|
 | [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 in-memory history transitions, verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Background comparison and import, crash recovery and atomic multi-edit proposals |
+| [X1C setup](printer_setup.blood), independent plate choice, compatibility notes, [single-spool project colors](spool_colour.blood) and filament preview. The original rail kept its checked program after a SuperTack to Textured PEI round trip. | Explain the origin of inherited settings, compare entire presets, cover additional material profiles and verify changes with a user. |
 | [Process search and direct entry](number_editor.blood), 19 numeric controls with units, live inspection, comparison and reset. An isolated rail recovered its input and program hashes after seven changes and resets. | Choice comparisons, profile compatibility and migration, advanced speed and support controls, everyday user walkthrough |
 | [Mixed objects](validation/plate206/README.md), [object overrides](validation/process207/README.md), [face placement](validation/face213/README.md), [checked cuts and flips](validation/split217/README.md) | Round-trip whole workspaces, scoped edits, import transparency, more reliable nesting and complex-model recovery |
 | [Layer and move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Unified review, full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
 | [Checked project replay](project_check_checks.blood) and independent Studio comparisons. Four rail cases replayed exactly internally. All twelve Studio exports differed from us on layer 1. | General Studio byte parity is unproven. Hardware qualification has not started. |
 | [Two-slot rehearsal](ams_rehearsal_checks.blood), [feature intent](intent.blood), [joint probes](joint_probe.blood), [tuning](tuning.blood) | Checked multicolor output and measured engineering improvements remain open. |
-| [Blood evaluation](BLOOD.md) records 972 passing native tests in 45.42 s with local fixtures during concurrent development, a 7,096-move preflight and matching program hashes in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
+| [Blood evaluation](BLOOD.md) records 981 passing native tests in 45.64 s with local fixtures during concurrent development, a 7,096-move preflight and matching program hashes in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
 
 ## Next four changes
 
@@ -51,7 +52,7 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Build 222 adds direct entry to the [native layout](studio_workspace.blood). Close the remaining [walkthrough gaps](FAMILIARITY.md), starting with printer, plate and material selection and object manipulation. Verify them side by side with Bambu Studio. |
+| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Build 223 adds [printer and filament controls](setup_sidebar.blood). Close the remaining [walkthrough gaps](FAMILIARITY.md), starting with direct object manipulation, multi-select, camera shortcuts and a clickable view cube. Verify them side by side with Bambu Studio. |
 | 2 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
 | 3 | Background comparison and import (A2–A3) | Cancel a trial and a large file open. Keep the current plate, selection, history and last valid preview intact. Discard results if another document opens. |
 | 4 | Repeated interruption and public coverage (A3, E1, K1, L1) | Automate close and reopen mid-job, measure memory and input latency, and extend the [public runner](validation/everyday218/README.md) to a curved housing and a supported ledge. |
