@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+test "wall opening trace clips both ends and preserves separate segments in plate space" {
+    let a=XY{x:1.0,y:5.0}
+    let b=XY{x:5.0,y:5.0}
+    let c=XY{x:5.0,y:8.0}
+    let trace=WallTrace{marks:[WallMark{a,b},WallMark{a:b,b:c}]}
+    let span=MissRun{first_mark:0,last_mark:1,start:XY{x:2.0,y:5.0},end:XY{x:5.0,y:7.0},length_mm:5.0}
+    let line=isolated_trace(trace,span)
+    assert line.len()==2 && line[0].a.x==2.0 && line[0].a.y==7.0 && line[0].b.x==5.0
+    assert line[1].a.y==7.0 && line[1].b.y==9.0 && line[1].b.x==5.0
+    span.last_mark=0
+    span.end=XY{x:4.0,y:5.0}
+    let short=isolated_trace(trace,span)
+    assert short.len()==1 && short[0].a.x==2.0 && short[0].b.x==4.0
+    span.last_mark=2
+    assert isolated_trace(trace,span).is_empty()
+    assert isolated_trace(trace,MissRun{}).is_empty()
+    span.last_mark=8192
+    assert isolated_trace(WallTrace{marks:Vec.filled<WallMark>(8193,WallMark{a,b})},span).is_empty()
+}
+
+test "wall opening requires complete measured steps on one axis and the full span inside" {
+    let scan=BoreScan{}
+    observe_bores(mut scan,[[gauge_layers(4.0),gauge_layers(4.0),gauge_layers(2.0),gauge_layers(2.0)]])
+    for i in 1u64..=2 {
+        let a=XY{x:34.2,y:28.0}
+        bore_deposit(mut scan,i,a,a,50,motion_words("I-4.2 J0"),0.4,true,true,"Outer wall")
+        gauge_wall(mut scan,i+2)
+    }
+    let report=finish_bores(scan)
+    let base=PlateWalls{part:1,layer:3,deposit:8,attention:true}
+    let line=WallMark{a:XY{x:32.7,y:30.0},b:XY{x:30.0,y:32.7}}
+    let good=base.clone()
+    explain_wall_step(mut good,[line],scan,report)
+    let .Some(step)=good.opening_step else {assert false;return}
+    assert step.axis==1 && step.below_mm>7.99 && step.above_mm>3.99
+    for mode in 0..10u64 {
+        let w=base.clone()
+        let r=report.clone()
+        let span:Vec<WallMark>=[line]
+        if mode==0 {w.part=2}
+        if mode==1 {w.layer=4}
+        if mode==2 {w.deposit=0}
+        if mode==3 {r.partial=true}
+        if mode==4 {r.zones[1].axis=2}
+        if mode==5 {r.zones[0].measured=false}
+        if mode==6 {r.zones[1].measured=false}
+        if mode==7 {r.zones[1].section_mm=9.0}
+        if mode==8 {span.push(WallMark{a:XY{x:34.0,y:31.0},b:line.a})}
+        if mode==9 {span.clear()}
+        explain_wall_step(mut w,span,scan,r)
+        assert w.opening_step.is_none() && w.note==base.note
+    }
+    // A deposited path across the void shrinks the usable disk.
+    bore_deposit(mut scan,2,XY{x:27.0,y:29.5},XY{x:33.0,y:29.5},49,MotionWords{},0.4,false,true,"Internal solid infill")
+    let covered=base.clone()
+    explain_wall_step(mut covered,[line],scan,finish_bores(scan))
+    assert covered.opening_step.is_none()
+}
+
+test "wall opening rail shows the isolated arc from checked moves and drops it on a changed replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let w=s.d.project_check.walls.clone()
+        let .Some(step)=w.opening_step else {assert false;return}
+        assert step.below_mm==8.388 && step.above_mm==4.393 && w.layer==21 && w.deposit==5
+        assert w.longest_mm>17.54 && w.longest_mm<17.55 && s.d.review_marks.span.len()>15
+        let len=0.0f64
+        for m in s.d.review_marks.span {len+=dist(m.a,m.b)}
+        assert (len-w.longest_mm).abs()<0.001
+        let hash=s.d.project_check.program_sha256.clone()
+        assert focus_review(mut s,"walls")
+        assert s.d.current==20 && s.d.range_view.floor==20 && s.d.cursor.number==w.deposit
+        assert s.d.project_check.program_sha256==hash && s.d.project_check.passed
+        let scene=ui.Scene.open<WindowAction>(841,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let panel=workspace_root().child("work").child("slicing-result").child("finding-walls")
+        for key in ["mark","step","over"] {
+            let .Some(rect)=scene.rect_of(panel.child(key)) else {assert false;return}
+            assert rect.x>=802.0 && rect.x+rect.w<=1048.0 && rect.y>0.0 && rect.y+rect.h<=720.0
+        }
+        for moving in [false,true] {
+            let c=if moving {new_canvas(720,540)} else {new_canvas(1440,1080)}
+            review_marker(mut c,s,moving)
+            let red=0u64
+            for color in c.pixels {if color==0xcc163c {red+=1}}
+            assert red>if moving {120u64} else {500u64}
+        }
+        s.d.project_check.reopened_sha256="stale"
+        let blank=new_canvas(1440,1080)
+        review_marker(mut blank,s,false)
+        for color in blank.pixels {assert color==0x172128}
+        assert !focus_review(mut s,"walls")
+    }
+}

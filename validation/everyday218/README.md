@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 315 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 316 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v77`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-four fixture cases. With `--headless`, twenty-seven additional cases run for a total of 72.
+The runner reports one JSON record with corpus version `everyday218/v78`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-four fixture cases. With `--headless`, twenty-seven additional cases run for a total of 72.
 
 | Case | Pass condition |
 |---|---|
@@ -680,7 +680,7 @@ Inspect `atomic` for the revisions, counts, preserved layer and move, and all th
 
 The runner opens an editable plate with two copies of `examples/bolt-rail.obj`. It moves the first to 86.25, 92.75 mm. It names the second **Drive rail & guide**, moves it to 158.25, 146.75 mm and sets four walls and 32.5% infill for that copy. The first must still inherit two walls and 15% infill. The plate gets one skirt loop at a 3 mm gap. Selection leaves history unchanged. The five edits each take one undo step.
 
-An independent CLI import receives the same steps via `--plate-actions`. The native slice and check must match the CLI control’s program digest, ordered findings and export decision. The wall warning must select an inner wall extrusion on the second rail at layer 21. The runner uses the deposit number from the checked control.
+An independent CLI import receives the same steps via `--plate-actions`. The native slice and check must match the CLI control’s program digest, ordered findings and export decision. The wall warning must select an inner wall extrusion on the second rail at layer 21. Both live inspection and CLI must report a step from 8.388 to 4.393 mm on one of that rail’s three axes. These are minimum clear diameters over the measured zones. After flipping the linked copies, the step must disappear along with the warning. The runner uses the deposit number from the checked control.
 
 After returning to step zero, the original input digest, clean state and absence of approval are required before the runner can open the CLI control in the same window. The old target must fail even at the new revision. The reopened document starts with empty history, a new process reference and the same slice input digest as the live edits. A fresh slice and check must reproduce the names, centers, overrides, skirt settings, program, findings and selected extrusion. See `rails` on the `native two-rail edits and reopen` case. This exercises live edits and opening a CLI-generated file. Saving the edited window through the Mac save panel remains a separate manual check.
 

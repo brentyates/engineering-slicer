@@ -177,7 +177,13 @@ Choose **Show** on a flow or wipe hold, then **Speed · Motion limits**. The lef
 
 On an ordinary single-spool X1C SuperTack plate, use **Prepare → Process → Speed** to change model flow limiting and wipe retraction limiting individually. The switches use the profile limits of 12 mm³/s and 30 mm/s. Alternatively, choose **Limit speeds & recheck** in Preview when offered. This applies both in one undo step. Check the new peaks, remaining holds and export decision under **Slicing Result**. Undo invalidates approval and restores the input. Slice and check again to repeat the measurements.
 
-For an isolated wall, use **Show** and inspect where the gap starts. On ordinary SuperTack plates, **Flip part** turns the selected part over and returns to Prepare. If all copies of the same mesh share one up axis, **Flip all copies** turns those copies over together. Both actions are also in **Prepare → Objects**. Each is one undo step. Check the new bed contact and slice again. Turning a part over can introduce other problems.
+### Inspect an isolated wall
+
+In **Preview → Slicing Result → Isolated walls**, choose **Show**. The red cross marks the start of the longest isolated span. The red line follows that span, including any curves, over the preceding layer. Very long traces (over 8,192 segments) show only the cross.
+
+On [bolt-rail.obj](examples/bolt-rail.obj) with Z up, layer 21 starts a smaller ring over a wider recess. **Min. opening** gives the minimum deposited clear diameters in the two adjoining sections, 8.388 → 4.393 mm. Filling the material around the opening more densely still leaves the opening empty. The label appears only when the checked span fits inside the measured opening below. Other gaps can have different causes, including a new wall over sparse infill.
+
+On ordinary SuperTack plates, **Flip part** turns the selected part over and returns to Prepare. If all copies of the same mesh share one up axis, **Flip all copies** turns those copies over together. Both actions are also in **Prepare → Objects**. Each is one undo step. Check the new bed contact and slice again. Turning a part over can introduce other problems.
 
 **Slicing Result** shows the change in estimated time and PLA weight when both checks have complete program estimates. Positive numbers mean more time or material. [Try the mixed revision](validation/everyday218/README.md#revise-one-part-of-a-mixed-plate).
 

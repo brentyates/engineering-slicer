@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 315
+## Evidence at Build 316
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Isolated wall review](README.md#inspect-an-isolated-wall) traces the longest gap in Preview. [Case 16](validation/everyday218/rails.blood) distinguishes the wider opening below part 2 on L21, flips the linked pair and undoes the flip. | Inspect every gap, handle noncircular steps and verify the alternative pose on hardware. |
 | [Height ranges](README.md#reinforce-a-height-range) assign wall count and sparse density per copy. [Case 72](validation/everyday218/height_ranges.blood) checks 400 layers and a separate dense layer below the added walls. | Validate strength and finish. The bolt rail still flags isolated walls on layer 21. Arbitrary modifier volumes and further settings remain open. |
 | [Seam painting](README.md#paint-a-seam-on-one-part) uses one connected patch per click. [Case 71](validation/everyday218/seam_paint.blood) reads back all 400 exterior starts before and after painting. [Native tests](seam_paint_checks.blood) cover transformed instances, undo and recovery. | Review on curved shells and real prints. Freehand strokes, hole targeting and layer-specific controls are open. |
 | [Multiply across plates](README.md#multiply-across-plates) previews additional sets or per-object quantities. [Case 70](validation/everyday218/multiply.blood) checks MCP, new tabs, identical sliced output and undo. [Native tests](multiply_checks.blood) reopen 68 instances on two new plates. | Fixed orientations, rectangular bounds and single-spool PLA. Check the interaction with a user. |
