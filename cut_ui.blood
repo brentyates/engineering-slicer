@@ -5,7 +5,24 @@ namespace engineering_slicer
 struct CutForm {pending:bool=false,side:str="lower",height:str=""}
 
 @derive(Copy)
-struct CutTint {enabled:bool=false,lower:bool=true,z:f64=0.0}
+struct CutTint {enabled:bool=false,lower:bool=true,both:bool=false,z:f64=0.0}
+
+fn cut_hint(form:CutForm) -> str {
+    if keep_pair(form.side) {return "Green shows the lower piece     ·     Blue shows the upper piece     ·     Drag to orbit"}
+    "Red marks the end to remove     ·     Left drag to orbit     ·     Right drag to pan"
+}
+
+fn cut_keep_label(side:str) -> str {
+    if keep_pair(side) {"both"} else if side.starts_with("upper") {"upper"} else {"lower"}
+}
+
+// Store a single canonical side in the draft. Switching to one half
+// drops the other half's flip, so hidden options never affect a trial.
+fn cut_view_option(keep:str,low:bool,high:bool) -> str {
+    if keep=="lower" {return if low {"lower-flip"} else {"lower"}}
+    if keep=="upper" {return if high {"upper-flip"} else {"upper"}}
+    if low && high {"both-flip"} else if low {"both-lower"} else if high {"both-upper"} else {"both"}
+}
 
 fn cut_form_value(d:Desk,form:CutForm) -> str {
     let height=form.height.trim()
@@ -14,8 +31,9 @@ fn cut_form_value(d:Desk,form:CutForm) -> str {
     let .Some(parsed)=parse_cut(value) else {return ""}
     let (side,z)=parsed
     let total=d.plan.parts[d.active].size.z
-    let kept=if side=="upper" {total-z} else {z}
-    if z>=total || kept+1e-6<d.job.initial_height {return ""}
+    let keep=cut_keep_label(side)
+    if z>=total || (keep!="upper" && z+1e-6<d.job.initial_height) ||
+        (keep!="lower" && total-z+1e-6<d.job.initial_height) {return ""}
     move value
 }
 
@@ -25,16 +43,17 @@ fn cut_editor_command(mut s:Workbench,a:LiveAction) -> bool {
         let r=s.d.cut
         let prior=r.attempted && r.part==s.d.active+1 && r.z_mm>0.0
         let height=if prior {mm3dp(r.z_mm)} else {mm3dp(s.d.plan.parts[s.d.active].size.z*0.5)}
-        s.cut_form=CutForm{pending:true,height:move height,side:if prior && r.side=="upper" {"upper"} else {"lower"}}
+        s.cut_form=CutForm{pending:true,height:move height,side:if prior {r.side.clone()} else {"lower"}}
+        s.d.cut_preview=.None
         s.page=2
         s.place_mode=false
-        s.notice="Choose an end to keep. Red shows what the cut will remove."
+        s.notice="Choose which pieces to keep and how they sit on the bed."
         s.revision+=1
         return true
     }
     if !s.cut_form.pending {return false}
     if among(desktop_views(),a.action) || among(["orbit","pan","zoom","fit-object"],a.action) {return false}
-    if a.action=="check-cut" {
+    if a.action=="check-cut" || a.action=="compare-cuts" {
         let value=cut_form_value(s.d,s.cut_form)
         if !value.is_empty() && a.value==value {return false}
         s.notice="Enter a height inside the part."
@@ -43,8 +62,16 @@ fn cut_editor_command(mut s:Workbench,a:LiveAction) -> bool {
     if a.action=="cancel-cut" {
         s.cut_form=CutForm{}
         s.notice="Kept the original part."
-    } else if a.action=="cut-side" && among(["lower","upper"],a.value) {
-        s.cut_form.side=a.value.clone()
+    } else if a.action=="cut-side" && among(["lower","upper","both"],a.value) {
+        let low=flip_half(s.cut_form.side,false)
+        let high=flip_half(s.cut_form.side,true)
+        s.cut_form.side=cut_view_option(a.value,low,high)
+    } else if a.action=="cut-flip" && among(["lower","upper"],a.value) {
+        let keep=cut_keep_label(s.cut_form.side)
+        if keep!="both" && keep!=a.value {return true}
+        let low=flip_half(s.cut_form.side,false)
+        let high=flip_half(s.cut_form.side,true)
+        s.cut_form.side=cut_view_option(keep,low!=(a.value=="lower"),high!=(a.value=="upper"))
     } else if a.action=="cut-z" {
         s.cut_form.height=a.value.clone()
     } else {
@@ -59,23 +86,23 @@ fn cut_tint(d:Desk,form:CutForm) -> CutTint {
     if d.preview {return CutTint{}}
     if form.pending {
         if cut_form_value(d,form).is_empty() {return CutTint{}}
-        return CutTint{enabled:true,lower:form.side=="lower",z:std.num.parse_f64(form.height.trim()) ?? 0.0}
+        return CutTint{enabled:true,lower:form.side.starts_with("lower"),both:keep_pair(form.side),z:std.num.parse_f64(form.height.trim()) ?? 0.0}
     }
     let r=d.cut
-    if r.attempted && r.part==d.active+1 && r.z_mm>0.0 && r.z_mm<d.plan.parts[d.active].size.z {
-        return CutTint{enabled:true,lower:r.side=="lower",z:r.z_mm}
+    if r.attempted && r.part==d.active+1 && d.active<d.plan.parts.len() && r.z_mm>0.0 && r.z_mm<d.plan.parts[d.active].size.z {
+        return CutTint{enabled:true,lower:r.side.starts_with("lower"),both:keep_pair(r.side),z:r.z_mm}
     }
     CutTint{}
 }
 
 // Split only straddling triangles at the world-space cut height. Both
 // colors go through the scene depth test, including on overlapping copies.
-fn tint_cut_facet(mut c:Canvas,cam:Viewport,t:Tri,cut:CutTint,keep:u32,discard:u32) {
+fn tint_cut_facet(mut c:Canvas,cam:Viewport,t:Tri,cut:CutTint,lower:u32,upper:u32) {
     let triangle:Vec<V>=[t.a,t.b,t.c]
     for above in [false,true] {
         let poly=entry_cut(triangle,cut.z,above)
         if poly.len()<3 {continue}
-        let ink=if above==cut.lower {discard} else {keep}
+        let ink=if above {upper} else {lower}
         let a=screen(cam,poly[0])
         for i in 2..poly.len() {facet(mut c,a,screen(cam,poly[i-1]),screen(cam,poly[i]),ink)}
     }
@@ -102,16 +129,30 @@ fn cut_start(s:Workbench,mut v:ui.View<WindowAction>) {
     }
 }
 
+fn cut_down_face(side:str,upper:bool) -> str {
+    if flip_half(side,upper)!=upper {"Cut face down"} else if upper {"Top down"} else {"Base down"}
+}
+
+fn cut_flip_control(mut v:ui.View<WindowAction>,side:str,upper:bool) {
+    let piece=if upper {"upper"} else {"lower"}
+    v.row("cut-turn-$piece",ui.Box{gap:7.0,align:.Center}) {mut v =>
+        action_button(mut v,"cut-flip","Flip $piece",flip_half(side,upper),piece)
+        caption(mut v,"cut-down-$piece",cut_down_face(side,upper),12.0,0xc7d9e6)
+    }
+}
+
 fn cut_editor(s:Workbench,mut v:ui.View<WindowAction>) {
     let f=s.cut_form
+    let keep=cut_keep_label(f.side)
     let total=s.d.plan.parts[s.d.active].size.z
     let value=cut_form_value(s.d,f)
     heading(mut v,"cut-title","HORIZONTAL CUT   /   PART ${s.d.active+1}")
     caption(mut v,"cut-total","Original height   ·   ${mm3dp(total)} mm")
     heading(mut v,"cut-side-title","KEEP")
     v.row("cut-side-options",ui.Box{gap:5.0}) {mut v =>
-        action_button(mut v,"cut-side","Lower end",f.side=="lower","lower")
-        action_button(mut v,"cut-side","Upper end",f.side=="upper","upper")
+        action_button(mut v,"cut-side","Lower",keep=="lower","lower")
+        action_button(mut v,"cut-side","Upper",keep=="upper","upper")
+        action_button(mut v,"cut-side","Both",keep=="both","both")
     }
     let field=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0x0e1921,1.0)),color:.Some(ui.Color.from_rgb(0xf0f6fb,1.0)),
         pad:ui.Insets.xy(7.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
@@ -123,18 +164,27 @@ fn cut_editor(s:Workbench,mut v:ui.View<WindowAction>) {
     }
     if value.is_empty() {
         caption(mut v,"cut-invalid","Use up to 3 decimal places.",12.0,0xffbf7b)
-        caption(mut v,"cut-min","Keep at least ${mm3dp(s.d.job.initial_height)} mm.",12.0,0xffbf7b)
+        caption(mut v,"cut-min","Minimum per piece   ·   ${mm3dp(s.d.job.initial_height)} mm",12.0,0xffbf7b)
     } else {
         let z=std.num.parse_f64(f.height.trim()) ?? 0.0
-        let kept=if f.side=="lower" {z} else {total-z}
-        caption(mut v,"cut-kept","Kept height   ·   ${mm3dp(kept)} mm",14.0,0x7ee9c1)
-        caption(mut v,"cut-lost","Red   ·   Remove ${mm3dp(total-kept)} mm",13.0,0xff9182)
+        if keep=="both" {
+            caption(mut v,"cut-lower","Green   ·   Lower ${mm3dp(z)} mm",13.0,0x7ee9c1)
+            caption(mut v,"cut-upper","Blue   ·   Upper ${mm3dp(total-z)} mm",13.0,0x88ceff)
+        } else {
+            let kept=if keep=="lower" {z} else {total-z}
+            caption(mut v,"cut-kept","Kept height   ·   ${mm3dp(kept)} mm",14.0,0x7ee9c1)
+            caption(mut v,"cut-lost","Red   ·   Remove ${mm3dp(total-kept)} mm",13.0,0xff9182)
+        }
     }
-    caption(mut v,"cut-help","Check a copy before applying.",12.0,0xb9cbd7)
+    heading(mut v,"cut-orientation","ORIENTATION AFTER CUT")
+    if keep!="upper" {cut_flip_control(mut v,f.side,false)}
+    if keep!="lower" {cut_flip_control(mut v,f.side,true)}
+    caption(mut v,"cut-help","View shows the original pose.",12.0,0xb9cbd7)
     v.row("cut-edit-actions",ui.Box{gap:6.0}) {mut v =>
         if !value.is_empty() {action_button(mut v,"check-cut","Check cut",true,value)}
         action_button(mut v,"cancel-cut","Cancel")
     }
+    if !value.is_empty() {action_button(mut v,"compare-cuts","Compare flips",false,value)}
 }
 
 fn cut_message(mut v:ui.View<WindowAction>,message:str) {
@@ -152,42 +202,81 @@ fn cut_message(mut v:ui.View<WindowAction>,message:str) {
     if !line.is_empty() {caption(mut v,"cut-msg$n",line,12.0,0xffc784)}
 }
 
+fn cut_candidate(mut v:ui.View<WindowAction>,side:str,upper:bool,part:u64,p:V,center:XY) {
+    let name=if upper {"Upper"} else {"Lower"}
+    let color=if upper && keep_pair(side) {0x88ceffu32} else {0x7ee9c1}
+    let label=if part>0 {"$name   /   Part $part"} else {name.clone()}
+    let face=cut_down_face(side,upper)
+    v.col("cut-piece-$name",ui.Box{gap:3.0}) {mut v =>
+        caption(mut v,"cut-name-$name","$label   ·   $face",13.0,color)
+        if p.z>0.0 {
+            caption(mut v,"cut-size-$name","XYZ   ${mm3dp(p.x)} × ${mm3dp(p.y)} × ${mm3dp(p.z)} mm",12.0)
+            caption(mut v,"cut-center-$name","Center XY   ${mm3dp(center.x)}, ${mm3dp(center.y)} mm",12.0)
+        }
+    }
+}
+
+fn cut_preview_visible(d:Desk) -> bool {
+    !d.preview && d.cut.attempted && d.cut.available && d.cut.part==d.active+1 && d.cut_preview.is_some()
+}
+
 fn cut_review_panel(d:Desk,mut v:ui.View<WindowAction>) {
     let r=d.cut
-    let lower=r.side=="lower"
-    let kept=if lower {"lower"} else {"upper"}
-    let lost=if lower {"upper"} else {"lower"}
+    let kept=cut_keep_label(r.side)
+    let pair=keep_pair(r.side)
+    let arranged=cut_preview_visible(d)
     heading(mut v,"cut-result","CUT TRIAL   /   PART ${r.part}")
-    caption(mut v,"cut-target","Keep $kept   ·   Z ${mm3dp(r.z_mm)} mm",15.0,0xffffff)
-    caption(mut v,"cut-context",if d.preview {"Preview shows the original paths."} else {"Red marks removal on the original."},12.0,0xb9cbd7)
-    if r.size_mm.z>0.0 {
-        let p=r.size_mm
-        heading(mut v,"cut-candidate","CANDIDATE   /   mm")
-        caption(mut v,"cut-dimensions","${mm3dp(p.x)} × ${mm3dp(p.y)} × ${mm3dp(p.z)}",14.0,0x7ee9c1)
-        caption(mut v,"cut-center","Center   X ${mm3dp(r.center_mm.x)}   Y ${mm3dp(r.center_mm.y)}",12.0)
-    }
-    if r.layers>0 {
-        heading(mut v,"cut-plate","PLATE WITH CUT")
-        caption(mut v,"cut-layers","${r.layers} layers   ·   ${r.omitted} skipped sections",12.0)
-        caption(mut v,"cut-outline","${r.missing_planes} edge gaps   ·   ${mm3dp(r.short_mm)} mm max",12.0)
-        if r.omitted==0 && (r.available || r.isolated_mm>0.0) {
-            caption(mut v,"cut-isolated","${mm3dp(r.isolated_mm)} mm isolated walls",12.0)
+    v.col("cut-view",ui.Box{gap:4.0}) {mut v =>
+        caption(mut v,"cut-target","Keep $kept   ·   Z ${mm3dp(r.z_mm)} mm",14.0,0xffffff)
+        if !d.preview && r.available && r.part==d.active+1 {
+            action_button(mut v,"cut-placement",if arranged {"Show original"} else {"Preview placement"},arranged)
         }
-        if r.seconds>0.0 {caption(mut v,"cut-cost","${duration_text(r.seconds)}   ·   ${fixed2(r.grams_pla)} g PLA",14.0,0x7ee9c1)}
-        if r.opening_attention {caption(mut v,"cut-bores","Review round openings",13.0,0xffbd72)}
+        caption(mut v,"cut-context",if arranged {"Trial placement   ·   Apply to keep"}
+            else if d.preview {"Viewing original toolpaths"}
+            else if pair {"Viewing original pose"} else {"Red marks removal"},12.0,0xb9cbd7)
     }
-    if !r.message.is_empty() {cut_message(mut v,r.message)}
+    if r.size_mm.z>0.0 {
+        v.col("cut-candidate",ui.Box{gap:6.0}) {mut v =>
+            heading(mut v,"cut-candidate-title","CANDIDATE PLACEMENT")
+            cut_candidate(mut v,r.side,kept=="upper",r.part,r.size_mm,r.center_mm)
+            if pair {cut_candidate(mut v,r.side,true,r.second_part,r.second_size_mm,r.second_center_mm)}
+        }
+    }
     if r.available && r.part==d.active+1 {
-        separator(mut v,"cut-confirm")
-        caption(mut v,"cut-warning","Apply removes the $lost end",13.0,0xff998b)
-        caption(mut v,"cut-undo","on this copy (${mm3dp(r.removed_mm)} mm).",13.0,0xff998b)
-        caption(mut v,"cut-history","Undo restores the original.",12.0,0xb9cbd7)
-        action_button(mut v,"apply-cut","Apply cut",true,r.value)
+        v.col("cut-confirm",ui.Box{gap:4.0}) {mut v =>
+            if pair {
+                caption(mut v,"cut-pair","Keep both pieces on this plate.",13.0,0x7ee9c1)
+            } else {
+                let lost=if kept=="lower" {"upper"} else {"lower"}
+                caption(mut v,"cut-warning","Remove ${mm3dp(r.removed_mm)} mm from the $lost end.",13.0,0xff998b)
+            }
+            caption(mut v,"cut-history","One Undo restores the original.",12.0,0xb9cbd7)
+            action_button(mut v,"apply-cut","Apply cut",true,r.value)
+        }
     }
     v.row("cut-result-actions",ui.Box{gap:5.0}) {mut v =>
         if !d.preview && can_cut(d) {action_button(mut v,"edit-cut","Adjust")}
         action_button(mut v,"dismiss-cut","Keep original")
     }
+    if r.layers>0 {
+        v.col("cut-plate",ui.Box{gap:4.0}) {mut v =>
+            heading(mut v,"cut-plate-title","PLATE WITH CUT")
+            caption(mut v,"cut-layers","${r.layers} layers   ·   ${r.omitted} skipped sections",12.0)
+            caption(mut v,"cut-outline","${r.missing_planes} edge gaps   ·   ${mm3dp(r.short_mm)} mm max",12.0)
+            if r.outline_attention || r.folded_walls>0 {
+                caption(mut v,"cut-folds","Review outline   ·   ${r.folded_walls} folded walls",12.0,0xffbd72)
+            }
+            if r.omitted==0 && (r.available || r.isolated_mm>0.0) {
+                caption(mut v,"cut-isolated","${mm3dp(r.isolated_mm)} mm isolated walls",12.0)
+            }
+            if r.seconds>0.0 {caption(mut v,"cut-cost","${duration_text(r.seconds)}   ·   ${fixed2(r.grams_pla)} g PLA",14.0,0x7ee9c1)}
+            if r.opening_attention {caption(mut v,"cut-bores","Review round openings",13.0,0xffbd72)}
+        }
+    }
+    if !r.message.is_empty() {
+        v.col("cut-note",ui.Box{gap:3.0}) {mut v =>cut_message(mut v,r.message)}
+    }
+
 }
 
 test "cut draft validates exact millimeters, colors only the removed half and cancels without editing" {

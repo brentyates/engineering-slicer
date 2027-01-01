@@ -19,6 +19,14 @@ fn cut_test_area(mesh:Mesh,upper:bool) -> f64 {
     area
 }
 
+fn cut_test_reopen(half:Mesh,job:Job) needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error} {
+    let b=single_board("cut.obj",half.clone())
+    let plan=arrange(b.assets,b.items,job)?
+    let restored=checked_board("cut.3mf",model_archive(b,plan,job)?,false)?
+    validate(restored.assets[0])?
+    assert paired_source(restored.assets[0]) && mesh_digest(restored.assets[0])==mesh_digest(half)
+}
+
 test "plane cut keeps both halves watertight and oriented through editable project reopen" {
     provide {std.sys.Host} {
         for file in ["examples/tapered-tip.obj","examples/shoulder.obj"] {
@@ -36,11 +44,7 @@ test "plane cut keeps both halves watertight and oriented through editable proje
                 let volume=cut_test_volume(half)
                 assert volume>0.0
                 total+=volume
-                let b=single_board("cut.obj",half.clone())
-                let plan=arrange(b.assets,b.items,d.job)?
-                let restored=checked_board("cut.3mf",model_archive(b,plan,d.job)?,false)?
-                validate(restored.assets[0])?
-                assert paired_source(restored.assets[0]) && mesh_digest(restored.assets[0])==mesh_digest(half)
+                cut_test_reopen(half,d.job)?
             }
             assert (total-cut_test_volume(m)).abs()<0.01
         }
@@ -64,17 +68,122 @@ test "plane cut caps a nonconvex section after up axis, quarter turn, scale and 
     }
 }
 
+test "plane cut follows the exact underside of the ledge without duplicating its shelf" {
+    provide {std.sys.Host} {
+        let f="examples/ledge.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack"])?)?
+        let (lower,top)=cut_mesh_pair(d.board.assets[0],d.plan.parts[0],32.0)?
+        for upper in [false,true] {
+            let m=if upper {top} else {lower}
+            let area=if upper {1104.0f64} else {240.0f64}
+            let h=if upper {4.0f64} else {32.0f64}
+            assert paired_source(m) && m.lo.z==0.0 && m.hi.z==h && cut_test_area(m,upper)==area
+            assert (cut_test_volume(m)-area*h).abs()<1e-6
+            cut_test_reopen(m,d.job)?
+        }
+    }
+}
+
+test "plane cut recognizes a scaled shelf at the requested decimal height" {
+    provide {std.sys.Host} {
+        let f="examples/step.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack"])?)?
+        d.board.items[0].turns=1
+        d.board.items[0].scale=0.6
+        let p=arrange(d.board.assets,d.board.items,d.job)?.parts[0]
+        let (lower,upper)=cut_mesh_pair(d.board.assets[0],p,3.6)?
+        assert paired_source(lower) && paired_source(upper)
+        assert (lower.hi.z-3.6).abs()<1e-6 && (upper.hi.z-1.8).abs()<1e-6
+        assert (cut_test_area(lower,false)-28.8).abs()<0.001
+        assert (cut_test_area(upper,true)-46.08).abs()<0.001
+        let source=cut_test_volume(d.board.assets[0])*0.6*0.6*0.6
+        assert (cut_test_volume(lower)+cut_test_volume(upper)-source).abs()<0.01
+    }
+}
+
+test "plane cut passes through one isolated vertex with exactly one cap on each half" {
+    provide {std.sys.Host} {
+        let f="examples/ledge.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z"])?)?
+        let tetra="v 0 0 0\nv 4 0 2\nv 0 4 4\nv 0 0 4\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        let b=single_board("tetra.obj",read_text_mesh(tetra,true)?)
+        let p=arrange(b.assets,b.items,d.job)?.parts[0]
+        let (lower,upper)=cut_mesh_pair(b.assets[0],p,2.0)?
+        assert paired_source(lower) && paired_source(upper)
+        assert lower.lo.z==0.0 && upper.lo.z==0.0 && lower.hi.z==2.0 && upper.hi.z==2.0
+        assert cut_test_area(lower,false)==4.0 && cut_test_area(upper,true)==4.0
+        assert (cut_test_volume(lower)-8.0/3.0).abs()<1e-8 && (cut_test_volume(upper)-8.0).abs()<1e-8
+        cut_test_reopen(lower,d.job)?
+        cut_test_reopen(upper,d.job)?
+    }
+}
+
+test "plane cut rejects a saddle where two cap contours meet at one point" {
+    provide {std.sys.Host} {
+        let f="examples/ledge.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z"])?)?
+        let saddle="v 0 0 4\nv 4 0 1\nv 4 4 4\nv 0 4 1\nv 2 2 2\nv 0 0 0\nv 4 0 0\nv 4 4 0\nv 0 4 0\nf 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\nf 6 8 7\nf 6 9 8\nf 6 7 2\nf 6 2 1\nf 7 8 3\nf 7 3 2\nf 8 9 4\nf 8 4 3\nf 9 6 1\nf 9 1 4\n"
+        let b=single_board("saddle.obj",read_text_mesh(saddle,true)?)
+        let p=arrange(b.assets,b.items,d.job)?.parts[0]
+        validate(b.assets[0])?
+        assert paired_source(b.assets[0])
+        let (lower,upper)=cut_mesh_pair(b.assets[0],p,1.5)?
+        assert paired_source(lower) && paired_source(upper)
+        let pair:Option<(Mesh,Mesh)>=try cut_mesh_pair(b.assets[0],p,2.0)
+        assert pair.is_none()
+        for upper in [false,true] {
+            let half:Option<Mesh>=try cut_mesh(b.assets[0],p,2.0,upper)
+            assert half.is_none()
+        }
+    }
+}
+
+test "plane cut rejects corner contact when rounded shelf areas grow" {
+    provide {std.sys.Host} {
+        let f="examples/ledge.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z"])?)?
+        let unit="v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+        let cube=read_text_mesh(unit,true)?
+        let bytes=header()
+        let offset=V{x: -1.0,y: -1.0,z: -1.0}
+        for t in cube.faces {
+            write_face(mut bytes,t)
+            write_face(mut bytes,Tri{a:sub(t.a,offset),b:sub(t.b,offset),c:sub(t.c,offset)})
+        }
+        let b=single_board("corner.obj",finish_mesh(mut bytes)?)
+        b.items[0].scale=1.2
+        b.items[0].axis=0
+        let p=arrange(b.assets,b.items,d.job)?.parts[0].clone()
+        p.translation.x-=p.center_x
+        p.translation.y-=p.center_y
+        validate(b.assets[0])?
+        assert paired_source(b.assets[0])
+        let lower=plane_half(b.assets[0],p,1.2,false)?
+        let upper=plane_half(b.assets[0],p,1.2,true)?
+        assert cut_test_area(lower.mesh,false)>1.2*1.2 && cut_test_area(upper.mesh,true)>1.2*1.2
+        let pair:Option<(Mesh,Mesh)>=try cut_mesh_pair(b.assets[0],p,1.2)
+        assert pair.is_none()
+    }
+}
+
 test "plane cut bridges three rail openings without covering any bore" {
     provide {std.sys.Host} {
         let file="examples/bolt-rail.obj"
         let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z"])?)?
-        for height in [3.8f64,6.0] {
-            // The 8.4 mm recesses open downward on this model.
-            let radius=if height<4.0 {4.2f64} else {2.2f64}
-            let target=54.0*18.0-3.0*std.f64.PI*radius*radius
+        for height in [3.8f64,4.0,6.0] {
+            let total=0.0f64
             for upper in [false,true] {
+                // At the exact shoulder the recesses belong to the lower
+                // half and the smaller through bores to the upper.
+                let radius=if height<4.0 || (height==4.0 && !upper) {4.2f64} else {2.2f64}
+                let target=54.0*18.0-3.0*std.f64.PI*radius*radius
                 let m=cut_mesh(d.board.assets[0],d.plan.parts[0],height,upper)?
                 assert paired_source(m) && (cut_test_area(m,upper)-target).abs()<0.4
+                total+=cut_test_volume(m)
+                if height==4.0 {
+                    assert m.lo.z==0.0 && m.hi.z==4.0 && (cut_test_volume(m)-4.0*cut_test_area(m,upper)).abs()<0.001
+                    cut_test_reopen(m,d.job)?
+                }
                 let z=if upper {m.lo.z} else {m.hi.z}
                 for t in m.faces {
                     if t.a.z!=z || t.b.z!=z || t.c.z!=z {continue}
@@ -85,16 +194,17 @@ test "plane cut bridges three rail openings without covering any bore" {
                     }
                 }
             }
+            assert (total-cut_test_volume(d.board.assets[0])).abs()<0.01
         }
     }
 }
 
-test "plane cut rejects boundary, coplanar, open and nested geometry" {
+test "plane cut rejects boundary, open and nested geometry" {
     provide {std.sys.Host} {
         let f="examples/ledge.obj"
         let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z"])?)?
         let p=d.plan.parts[0]
-        for z in [-1.0f64,0.0,32.0,36.0,80.0] {
+        for z in [-1.0f64,0.0,36.0,80.0] {
             let result:Option<Mesh>=try cut_mesh(d.board.assets[0],p,z,false)
             assert result.is_none()
         }

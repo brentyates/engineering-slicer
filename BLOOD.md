@@ -2,6 +2,23 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 217 split placement
+
+The [split exercise](validation/split217/README.md) compares four orientations in a single native document, CLI plan or MCP plan. Parallel development covered cap geometry, layout and the viewport. Integration caught three failures on real executions. Plate-relative binary32 storage could perturb an exact brim gap, so the cutter now stores XY relative to the part center. A scaled 6 mm shelf at 60% or 70% could miss its decimal plane by a binary64 rounding error. Placement now snaps Z within 10⁻¹² mm. A separate corner-contact regression requires a shared section after subtracting shelves on the same binary32 grid.
+
+A combined ledge split at Z 32 mm initially failed the mixed wall height audit. The emitter carried a 0.4 mm bridge label into the next object's ordinary walls. Tracking the declared thickness across object boundaries restored one 0.2 mm comment on this example. All other lines matched. The original audit passed on the 160-layer ledge and on two 45-layer step projects with one copy scaled to 65%, before and after splitting it. The three reopened programs matched their respective originals byte for byte. A rail with two neighbors also replayed under four margin settings covering no extra margin, skirts, an 8 mm fixed brim and both.
+
+With four Blood workers the uncached native suite passed 936 of 936 in 35.41 s. The overlapping release build took 14.86 s. The fixed X1C preflight retained the 7,096 moves and digest of the previous build. Five successive CLI comparisons of the rail reported 225.71, 217.99, 218.09, 217.58 and 217.28 ms internally. Each included four trials and their replays. All five returned identical choices, also matched by headless MCP. The live app switched the visible placement twice without a document edit. Applying the upper flip and checking yielded the reviewed digest `469488375C16F79C29FB936817914026D25A72E3F06F4DA263758A0B54772905`. One Undo restored the unmodified document.
+
+| Rail at 3.8 mm | Moves | Arcs | G-code bytes | Isolated wall mm | Studio mm | Distinct Studio programs in 3 runs |
+|---|---:|---:|---:|---:|---:|---:|
+| Both as placed | 7,548 | 317 | 476,182 | 97.877 | 97.815 | 3 |
+| Both, flip upper | 7,439 | 317 | 463,514 | 0 | 0 | 2 |
+| Upper only | 3,294 | 123 | 285,498 | 97.877 | 97.818 | 1 |
+| Upper only, flipped | 3,185 | 123 | 272,826 | 0 | 0 | 3 |
+
+All twelve independent Studio comparisons agreed on 21 layers and measured XY extents. Every Studio program differed from Engineering Slicer at the first layer of extrusion. All four Engineering Slicer projects passed internal byte replay. For the flipped upper with both parts retained, the simulated lower openings were 8.374 mm and the three upper openings were 4.393 mm. The isolated wall estimate cannot establish printability or physical dimensions. Hardware remains untested.
+
 ## Build 216 development batch
 
 The [horizontal cut exercise](validation/cut216/README.md) used parallel work on cap triangulation, part placement and native preview. Integration added the isolated slice and replay, shared revision handling, CLI and MCP checks. The mesh clipper reused the sample cutter. The original sample path still rejects holes. The part editor can bridge simple enclosed holes and checks the summed cap area, winding, volume and paired mesh edges. A focused rail test initially assumed the wide counterbores faced upward. The actual mesh places them on the bottom. Tests now check both cut heights against their respective areas and exclude every bore center.

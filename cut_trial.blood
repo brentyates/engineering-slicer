@@ -5,6 +5,8 @@ struct CutTrial {
     attempted:bool=false, available:bool=false, value:str="", part:u64=0
     side:str="", z_mm:f64=0.0, removed_mm:f64=0.0, original_height_mm:f64=0.0
     size_mm:V=V{x:0.0,y:0.0,z:0.0}, center_mm:XY=XY{x:0.0,y:0.0}
+    second_part:u64=0,second_size_mm:V=V{x:0.0,y:0.0,z:0.0},second_center_mm:XY=XY{x:0.0,y:0.0}
+    folded_walls:u64=0,outline_attention:bool=false
     layers:u64=0, omitted:u64=0, missing_planes:u64=0, short_mm:f64=0.0, isolated_mm:f64=0.0
     seconds:f64=0.0, grams_pla:f64=0.0, opening_attention:bool=false
     program_sha256:str="", message:str=""
@@ -23,11 +25,17 @@ fn cut_tip_value(d:Desk) -> str {
     ""
 }
 
-fn evaluate_cut(d:Desk,mut row:CutTrial) needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
-    let trial=Desk{board:d.board.clone(),plan:d.plan.clone(),job:d.job.clone(),active:d.active,
+fn cut_copy(d:Desk) -> Desk {
+    Desk{board:d.board.clone(),plan:d.plan.clone(),job:d.job.clone(),active:d.active,
         machine:d.machine.clone(),model:d.model.clone(),studio_config:d.studio_config.clone(),
         change_script:d.change_script.clone(),camera:Camera{},layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
-    if row.original_height_mm-row.removed_mm+1e-6<d.job.initial_height {
+}
+
+fn evaluate_cut(d:Desk,mut row:CutTrial) needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let trial=cut_copy(d)
+    let both=keep_pair(row.side)
+    let height=if both {row.z_mm.min(row.original_height_mm-row.z_mm)} else {row.original_height_mm-row.removed_mm}
+    if height+1e-6<d.job.initial_height {
         row.message="Keep at least one full first layer."
         return
     }
@@ -36,13 +44,20 @@ fn evaluate_cut(d:Desk,mut row:CutTrial) needs {std.sys.Env,std.sys.Stdio,std.sy
     let p=trial.plan.parts[trial.active]
     row.size_mm=p.size
     row.center_mm=XY{x:p.center_x,y:p.center_y}
-    row.removed_mm=row.original_height_mm-p.size.z
+    if both {
+        row.second_part=trial.plan.parts.len()
+        let other=trial.plan.parts[row.second_part-1]
+        row.second_size_mm=other.size
+        row.second_center_mm=XY{x:other.center_x,y:other.center_y}
+    } else {row.removed_mm=row.original_height_mm-p.size.z}
     row.message="The cut plate could not be sliced."
     slice_for_review(mut trial)?
     row.layers=trial.layers.len()
     row.omitted=trial.tips.planes.len()
     row.missing_planes=trial.stats.outline.missing_planes
     row.short_mm=trial.stats.outline.short_mm
+    row.outline_attention=trial.stats.outline.attention
+    row.folded_walls=trial.stats.outline.folded_walls
     if row.omitted>0 {row.message="Skipped top sections remain on this plate.";return}
     editor_check(mut trial,0.03)
     let r=trial.project_check
@@ -56,16 +71,25 @@ fn evaluate_cut(d:Desk,mut row:CutTrial) needs {std.sys.Env,std.sys.Stdio,std.sy
     row.message=if !r.passed {r.message.clone()} else {r.export_note.clone()}
 }
 
+fn measured_cut(d:Desk,value:str,side:str,z:f64) -> CutTrial needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
+    let height=d.plan.parts[d.active].size.z
+    let row=CutTrial{attempted:true,part:d.active+1,value:value.clone(),side:side.clone(),z_mm:z,
+        original_height_mm:height,removed_mm:if keep_pair(side) {0.0} else if side.starts_with("upper") {z} else {height-z}}
+    evaluate_cut(d,mut row) catch {std.Malformed=>{},_=>?}
+    move row
+}
+
 fn check_cut(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
     if !can_cut(d) {return false}
     let .Some(parsed)=parse_cut(value) else {return false}
     let (side,z)=parsed
-    let height=d.plan.parts[d.active].size.z
-    if z>=height {return false}
-    let row=CutTrial{attempted:true,part:d.active+1,value:value.clone(),side:side.clone(),z_mm:z,
-        original_height_mm:height,removed_mm:if side=="upper" {z} else {height-z}}
-    evaluate_cut(d,mut row) catch {std.Malformed=>{},_=>?}
-    d.status=if row.available {"Cut checked. Review the removed height before applying."} else {"Kept current plate   /   ${row.message}"}
+    if z>=d.plan.parts[d.active].size.z {return false}
+    let row=measured_cut(d,value,side,z)?
+    d.status=if !row.available {"Kept current plate   /   ${row.message}"}
+        else if keep_pair(side) {"Both pieces checked. Review their positions and orientation."}
+        else {"Cut checked. Review the removed height before applying."}
+    d.cut_preview=.None
+    d.cut_options.clear()
     d.cut=move row
     true
 }
@@ -77,6 +101,6 @@ fn apply_cut(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malf
     if !cut_part(mut d,value)? {return false}
     d.gauge_sha256=r.program_sha256.clone()
     d.camera=Camera{orbit:true}
-    d.status="Kept ${r.side} piece of part ${r.part}. Slice and check the new plate."
+    d.status=if keep_pair(r.side) {"Split part ${r.part} into two. Slice and check the plate."} else {"Kept one piece of part ${r.part}. Slice and check the new plate."}
     true
 }

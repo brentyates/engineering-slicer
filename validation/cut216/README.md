@@ -54,4 +54,4 @@ The wedge and rail had 39 and 21 layers respectively in both slicers. Each set o
 
 ## Limits
 
-Keep one side per operation. For both pieces, export two independent projects from the uncut source. The cutter requires a closed mesh and an interior horizontal plane. A plane touching a vertex can fail. Shift the plane only if the changed dimension is acceptable. The cutter rejects open boundaries, intersecting or multiply nested contours, grouped solid inputs and sections with over 4,096 cut edges. A cap can preserve a hole without making the resulting overhang printable. The checks are offline.
+Build 216 kept one side per operation. [Build 217](../split217/README.md) adds both pieces on one plate. The cutter requires a closed mesh and an interior horizontal plane. A plane touching a vertex can fail. Shift the plane only if the changed dimension is acceptable. The cutter rejects open boundaries, intersecting or multiply nested contours, grouped solid inputs and sections with over 4,096 cut edges. A cap can preserve a hole without making the resulting overhang printable. The checks are offline.

@@ -3,9 +3,10 @@ namespace engineering_slicer
 // The height is an absolute Z above the bed, never a layer number or a
 // distance from the top. Keep it expressible on the printer's micron grid.
 fn parse_cut(value:str) -> Option<(str,f64)> {
-    if value.len()<7 || value.len()>13 {return .None}
+    if value.len()<6 || value.len()>18 {return .None}
     let pair=value.split(",")
-    if pair.len()!=2 || !among(["lower","upper"],pair[0]) {return .None}
+    if pair.len()!=2 || pair[1].is_empty() ||
+        !among(["lower","upper","lower-flip","upper-flip","both","both-lower","both-upper","both-flip"],pair[0]) {return .None}
     let text=pair[1]
     let dot=text.len()
     for i in 0..text.len() {
@@ -23,6 +24,22 @@ fn can_cut(d:Desk) -> bool {
     d.active<d.board.items.len() && can_screen(d)
 }
 
+// The mesh has the original pose and scale baked in. A half turn about
+// plate X is then relative to the retained piece's own bounding box.
+fn cut_placement(p:Placement,mesh:Mesh,source:u64,flip:bool) -> Placement {
+    let q=p.clone()
+    q.size=pose_size(mesh,1.0)
+    q.center_x=p.center_x+0.5*(mesh.lo.x+mesh.hi.x)
+    q.center_y=p.center_y+0.5*(mesh.lo.y+mesh.hi.y)
+    q.axis=if flip {1i64} else {0i64}
+    q.item.axis=q.axis
+    q.item.source=source
+    q.item.turns=0
+    q.item.scale=1.0
+    q.item.keep_center=false
+    move q
+}
+
 // Keep the selected half in its original plate frame. The retained bounds
 // can be asymmetric, so preserving the old box center would move the part.
 fn cut_part(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
@@ -31,32 +48,71 @@ fn cut_part(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malfo
     let (side,z)=request
     let i=d.active
     let p=d.plan.parts[i]
-    let upper=side=="upper"
-    if z>=p.size.z {return false}
-    let height=if upper {p.size.z-z} else {z}
-    if height+1e-6<d.job.initial_height {return false}
-    let result:Option<Mesh>=try cut_mesh(d.board.assets[p.item.source],p,z,upper)
-    let .Some(mesh)=move result else {return false}
-    let size=pose_size(mesh,1.0)
-    let center=XY{x:0.5*(mesh.lo.x+mesh.hi.x),y:0.5*(mesh.lo.y+mesh.hi.y)}
-    let parts=d.plan.parts.clone()
-    parts[i].size=size
-    parts[i].center_x=center.x
-    parts[i].center_y=center.y
-    if !footprint_warning(d,i,parts[i],center).is_empty() {return false}
-
-    // The cut vertices already contain the pose and scale. Allocate a new
-    // resource only for this instance, leaving linked copies and undo intact.
+    let both=keep_pair(side)
+    let upper=side.starts_with("upper")
+    if z>=p.size.z || (both && d.plan.parts.len()>=64) {return false}
+    if !upper && z+1e-6<d.job.initial_height {return false}
+    if (upper || both) && p.size.z-z+1e-6<d.job.initial_height {return false}
+    // Bake vertices relative to the selected part. The cutter stores
+    // binary32 coordinates, so baking in bed coordinates could perturb an
+    // exact clearance to another part before the split was even placed.
+    let local=p.clone()
+    local.translation.x-=p.center_x
+    local.translation.y-=p.center_y
+    local.center_x=0.0
+    local.center_y=0.0
+    let asset=d.board.assets[p.item.source]
+    let first:Option<(Mesh,Option<Mesh>)>=try {
+        if both {
+            let (lower,top)=cut_mesh_pair(asset,local,z)?
+            (move lower,.Some(move top))
+        } else {
+            let kept=cut_mesh(asset,local,z,upper)?
+            (move kept,.None)
+        }
+    }
+    let .Some(pair)=move first else {return false}
+    let (mesh,second)=move pair
     let n=d.board.assets.len()
+    let parts=d.plan.parts.clone()
+    parts[i]=cut_placement(p,mesh,n,flip_half(side,upper))
+    let center=XY{x:parts[i].center_x,y:parts[i].center_y}
+    if !footprint_warning(d,i,parts[i],center).is_empty() {return false}
+    let pending=Vec.new<Mesh>()
+    pending.push(move mesh)
     let state=snapshot(d)
-    state.items[i].source=n
-    state.items[i].axis=0
-    state.items[i].turns=0
-    state.items[i].scale=1.0
-    state.items[i].keep_center=false
+    if move second is .Some(top) {
+        let j=parts.len()
+        parts.push(cut_placement(p,top,n+1,flip_half(side,true)))
+        // Use the known process envelope even when comparing from Preview.
+        // Auto brims from a previous slice do not describe the split models.
+        let skirt=if d.job.skirts==0 {0.0f64} else {d.job.skirt_distance+d.job.first_width*d.job.skirts.to_f64()}
+        let bed=pack_area(d.job,2.0,outer_allowance(d.job)+skirt)
+        let grid=CopyPattern{columns:1,rows:1,gap:bed.gap}
+        let .Some(at)=grid_origin(parts,j,grid,false,bed) else {return false}
+        parts[j].center_x=at.x
+        parts[j].center_y=at.y
+        let name=ellipsis(p.item.name,500)
+        parts[i].item.name="$name lower"
+        parts[j].item.name="$name upper"
+        state.items.push(parts[j].item.clone())
+        pending.push(move top)
+    }
+    state.items[i]=parts[i].item.clone()
     rebase_centers(d,mut state.items,parts)?
-    retain_mesh(mut d,move mesh)?
+
+    // Both new resources belong only to this instance. A failed validation
+    // or arrangement must release both and preserve the original history.
     errdefer d.board.assets.truncate(n)
+    for piece in move pending {retain_mesh(mut d,move piece)?}
+    if both {
+        let trial=arrange(d.board.assets,state.items,state.job)?
+        let j=parts.len()-1
+        let placed=trial.parts[j]
+        if placed.axis!=parts[j].axis || (placed.center_x-parts[j].center_x).abs().max((placed.center_y-parts[j].center_y).abs())>1e-6 {
+            reject("The upper half moved away from its checked position")?
+        }
+    }
     let label="Part ${i+1}   /   Kept $side at Z ${mm3dp(z)} mm"
     apply_change(mut d,move state,label,true,true)?
     true

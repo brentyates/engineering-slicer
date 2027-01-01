@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+fn keep_pair(side:str) -> bool {
+    side=="both" || side.starts_with("both-")
+}
+
+fn flip_half(side:str,upper:bool) -> bool {
+    side=="both-flip" || (if upper {side=="upper-flip" || side=="both-upper"}
+        else {side=="lower-flip" || side=="both-lower"})
+}
+
+fn cut_orientation_label(side:str) -> str {
+    match side {
+        "both-flip"=>"Flip both"
+        "both-upper"=>"Flip upper"
+        "both-lower"=>"Flip lower"
+        "lower-flip" | "upper-flip"=>"Flip over"
+        _=>"As placed"
+    }
+}
+
+// Compare only copies of the same retained material. Sort available
+// rows first and preserve order on ties. This orders a review list.
+// A clear contact estimate cannot certify the finished part.
+fn cut_precedes(a:CutTrial,b:CutTrial) -> bool {
+    if a.available!=b.available {return a.available}
+    if !a.available {return false}
+    if a.opening_attention!=b.opening_attention {return !a.opening_attention}
+    if a.outline_attention!=b.outline_attention {return !a.outline_attention}
+    if a.missing_planes!=b.missing_planes {return a.missing_planes<b.missing_planes}
+    if a.folded_walls!=b.folded_walls {return a.folded_walls<b.folded_walls}
+    if a.isolated_mm!=b.isolated_mm {return a.isolated_mm<b.isolated_mm}
+    a.seconds<b.seconds
+}
+
+fn compare_cuts(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
+    if !can_cut(d) {return false}
+    let .Some(parsed)=parse_cut(value) else {return false}
+    let (side,z)=parsed
+    if z>=d.plan.parts[d.active].size.z {return false}
+    let names:Vec<str>=if keep_pair(side) {["both","both-lower","both-upper","both-flip"]}
+        else if side.starts_with("upper") {["upper","upper-flip"]} else {["lower","lower-flip"]}
+    let height=value.split(",")[1].clone()
+    let rows=Vec.new<CutTrial>()
+    for name in names {
+        let row=measured_cut(d,"$name,$height",name,z)?
+        let k=rows.len()
+        rows.push(move row)
+        while k>0 && cut_precedes(rows[k],rows[k-1]) {
+            let earlier=rows[k-1].clone()
+            rows[k-1]=rows[k].clone()
+            rows[k]=move earlier
+            k-=1
+        }
+    }
+    d.cut_preview=.None
+    d.cut=rows[0].clone()
+    d.cut_options=move rows
+    d.status="Compared ${names.len()} orientations on copies. Select a result to inspect it before applying."
+    true
+}
+
+fn review_cut(mut d:Desk,value:str) -> bool {
+    if !can_cut(d) || d.cut.part!=d.active+1 {return false}
+    for row in d.cut_options {
+        if row.value!=value || row.part!=d.active+1 {continue}
+        d.cut_preview=.None
+        d.cut=row.clone()
+        d.status="Reviewing ${cut_orientation_label(row.side)}   /   Original plate unchanged"
+        return true
+    }
+    false
+}
+
+fn cut_alternatives(d:Desk,mut v:ui.View<WindowAction>) {
+    if d.cut_options.is_empty() {
+        if d.cut.attempted {action_button(mut v,"compare-cuts","Compare flips",false,d.cut.value)}
+        return
+    }
+    heading(mut v,"cut-flip-title","ORIENTATION   /   ISOLATED WALL")
+    for i in 0..d.cut_options.len() {
+        let r=d.cut_options[i]
+        let summary=if r.available {"${mm3dp(r.isolated_mm)} mm"} else {"Held"}
+        v.row("cut-choice-$i",ui.Box{gap:4.0,align:.Center}) {mut v =>
+            action_button(mut v,"review-cut",cut_orientation_label(r.side),d.cut.value==r.value,r.value,"flip-$i")
+            v.spacer("cut-flex-$i",.Fill,.Hug)
+            caption(mut v,"cut-isolated-$i",summary,12.5,if !r.available || r.isolated_mm>0.0 {0xffbb79} else {0x7ee9c1})
+        }
+    }
+    separator(mut v,"cut-flip-end")
+}
+
+fn cut_pose_matches(p:Placement,size:V,center:XY,flipped:bool) -> bool {
+    p.axis==(if flipped {1i64} else {0i64}) && p.size.x==size.x && p.size.y==size.y &&
+        p.size.z==size.z && p.center_x==center.x && p.center_y==center.y
+}
+
+// Reconstruct only the chosen geometry on demand. A comparison can have
+// four full plates, and none of the other trial meshes need to stay resident.
+fn cut_placement_view(mut d:Desk) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if d.cut_preview.is_some() {
+        d.cut_preview=.None
+        d.status="Showing original plate"
+        return true
+    }
+    let r=d.cut
+    if d.preview || !can_cut(d) || !r.attempted || !r.available || r.part!=d.active+1 {return false}
+    let trial=cut_copy(d)
+    if !cut_part(mut trial,r.value)? {return false}
+    if !cut_pose_matches(trial.plan.parts[d.active],r.size_mm,r.center_mm,flip_half(r.side,r.side.starts_with("upper"))) {return false}
+    if keep_pair(r.side) {
+        if r.second_part!=trial.plan.parts.len() ||
+            !cut_pose_matches(trial.plan.parts[r.second_part-1],r.second_size_mm,r.second_center_mm,flip_half(r.side,true)) {return false}
+    }
+    d.cut_preview=.Some(CutPreview{board:move trial.board,plan:move trial.plan})
+    d.camera=Camera{orbit:true}
+    d.status="Viewing trial placement   /   Original plate unchanged"
+    true
+}

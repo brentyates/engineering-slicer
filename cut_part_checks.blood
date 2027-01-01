@@ -1,12 +1,13 @@
 namespace engineering_slicer
 
 test "cut part accepts one literal side and micron-grid bed height" {
-    for value in ["lower,7.8","upper,3.2","lower,15","upper,0.001","lower,249.999","upper,3.200"] {
+    for value in ["lower,7.8","upper,3.2","lower,15","upper,0.001","lower,249.999","upper,3.200",
+        "both,3","both-lower,249.999","both-upper,3.8","both-flip,8","lower-flip,4.00","upper-flip,3.001"] {
         assert parse_cut(value).is_some()
     }
     for value in ["","7.8","lower,","left,2","Upper,3","upper,0","lower,-1","lower,250","upper,01",
         "upper,NaN","lower,1e1","upper,+2","lower,.3","upper,1.","lower,3.1234","lower, 1",
-        "upper,1 ","lower,1,2","lower,2..3","lower,1,"] {
+        "upper,1 ","lower,1,2","lower,2..3","lower,1,","both-upper,","both-up,4","both-lower-flip,4","both,0"] {
         assert parse_cut(value).is_none()
     }
 }
@@ -51,7 +52,7 @@ test "cut part protects preview on failure and seats the upper piece on the bed"
         assert d.preview && can_cut(d)
         let original=model_archive(d.board,d.plan,d.job)?
         let count=d.layers.len()
-        for bad in ["upper,9","upper,8.95","lower,0.01","lower,40","lower,-1"] {
+        for bad in ["upper,9","upper,8.95","lower,0.01","lower,40","lower,-1","both,0.1","both-flip,8.95"] {
             assert !cut_part(mut d,bad)?
         }
         assert d.preview && count==d.layers.len() && d.undo.is_empty() && d.board.assets.len()==1
@@ -76,13 +77,118 @@ test "cut part is a headless plate edit only and validates side before changing 
         assert p.center_x==72.0 && p.center_y==80.0 && p.size.x==10.0 && (p.size.z-3.2).abs()<1e-6
         let direct:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"cut-part","value":"lower,3.2"}"#)?,1)
         assert direct.is_none()
+        let both=o.clone()
+        both.data.insert("plate_actions",r#"[{"action":"cut-part","value":"both,3"}]"#)
+        let pair=execute("plan",both,"")?
+        assert pair.plan.parts.len()==2 && pair.plan.parts[0].size.z==3.0 && pair.plan.parts[1].size.z==6.0
+        assert pair.plan.parts[0].axis==0 && pair.plan.parts[1].axis==0
         for bad in [r#"[{"action":"cut-part","value":3}]"#,r#"[{"action":"cut-part"}]"#,
-            r#"[{"action":"cut-part","value":"lower,3","path":"x"}]"#,r#"[{"action":"cut-part","value":"both,3"}]"#,
+            r#"[{"action":"cut-part","value":"lower,3","path":"x"}]"#,r#"[{"action":"cut-part","value":"both-invalid,3"}]"#,
             r#"[{"action":"cut-part","value":"upper,15"}]"#] {
             let invalid=o.clone()
             invalid.data.insert("plate_actions",bad.clone())
             let failed:Option<Report>=try execute("plan",invalid,"")
             assert failed.is_none()
         }
+    }
+}
+
+test "cut part keeps both with independent meshes, labels, offsets, overrides and one undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?
+        assert transform_part(mut d,"x=80,y=95")?
+        assert set_object_process(mut d,"walls=4,infill=32.5")?
+        let peer=d.plan.parts[1].clone()
+        let mark=d.undo.len()
+        let before=model_archive(d.board,d.plan,d.job)?
+        assert cut_part(mut d,"both-upper,3.25")?
+        assert d.board.assets.len()==3 && d.plan.parts.len()==3 && d.undo.len()==mark+1 && d.active==0
+        let lower=d.plan.parts[0]
+        let upper=d.plan.parts[2]
+        assert lower.item.source==1 && lower.axis==0 && lower.size.z==3.25
+        assert upper.item.source==2 && upper.axis==1 && upper.size.z==5.75
+        assert lower.item.name.ends_with(" lower") && upper.item.name.ends_with(" upper")
+        assert lower.center_x==77.0 && lower.center_y==95.0 && lower.size.x==10.0
+        assert upper.center_x==80.0 && (upper.center_y-95.0).abs()==10.0 && upper.size.x==16.0
+        assert locate(d.board.assets[2].hi,upper).z==0.0
+        assert d.plan.parts[1].item.source==peer.item.source && d.plan.parts[1].size.z==9.0
+        assert d.plan.parts[1].center_x==peer.center_x && d.plan.parts[1].center_y==peer.center_y
+        for i in [0u64,2] {
+            let item=d.plan.parts[i].item
+            assert item.walls==4 && item.density==0.325 && item.scale==1.0 && item.turns==0
+        }
+        let parts=d.plan.parts.clone()
+        let after=model_archive(d.board,d.plan,d.job)?
+        history(mut d,true)?
+        assert d.undo.len()==mark && model_archive(d.board,d.plan,d.job)?==before
+        history(mut d,false)?
+        assert model_archive(d.board,d.plan,d.job)?==after
+        load_document(mut d,Upload{name:"pair.3mf",bytes:move after},false,false,false)?
+        assert d.plan.parts.len()==3 && d.board.assets.len()==3
+        for i in 0..parts.len() {
+            let a=parts[i]
+            let b=d.plan.parts[i]
+            assert a.center_x==b.center_x && a.center_y==b.center_y && a.axis==b.axis && a.size.z==b.size.z
+            assert a.label_id==b.label_id && a.item.name==b.item.name
+            assert a.item.walls==b.item.walls && a.item.density==b.item.density
+        }
+    }
+}
+
+test "cut part flips only requested pieces around X, each seated at bed Z" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack"])?)?
+        for side in ["lower-flip","upper-flip","both-lower","both-flip"] {
+            assert cut_part(mut d,"$side,3.25")?
+            let count=if side.starts_with("both") {2u64} else {1u64}
+            assert d.plan.parts.len()==count && d.plan.parts[0].axis==1
+            for i in 0..count {
+                let p=d.plan.parts[i]
+                let m=d.board.assets[p.item.source]
+                let flipped=i==0 || side=="both-flip"
+                let upper=i==1 || side=="upper-flip"
+                assert p.size.z==(if upper {5.75} else {3.25})
+                assert locate(m.hi,p).z==(if flipped {0.0} else {p.size.z})
+                assert locate(m.lo,p).z==(if flipped {p.size.z} else {0.0})
+                assert locate(m.lo,p).y==p.center_y+(if flipped {4.0} else { -4.0})
+            }
+            history(mut d,true)?
+            assert d.plan.parts.len()==1 && d.plan.parts[0].size.z==9.0
+        }
+    }
+}
+
+test "cut part refuses a pair without clearance instead of moving the lower half" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/step.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack"])?)?
+        assert transform_part(mut d,"percent=1000")?
+        let mark=d.undo.len()
+        let before=model_archive(d.board,d.plan,d.job)?
+        // Two 160 x 80 halves fit only if the centered one is moved.
+        assert !cut_part(mut d,"both,65")?
+        assert d.board.assets.len()==1 && d.undo.len()==mark && model_archive(d.board,d.plan,d.job)?==before
+        assert cut_part(mut d,"lower,65")?
+    }
+}
+
+test "cut part preserves exact-gap neighbors on a plate with a fixed brim" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/bolt-rail.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--add","examples/Post.obj","--add","examples/coupon.stl",
+            "--orientation","z","--plate","supertack","--brim-type","outer_only","--brim-width","8"])?)?
+        let original=d.plan.parts.clone()
+        assert cut_part(mut d,"both-upper,3.8")?
+        assert d.plan.parts.len()==4
+        for i in 0..original.len() {
+            assert (d.plan.parts[i].center_x-original[i].center_x).abs()<1e-6
+            assert (d.plan.parts[i].center_y-original[i].center_y).abs()<1e-6
+            assert d.plan.parts[i].axis==original[i].axis
+        }
+        let upper=d.plan.parts[3]
+        assert upper.axis==1 && upper.size.x==54.0 && upper.size.y==18.0
+        assert !too_close(d.job,upper,d.plan.parts[0],upper.center_x,upper.center_y)
     }
 }

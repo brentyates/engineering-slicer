@@ -93,8 +93,15 @@ fn plane_lids(mut bytes:std.bytes.Bytes,rings:Vec<Vec<V>>,mut budget:u64) -> f64
 // For the upper piece use a proper half turn about X through the cut,
 // never a reflection. Subtract before storage so a short remnant keeps
 // its true height. The section goes through the shared lower clipper.
+fn on_cut_plane(height:f64,z:f64) -> bool {
+    // Resolve decimal plane heights that differ from a scaled vertex only
+    // because of binary64 arithmetic (for example, 6 * 0.6 at Z 3.6).
+    (height-z).abs()<=1e-12
+}
+
 fn plane_vertex(v:V,p:Placement,z:f64,upper:bool) -> V {
     let q=locate(v,p)
+    if on_cut_plane(q.z,z) {q.z=z}
     if upper {V{x:q.x,y: -q.y,z:z-q.z}} else {q}
 }
 
@@ -102,21 +109,23 @@ fn plane_restore(t:Tri) -> Tri {
     Tri{a:rotate(t.a,1),b:rotate(t.b,1),c:rotate(t.c,1)}
 }
 
-fn cut_mesh(mesh:Mesh,p:Placement,z:f64,upper:bool) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
-    if !(z>0.0 && z<p.size.z) || p.axis<0 || p.axis>5 || p.item.turns>3 || !mesh.shell_ends.is_empty() {
-        reject("Choose an interior height on a single closed mesh.")?
-    }
+struct PlaneHalf {mesh:Mesh,on_vertex:bool,volume:f64,source:f64}
+
+fn plane_half(mesh:Mesh,p:Placement,z:f64,upper:bool) -> PlaneHalf needs {std.sys.Stdio} fails {std.Malformed} {
+    let cut=if upper {0.0f64} else {z}
+    let on_vertex=false
     let placed=Mesh{lo:V{x:1e9,y:1e9,z:1e9},hi:V{x: -1e9,y: -1e9,z: -1e9},
         faces:Vec.with_capacity<Tri>(mesh.faces.len()),fine:[],skipped:mesh.skipped}
     for i in 0..mesh.faces.len()+mesh.fine.len() {
         let f=joint_face(mesh,i)
         let q=Tri{a:plane_vertex(f.a,p,z,upper),b:plane_vertex(f.b,p,z,upper),c:plane_vertex(f.c,p,z,upper)}
+        if q.a.z==cut || q.b.z==cut || q.c.z==cut {on_vertex=true}
         if i>=mesh.faces.len() {placed.fine.push(q);continue}
         placed.lo=tilt_lo(placed.lo,tilt_lo(q.a,tilt_lo(q.b,q.c)))
         placed.hi=tilt_hi(placed.hi,tilt_hi(q.a,tilt_hi(q.b,q.c)))
         placed.faces.push(q)
     }
-    let result=clip_below(placed,if upper {0.0} else {z},true,true)?
+    let result=clip_below(placed,cut,true,true,on_vertex)?
     let out=read_mesh(result.stl)?
     if upper {
         for i in 0..out.faces.len() {out.faces[i]=plane_restore(out.faces[i])}
@@ -129,5 +138,97 @@ fn cut_mesh(mesh:Mesh,p:Placement,z:f64,upper:bool) -> Mesh needs {std.sys.Stdio
     let expected=if upper {p.size.z-z} else {z}
     if out.lo.z.abs()>1e-6 || (out.hi.z-expected).abs()>0.00005 {reject("Cut changed the requested height")?}
     validate(out)?
-    move out
+    PlaneHalf{mesh:move out,on_vertex,volume:result.report.volume_mm3,source:result.report.source_mm3}
+}
+
+@derive(Copy,Eq,Hash)
+struct PlaneEdge {a:Key,b:Key}
+
+// Project onto XY on the exact binary32 grid of the exported meshes.
+fn plane_edges(mut counts:Map<PlaneEdge,u64>,t:Tri) {
+    let a=source_key(V{x:t.c.x,y:t.c.y,z:0.0})
+    for v in [t.a,t.b,t.c] {
+        let b=source_key(V{x:v.x,y:v.y,z:0.0})
+        let edge=PlaneEdge{a,b}
+        let n=counts.get(edge) ?? 0
+        counts.insert(edge,n+1)
+        a=b
+    }
+}
+
+fn plane_cap_edges(mut counts:Map<PlaneEdge,u64>,mesh:Mesh,upper:bool) -> f64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let z=if upper {mesh.lo.z} else {mesh.hi.z}
+    let area=0.0f64
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=joint_face(mesh,i)
+        if t.a.z!=z || t.b.z!=z || t.c.z!=z {continue}
+        let turn=lid_turn(t.a,t.b,t.c)
+        if (upper && turn>=0.0) || (!upper && turn<=0.0) {reject("Reversed cut surface")?}
+        area+=0.5*turn.abs()
+        plane_edges(mut counts,t)
+    }
+    area
+}
+
+// The caps have opposite winding on the common section. Their difference
+// must reproduce all coplanar source shelves, including openings, edge for
+// edge after internal triangulation edges cancel. Equal area alone would
+// allow a displaced opening to pass.
+fn check_plane_pair(mesh:Mesh,p:Placement,z:f64,lower:PlaneHalf,upper:PlaneHalf) needs {std.sys.Stdio} fails {std.Malformed} {
+    let counts=Map.new<PlaneEdge,u64>()
+    let below=plane_cap_edges(mut counts,lower.mesh,false)?
+    let above=plane_cap_edges(mut counts,upper.mesh,true)?
+    let area_tol=1e-10*below.max(above).max(1.0)
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=joint_face(mesh,i)
+        let a=locate(t.a,p)
+        if !on_cut_plane(a.z,z) {continue}
+        let b=locate(t.b,p)
+        let c=locate(t.c,p)
+        if !on_cut_plane(b.z,z) || !on_cut_plane(c.z,z) {continue}
+        // Use the cap's exported grid so baking cannot create a spurious
+        // positive shared area when the two halves only touch.
+        let area=0.5*lid_turn(plane_cap_vertex(a),plane_cap_vertex(b),plane_cap_vertex(c))
+        if area>0.0 {below-=area} else {above+=area}
+        if counts.len()>131072 {reject("Too many coplanar shelf edges")?}
+        plane_edges(mut counts,Tri{a,b:c,c:b})
+    }
+    for edge in counts.keys_view() {
+        let reverse=PlaneEdge{a:edge.b,b:edge.a}
+        if (counts.get(edge) ?? 0)!=(counts.get(reverse) ?? 0) {reject("Cut surfaces disagree at a shelf")?}
+    }
+    if !(below>area_tol && above>area_tol) {reject("No shared section at this height")?}
+    // Allow binary32 storage error in the baking of positions.
+    if (lower.volume+upper.volume-lower.source).abs()>1e-5*lower.source.max(1.0) {
+        reject("Cut halves do not conserve volume")?
+    }
+}
+
+fn plane_cap_vertex(v:V) -> V {
+    V{x:v.x.to_f32().to_f64(),y:v.y.to_f32().to_f64(),z:0.0}
+}
+
+fn check_plane_cut(mesh:Mesh,p:Placement,z:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !(z>0.0 && z<p.size.z) || p.axis<0 || p.axis>5 || p.item.turns>3 || !mesh.shell_ends.is_empty() {
+        reject("Choose an interior height on a single closed mesh.")?
+    }
+}
+
+fn cut_mesh_pair(mesh:Mesh,p:Placement,z:f64) -> (Mesh,Mesh) needs {std.sys.Stdio} fails {std.Malformed} {
+    check_plane_cut(mesh,p,z)?
+    let lower=plane_half(mesh,p,z,false)?
+    let upper=plane_half(mesh,p,z,true)?
+    if lower.on_vertex {check_plane_pair(mesh,p,z,lower,upper)?}
+    (move lower.mesh,move upper.mesh)
+}
+
+fn cut_mesh(mesh:Mesh,p:Placement,z:f64,upper:bool) -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    check_plane_cut(mesh,p,z)?
+    let kept=plane_half(mesh,p,z,upper)?
+    if kept.on_vertex {
+        let other=plane_half(mesh,p,z,!upper)?
+        if upper {check_plane_pair(mesh,p,z,other,kept)?}
+        else {check_plane_pair(mesh,p,z,kept,other)?}
+    }
+    move kept.mesh
 }

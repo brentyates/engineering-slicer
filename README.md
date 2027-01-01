@@ -46,7 +46,9 @@ In Prepare, select a part and choose **Lay on face / Rotate** on the right. Clic
 
 Both commands keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
 
-To remove one end of a part, select **Horizontal cut** in Prepare. Enter the plane height above the bed and pick the side to keep. Red shows what will be removed. **Check cut** slices a separate copy. Review its dimensions and warnings before applying. Keeping the upper piece places its newly cut face on the bed. Apply changes only the selected copy. Undo restores the original while the edit remains in history. Save to a new project if you want both versions.
+In Prepare, select a part and choose **Horizontal cut**. Enter the height above the bed and choose **Lower**, **Upper** or **Both**. Red marks material to remove. With both pieces kept, green marks the lower piece and blue marks the upper. The lower stays in place and the upper moves to a free spot on the plate.
+
+**Check cut** slices a copy. **Compare flips** tries each way the selected pieces can sit on the bed. Choose a row and use **Preview placement** to inspect it. Review the dimensions, bed faces and warnings. **Apply cut** changes only the selected copy. Slice and check the new plate. One Undo restores the original. [Try the split rail](validation/split217/README.md).
 
 When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
 

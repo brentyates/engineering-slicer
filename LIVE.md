@@ -50,8 +50,11 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | tip | Focus a skipped plane in Preview. Use the first ID in `tips.parts` or 0 to hide it. |
-| check-cut | Try `lower,7.8` or `upper,3.8` on a copy. Read `cut_review` before editing. |
-| apply-cut | Use the exact checked `cut_review.value` with the latest revision. Discards the opposite end of this copy. |
+| check-cut | Try one placement, such as `lower,7.8`, `upper,3.8` or `both-upper,3.8`, on a copy. |
+| compare-cuts | Compare flips at one height. Read `cut_options` and the initial `cut_review`. |
+| review-cut | Select an exact `cut_options[].value`. An active placement preview follows the new selection if available. |
+| cut-placement | Toggle the checked placement in Prepare. Read `cut_placement_visible`. |
+| apply-cut | Use the exact `cut_review.value` with the latest revision. Commits one undoable change. |
 | dismiss-cut | Leave the original geometry intact and clear the trial. |
 | nearby-angles | Screen the current part. Read `angle_review.candidates`. |
 | check-angle | Supply a one-based candidate number. A completed check can report `available=false`. Read the candidate's message. |
@@ -126,9 +129,11 @@ The live `timeline` lists retained plate steps, the current number and the last 
 
 ## Cut one copy horizontally
 
-In `live inspect`, check `can_cut` and the selected part. When `cut_pending` is true, let the user finish entering the height. The plane is an absolute height in mm above the plate. Use plain decimal notation with up to three fractional digits. The value names the side to keep. Keeping the upper end moves it down to the bed. Both options preserve the retained geometry's XY position. A cut makes a new mesh with orientation and scale baked in. Linked copies stay unchanged.
+In `live inspect`, check `can_cut` and the selected part. When `cut_pending` is true, let the user finish entering the height. The plane is an absolute height in mm above the plate. Use plain decimal notation with up to three fractional digits. Keep one piece with `lower` or `upper`. Append `-flip` for a half turn around plate X. Each retained piece sits on the bed with its own XY center preserved. To split into two objects, use `both`, `both-lower`, `both-upper` or `both-flip` to flip neither, just the lower, just the upper, or both. The lower retains its part number. The upper is appended at a free location. Its number, size and center are in `second_part`, `second_size_mm` and `second_center_mm`. A cut makes a new mesh with orientation and scale baked in. Linked copies stay unchanged.
 
-A nonempty `cut_tip` on a sliced plate suggests a lower cut at the last deposited layer of the selected part. A suggestion can fail. The cut may cross a vertex, the remaining model may be too thin, or another part may have skipped sections. Run `check-cut` and inspect `cut_review.available`, `removed_mm`, `size_mm`, `omitted`, `missing_planes`, `short_mm`, `isolated_mm`, `opening_attention` and `message`. The original plate and paths remain active. Only use `apply-cut` if the user wants that geometry removed. Then slice and check again. Confirm the program matches the trial digest. Neither step writes a project or sends a job to the printer.
+A nonempty `cut_tip` on a sliced plate suggests a lower cut at the last deposited layer of the selected part. A suggestion can fail. The cut may cross a vertex, the remaining model may be too thin, or another part may have skipped sections. Run `check-cut` and inspect `cut_review.available`, `removed_mm`, `size_mm`, `omitted`, `missing_planes`, `short_mm`, `isolated_mm`, `opening_attention` and `message`. The original plate and paths remain active. Apply only the reviewed change. A single retained piece discards the opposite end. Then slice and check again. Confirm the program matches the trial digest. Neither step writes a project or sends a job to the printer.
+
+Headless `plan` accepts `compare_cuts` and optional 1-based `cut_object` after plate edits. With the CLI use `--compare-cuts both,3.8 --cut-object 1`. Trials leave the reported plan unchanged. The first row favors a checked replay, then fewer opening and outline concerns, less isolated wall length and shorter estimated time. Review all warnings. [Reproduce the split rail](validation/split217/README.md).
 
 For headless plan or editable export, use `{"action":"cut-part","value":"upper,3.8"}` inside `plate_actions`. This changes the working copy directly and has no access to the live document. Check the resulting project separately. [Run the examples](validation/cut216/README.md).
 
