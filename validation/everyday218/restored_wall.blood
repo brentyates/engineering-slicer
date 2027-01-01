@@ -1,0 +1,106 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct RestoredWallRun {
+    restored_layers:u64, finding:str, width_mm:f64, clearance_mm:f64, vertices:u64
+    mcp_identical:bool, native_focus_layer:Option<u64>=.None
+}
+
+fn relief_wall(row:std.json.Value,layer:u64) -> bool {
+    let width=measure(row,"width_mm")
+    let clearance=measure(row,"clearance_mm")
+    count(row,"part")==1 && count(row,"layer")==layer && count(row,"vertices")>=3 &&
+        width==0.42 && clearance>=width*0.5-0.007 && clearance<=width*0.5+0.007
+}
+
+fn relief_probe(probe:std.json.Value) -> bool {
+    let cuts=field(probe,"layers")
+    if count(probe,"part")!=1 || count(probe,"parts")!=1 || count(probe,"scheduled_layers")!=10 ||
+        measure(probe,"step_mm")!=0.2 || cuts.len()!=3 {return false}
+    for i in 0..cuts.len() {
+        let cut=cuts.at(i) ?? .Null
+        let restored=field(cut,"restored")
+        if count(cut,"layer")!=i+1 || count(field(cut,"source_mm"),"loops")!=1 ||
+            count(field(cut,"combined_mm"),"loops")!=1 || field(cut,"unresolved").as_bool()!=.Some(false) {return false}
+        if i==0 {
+            if restored.encode()!="null" {return false}
+        } else if !relief_wall(restored,i+1) || !yes(field(cut,"gap"),"measured") ||
+            measure(field(cut,"gap"),"short_mm")>0.007 {return false}
+    }
+    true
+}
+
+fn restored_wall_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"AngledRelief.obj")
+    let project=std.path.join(dir,"relief.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/AngledRelief.obj")?)?
+    outcome.reason="The relief strip did not export with the X1C PLA settings."
+    let args=options("export",input)
+    args.push("-o")
+    args.push(project.clone())
+    let exported=run(app,move args)?
+    let settings=field(exported.value,"settings")
+    if !ready(exported) || text(settings,"machine")!="x1c" || text(settings,"build_plate")!="supertack" ||
+        measure(settings,"nozzle_mm")!=0.4 || measure(settings,"layer")!=0.2 ||
+        !yes(settings,"stock_pla") || !yes(settings,"limit_flow") || !yes(settings,"limit_wipes") {return}
+    outcome.reason="The MCP relief project differed from the CLI bytes."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"AngledRelief.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"output":"relief-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"relief-mcp.3mf"))? {return}
+
+    outcome.reason="Expected one outer loop on each cut and restored walls on layers 2 and 3 only."
+    let probe=run(app,["probe-walls",project.clone(),"--layers","1,2,3"])?
+    if !ready(probe) || !relief_probe(probe.value) {return}
+    let cuts=field(probe.value,"layers")
+    outcome.reason="MCP did not reproduce the first three wall probes."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_walls","arguments":{"model":"relief-mcp.3mf","layers":"1,2,3"}}}"#)?
+    if !relief_probe(remote) || field(remote,"layers").encode()!=cuts.encode() {return}
+
+    outcome.reason="Checking the relief project did not reproduce the nine restored walls and exact program."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let walls=field(cli.value,"wall_checks")
+    let records=field(walls,"restored")
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=10 ||
+        !records.is_array() || records.len()!=9 || field(walls,"unresolved").encode()!="[]" {return}
+    for i in 0..records.len() {
+        let row=records.at(i) ?? .Null
+        if !relief_wall(row,i+2) || (i<2 && field(cuts.at(i+1) ?? .Null,"restored").encode()!=row.encode()) {return}
+    }
+    let first=records.at(0) ?? .Null
+    let review=field(cli.value,"review")
+    let finding=warning(field(review,"findings"),"restored-1-2")
+    outcome.reason="Review did not identify the restored outer wall on layer 2 of part 1."
+    if text(review,"status")!="warning" || count(finding,"layer")!=2 || count(finding,"part")!=1 ||
+        count(finding,"count")!=records.len() || measure(finding,"measured")!=measure(first,"clearance_mm") {return}
+    outcome.reason="The MCP check differed from CLI replay, wall evidence or review."
+    let check=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"relief-mcp.3mf","plate":"supertack"}}}"#)?
+    if !exact(check) || text(check,"program_sha256")!=text(cli.value,"program_sha256") ||
+        field(check,"wall_checks").encode()!=walls.encode() || field(check,"review").encode()!=review.encode() {return}
+    outcome.program_sha256=text(cli.value,"program_sha256")
+    outcome.replay=.Some(replay_record(cli.value))
+    outcome.restored_wall=.Some(RestoredWallRun{restored_layers:records.len(),finding:text(finding,"id"),
+        width_mm:measure(first,"width_mm"),clearance_mm:measure(first,"clearance_mm"),vertices:count(first,"vertices"),
+        mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"restored-wall")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_restored_wall(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.restored_wall.clone() else {return}
+    outcome.reason="The native relief slice and check did not match the CLI program and review."
+    let base=replay_layers(peer,initial,10,mut outcome)
+    if text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"checked_export_available") {return}
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || !yes(inspect_cli_match(peer,base,cli.value),"ok") {return}
+    outcome.reason="Focusing the restored wall did not isolate layer 2 and retain the checked program."
+    let focused=edit(peer,base,"review-focus",report.finding)
+    if !same_review(base,focused,count(base,"revision")+1,2,0) || !yes(focused,"layer_single") ||
+        text(focused,"review_focus")!=report.finding || text(focused,"review_status")!="warning" {return}
+    report.native_focus_layer=.Some(count(focused,"layer"))
+    outcome.restored_wall=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

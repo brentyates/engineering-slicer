@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 252
+## Evidence at Build 253
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Recovered outer walls](validation/everyday218/README.md#inspect-the-restored-outer-wall) and [replay of all 14 converted plates](BLOOD.md#build-253-open-outer-walls). The previously failing plate now reaches all 140 layers. | Two missing-tip holds persist. Verify swept bead coverage and clearance after final motion planning. Review the isolated spans and skipped loops before considering a physical trial. |
 | [Whole Studio workspaces](validation/everyday218/README.md#import-both-studio-plates) with source numbering, linked instances within each tab and optional rearrangement. [Five local conversions](BLOOD.md#build-252-studio-workspace-conversion) covered 14 plates. | Cross-plate links, profiles, the full list of omitted source attributes, and conversion of unsupported volumes. |
 | [Split and merge](validation/everyday218/README.md#merge-and-split-disconnected-objects) with fixed neighboring geometry, 30-layer CLI, MCP and live agreement after reopening, and [exact undo of transformed copies](shell_objects_checks.blood). | Floating volumes, mixed per-volume overrides, a parts tree and asynchronous work on very large meshes. |
 | [Slice all plates](validation/everyday218/README.md#slice-all-plates-and-reuse-checked-previews), reuse valid previews, cancel without publishing partial results, show estimates and replay [a saved workspace](README.md#slice-and-review-a-workspace) via CLI or MCP. | Frame latency and peak memory at 12 large plates, interruption during archive work, human navigation. |

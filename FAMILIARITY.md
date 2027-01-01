@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 252 coverage
+## Build 253 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -27,7 +27,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
-| Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| Slicing Result | Review holds, unknowns and warnings including recovered walls below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
 | Slicing Result → Coverage | Compare source and planned beads by part, show gaps and excess, fit the smallest patch, compare checked plate totals | 0.04 mm horizontal samples, finite difference overlay | Per-patch navigation, adhesion testing and exclusion-zone measurements |
 | Slicing Result → First layer | Fit all objects, locate missing model contact, step through islands and compare layers one and two in the same frame | Up to 64 reported locations. Bounds only for loops over 512 vertices | Adhesion prediction and physical tests |
@@ -141,3 +141,11 @@ For a human comparison, start from the same three items in Studio. Compare where
 Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio-plates). Check the project-wide buttons above the choices for one plate and one item. Open all plates, save and run Slice all. Check that tab 1 says Plate 2 and tab 2 says Plate 5. Repeat with the overlapping file. The previous document must stay visible after a failed import. Choose Arrange all and inspect the movement count on each tab.
 
 Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.
+
+## Inspect a recovered wall
+
+1. Open the [relief strip project](validation/everyday218/README.md#inspect-the-restored-outer-wall) in Prepare. Slice and check the plate.
+2. In Preview, find **Recovered walls × 9** below the estimate. Click **Show L2**. The right slider should show only layer 2. Inspect the relief and step to the layer above and below it.
+3. Confirm the original project stays clean and the check remains available.
+
+Build 253 opened a four-plate project in light mode at 1440 × 900 pt. After a live **Slice all**, a synthesized click on **Show L92** switched to a top view at 18.4 mm. The four checked tabs, program digest and undo depth stayed unchanged. The finding identifies a complete layer. It does not identify an exact point where the original inset failed. A human walkthrough remains open.

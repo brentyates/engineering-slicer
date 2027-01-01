@@ -625,3 +625,19 @@ On the three-plate, 417,098-triangle assembly, the first attempt failed on the l
 | Slice all after Undo, again with two reused previews | 659 |
 
 The final native suite passed 1,227 tests in 90.90 seconds during concurrent integration work. All 29 acceptance cases, 25 offline checker tests and 31 local kit checks passed. The macOS process logged a window movement warning after each native save panel. File verification and subsequent window operations succeeded. Larger memory-pressure runs, persistence of conversion receipts and physical prints remain untested.
+
+## Build 253 open outer walls
+
+Build 252 reported a thin part on layer 2 of the [relief strip](validation/everyday218/README.md#inspect-the-restored-outer-wall). The source measured 116.35 mm². The 0.21 mm inset returned an empty shell and flagged an open boundary walk. A larger private plate had the same failure on layer 92 of 140 with a 924-vertex, 2,703.71 mm² section. The earlier offset wrapper discarded the open flag.
+
+[First shell generation](paths.blood) now uses that flag. Only an open, empty result on an eligible ordinary X1C SuperTack PLA layer after the first can enter the [new retry](wall_restore.blood). The retry recomputes the offset from the same cut on a grid 512 times finer and rounds the closed walk back to microns. It runs before the reduced-width tip fallback. Closed empty offsets keep the existing behavior. Combined sections, specialized features and experimental jobs have separate rules.
+
+Both source and rounded perimeter must be simple positive single rings of 3–2,048 vertices. Ring counts must survive rounding. The inset must lie inside the source and retain at least half its area. For inset d, every pair of perimeter and boundary segments must have clearance ≥ d − 0.007 mm. The boundary distance in each direction must be ≤ √2 d + 0.007 mm, allowing a right-angle corner. Uncertain intervals fail. These are conservative acceptance bounds before seam placement. They do not measure the swept area of final extrusions. Pairwise checks take quadratic time in the worst case and run only on the retry. Failure leaves the layer unresolved or slicing fails. Full generation also checks fill containment.
+
+The [native relief test](angled_relief_checks.blood) checks nine restored walls, rejects thin-tip substitution and requires over 50 mm of solid fill on the final layer. [Rejection tests](wall_restore_checks.blood) cover crossing and pinched loops, holes, inadequate clearance, lost spurs, inward detours and genuine collapse. The public case generated 992 moves across 10 layers. CLI and MCP agreed and live Preview focused layer 2. The prior binary failed just the relief case in CLI mode.
+
+On the [five private workspaces from Build 252](#build-252-studio-workspace-conversion) all 14 plates generated programs. Thirteen digests matched the earlier build. Twelve had warnings and two retained missing-tip holds. The newly completed plate yielded 317,926 moves. Its restored 919-vertex loop measured 0.209323 mm minimum clearance for a 0.42 mm wall. A 37.057 mm isolated span at layer 119 and five skipped loops reported at layer 45 still require review. Offline packaging and independent extraction reproduced the program digest.
+
+Single observations of `check-project` for that plate with `BLOOD_THREADS` set to 1, 4 and 8 took 4.456, 2.026 and 1.665 seconds during other validation work. All three digests matched. These observations establish repeatability only. For a controlled comparison, use the same saved plate and profile, repeat each width on an idle host and record the median and range.
+
+The uncached Blood native suite passed 1,232 tests in 48.27 seconds. All 30 cases of [everyday218/v27](validation/everyday218/README.md), 25 verifier tests and 31 local kit checks passed. No printer was contacted.
