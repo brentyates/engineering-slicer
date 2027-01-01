@@ -61,9 +61,14 @@ fn height_failure(board:Board,j:Job) -> str needs {std.sys.Stdio} {
     "Slice or program check failed"
 }
 
-fn measure_height(board:Board,job:Job,scripts:MachineScripts,config:str) -> HeightEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError} {
-    let estimate=measure_process(board,job,scripts,config) catch {
-        std.Malformed => {return HeightEstimate{layer_mm:job.layer,reason:height_failure(board,job)}}
+fn measure_height(board:Board,job:Job,scripts:MachineScripts,config:str,cancel:Option<std.tasks.CancelToken>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> HeightEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed} {
+    let estimate=measure_process(board,job,scripts,config,cancel,signal) catch {
+        std.Malformed => {
+            // A cancelled comparison must never turn into a failed height
+            // choice or trigger another arrangement to diagnose that row.
+            check_slice_cancel(cancel)?
+            return HeightEstimate{layer_mm:job.layer,reason:height_failure(board,job)}
+        }
         _ => ?
     }
     if estimate.layers==0 || estimate.program_sha256.is_empty() || estimate.height_parts.len()!=board.items.len() {
@@ -86,13 +91,22 @@ fn measure_height(board:Board,job:Job,scripts:MachineScripts,config:str) -> Heig
 }
 
 fn measure_heights(board:Board,job:Job,scripts:MachineScripts,config:str) -> HeightComparison needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move progress)
+    measure_heights_control(board,job,scripts,config,.None,progress)?
+}
+
+fn measure_heights_control(board:Board,job:Job,scripts:MachineScripts,config:str,cancel:Option<std.tasks.CancelToken>,progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> HeightComparison needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
     if !height_profile(board,job) {reject("Use a standard single-spool X1C SuperTack plate at 0.16, 0.20 or 0.24 mm")?}
     let r=HeightComparison{ready:true,current_mm:job.layer,first_mm:job.initial_height,top_layers:job.top,bottom_layers:job.bottom}
     let trial=job.clone()
     for step in [0.16f64,0.20,0.24] {
+        check_slice_cancel(cancel)?
+        post_slice_progress(progress,2001+r.choices.len())
         trial.layer=step
         // An imported Studio configuration describes only the original.
-        let row=if step==job.layer {measure_height(board,trial,scripts,config)?} else {measure_height(board,trial,scripts,"")?}
+        let row=if step==job.layer {measure_height(board,trial,scripts,config,cancel,progress)?} else {measure_height(board,trial,scripts,"",cancel,progress)?}
+        check_slice_cancel(cancel)?
         r.choices.push(move row)
     }
     move r

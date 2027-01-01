@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 234 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 235 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v9`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v10`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,13 +39,19 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening six isolated native windows in sequence with the compiled slicer from Build 234 or later.
+On a logged-in Mac, opt in to opening seven isolated native windows in sequence with the compiled slicer from Build 235 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all six scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all seven scenarios as skipped. No native scenario writes a printer archive.
+
+### Compare heights while inspecting a checked plate
+
+The **native background height trials** case opens 24 supported rails. It starts a height comparison in Prepare and changes the wall count to four. The obsolete job must be superseded and leave no report. The runner slices and checks the changed plate, selects layers 5 through 10 and move 2, then starts another comparison. During a candidate calculation it measures the response time to a zoom request, cancels the job and checks that no partial report appeared.
+
+A retry must report all three grids with 24 part measurements each. The 0.20 mm program must match the checked program. Cancellation and completion must preserve the original check, selected part, layer range and move, zoom, content revision and undo history. The `heights` field records the original and changed input digests, terminal job IDs and elapsed times, stage at cancellation, zoom response time and candidate program digests in 0.16, 0.20 and 0.24 mm order. Job elapsed times begin at submission.
 
 ### Commit a group of AI edits
 

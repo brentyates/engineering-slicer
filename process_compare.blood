@@ -67,22 +67,31 @@ fn process_variant(j:Job,t:ProcessChoice) -> Job {
     move job
 }
 
-fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str) -> ProcessEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str,cancel:Option<std.tasks.CancelToken>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> ProcessEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    check_slice_cancel(cancel)?
     let job=source.clone()
     job.mode="estimate"
     job.output=""
     job.body_only=true
     let plan=arrange(board.assets,board.items,job)?
     let _bounds=x1c_bounds(plan,job)?
-    let sections=sections_for(board,job,mut plan)?
+    let tips=TipView{}
+    let sections=sections_with_tips(board,job,mut plan,mut tips,cancel)?
+    check_slice_cancel(cancel)?
     let cache=slice_support(board,job,plan,sections)?
     let wall=WallIssue{contact_probe:true}
     let timing=Timing{}
     let layers=Vec.new<PlateLayer>()
     let body=std.bytes.Bytes.new()
-    let stats=run_supported(job,plan,sections,cache,mut wall,mut timing,mut layers,mut body,true,scripts,false)?
+    // The outer progress counter identifies the current trial. Keep layer
+    // progress private so toolpath percentages cannot overwrite that stage.
+    let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move progress)
+    let stats=run_supported_control(job,plan,sections,cache,mut wall,mut timing,mut layers,mut body,true,scripts,false,cancel,progress)?
+    check_slice_cancel(cancel)?
     check_reach(job,stats.support_reach)?
     let priced=price_program(plan,job,scripts,body,mut stats)?
+    check_slice_cancel(cancel)?
     apply_prediction(mut stats,priced.schedule)
     let code=priced_gcode(plan,job,priced.bytes,priced.schedule,stats,config)?
     let row=OrientationCost{orientation:"plate",layers:plan.layers,outline:stats.outline.clone(),
@@ -93,7 +102,9 @@ fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str) -> 
         row.empty_top+=p.empty_top
         row.brim_skipped=row.brim_skipped || p.brim_skipped
     }
-    measure_contact(code.view_of(),stats,sections,mut row)?
+    check_slice_cancel(cancel)?
+    measure_contact(code.view_of(),stats,sections,mut row,signal)?
+    check_slice_cancel(cancel)?
     if !stats.wall_checks.unresolved.is_empty() && row.exclusion.is_empty() {
         row.exclusion="Unverified wall on layer ${stats.wall_checks.unresolved[0]}"
     }
@@ -109,16 +120,29 @@ fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str) -> 
         warning:move row.exclusion,program_sha256:move row.program_sha256}
 }
 
-fn compare_process(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
-    if !can_compare_process(d) {return false}
+fn process_trial_changes(job:Job,value:str) -> bool {
     let choice:Option<ProcessChoice>=try parse_process_choice(value)
     let .Some(t)=choice else {return false}
-    let job=process_variant(d.job,t)
-    if job.walls==d.job.walls && job.density==d.job.density && job.support==d.job.support {return false}
-    let scripts=x1c_scripts()?
-    let a=measure_process(d.board,d.job,scripts,d.studio_config)?
+    (t.walls>0 && t.walls!=job.walls) || (t.density>=0.0 && t.density!=job.density) ||
+        (!t.supports.is_empty() && (t.supports=="on")!=job.support)
+}
+
+fn compare_process(mut d:Desk,value:str) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+    if !can_compare_process(d) || !process_trial_changes(d.job,value) {return false}
+    let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move progress)
+    compare_process_control(mut d,value,x1c_scripts()?,.None,progress)?
+}
+
+fn compare_process_control(mut d:Desk,value:str,scripts:MachineScripts,cancel:Option<std.tasks.CancelToken>,progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> bool needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let job=process_variant(d.job,parse_process_choice(value)?)
+    check_slice_cancel(cancel)?
+    post_slice_progress(progress,2001)
+    let a=measure_process(d.board,d.job,scripts,d.studio_config,cancel,progress)?
     if d.preview && d.project_check.passed && d.project_check.program_sha256!=a.program_sha256 {return false}
-    let b=measure_process(d.board,job,scripts,"")?
+    check_slice_cancel(cancel)?
+    post_slice_progress(progress,2002)
+    let b=measure_process(d.board,job,scripts,"",cancel,progress)?
     let delta=ProcessDelta{seconds:b.seconds-a.seconds,grams_pla:b.grams_pla-a.grams_pla,
         support_grams:b.support_grams-a.support_grams,isolated_mm:b.isolated_mm-a.isolated_mm,
         flow_excess:b.flow_excess.to_i64()-a.flow_excess.to_i64(),wipe_excess:b.wipe_excess.to_i64()-a.wipe_excess.to_i64()}

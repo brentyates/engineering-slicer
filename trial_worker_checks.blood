@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+fn finish_test_trial(mut s:Workbench) -> bool needs {std.sys.Threads,std.sys.Clock,std.tasks.Tasks,std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    let worker=poll_slice(mut s,.None)
+    let timer=std.time.Timer.start()
+    while worker.is_some() && timer.elapsed_ms()<30000 {
+        std.sys.Clock.sleep(std.time.millis(2))
+        worker=poll_slice(mut s,move worker)
+    }
+    close_slice(move worker)
+    s.slice_job.phase=="completed"
+}
+
+test "background comparison requires the requested input and the right cancel action" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        let value=r#"{"action":"compare-process-start","value":"walls=5,infill=32.5"}"#
+        let trial=parse_live_step(std.json.Value.parse(value)?,s.revision)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-process-start",value:"walls=invalid",revision:s.revision},true)?
+        assert desktop_action(mut s,trial,true)?
+        assert s.slice_job.kind=="compare-process" && s.slice_job.phase=="queued"
+        assert s.slice_job.value==trial.value && s.slice_job.ai
+        assert !desktop_action(mut s,LiveAction{action:"compare-axes-start",revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"check-cancel",revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"slice-cancel",revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"compare-cancel",revision:trial.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"compare-cancel",revision:s.revision},true)?
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="cancelled"
+        assert !s.d.comparison_process.ready && !s.dirty && s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"compare-axes-start",revision:s.revision},true)?
+        s.connected=false
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="superseded"
+        assert !axis_review(s.d) && s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"compare-heights"},false)?
+        let old=trial_snapshot(s.d)
+        old.comparison_height.ready=true
+        s.document_number+=1
+        complete_slice(mut s,s.slice_job.id,.Some(move old))
+        assert s.slice_job.phase=="superseded" && !s.d.comparison_height.ready
+    }
+}
+
+test "background comparison shows three steps with a usable Cancel at compact and wide sizes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let f="examples/bolt-rail.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--orientation","z"])?)?}
+            assert desktop_action(mut s,LiveAction{action:"compare-heights"},false)?
+            assert comparing(s) && s.slice_job.candidates==3
+            s.slice_job.phase="running"
+            s.slice_job.candidate=2
+            s.slice_job.stage=trial_stage(s.slice_job.kind,2002)
+            let shell=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(840,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=ui.Id.root().child("root")
+            let panel=root.child("work").child("settings").child("comparison")
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(control)=scene.rect_of(root.child("navigation").child("nav-compare-cancel-")) else {assert false;return}
+            assert control.x>width-220.0 && control.x+control.w<=width
+            let .Some(step)=scene.rect_of(panel.child("candidates").child("step-2")) else {assert false;return}
+            assert step.w>60.0 && step.x+step.w<=366.0 && step.y<480.0
+            scene.input(mut s,.Down{x:control.x+3.0,y:control.y+4.0})
+            scene.input(mut s,.Up{x:control.x+3.0,y:control.y+4.0})
+            assert s.events.len()==1 && s.events[0].action=="compare-cancel"
+            let action=s.events[0].clone()
+            window_command(mut s,action)
+            assert s.slice_job.phase=="cancelling" && !s.dirty
+        }
+    }
+}
+
+test "contact scanner checks the comparison stop signal without requiring a task provider" {
+    provide {std.sys.Host} {
+        let stop:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(std.sync.Shared.new_atomic(SLICE_CANCELLED_AT))
+        defer close_slice_progress(move stop)
+        let window=BandWindow{}
+        let search=BranchScan{}
+        let scene=SupportScene{gap:0.0,wall_contact:true,wall_audit:true}
+        let src=std.bytes.Bytes.new()
+        let _=scan_contact_control(src.view_of(),mut scene,mut window,mut search,stop) catch {
+            std.Malformed{at}=>{assert at==SLICE_CANCELLED_AT;return}
+        }
+        assert false
+    }
+}

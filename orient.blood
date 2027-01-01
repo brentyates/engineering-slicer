@@ -44,7 +44,7 @@ fn up_axis(i:u64) -> str {
     match i {0=>"z",1=>"-z",2=>"x",3=>"-x",4=>"y",_=>"-y"}
 }
 
-fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],gauges:Vec<SideTarget>,checks:Vec<Insertion>,height:f64,contact:bool,config:str,mut row:OrientationCost) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],gauges:Vec<SideTarget>,checks:Vec<Insertion>,height:f64,contact:bool,config:str,mut row:OrientationCost,cancel:Option<std.tasks.CancelToken>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
     let candidate=job.clone()
     // Orientation screening comes before feature assignments. Never map
     // bore labels onto a plane where the observed sections can change.
@@ -69,7 +69,9 @@ fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],ga
     let section_job=candidate.clone()
     detach_finish(mut section_job)
     section_job.pin_routes.clear()
-    let sections=sections_for(board,section_job,mut plan)?
+    let tips=TipView{}
+    let sections=sections_with_tips(board,section_job,mut plan,mut tips,cancel)?
+    check_slice_cancel(cancel)?
     if !candidate.pin_routes.is_empty() {
         plan.pin_axes=route_axes(plan.parts[0],height,gauges,checks)?
         plan.finish_axis=track_opening(candidate,plan)?
@@ -85,7 +87,9 @@ fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],ga
     let metrics=Timing{}
     let spool=std.bytes.Bytes.new()
     let layers=Vec.new<PlateLayer>()
+    check_slice_cancel(cancel)?
     let cache=mesh_support(board,candidate,plan,sections)
+    check_slice_cancel(cancel)?
     if pull_blocked(candidate,cache.pull) {row.support_reach.pull=cache.pull;row.status="ring exit clearance";return}
     if turning {
         let best=cache.masks[0].canopy
@@ -113,7 +117,11 @@ fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],ga
     errdefer {
         if issue.thin_layer>0 {row.status="too thin for line width at layer ${issue.thin_layer}"}
     }
-    let stats=run_supported(candidate,plan,sections,cache,mut issue,mut metrics,mut layers,mut spool,true,scripts,false)?
+    // Leave the comparison stage on its axis while the slicer walks layers.
+    let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move progress)
+    let stats=run_supported_control(candidate,plan,sections,cache,mut issue,mut metrics,mut layers,mut spool,true,scripts,false,cancel,progress)?
+    check_slice_cancel(cancel)?
     row.outline=stats.outline.clone()
     row.verified_deposits=stats.strand.verified_deposits
     row.split_offset_um=stats.canopy.oblique.offset_um
@@ -131,6 +139,7 @@ fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],ga
         let _audit=audit_spool(spool,plan.layers,stats.strokes)?
     }
     let priced=price_program(plan,candidate,scripts,spool,mut stats)?
+    check_slice_cancel(cancel)?
     apply_prediction(mut stats,priced.schedule)
     row.taper_lines=stats.tapered_edges.lines
     row.taper_mm=stats.tapered_edges.length_mm
@@ -149,7 +158,8 @@ fn measure_pose(board:Board,job:Job,scripts:MachineScripts,i:u64,poses:[Pose],ga
         row.status="wall contact"
         check_reach(candidate,stats.support_reach)?
         let program=priced_gcode(plan,candidate,priced.bytes,priced.schedule,stats,config)?
-        measure_contact(program.view_of(),stats,sections,mut row)?
+        check_slice_cancel(cancel)?
+        measure_contact(program.view_of(),stats,sections,mut row,signal)?
     }
     row.tabs=stats.tabs
     row.wall_checks=stats.wall_checks
@@ -207,6 +217,36 @@ fn compare_with_pins(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSp
 }
 
 fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,contact:bool,config:str) -> OrientationReport needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    let timer=std.time.Timer.start()
+    let report=prepare_axes(board,job,specs,contact)?
+    if !insertion_blocked(mut report) {
+        let scripts=x1c_scripts()?
+        let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move progress)
+        measure_axes(board,job,grams,minutes,config,scripts,mut report,.None,progress)?
+    }
+    report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    move report
+}
+
+// Resolve profiles on the window thread. Keep partial rows private until
+// the last cancellation check, including any rejection during measurement.
+fn worker_axis_trials(mut d:Desk,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if cancel.is_cancelled() || !can_review_axes(d) {return false}
+    let .Some(profile)=scripts else {return false}
+    let timer=std.time.Timer.start()
+    let prepared:Option<OrientationReport>=try prepare_axes(d.board,d.job,[],true)
+    let .Some(report)=move prepared else {return false}
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+    defer close_slice_progress(move signal)
+    let result:Option<()>=try measure_axes(d.board,d.job,1e9,1e9,d.studio_config,profile,mut report,.Some(std.tasks.CancelSource.token(cancel)),signal)
+    if result.is_none() || cancel.is_cancelled() {return false}
+    report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
+    d.orientations=move report
+    true
+}
+
+fn prepare_axes(board:Board,job:Job,specs:Vec<GaugeSpec>,contact:bool) -> OrientationReport needs {std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed} {
     if contact && (!can_compare_contact(job) || !specs.is_empty()) {
         reject_input("Compare wall contact on a full X1C part before assigning local features, design constraints or pin gauges.")?
     }
@@ -219,7 +259,6 @@ fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,c
         if !job.intent.features.is_empty() && job.roof_pins.is_empty() {reject("Compare orientations before assigning features on a fixed design plane.")?}
     }
     check_item(board.items[0],board.assets.len())?
-    let timer=std.time.Timer.start()
     let report=OrientationReport{wall_contact:contact,plate:job.build_plate.clone(),support:job.support,experimental:job.experimental}
     if !specs.is_empty() && !job.pin_routes.is_empty() {reject("Choose pins for observation or pin_routes for Strand avoidance")?}
     for request in specs {
@@ -229,14 +268,17 @@ fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,c
     if !specs.is_empty() || !job.pin_routes.is_empty() {
         let selected=if specs.is_empty() {job.pin_routes.clone()} else {specs.clone()}
         gauge_scan(board,job,selected,mut report)?
-        if insertion_blocked(mut report) {
-            report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
-            return move report
-        }
     }
-    let scripts=x1c_scripts()?
+    move report
+}
+
+fn measure_axes(board:Board,job:Job,grams:f64,minutes:f64,config:str,scripts:MachineScripts,mut report:OrientationReport,cancel:Option<std.tasks.CancelToken>,progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let contact=report.wall_contact
     let poses=Vec.new<Pose>()
-    for i in 0..6u64 {poses.push(evaluate(board.assets[board.items[0].source],job,i.to_i64()))}
+    for i in 0..6u64 {
+        check_slice_cancel(cancel)?
+        poses.push(evaluate(board.assets[board.items[0].source],job,i.to_i64()))
+    }
     let count=6u64
     let fixed=0u64
     if !job.roof_pins.is_empty() {
@@ -254,6 +296,8 @@ fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,c
         report.requirements=job.roof_pins.clone()
     }
     for index in 0..count {
+        check_slice_cancel(cancel)?
+        post_slice_progress(progress,2001+index)
         let i=if report.bed_rotations {fixed} else {index}
         let row=OrientationCost{orientation:up_axis(i)}
         if report.bed_rotations {row.rotation=90*index}
@@ -265,11 +309,12 @@ fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,c
         } else if job.seam_position=="distributed" && pose.load_z_fraction>=0.999999 {
             row.status="load is vertical"
         } else {
-            measure_pose(board,job,scripts,i,poses.view_of(),report.gauges,report.insertions,report.scan_height_mm,contact,config,mut row) catch {
+            measure_pose(board,job,scripts,i,poses.view_of(),report.gauges,report.insertions,report.scan_height_mm,contact,config,mut row,cancel,progress) catch {
                 std.Malformed => {}
                 _ => ?
             }
         }
+        check_slice_cancel(cancel)?
         if row.status=="estimated" {
             report.estimated+=1
             row.uses_requested_seams=job.seam_position!="distributed" || row.bore_starts>0
@@ -327,8 +372,6 @@ fn compare_axes(board:Board,job:Job,grams:f64,minutes:f64,specs:Vec<GaugeSpec>,c
     if !job.support {report.warnings.push("Support is off. Check the overhangs before comparing costs.")}
     if !job.zones.is_empty() {report.warnings.push("Local zones stay in print coordinates. Review their coverage after rotation.")}
     report.warnings.push("The frontier compares time, PLA, support PLA and vertical load fraction only. Check contact, tip repairs and reinforcement coverage. Strength and machine behavior are unverified.")
-    report.elapsed_ms=timer.elapsed_ns().to_f64()/1e6
-    move report
 }
 
 fn orient(o:Options,root:str) -> OrientationReport needs {std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {

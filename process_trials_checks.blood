@@ -1,0 +1,58 @@
+namespace engineering_slicer
+
+test "process trials require a genuine change and a valid baseline" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        assert !process_trial_changes(d.job,"walls=2")
+        assert !process_trial_changes(d.job,"walls=3,walls=2")
+        assert process_trial_changes(d.job,"walls=3")
+        let cancel=std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let progress=std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move progress)
+        assert !worker_process_trials(mut d,"compare-process","walls=3",.None,cancel,progress)
+        assert !d.comparison_process.ready && !d.comparison_height.ready
+        assert progress.with(|p| p.load(.Acquire))==0
+    }
+}
+
+test "process trials match synchronous estimates, keep checked inputs and reject cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--limit-flow","true","--limit-wipes","true"])?)?
+        let scripts=preview_scripts(d)
+        let value="walls=3,infill=21"
+        let cancel=std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let progress=std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move progress)
+        let snap=slice_snapshot(d)
+        let input=std.json.encode(snap.job)
+        assert compare_process(mut d,value)?
+        let baseline=d.comparison_process.baseline.program_sha256.clone()
+        snap.preview=true
+        snap.project_check.passed=true
+        snap.project_check.program_sha256="wrong"
+        assert !worker_process_trials(mut snap,"compare-process",value,scripts,cancel,progress)
+        assert progress.with(|p| p.load(.Acquire))==2001 && !snap.comparison_process.ready
+        snap.project_check.program_sha256=baseline.clone()
+        assert worker_process_trials(mut snap,"compare-process",value,scripts,cancel,progress)
+        assert progress.with(|p| p.load(.Acquire))==2002
+        assert std.json.encode(snap.comparison_process)==std.json.encode(d.comparison_process)
+        assert compare_heights(mut d)?
+        assert worker_process_trials(mut snap,"compare-heights","",scripts,cancel,progress)
+        assert progress.with(|p| p.load(.Acquire))==2003
+        assert std.json.encode(snap.comparison_height)==std.json.encode(d.comparison_height)
+        assert !snap.comparison_process.ready && snap.comparison_height.choices[1].estimate.program_sha256==baseline
+        cancel.cancel()
+        assert !worker_process_trials(mut snap,"compare-process",value,scripts,cancel,progress)
+        assert !worker_process_trials(mut snap,"compare-heights","",scripts,cancel,progress)
+        assert progress.with(|p| p.load(.Acquire))==2003
+        assert std.json.encode(snap.comparison_height)==std.json.encode(d.comparison_height)
+        assert !snap.comparison_process.ready && snap.project_check.program_sha256==baseline
+        assert snap.preview && snap.layers.is_empty() && snap.undo.is_empty() && std.json.encode(snap.job)==input
+    }
+}
