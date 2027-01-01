@@ -33,12 +33,13 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 241
+## Evidence at Build 242
 
 | Demonstrated offline | What is still open |
 |---|---|
 | [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 history transitions, [local recovery](recovery_checks.blood), verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Recovery format migration and sustained responsiveness on large meshes |
 | [Background comparisons](LIVE.md#follow-a-comparison) for three layer grids, process changes and six orientations. A [24-part run](validation/everyday218/heights.blood) kept the selected layer, move, zoom, checked program and review through cancellation and retry. | Background file comparisons and nearby angles, deep cancellation during support and pricing, end-to-end input latency. |
+| [Wider angles](angle_choices.blood) on compound parts. [Rebuilt wall checks](multi_wall_checks.blood) and an explicit 90° turn let both remaining, equivalent local plate selections pass offline with warnings. | The original orientations stay held. Isolated wall length differs from Studio, four loops were skipped and printed fit is unknown. |
 | [Projected clearance](projected_gap.blood) and [automatic nesting](nest_pack.blood) for ordinary X1C plates. [Two large elbows](validation/everyday218/elbows.blood) fit with a 4 mm gap, matching native, CLI and MCP results. | Locked parts, support and skirt envelopes, denser layouts, explicit distinction between an exhausted search and a geometric impossibility |
 | [Studio plate choice](studio_choice_panel.blood), linked copies and [geometry receipts](studio_plate.blood). [Optional arrangement](studio_refit.blood) opened three more local plate selections. Native, CLI and offline MCP agree on both public assemblies. | Broader import reports, Studio settings and modifier support, several editable plates per document |
 | [Retained history](validation/history238/README.md), [linked replacements](validation/everyday218/history.blood), step summaries, recovery from the previous build and automatic release of unreachable geometry | Broader change descriptions, peak memory under pressure, migration to a future checkpoint format |
@@ -107,7 +108,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **C2** Add searchable, named, portable process profiles with compare, reset and migration. Distinguish plate, object, region and inherited values. A changed preset must leave an existing saved job reproducible.
 - [ ] **C3** Expose common quality, strength, speed, cooling, travel, adhesion and support decisions with units and valid ranges. Every control must change a measured result on a fixture or explain why it has no effect.
 - [ ] **C4** Complete top and bottom shell thickness, wall order, infill angle, patterns, overlap, seam preference, thin-wall and gap handling. Test narrow ribs, top closure, slot width and surface continuity against declared dimensions.
-- [ ] **C5** Handle holes, nested islands, near-coincident contours and small terminal layers deterministically. Measure uncovered and overfilled regions from swept beads. Recover within tolerance or locate the failure and hold the affected job.
+- [ ] **C5** Handle holes, nested islands, near-coincident contours and small terminal layers deterministically. Measure uncovered and overfilled regions from swept beads. Recover within tolerance or locate the failure and hold the affected job. [Build 242](validation/tip214/WEDGE.md) compares alternative orientations and keeps unresolved wall clearances held.
 - [ ] **C6** Review travel, retraction, wipe, crossing, arc fitting, cooling, minimum layer time and volumetric flow by feature. Show the limiting move and the consequence of an approved adjustment.
 - [ ] **C7** Finish ordinary support controls with placement scope, threshold, interface, release gap, XY clearance, build-plate-only mode and local blockers/enforcers. Keep a bracket bore clear and support the ledge above it.
 - [ ] **C8** Let the user mark seam preferences, local process regions and layer ranges on the model. Carry markings through rigid transforms. Invalidate misplaced markings on geometry change and show the first affected path.

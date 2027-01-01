@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+test "wider angles live actions keep checked input intact until applying a verified candidate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let original=s.d.project_check.program_sha256.clone()
+        let before=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let request=parse_live_step(std.json.Value.parse(r#"{"action":"wider-angles"}"#)?,s.revision)?
+        let invalid:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"wider-angles","value":"90"}"#)?,s.revision)
+        assert invalid.is_none() && !desktop_action(mut s,LiveAction{action:"wider-angles"},true)?
+        s.connected=false
+        assert !desktop_action(mut s,request,true)?
+        s.connected=true
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert s.page==5 && s.d.angles.wide && s.d.angles.part==1 && s.d.angles.tested==20 && !s.d.angles.candidates.is_empty()
+        assert !desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"check-angle",value:"1",revision:s.revision},true)?
+        let row=s.d.angles.candidates[0].clone()
+        assert row.available && row.attempted && row.unresolved_layers==0 && row.omitted==0 && row.degrees.abs()>=22.5
+        assert row.program_sha256!=original && s.d.project_check.program_sha256==original && !s.dirty && s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true)?
+        assert s.dirty && s.d.undo.len()==1 && !s.d.preview && s.d.angles.part==0
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.checked_export_available && s.d.project_check.program_sha256==row.program_sha256
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==before && !s.dirty
+    }
+}
+
+test "wider angles open beside skipped tip review even after an empty nearby screen on compact and wide windows" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let path="examples/tapered-tip.obj"
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+                "--limit-flow","true","--limit-wipes","true"])?)?}
+            slice_for_review(mut s.d)?
+            editor_check(mut s.d,0.03)
+            assert desktop_action(mut s,LiveAction{action:"review-focus",value:"tip",revision:s.revision},true)?
+            let before=s.d.project_check.program_sha256.clone()
+            let scene=ui.Scene.open<WindowAction>(846,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let work=ui.Id.root().child("root").child("work")
+            let row=work.child("slicing-result").child("screen-angles")
+            let panel=work.child("angle-settings")
+            let actions=panel.child("angle-actions")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(near)=scene.rect_of(row.child("-nearby-angles-")) else {assert false;return}
+            let .Some(wide)=scene.rect_of(row.child("-wider-angles-")) else {assert false;return}
+            assert near.x>=width-318.0 && near.w>96.0 && near.x+near.w<=wide.x
+            assert wide.w>74.0 && wide.x+wide.w<=width-72.0 && wide.y>0.0 && wide.y+wide.h<=height
+            for op in ["wider-angles","nearby-angles","wider-angles"] {
+                let group=if s.page==5 {actions} else {row}
+                let .Some(b)=scene.rect_of(group.child("-$op-")) else {assert false;return}
+                assert b.y>0.0 && b.y+b.h<height
+                if s.page==5 {
+                    let .Some(keep)=scene.rect_of(actions.child("angles-page-2")) else {assert false;return}
+                    assert b.x>=0.0 && b.x+b.w<=keep.x && keep.x+keep.w<=366.0
+                }
+                let x=b.x+b.w*0.5
+                let y=b.y+b.h*0.5
+                scene.input(mut s,.Down{x,y})
+                scene.input(mut s,.Up{x,y})
+                assert s.events.len()==1 && s.events[0].action==op
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                assert s.page==5 && s.d.angles.wide==(op=="wider-angles")
+                if !s.d.angles.wide {s.d.angles.candidates.clear()}
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                if !s.d.angles.wide {assert scene.rect_of(panel.child("none-fit")).is_some()}
+            }
+            assert !s.d.angles.candidates.is_empty()
+            let held=s.d.angles.candidates[0].clone()
+            held.attempted=true
+            held.unresolved_layers=10
+            held.first_unresolved_layer=37
+            s.d.angles.candidates[0]=move held
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(warn)=scene.rect_of(panel.child("angle-clearance-0")) else {assert false;return}
+            assert warn.x>=0.0 && warn.x+warn.w<=366.0 && warn.y+warn.h<height
+            assert scene.rect_of(panel.child("angle-0").child("-apply-angle-1")).is_none()
+            assert !apply_angle(mut s.d,1)?
+            assert current_tip(s.d)==1 && s.d.project_check.program_sha256==before && !s.dirty && s.d.undo.is_empty()
+        }
+    }
+}

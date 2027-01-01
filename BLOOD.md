@@ -449,3 +449,25 @@ These are single runs with four workers and concurrent checks. Each reopened pro
 On the three-item plate, the first layer of each wing showed an uncovered triangle of about 0.173 mm². The +Y gap on the second wing was 102.797 mm from the model bead extent to the extreme source vertex. The triangle itself measured at most 0.369 mm across against a 0.5 mm bead. Both second layers had two outer loops. Running `probe-walls PROJECT.3mf --part N --layers 1,2,3` took 44 and 37 ms for the two parts. The [probe](wall_probe.blood) projects every vertex onto at most 64 sampled edge normals, plus X and Y. An unsampled direction may be narrower. The [full review](outline_check.blood) only identifies a missing island when a positive first-layer contour at the short edge falls entirely outside the part's padded model bead bounds. This conservative check can miss interior gaps. Live MCP focused the same warning on layer one in the Mac preview.
 
 The final uncached native test run took 54.2 s for 1,134 passing tests. All 18 acceptance cases, 25 offline verifier tests and 31 local kit checks passed. The last incremental release build took 4.17 s. The kit used a temporary signed bundle.
+
+## Build 242 · Recovering a missing top through orientation
+
+The [compound angle tests](angle_solid_checks.blood) compare end cuts against full indexing, including shared faces, overlapping solids and a 0.025 mm gap. [Native tests](wide_angle_ui_checks.blood) cover both window sizes, changing the rotation range, checking a copy and undoing one applied edit. The [public wedge](validation/tip214/WEDGE.md) records an important counterexample. A broad base and a complete top can still leave an edge gap on every layer.
+
+The [angled boxes](multi_wall_checks.blood) reproduced an invalid Classic inset near a reflex corner. On ordinary single-spool SuperTack plates the [repair](wall_repair.blood) keeps verified walls intact. If a combined section produces an incomplete or invalid inset, it reconstructs the wall from the closed source with guarded joins and retries at 512 times grid resolution if necessary. After rounding, the fine retry checks net area, ring count and winding. Each new edge still needs at least 0.203 mm clearance for the 0.42 mm wall. Rebuilt exterior walls keep linear segments through seam placement. A failed fill containment check leaves the layer unresolved. The original narrow-tip and export holds still apply.
+
+Of ten local plate selections, eight already passed with warnings. Their programs and findings were unchanged. The remaining two editable inputs were byte-identical. In that orientation the last 0.20 mm cut of object 2 at Z 19.50 mm contained two strips at most 0.245 and 0.315 mm wide. Neither fit the reduced 0.379 mm wall. The new build changed the held program by rebuilding intermediate walls, and still stopped at layer 97 with one missing top section.
+
+Twenty wider rotations produced four candidates. In the light Mac window, live MCP checked each copy without changing the original. The −45° and +45° Y trials and the −90° X trial still had 21, 2 and 3 unresolved layers respectively. The +90° X trial rebuilt 18 layers and passed with warnings for four skipped loops and a 46.262 mm isolated span. The applied trial, reopened editable copies and the offline archive agreed across 100 layers, 19,093 moves and 1,120 arcs. Undo restored the original input digest and clean state.
+
+| Fixed placement of rotated assembly | Engineering Slicer | Studio 02.08.02.61 |
+|---|---:|---:|
+| Last model Z | 20 mm | 20 mm |
+| Total wall length | 28,757.964 mm | 27,985.371 mm |
+| Isolated wall length | 565.143 mm | 458.074 mm |
+| Longest isolated span | 46.262 mm | 46.261 mm |
+| Program bytes | 1,200,873 | 1,342,654 |
+
+The three Studio Standard runs were byte-identical to one another. All differed from Engineering Slicer at byte 24, instruction 1 and the first extrusion on layer 1. No whole layer blocks or instruction layers matched. The wall comparison used 99 planes above the bed. Material contact, strength and physical fit remain untested.
+
+On the development Mac, an incremental pinned release build took 10.69 s. With four workers and concurrent checks, the uncached native suite took 95.23 s and passed 1,141 tests. All 18 everyday acceptance cases, 25 verifier tests and 31 local kit checks passed. The kit used a temporary signed bundle.

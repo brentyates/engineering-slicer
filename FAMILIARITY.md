@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 241 coverage
+## Build 242 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -23,7 +23,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
-| Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Openings | Browse by part, inspect the smallest diameter and its layer, compare model-only clearance, fit the plate again | Vertical round regions with wall evidence | Actual fit, support removal and arbitrary hole axes |
 | History and AI review | Step list with actor, before and after values and retained mesh counts, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | One representative change per step. Groups cover single-spool plate edits | Revise individual steps during review |
 | Upper right | Slice, check, cancel a slice, comparison or check, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 242 keeps **Wider angles** beside **Try nearby angles** under the missing-tip warning on the right. Open the [wedge](validation/tip214/WEDGE.md), slice, check and choose **Show L39**. Choose **Wider angles** and check X 90° in the left sidebar. The original warning remains visible until you apply the trial. Compare the gaps against the nearby Y 0.25° option before deciding. Switching lists clears trial results. After Apply, slice and check again. Undo once restores the original input.
 
 Build 241 adds **Open & arrange** beside **Open whole plate** in the light workspace. Try the [overlapping example](validation/everyday218/README.md). The usual button leaves the previous document and the chooser in place. Choose **Open & arrange**. Check **Process → Objects** for three items, two meshes, one move and zero turns. Slice and check the project. For a real plate with a missing first-layer island, choose **Show L1** in the right-hand review list to see the gap and affected part.
 

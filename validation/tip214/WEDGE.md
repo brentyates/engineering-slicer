@@ -48,3 +48,19 @@ All six programs from Studio 02.08.02.61 differed from Engineering Slicer at byt
 | Engineering Slicer tilted | `32D6CFB6CB9271F48229444B312204BD4CDB3D1DC929B4E2632722479CBA21B3` |
 | Studio tilted run 1 | `486287515EA61C8CEF82D31B5813DE228A6F5AB8EF611C72D48CC1FBC97C700E` |
 | Studio tilted runs 2 and 3 | `ABC0EF8929983E7B7F3449FE561F81BB9ED61371B9F16006F9EB6802EFB62F71` |
+
+## Wider angles in Build 242
+
+Start with the same upright wedge in the light native workspace. Use **Wider angles** next to **Try nearby angles**. Check the positive 90° rotation about X. It has a large base and no missing top, but every layer has an edge gap. Compare with the smaller Y tilt above. The first and last cuts alone cannot rank print quality.
+
+From the earlier CLI setup, use a fresh destination for each export.
+
+```sh
+"$app" plan "$out/wedge.3mf" --angle-choices 1 --wider-angles true > "$out/wide.json"
+jq '.angle_review.candidates[] | {rotation,base_mm2,top_mm2}' "$out/wide.json"
+"$app" export "$out/wedge.3mf" --plate-actions '[{"action":"rotate-part","value":"x,90.0"}]' -o "$out/side.3mf"
+"$app" check-project "$out/side.3mf" --plate supertack > "$out/side.json"
+jq '{layers,moves,arcs,checked_export_available,review}' "$out/side.json"
+```
+
+The checked trial, applied native slice and reopened project all produced `17CA91B438C98E6EA25BB91D1F27A3003EEAF1149E59F3F62FB3E2D04A94FE33`. Undo restored the upright input. At 80 layers and 16 mm, all three fixed-placement Studio repeats produced `7520BC653A29DCEF27BBD515E78D31134038F8F105E020F296BB1DD0CD4CA3C2`. Studio used 196,810 bytes and Engineering Slicer used 173,984. All three comparisons differed at byte 24, instruction 1, extrusion 1 of layer 1. No layer blocks or instruction layers matched. The maximum model edge gap in Engineering Slicer was 1.072 mm.
