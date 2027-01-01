@@ -425,6 +425,22 @@ Select one part in **Prepare**. Use the toolbar above the bed or press **R** for
 
 Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
 
+### Reinforce a height range
+
+Select a single unlocked, printable part in **Prepare → Process → Objects** and choose **Add height range…** below the part settings. You can also right-click the part. Set **From** and **To** in mm above the bed. Enter wall loops, sparse infill percentage or both. Leave a field blank or press **Part** to inherit its current value. Review the layer numbers, then **Apply range**. Each range has **Edit** and **Remove** controls. Each change is undoable.
+
+The range includes layer centers at or above **From** and below **To**. Adjacent ranges can meet at one boundary. On a 0.20 mm plate, 4–8 mm covers layers 21–40. In Preview, select the object and click **Show L21–40** to set both layer sliders. Check the first new inner wall and the paths underneath it. The part keeps the same schedule of layer heights.
+
+Try [Post.obj](examples/Post.obj) Z up with four loops and 45% infill from 4 to 8 mm. The first extra wall on layer 21 crosses a gap. Choose **Reinforce layer 20 below…** to open a separate editable one-layer range with 100% infill. Apply it and slice again. On this post the isolated wall warning clears. On the [recessed rail](examples/bolt-rail.obj) even 100% infill on layer 20 leaves a warning. Review each result before deciding what to keep.
+
+```sh
+steps='[{"action":"height-range","value":"4-8:walls=4,infill=45"},{"action":"height-range","value":"3.8-4:infill=100"}]'
+build/engineering-slicer export examples/Post.obj --machine x1c --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true --plate-actions "$steps" -o post-ranges.3mf
+```
+
+Use up to 16 nonoverlapping ranges per copy on a standard fixed-height 0.4 mm X1C SuperTack PLA plate. Z limits stay relative to the bed after transforms. Recheck them after resizing or changing orientation. Changes that leave a range above the part or without a layer center are refused. Remove ranges before cutting, splitting or merging the affected object. Build 315 or later retains ranges in editable projects, workspaces and recovery history. [Live commands](LIVE.md#edit-a-height-range) can apply several changes in one step.
+
 ### Scale several objects together
 
 In Prepare, ⌘-drag a box around two or more parts, then press **S** or choose **Scale** above the bed. Drag a corner, hold Shift for 5% increments, or enter a percentage of the current selection. **X**, **Y** and **Z** set one overall dimension in millimeters. All three dimensions and the spacing between centers scale by the same factor. Each base stays on the bed.

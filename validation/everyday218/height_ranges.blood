@@ -1,0 +1,154 @@
+namespace everyday_acceptance
+
+@derive(Copy,Eq,std.Json)
+struct RangeMoves {inner:u64=0,sparse:u64=0}
+
+@derive(std.Json)
+struct RangeRun {
+    control_sha256:str="",unbacked_sha256:str="",warning_layer:u64=0,span_mm:f64=0.0
+    control:RangeMoves=RangeMoves{},below:RangeMoves=RangeMoves{},reinforced:RangeMoves=RangeMoves{}
+    untouched:u64=0,mcp_identical:bool=false,native_undo_sha256:str="",preview_first:u64=0,preview_last:u64=0
+}
+
+fn post_edits() -> str {
+    r#"[{"action":"height-range","value":"4-8:walls=4,infill=45"},{"action":"height-range","value":"3.8-4:infill=100"}]"#
+}
+
+// Measure the checked archive itself. Count only XY deposit moves with
+// positive relative E under the two selected feature labels.
+fn range_moves(path:str) -> Vec<RangeMoves> needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let rows=Vec.new<RangeMoves>()
+    let feature=""
+    let p=SavedPosition{}
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {rows.push(RangeMoves{});feature="";continue}
+        if rows.is_empty() {continue}
+        if line.starts_with("; FEATURE: ") {feature=line.trim().clone();continue}
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let q=p
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {q.x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {q.y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if e>0.0 && (p.x!=q.x || p.y!=q.y) {
+            let index=rows.len()-1
+            if feature=="; FEATURE: Inner wall" {rows[index].inner+=1}
+            if feature=="; FEATURE: Sparse infill" {rows[index].sparse+=1}
+        }
+        p=q
+    }
+    move rows
+}
+
+fn modifier_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"range-post")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"Post.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/Post.obj")?)?
+    let report=RangeRun{}
+    let control=Vec.new<RangeMoves>()
+    let unbacked=Vec.new<RangeMoves>()
+    for name in ["plain","walls","both"] {
+        let project=std.path.join(dir,"$name-post.3mf")
+        let archive=std.path.join(dir,"$name-post.gcode.3mf")
+        let args=options("export",input)
+        if name!="plain" {
+            args.push("--plate-actions")
+            args.push(if name=="walls" {r#"[{"action":"height-range","value":"4-8:walls=4,infill=45"}]"#} else {post_edits()})
+        }
+        args.push("-o")
+        args.push(project.clone())
+        outcome.reason="The $name height range control could not be exported."
+        if !ready(run(app,move args)?) {return}
+        let c=Case{name:name.clone()}
+        checked(app,project,archive,mut c)?
+        if c.status!="passed" {outcome.reason=c.reason.clone();return}
+        let moves=range_moves(archive)?
+        let checked_post=run(app,["check-project",project.clone(),"--plate","supertack"])?
+        let review=field(checked_post.value,"review")
+        if !ready(checked_post) || !exact(checked_post.value) || moves.len()!=400 {return}
+        if name=="plain" {
+            report.control_sha256=c.program_sha256.clone()
+            if report.control_sha256!="0BE7E993DE5CD5075C6E09C734ACF4B42E37A795F5840586CEF05FC0AB154EE2" {return}
+            control=move moves
+            continue
+        }
+        if name=="walls" {
+            outcome.reason="The first extra wall must flag the unsupported span on layer 21."
+            let issue=warning(field(review,"findings"),"walls")
+            report.unbacked_sha256=c.program_sha256.clone()
+            report.warning_layer=count(issue,"layer")
+            report.span_mm=measure(issue,"measured")
+            if report.warning_layer!=21 || count(issue,"deposit")!=1 || (report.span_mm-4.29).abs()>0.002 {return}
+            unbacked=move moves
+            continue
+        }
+        outcome.reason="The preceding layer must clear the warning and leave the other 379 layers at the control counts."
+        if text(review,"status")!="clear" || c.program_sha256==report.unbacked_sha256 {return}
+        report.control=control[20]
+        report.reinforced=moves[20]
+        report.below=moves[19]
+        if report.control!=(RangeMoves{inner:4,sparse:13}) || report.below!=(RangeMoves{inner:4,sparse:101}) ||
+            report.reinforced!=(RangeMoves{inner:12,sparse:37}) {return}
+        for i in 0..400u64 {
+            if i>=20 && i<40 {
+                if moves[i]!=report.reinforced || unbacked[i]!=report.reinforced || control[i]!=report.control {return}
+            } else {
+                if unbacked[i]!=control[i] {return}
+                if i==19 {continue}
+                if moves[i]!=control[i] {return}
+                report.untouched+=1
+            }
+        }
+        outcome.reason="MCP must export identical height ranges."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"plate_actions":STEPS,"output":"mcp-post.3mf"}}}"#.replace("STEPS",post_edits())
+        if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"mcp-post.3mf"))? {return}
+        report.mcp_identical=true
+        outcome.program_sha256=c.program_sha256.clone()
+        outcome.archive_sha256=c.archive_sha256.clone()
+        outcome.replay=c.replay.clone()
+    }
+    outcome.modifiers=.Some(move report)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"plain-post.3mf"),"modifiers")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_ranges(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.modifiers.clone() else {return}
+    outcome.reason="The overlapping group must fail without changing the live document."
+    let conflict=edit(peer,initial,"atomic",post_edits().replace("3.8-4:","3.8-5:"))
+    if yes(conflict,"ok") || count(conflict,"failed_step")!=2 {return}
+    outcome.reason="The two ranges must be applied in one undo step."
+    let reply=edit(peer,initial,"atomic",post_edits())
+    let changed=field(reply,"state")
+    if !yes(reply,"ok") || count(reply,"completed")!=2 || count(changed,"undo")!=1 || !yes(changed,"dirty") {return}
+    let sliced=replay_layers(peer,changed,400,mut outcome)
+    if text(sliced,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="Preview must select the 20 layers and show the sorted effective overrides."
+    let area=edit(peer,sliced,"layer-view","range=21,40")
+    let page=edit(peer,area,"inspect","1")
+    let ranges=field(field(page,"objects").at(0) ?? .Null,"height_ranges")
+    let first=ranges.at(0) ?? .Null
+    let second=ranges.at(1) ?? .Null
+    result.preview_first=count(area,"layer_floor")
+    result.preview_last=count(area,"layer")
+    if !yes(area,"ok") || result.preview_first!=21 || result.preview_last!=40 || ranges.len()!=2 ||
+        yes(first,"custom_walls") || count(first,"first_layer")!=20 || count(first,"last_layer")!=20 || measure(first,"infill_percent")!=100.0 ||
+        !yes(second,"active") || count(second,"walls")!=4 || measure(second,"infill_percent")!=45.0 {return}
+    outcome.reason="Undo must restore the clean original and replay its program."
+    let undo=edit(peer,area,"undo")
+    if !yes(undo,"ok") || yes(undo,"dirty") || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,undo,400,mut outcome)
+    result.native_undo_sha256=text(restored,"program_sha256")
+    if result.native_undo_sha256!=result.control_sha256 {return}
+    outcome.modifiers=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

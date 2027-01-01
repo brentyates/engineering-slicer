@@ -1,0 +1,177 @@
+namespace engineering_slicer
+
+fn range_draft(r:HeightModifier,index:u64=0) -> ProcessDraft {
+    ProcessDraft{pending:true,modifier:true,index,low:mm3dp(r.low_um.to_f64()/1000.0),high:mm3dp(r.high_um.to_f64()/1000.0),
+        walls:if r.walls==0 {""} else {"${r.walls}"},
+        infill:if r.infill_milli_percent<0 {""} else {mm3dp(r.infill_milli_percent.to_f64()/1000.0)}}
+}
+
+// Use the first free interval containing a printable layer, even if a
+// prior range ends partway through a layer. Never overwrite a neighbor.
+fn new_modifier(d:Desk) -> Option<HeightModifier> {
+    let p=d.plan.parts[d.active]
+    let ranges=p.item.height_ranges
+    if ranges.len()>=16 {return .None}
+    let low=0u64
+    for k in 0..=ranges.len() {
+        let limit=if k==ranges.len() {(p.size.z*1000.0).ceil().to_u64()} else {ranges[k].low_um}
+        let r=HeightModifier{low_um:low,high_um:std.num.min(limit,low+5000),walls:std.num.min(16u64,instance_process(d,d.active).walls+1)}
+        let (first,last)=modifier_layers(d.plan,p.layers,r)
+        if first<=last {return .Some(r)}
+        if k<ranges.len() {low=ranges[k].high_um}
+    }
+    .None
+}
+
+// Offer a single denser supporting layer under a wall count increase.
+// This opens a separate editable draft. Never change the slice implicitly.
+fn below_modifier(d:Desk,i:u64) -> Option<HeightModifier> {
+    let p=d.plan.parts[d.active]
+    let ranges=p.item.height_ranges
+    if ranges.len()>=16 || i>=ranges.len() || ranges[i].walls<=instance_process(d,d.active).walls {return .None}
+    let (first,last)=modifier_layers(d.plan,p.layers,ranges[i])
+    if first<=1 || last<first {return .None}
+    let prev=first-2
+    let top=layer_z(d.plan,prev)
+    let start=if i>0 {ranges[i-1].high_um} else {0u64}
+    let low=std.num.max(start,((top-layer_h(d.plan,prev)).max(0.0)*1000.0).round().to_u64())
+    let high=std.num.min(ranges[i].low_um,(top*1000.0).round().to_u64())
+    let z=modifier_plane(d.plan,prev)
+    if z<low || z>=high || instance_process(d,d.active).infill_percent>=100.0 {return .None}
+    .Some(HeightModifier{low_um:low,high_um:high,infill_milli_percent:100000})
+}
+
+fn modifier_input(f:ProcessDraft) -> str {
+    let prefix=if f.index==0 {""} else {"${f.index}:"}
+    let fields=if f.walls.is_empty() {""} else {"walls=${f.walls}"}
+    if !f.infill.is_empty() {
+        if !fields.is_empty() {fields.push(",")}
+        fields.push("infill=${f.infill}")
+    }
+    "$prefix${f.low}-${f.high}:$fields"
+}
+
+fn modifier_feedback(d:Desk,f:ProcessDraft) -> (str,str) {
+    let prompt="Enter heights in mm, 1–16 loops or 0–100% infill."
+    if f.walls.is_empty() && f.infill.is_empty() {return ("Override wall loops or sparse infill.","")}
+    if f.low.contains(":") || f.high.contains(":") || f.walls.contains(",") || f.infill.contains(",") {return (prompt,"")}
+    let edit=read_modifier(modifier_input(f)) catch {_=>{return (prompt,"")}}
+    let ranges=Vec.new<HeightModifier>()
+    let p=d.plan.parts[d.active]
+    let reason=modifier_update(d.plan,p,edit,mut ranges)
+    let (first,last)=modifier_layers(d.plan,p.layers,edit.range)
+    let caption=if first>last {""} else {if first==last {"Layer $first only"} else {"Layers $first–$last   ·   ${last-first+1} layers"}}
+    (reason.clone(),caption.clone())
+}
+
+fn height_editor_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if !s.draft.pending {
+        if !modifier_allowed(s.d) || multi(s) || document_draft(s) || slice_active(s) || cut_preview_visible(s.d) {return}
+        let n=std.num.parse_u64(a.value) ?? 0
+        let ranges=s.d.board.items[s.d.active].height_ranges
+        if op=="edit-height" && a.value.is_empty() {
+            let .Some(r)=new_modifier(s.d) else {s.notice="Edit an existing range to make room.";return}
+            s.draft=range_draft(r)
+        } else if n>0 && n<=ranges.len() && op=="edit-height" {
+            s.draft=range_draft(ranges[n-1],n)
+        } else if n>0 && op=="height-below" {
+            let .Some(r)=below_modifier(s.d,n-1) else {return}
+            s.draft=range_draft(r)
+            s.draft.below=true
+        } else {return}
+        s.page=2
+        s.revision+=1
+        s.notice="Set heights above the plate in mm"
+        return
+    }
+    match op {
+        "range-low"=>s.draft.low=ellipsis(a.value,12)
+        "range-high"=>s.draft.high=ellipsis(a.value,12)
+        "object-walls"=>s.draft.walls=ellipsis(a.value,12)
+        "object-infill"=>s.draft.infill=ellipsis(a.value,12)
+        "plate-walls"=>s.draft.walls=""
+        "plate-infill"=>s.draft.infill=""
+        "cancel-process"=>{s.draft=ProcessDraft{};s.revision+=1;s.notice="Kept current ranges"}
+        "apply-process"=>{
+            let (reason,_)=modifier_feedback(s.d,s.draft)
+            if !reason.is_empty() {s.notice=reason.clone();return}
+            let value=modifier_input(s.draft)
+            if !(desktop_action(mut s,LiveAction{action:"height-range",value},false) ?? false) {
+                s.notice="Could not apply the range. Check the part and plate."
+            }
+        }
+        _=>s.notice="Apply or cancel this height range first"
+    }
+}
+
+fn height_editor(s:Workbench,mut v:ui.View<WindowAction>) {
+    let f=s.draft
+    let p=instance_process(s.d,s.d.active)
+    let title=if f.below {"Reinforce layer below"} else if f.index==0 {"Add height range"} else {"Edit height range ${f.index}"}
+    sidebar_heading(mut v,"range-title",title)
+    caption(mut v,"range-object","Part ${s.d.active+1}   ·   ${ellipsis(s.d.board.items[s.d.active].name,34)}",13.0,0x364a46)
+    caption(mut v,"range-z","Z above plate   ·   0–${mm3dp(s.d.plan.parts[s.d.active].size.z)} mm",12.0,0x475763)
+    let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0xe9efed,1.0)),color:.Some(ui.Color.from_rgb(0x242b2a,1.0)),
+        pad:ui.Insets.xy(6.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
+    let spec=ui.FieldSpec{w:.Fixed{pt:82.0},h:.Fixed{pt:31.0},style}
+    v.row("bounds",ui.Box{gap:7.0,align:.Center}) {mut v =>
+        caption(mut v,"start","From")
+        v.field("low","Start height in mm",f.low.clone(),spec,|move val| .Command("range-low",move val))
+        caption(mut v,"end","To")
+        v.field("high","End height in mm",f.high.clone(),spec,|move val| .Command("range-high",move val))
+        caption(mut v,"units","mm")
+    }
+    caption(mut v,"rule","Layer centers include From and exclude To.",12.0,0x475763)
+    v.row("range-walls",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"loops","Wall loops")
+        v.spacer("gap",.Fill,.Hug)
+        v.field("walls","Wall loops",f.walls.clone(),spec,|move val| .Command("object-walls",move val))
+        action_button(mut v,"plate-walls","Part · ${p.walls}",f.walls.is_empty())
+    }
+    v.row("range-infill",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"density","Infill %")
+        v.spacer("gap",.Fill,.Hug)
+        v.field("infill","Sparse infill percentage",f.infill.clone(),spec,|move val| .Command("object-infill",move val))
+        action_button(mut v,"plate-infill","Part · ${mm3dp(p.infill_percent)}%",f.infill.is_empty())
+    }
+    caption(mut v,"inherit","Blank fields follow the part settings.",12.0,0x475763)
+    let (error,layers)=modifier_feedback(s.d,f)
+    if !layers.is_empty() {caption(mut v,"affected",layers,13.0,0x00783d)}
+    if !error.is_empty() {proposal_note(mut v,error,"error",0xa52626)}
+    v.row("submit",ui.Box{gap:6.0}) {mut v =>
+        if error.is_empty() {action_button(mut v,"apply-process","Apply range",true)}
+        action_button(mut v,"cancel-process","Cancel")
+    }
+    if f.below {proposal_note(mut v,"Check the first extra wall after slicing. Denser infill below it can reduce unsupported spans.","support",0x805300)}
+}
+
+fn modifier_rows(s:Workbench,mut v:ui.View<WindowAction>) {
+    let d=s.d
+    let p=d.board.items[d.active]
+    let editable=modifier_allowed(d) && !slice_active(s)
+    if !editable && p.height_ranges.is_empty() {return}
+    v.row("height-ranges",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        heading(mut v,"label","HEIGHT RANGES")
+        v.spacer("space",.Fill,.Hug)
+        if editable && new_modifier(d).is_some() {action_button(mut v,"edit-height","Add height range…")}
+    }
+    for row in height_info(d,d.active) {
+        let i=row.number
+        let first=row.first_layer
+        let last=row.last_layer
+        caption(mut v,"range-$i",modifier_text(p.height_ranges[i-1]),13.0,if row.active {0x00783du32} else {0x283832u32})
+        v.row("range-controls-$i",ui.Box{gap:5.0,align:.Center}) {mut v =>
+            if d.preview && !p.print_excluded && first<=last && last<=d.layers.len() {
+                action_button(mut v,"layer-view","Show L$first–$last",row.active,"range=$first,$last")
+            } else {caption(mut v,"layers","L$first–$last",12.0,0x475763)}
+            if editable {
+                action_button(mut v,"edit-height","Edit",false,"$i")
+                action_button(mut v,"height-range","Remove",false,"delete,$i")
+            }
+        }
+        if editable && below_modifier(d,i-1).is_some() {
+            action_button(mut v,"height-below","Reinforce layer ${first-1} below…",false,"$i")
+        }
+    }
+}

@@ -288,6 +288,7 @@ A processed request does not imply that project checks passed.
 | flip-object, flip-linked | From Prepare or the focused `walls` finding in Preview, turn over the selected instance or all linked copies with the same up axis. No value. Use the current revision and target. A linked flip requires at least two copies and rejects mixed up axes. One undo restores all affected copies. Slice and check again. |
 | reset-object-name | Restore the selected instance's source label when `objects[].source_label` is nonempty. No value. Requires Prepare and the current revision and target. |
 | rename-object | Set one selected copy's name in Prepare. Send the current revision and target. Use 1–96 UTF-8 bytes on one line without path separators, control characters or surrounding spaces. |
+| height-range | Set `4-8:walls=4,infill=45` on one selected copy. Replace range 1 with `1:3-6:walls=3`, remove it with `delete,1` or remove all with `clear`. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
 | merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
@@ -519,6 +520,23 @@ Read `layer_fans` in live inspection, `stats.layer_fans` in the estimate or `x1c
 For a timed Preview, `layer_seconds[0]` is layer 1. Add the array to `non_layer_seconds` to recover `estimated_seconds`. The layer clock includes approach motion and waits within layer boundaries. The feature clock groups the same duration by activity. Do not add the two clocks together. The preparation category can include approach inside the first layer.
 
 Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_layer_seconds`. For a checked X1C archive use `inspect` with `x1c_audit` set to true. Compare `x1c_audit.program_sha256` with the current check before comparing its `layer_seconds`, `non_layer_seconds` and `estimated_total_seconds`. An empty array indicates unavailable timing.
+
+## Edit a height range
+
+Select one unlocked, printable part and inspect its current target, revision and `objects[].height_ranges`. Each row has a one-based `number` in ascending Z order, `low_mm`, `high_mm`, inclusive `first_layer` and `last_layer`, effective `walls` and `infill_percent`, `custom_walls` and `custom_infill`. In Preview, `active` follows the upper layer slider. The part's ordinary settings remain under `process`.
+
+Use `height-range` to add or replace settings for a band. Supply heights in mm with up to three decimal places. The low limit includes the layer center and the high limit excludes it. Enter 1–16 wall loops or 0–100% infill. A missing field inherits from the part, including when replacing a range. Zero infill explicitly disables sparse fill. Existing ranges shift in the list when a lower range is inserted. Inspect again before editing by number.
+
+For the [post example](README.md#reinforce-a-height-range), send this array as the JSON string value of `atomic`, or review it first as a proposal. For offline commands use `--plate-actions` or the MCP `plate_actions` array.
+
+```json
+[
+  {"action":"height-range","value":"4-8:walls=4,infill=45"},
+  {"action":"height-range","value":"3.8-4:infill=100"}
+]
+```
+
+The second row entered becomes range 1. The entire group fails if the ranges overlap. After slicing at 0.20 mm, use `layer-view` with `range=21,40` to inspect the extra walls, then `range=20,21` to inspect the transition. Recheck warnings. Keep modified projects separate from Studio reference comparisons.
 
 ## Paint exterior seams
 

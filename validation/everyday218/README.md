@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 314 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 315 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v76`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-three fixture cases. With `--headless`, twenty-seven additional cases run for a total of 71.
+The runner reports one JSON record with corpus version `everyday218/v77`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-four fixture cases. With `--headless`, twenty-seven additional cases run for a total of 72.
 
 | Case | Pass condition |
 |---|---|
@@ -933,9 +933,21 @@ Read `cases[67].speed_review` for the two file exports, independent archive scan
 
 The MCP and CLI editable files must match byte for byte. With `--headless`, repeat the preference on the open control, compare its program digest, then visit the outside seam on layer 100. Verify the two connected triangles and the plate-space start (120.21, 120.21) mm. Undo, verify the original clean input and replay the original program. Read `cases[70].painted_seams`.
 
+### Reinforce a post by height
+
+[Case 72](height_ranges.blood) checks the [editable Post example](../../README.md#reinforce-a-height-range) with no overrides, four walls and 45% sparse infill on layers 21–40, then a separate 100% infill override on layer 20. Read the checked printer archives independently. For each layer count positive extrusion moves with XY motion under the inner wall and sparse infill labels.
+
+| Layers | Control inner / sparse | Modified inner / sparse |
+|---|---|---|
+| 20 | 4 / 13 | 4 / 101 |
+| 21–40 | 4 / 13 | 12 / 37 |
+| Other 379 | Per-layer control | Must match control counts |
+
+Check the isolated inner wall warning on layer 21, deposit 1, before the second range. Require a clear review afterward. Compare CLI and MCP editable files byte for byte. With `--headless`, refuse a deliberately overlapping pair, apply the valid pair as one group, slice, check the program hash, select layers 21–40 and verify both sorted range records. Undo must restore the clean source input and original program. Read `cases[71].modifiers`.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 71 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 72 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

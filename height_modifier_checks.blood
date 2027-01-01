@@ -1,0 +1,210 @@
+namespace engineering_slicer
+
+test "height ranges change only selected layers and part despite alternating print order" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"height-range","4-8:walls=4,infill=45")?
+        assert move_fixture(mut s,"height-range","3.8-4:infill=100")?
+        slice_plate(mut s.d)?
+        assert s.d.layers.len()==400
+        let rows=height_info(s.d,0)
+        assert rows.len()==2 && rows[0].first_layer==20 && rows[0].last_layer==20
+        assert rows[1].first_layer==21 && rows[1].last_layer==40
+        assert height_info(s.d,1).is_empty()
+        for i in 18..42u64 {
+            let sparse=Vec.filled<u64>(2,0u64)
+            for obj in s.d.layers[i].objects {
+                let loops=0u64
+                for stroke in obj.lines {
+                    if stroke.seam && (stroke.kind==.Inner || stroke.kind==.Wall) {loops+=1}
+                    if stroke.kind==.Core {sparse[obj.part]+=1}
+                }
+                assert loops==(if obj.part==0 && i>=20 && i<40 {4u64} else {2u64})
+            }
+            if i>=20 && i<40 {assert sparse[0]>sparse[1]}
+            if i<19 || i>=40 {assert sparse[0]==sparse[1]}
+        }
+        assert layer_view(mut s.d,"range=21,40")
+        assert height_info(s.d,0)[1].active && !height_info(s.d,0)[0].active
+        assert s.d.range_view.floor==21 && s.d.current==39
+    }
+}
+
+test "height ranges follow layer midpoints through 016 020 and 024 layer schedules" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for h in ["0.16","0.20","0.24"] {
+            let f="examples/Post.obj"
+            let d=workspace_for(f,arguments(["studio",f.clone(),"--machine","x1c","--orientation","z","--plate","supertack","--layer",h.clone()])?)?
+            assert set_modifier(mut d,"0.1-0.28:walls=3")?
+            assert set_modifier(mut d,"0.28-1.4:infill=0")?
+            let rows=height_info(d,0)
+            assert rows[0].first_layer==1 && rows[0].last_layer==1 && rows[1].first_layer==2
+            let last=if h=="0.16" {8u64} else if h=="0.20" {7u64} else {6u64}
+            assert rows[1].last_layer==last
+            assert rows[1].infill_percent==0.0 && rows[1].custom_infill && !rows[1].custom_walls
+            assert modifier_at(d.board.items[0],1400).is_none()
+        }
+    }
+}
+
+test "height ranges reject invalid missed overlapping or stale intervals before changing the document" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        for raw in ["","1-:walls=3","1-2:","1-2:walls=0","0-0:walls=3","5-3:infill=1","1-2:infill=nan",
+                    "1-2:infill=100.001","2-5:infill=1,walls=2,walls=3","1-3:infill=20,","-1-2:walls=4",
+                    "1.0001-3:walls=1","1-3:walls=17","1-3:infill=-1","1-3:foo=1","1-3:walls=3:","delete,0","clear,1"] {
+            let parsed:Option<ModifierEdit>=try read_modifier(raw)
+            assert parsed.is_none()
+        }
+        assert move_fixture(mut s,"height-range","4-8:walls=4")?
+        let original=input_identity(s.d)
+        for raw in ["3-4.001:walls=3","4-8:walls=3","0-0.1:walls=4","79-81:walls=3","2:4-8:walls=2","delete,2"] {
+            let bad:Option<bool>=try set_modifier(mut s.d,raw)
+            assert !(bad ?? false)
+            assert input_identity(s.d)==original && s.d.undo.len()==1
+        }
+        for i in 8..23u64 {assert set_modifier(mut s.d,"$i-${i+1}:walls=3")?}
+        assert s.d.board.items[0].height_ranges.len()==16
+        let extra:Option<bool>=try set_modifier(mut s.d,"23-24:walls=3")
+        assert extra.is_none() && new_modifier(s.d).is_none()
+        s.d.board.items[0].edit_locked=true
+        assert !set_modifier(mut s.d,"clear")?
+    }
+}
+
+test "height ranges keep per field inheritance and undo a replacement as one edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"height-range","4-8:walls=5")?
+        assert move_fixture(mut s,"height-range","8-9:infill=0")?
+        assert move_fixture(mut s,"object-process","walls=3,infill=27.5")?
+        let before=height_info(s.d,0)
+        assert (before[0].infill_percent-27.5).abs()<1e-9 && !before[0].custom_infill
+        assert before[1].walls==3 && before[1].infill_percent==0.0
+        assert move_fixture(mut s,"height-range","2:1.5-3:walls=2,infill=40.625")?
+        let after=height_info(s.d,0)
+        assert after[0].infill_percent==40.625 && after[1].walls==5
+        assert move_fixture(mut s,"undo")? && std.json.encode(height_info(s.d,0))==std.json.encode(before)
+        assert move_fixture(mut s,"redo")? && std.json.encode(height_info(s.d,0))==std.json.encode(after)
+        assert move_fixture(mut s,"height-range","delete,1")? && height_info(s.d,0).len()==1
+        assert move_fixture(mut s,"height-range","clear")? && height_info(s.d,0).is_empty()
+        assert instance_process(s.d,0).walls==3
+    }
+}
+
+test "height ranges preserve versioned project workspace and recovery and refuse topology loss" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        let prior=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert paint_seam(mut s.d,"prefer,5")?
+        assert set_modifier(mut s.d,"4-8:walls=4,infill=45")?
+        let hash=input_identity(s.d)
+        assert !can_cut(s.d) && shell_result(mut s.d,"split-objects","1").contains("Clear height ranges")
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert project_info(zip.Archive.from_bytes(bytes)?)?.version==9
+        validate_editable_save(bytes,.Some(save_plate(s.d)))?
+        let restored=decode_board("ranges.3mf",bytes)?
+        assert restored.items[0].height_ranges==s.d.board.items[0].height_ranges && restored.items[0].seam_paint.len()==2
+        history(mut s.d,true,2)?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==prior
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==9
+        let d=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
+        history(mut d,false,2)?
+        assert input_identity(d)==hash
+        copy.header.version=8
+        let older:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert older.is_none()
+        history(mut s.d,false,2)?
+        assert move_fixture(mut s,"plate-multiply","2:1")?
+        let .Some(payload)=plates_copy(s) else {assert false;return}
+        let saved=decode_plates(encode_plates(payload)?)?
+        assert saved.desks[1].board.items[1].height_ranges==restored.items[0].height_ranges
+    }
+}
+
+test "height ranges share a single atomic revision and reject partial groups on overlap or Pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        let prior=input_identity(s.d)
+        let steps=r#"[{"action":"height-range","value":"4-8:walls=4,infill=45"},{"action":"height-range","value":"3.8-4:infill=100"}]"#
+        let bad=atomic_test_request(s,steps.replace("3.8-4:","3.8-5:"))
+        assert !live_ok(atomic_reply(mut s,bad)) && s.d.undo.is_empty() && input_identity(s.d)==prior
+        let request=atomic_test_request(s,steps)
+        s.connected=false
+        assert !live_ok(atomic_reply(mut s,request))
+        s.connected=true
+        assert live_ok(atomic_reply(mut s,request))
+        assert s.revision==request.revision+1 && s.d.undo.len()==1 && height_info(s.d,0).len()==2
+        assert !live_ok(atomic_reply(mut s,request)) && inspect_live(s,1).contains(r#""first_layer":21"#)
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==prior
+    }
+}
+
+test "height ranges open in native Objects and offer a separate reversible layer below" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1080.0f32,1440.0f32] {
+            let s=repeat_fixture("examples/Post.obj")?
+            s.page=2
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1024,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let work=workspace_root().child("work")
+            let settings=work.child("settings")
+            assert scene.rect_of(settings.child("height-ranges").child("-edit-height-")).is_some()
+            window_command(mut s,LiveAction{action:"open-context",value:"1,610,401",revision:s.revision})
+            let row=context_row(s.context,"edit-height")
+            assert s.context.open && row>0
+            window_command(mut s,LiveAction{action:"context-pick",value:"$row"})
+            assert s.draft.pending && s.draft.modifier && s.page==2 && document_draft(s)
+            let editor=work.child("height-editor")
+            let prior=input_identity(s.d)
+            assert !desktop_action(mut s,LiveAction{action:"height-range",value:"2-3:infill=0",revision:s.revision},true)?
+            assert input_identity(s.d)==prior
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let low=editor.child("bounds").child("low")
+            let .Some(box)=scene.rect_of(low) else {assert false;return}
+            assert box.y>38.0 && box.x+box.w<=366.0
+            scene.input(mut s,.Focus{id:low})
+            scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+            scene.input(mut s,.Key{key:.Char{ch:'4'}})
+            assert s.events.len()==1 && s.events[0].value=="4"
+            let input=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,input)
+            window_command(mut s,LiveAction{action:"range-high",value:"8"})
+            window_command(mut s,LiveAction{action:"object-walls",value:"4"})
+            window_command(mut s,LiveAction{action:"object-infill",value:"45"})
+            assert modifier_input(s.draft)=="4-8:walls=4,infill=45"
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(apply)=scene.rect_of(editor.child("submit").child("-apply-process-")) else {assert false;return}
+            assert apply.y+apply.h<720.0
+            scene.input(mut s,.Down{x:apply.x+5.0,y:apply.y+5.0})
+            scene.input(mut s,.Up{x:apply.x+5.0,y:apply.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="apply-process"
+            let commit=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,commit)
+            assert !s.draft.pending && s.d.undo.len()==1 && height_info(s.d,0)[0].first_layer==21
+            window_command(mut s,LiveAction{action:"height-below",value:"1"})
+            assert s.draft.below && modifier_input(s.draft)=="3.8-4:infill=100"
+            window_command(mut s,LiveAction{action:"cancel-process"})
+            assert !s.draft.pending && s.d.undo.len()==1
+            window_command(mut s,LiveAction{action:"height-below",value:"1"})
+            window_command(mut s,LiveAction{action:"apply-process"})
+            assert !s.draft.pending && s.d.undo.len()==2 && below_modifier(s.d,1).is_none()
+            let rows=height_info(s.d,0)
+            assert rows[0].infill_percent==100.0 && rows[0].first_layer==20 && rows[0].last_layer==20
+            slice_plate(mut s.d)?
+            assert s.d.layers[19].objects[0].lines.len()>s.d.layers[18].objects[0].lines.len()
+            window_command(mut s,LiveAction{action:"layer-view",value:"range=21,40"})
+            assert s.d.current==39 && s.d.range_view.floor==21 && height_info(s.d,0)[1].active
+            assert move_fixture(mut s,"undo")? && height_info(s.d,0).len()==1
+            assert move_fixture(mut s,"undo")? && input_identity(s.d)==prior
+        }
+    }
+}

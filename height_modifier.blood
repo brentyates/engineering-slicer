@@ -1,0 +1,174 @@
+namespace engineering_slicer
+
+// Build-space intervals are half-open in Z. Store whole microns and
+// thousandths of a percent to preserve typed boundaries on round trips.
+// Zero wall loops and negative infill mean inherit from the part.
+@derive(Copy,Eq,std.Json)
+struct HeightModifier {low_um:u64=0,high_um:u64=0,walls:u64=0,infill_milli_percent:i64= -1}
+
+struct ModifierEdit {index:u64=0,remove:bool=false,range:HeightModifier=HeightModifier{}}
+
+fn modifier_value(raw:str,limit:f64) -> u64 fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>8 || raw.starts_with(".") || raw.ends_with(".") {fail std.Malformed{at:0}}
+    let dot=false
+    let decimals=0u64
+    for c in std.bytes.of_str(raw) {
+        if c==46 && !dot {dot=true;continue}
+        if c<48 || c>57 {fail std.Malformed{at:0}}
+        if dot {decimals+=1}
+    }
+    let x=std.num.parse_f64(raw)?
+    if decimals>3 || !(x>=0.0 && x<=limit) {fail std.Malformed{at:0}}
+    (x*1000.0).round().to_u64()
+}
+
+fn modifier_id(value:str) -> u64 fails {std.Malformed} {
+    let n=std.num.parse_u64(value) ?? 0
+    if n==0 || n>16 || "$n"!=value {fail std.Malformed{at:0}}
+    n
+}
+
+fn valid_modifier(r:HeightModifier) -> bool {
+    r.high_um>r.low_um && r.high_um<=256000 && r.walls<=16 &&
+        r.infill_milli_percent>= -1 && r.infill_milli_percent<=100000 && (r.walls>0 || r.infill_milli_percent>=0)
+}
+
+fn read_modifier(value:str) -> ModifierEdit fails {std.Malformed} {
+    if value=="clear" {return ModifierEdit{remove:true}}
+    if value.starts_with("delete,") {return ModifierEdit{index:modifier_id(value[7..])?,remove:true}}
+    if value.len()>96 || value.ends_with(":") || value.ends_with(",") {fail std.Malformed{at:0}}
+    let pieces=value.split(":")
+    if pieces.len()!=2 && pieces.len()!=3 {fail std.Malformed{at:0}}
+    let index=if pieces.len()==3 {modifier_id(pieces[0])?} else {0u64}
+    let section=pieces[pieces.len()-2]
+    let ends=section.split("-")
+    if ends.len()!=2 || section.ends_with("-") {fail std.Malformed{at:0}}
+    let r=HeightModifier{low_um:modifier_value(ends[0],256.0)?,high_um:modifier_value(ends[1],256.0)?}
+    let opts=pieces[pieces.len()-1]
+    if opts.starts_with(",") || opts.contains(",,") {fail std.Malformed{at:0}}
+    for entry in opts.split(",") {
+        if entry.starts_with("walls=") && r.walls==0 {r.walls=modifier_id(entry[6..])?}
+        else if entry.starts_with("infill=") && r.infill_milli_percent<0 {
+            r.infill_milli_percent=modifier_value(entry[7..],100.0)?.to_i64()
+        } else {fail std.Malformed{at:0}}
+    }
+    if !valid_modifier(r) {fail std.Malformed{at:0}}
+    ModifierEdit{index,range:r}
+}
+
+fn modifier_plane(plan:Plan,i:u64) -> u64 {
+    ((layer_z(plan,i)-layer_h(plan,i)*0.5)*1000.0).round().to_u64()
+}
+
+fn modifier_bound(plan:Plan,layers:u64,um:u64) -> u64 {
+    let low=0u64
+    let high=layers
+    while low<high {
+        let mid=(low+high)/2
+        if modifier_plane(plan,mid)<um {low=mid+1} else {high=mid}
+    }
+    low
+}
+
+fn modifier_layers(plan:Plan,layers:u64,r:HeightModifier) -> (u64,u64) {
+    (modifier_bound(plan,layers,r.low_um)+1,modifier_bound(plan,layers,r.high_um))
+}
+
+fn modifier_problem(plan:Plan,p:Placement,ranges:[HeightModifier]) -> str {
+    if ranges.len()>16 {return "Use up to 16 height ranges per object."}
+    let end=0u64
+    for r in ranges {
+        if !valid_modifier(r) {return "Enter an increasing range with walls or infill."}
+        if r.low_um<end {return "Height ranges overlap. Edit the existing range or move a boundary."}
+        end=r.high_um
+        if end.to_f64()>(p.size.z*1000.0).ceil() {return "End the range at or below ${mm3dp(p.size.z)} mm."}
+        let (first,last)=modifier_layers(plan,p.layers,r)
+        if first>last {return "This range misses all layer centers. Widen it or change the layer height."}
+    }
+    ""
+}
+
+fn modifier_at(p:Piece,z:u64) -> Option<HeightModifier> {
+    for r in p.height_ranges {
+        if z<r.low_um {break}
+        if z<r.high_um {return .Some(r)}
+    }
+    .None
+}
+
+fn apply_modifier(mut job:Job,r:HeightModifier) {
+    if r.walls>0 {job.walls=r.walls}
+    if r.infill_milli_percent>=0 {job.density=r.infill_milli_percent.to_f64()/100000.0}
+}
+
+fn modifier_text(r:HeightModifier) -> str {
+    let w=if r.walls==0 {"Part"} else {"${r.walls}"}
+    let f=if r.infill_milli_percent<0 {"Part"} else {"${mm3dp(r.infill_milli_percent.to_f64()/1000.0)}%"}
+    "${mm3dp(r.low_um.to_f64()/1000.0)}–${mm3dp(r.high_um.to_f64()/1000.0)} mm · W $w · I $f"
+}
+
+fn modifier_update(plan:Plan,p:Placement,request:ModifierEdit,mut out:Vec<HeightModifier>) -> str {
+    let prior=p.item.height_ranges
+    if request.index>prior.len() {return "Choose an existing height range."}
+    if request.remove && request.index==0 {
+        if prior.is_empty() {return "No ranges to clear."}
+        return ""
+    }
+    let added=request.remove
+    for i in 0..prior.len() {
+        if i+1==request.index {continue}
+        if !added && request.range.low_um<prior[i].low_um {out.push(request.range);added=true}
+        out.push(prior[i])
+    }
+    if !added {out.push(request.range)}
+    if out==prior {return "No change to this range."}
+    modifier_problem(plan,p,out)
+}
+
+fn modifier_allowed(d:Desk) -> bool {
+    d.active<d.plan.parts.len() && ordinary_grid_job(d.job) && !d.plan.tools.preview_only && d.plan.band.blocks==0 &&
+        !d.board.items[d.active].edit_locked && !d.board.items[d.active].print_excluded
+}
+
+fn set_modifier(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !modifier_allowed(d) {return false}
+    let request=read_modifier(value)?
+    let ranges=Vec.new<HeightModifier>()
+    let i=d.active
+    let error=modifier_update(d.plan,d.plan.parts[i],request,mut ranges)
+    if !error.is_empty() {reject(error)?}
+    let state=snapshot(d)
+    state.items[i].height_ranges=move ranges
+    let name=if request.remove {"Removed height range"} else {modifier_text(request.range)}
+    apply_change(mut d,move state,"Part ${i+1} · $name",true)?
+    true
+}
+
+fn modifier_error(d:Desk,value:str) -> str {
+    if !modifier_allowed(d) {return "Choose an unlocked printable object on a standard X1C SuperTack plate."}
+    let request=read_modifier(value) catch {_=>{return "Use 4-8:walls=4,infill=35, delete,1 or clear."}}
+    let ranges=Vec.new<HeightModifier>()
+    let detail=modifier_update(d.plan,d.plan.parts[d.active],request,mut ranges)
+    if detail.is_empty() {"Select one object and finish other edits first."} else {detail.clone()}
+}
+
+@derive(std.Json)
+struct HeightRangeInfo {
+    number:u64,low_mm:f64,high_mm:f64,first_layer:u64,last_layer:u64
+    walls:u64,infill_percent:f64,custom_walls:bool,custom_infill:bool,active:bool
+}
+
+fn height_info(d:Desk,i:u64) -> Vec<HeightRangeInfo> {
+    let rows=Vec.new<HeightRangeInfo>()
+    let part=d.plan.parts[i]
+    let process=instance_process(d,i)
+    for r in part.item.height_ranges {
+        let (first,last)=modifier_layers(d.plan,part.layers,r)
+        rows.push(HeightRangeInfo{number:rows.len()+1,low_mm:r.low_um.to_f64()/1000.0,high_mm:r.high_um.to_f64()/1000.0,
+            first_layer:first,last_layer:last,custom_walls:r.walls>0,custom_infill:r.infill_milli_percent>=0,
+            active:d.preview && !part.item.print_excluded && d.current+1>=first && d.current+1<=last,
+            walls:if r.walls>0 {r.walls} else {process.walls},
+            infill_percent:if r.infill_milli_percent>=0 {r.infill_milli_percent.to_f64()/1000.0} else {process.infill_percent}})
+    }
+    move rows
+}
