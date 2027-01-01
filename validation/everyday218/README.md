@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 306 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 307 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v68`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
+The runner reports one JSON record with corpus version `everyday218/v69`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
 
 | Case | Pass condition |
 |---|---|
@@ -583,7 +583,9 @@ The [native independent plate checks and undo](plates.blood) case reopens the tw
 
 **Duplicate plate** must open a separate target with the same input and no inherited preview, approval or history. A rename addressed to the original target at the current revision must fail. The runner names the copy **Équerre**, sets elephant foot compensation to zero, then slices and checks the copy. Its input and program digests must differ from the original. The runner moves the copy to position 1 and selects the original at position 2. Each target must follow its plate through reordering and retain its own checked preview and history.
 
-The runner returns to the copy and undoes its compensation edit. Only the copy must lose approval. Its input must match the original again, with one redo available. The final switch must restore the original checked program and two undo steps. Read `plates` on case 24 (zero-based) for both input and program digests, history depths and stale target rejection. This live case sends no save or export commands.
+The runner deletes the checked copy from position 1. The original must keep its target, history and preview at its new position. A deletion using the old copy target and current revision must fail. Plate undo must restore both rows exactly, including the edited copy’s independent approved program. Read `cases[24].plates.deleted_checked_plate`, `deleted_target_rejected` and `restored_checked_plate`.
+
+The runner then undoes the compensation edit on the restored copy. Only the copy must lose approval. Its input must match the original again, with one redo available. The final switch must restore the original checked program and two undo steps. Read `plates` on case 24 (zero-based) for both input and program digests, history depths and stale target rejection. This live case sends no save or export commands.
 
 ### Move linked posts between plates
 

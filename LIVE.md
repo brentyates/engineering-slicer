@@ -86,7 +86,9 @@ Read `recovery` on the live state. During `pending` or `invalid` the app accepts
 
 Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and up to 12 editable plates in a [workspace](README.md#work-with-several-plates).
 
-Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-from-selection`, `plate-copy`, `plate-select`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
+Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-from-selection`, `plate-copy`, `plate-select`, `plate-delete`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
+
+For a requested removal, inspect `plate_delete_problem` and the plate name. Use `plate-delete` with the exact current `plate_number` as a string, plus the target and revision. This edits the live workspace immediately. Confirm `deleted_plates` increased and inspect the new target. When `undo_plate_deletion` is true, `plate-undo` restores the removed plate and switches to its original target. A durable workspace save clears the list history. The numeric suffix of a target can exceed 12 even though there are at most 12 tabs. Never derive a target from a position.
 
 * `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
 * `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
@@ -244,7 +246,8 @@ A processed request does not imply that project checks passed.
 | plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
 | plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
-| plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
+| plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Rename also works in a one-tab workspace. |
+| plate-delete | Remove the active workspace plate by current one-based position. The last remaining plate and plates with locked objects are protected. |
 | plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Check `undo_with_plate` and `redo_with_plate` before undo or redo. |
 | open, add, plate-add | Local CLI only. Pass a file path. Open accepts .esplates and refuses to replace unsaved edits. Use plate-add for a separate model or 3MF tab. Studio multi-plate choice stays with the user. |
 | make-independent | Select a single linked instance in Prepare first. Supply its current one-based object number as the value. This forks that mesh in one undo step. Recheck after applying. |

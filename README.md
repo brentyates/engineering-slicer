@@ -260,9 +260,19 @@ Open a model, then choose **Plates** in the top bar. **Duplicate plate** starts 
 
 Click a tab to return to its camera, layer, settings and undo history. A star marks changes and a check mark means the offline check passed. Review any warnings on that plate. Choose **Rename**, **Move left** or **Move right** to organize the tabs. **Undo plate change** reverses the latest unsaved list change. You can undo adding a plate only while its edit history is untouched.
 
-**Save project** writes one editable 3MF for a single plate or an Engineering Slicer `.esplates` workspace for 2–12 plates. **Save plate as 3MF…** makes a separate editable copy and leaves workspace changes unsaved. Export applies to the active checked plate. Reopen a workspace with **Open** or `engineering-slicer studio FILE.esplates`. It restores the active tab, order, names, parts, settings and per-plate edit histories. Slice and check again after opening.
+**Save project** writes an editable 3MF for a standalone plate or an Engineering Slicer `.esplates` file for a workspace with up to 12 plates. **Save plate as 3MF…** makes a separate editable copy and leaves workspace changes unsaved. Export applies to the active checked plate. Reopen a workspace with **Open** or `engineering-slicer studio FILE.esplates`. It restores the active tab, order, names, parts, settings and per-plate edit histories. Slice and check again after opening.
 
 Workspaces support ordinary single-spool X1C 0.4 mm plates in slot 1. The file is limited to 160 MiB total, with the recovery limits per plate. Workspace saves and recovery require every retained edit to fit. Imported custom scripts, protected Studio settings, experimental jobs and multi-slot history can prevent saving. In that case keep the window open and save individual 3MF copies. Studio cannot open the workspace format.
+
+### Delete or restore a plate
+
+Choose **Plates** and select the tab. Choose **Delete…**, review the plate name and object count, then choose **Delete plate** or press Escape to cancel. The next tab becomes active, or the previous one if you delete the last tab in the row. Keep at least one plate. Unlock any locked objects before deleting their plate.
+
+Use **Restore plate** to bring back the tab at its original position with its settings, camera, edits, result mark and checked preview. This uses plate-list undo, separate from object undo. Undo later list changes first. Restore before adding and editing another tab, since an edited addition can block list undo. Up to 12 deleted tabs stay in memory until you restore them, save the workspace successfully or leave the document.
+
+Saved and recovered workspaces contain only the remaining plates. If a move involved a deleted tab, restore that tab to undo the move. Saving drops the paired undo steps that would require a missing plate and any earlier history you could reach only through those steps. Later independent edits remain available. A separate 3MF copy leaves the workspace undo history intact.
+
+A single remaining tab keeps its name and edit history in an `.esplates` file. This one-tab format requires Build 307 or later. Use **Save plate as 3MF…** for a standalone copy. Multi-plate files retain their existing format.
 
 ### Slice and review a workspace
 

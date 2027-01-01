@@ -8,8 +8,9 @@ struct ParkedPlate {
     page:u64=0,tab:u64=0,review_id:str="",review_page:u64=0,openings:OpeningBrowser=OpeningBrowser{}
 }
 struct PlateRow {id:u64,name:str,marked:bool=false}
-struct PlateChange {op:str,id:u64,prior:u64=0,name:str=""}
+struct PlateChange {op:str,id:u64,prior:u64=0,name:str="",marked:bool=false,started:bool=false}
 struct PlateBook {
+    retired:Vec<ParkedPlate>=[],last_key:u64=1
     results:bool=false,result_center:u64=0
     destination:u64=0,links:Vec<PlateLink>=[]
     rows:Vec<PlateRow>=[],parked:Vec<ParkedPlate>=[],changes:Vec<PlateChange>=[]
@@ -17,6 +18,7 @@ struct PlateBook {
     sources:Vec<str>=[],recovered:bool=false
 }
 
+fn workspace_open(s:Workbench) -> bool {!s.plates.rows.is_empty()}
 fn plate_count(s:Workbench) -> u64 {std.num.max(1u64,s.plates.rows.len())}
 fn current_plate(s:Workbench) -> u64 {s.plates.active+1}
 fn plate_key(s:Workbench,n:u64) -> u64 {
@@ -48,7 +50,7 @@ fn workspace_dirty(s:Workbench) -> bool {
     false
 }
 
-fn plate_commands() -> Vec<str> {["plate-send","plate-move","plate-select","plate-copy","plate-from-selection","plate-order","plate-rename","plate-undo"]}
+fn plate_commands() -> Vec<str> {["plate-delete","plate-send","plate-move","plate-select","plate-copy","plate-from-selection","plate-order","plate-rename","plate-undo"]}
 
 fn clear_plate_tools(mut s:Workbench) {
     s.group.clear()
@@ -122,15 +124,18 @@ fn reorder_plate(mut s:Workbench,from:u64,to:u64) {
 fn insert_plate(mut s:Workbench,move d:Desk) -> bool {
     let n=plate_count(s)
     if n>=PLATE_LIMIT || !d.choice.bytes.is_empty() || !can_store_plate(d) || !can_store_plate(s.d) {return false}
-    if n==1 {
+    let started= !workspace_open(s)
+    let id=std.num.max(n,s.plates.last_key)+1
+    if id>4294967295 || s.plates.changes.len()>=256 {return false}
+    s.plates.last_key=id
+    if started {
         commit_first_plate(mut s.d)
         if !s.project_path.is_empty() {s.plates.sources.push(s.project_path.clone())}
         s.plates.rows.push(PlateRow{id:1,name:"Plate 1"})
         if s.dirty && s.saved_step==s.d.mark.number {s.saved_step=std.u64.MAX}
     }
-    let id=n+1
     let row=PlateRow{id,name:"Plate $id"}
-    s.plates.changes.push(PlateChange{op:"add",id,prior:current_plate(s)})
+    s.plates.changes.push(PlateChange{op:"add",id,prior:current_plate(s),started})
     s.plates.rows.push(move row)
     let saved=d.mark.number
     activate_plate(mut s,ParkedPlate{id,d:move d,saved},n)
@@ -167,6 +172,7 @@ fn can_undo_plate(s:Workbench) -> bool {
 fn undo_plate_change(mut s:Workbench) -> bool {
     if !can_undo_plate(s) {return false}
     let last=s.plates.changes[s.plates.changes.len()-1].clone()
+    if last.op=="delete" {return restore_deleted_plate(mut s,last)}
     let i=0u64
     while i<s.plates.rows.len() && s.plates.rows[i].id!=last.id {i+=1}
     if i==s.plates.rows.len() {return false}
@@ -176,7 +182,7 @@ fn undo_plate_change(mut s:Workbench) -> bool {
         while k<s.plates.parked.len() && s.plates.parked[k].id!=last.id {k+=1}
         let _=s.plates.parked.remove(k) ?? {return false}
         let _=s.plates.rows.remove(i) ?? {return false}
-        if s.plates.rows.len()==1 {s.plates.rows.clear();s.plates.sources.clear()}
+        if last.started {s.plates.rows.clear();s.plates.sources.clear()}
     } else if last.op=="rename" {s.plates.rows[i].name=last.name.clone()}
     else {reorder_plate(mut s,i,last.prior)}
     s.plates.changes.truncate(s.plates.changes.len()-1)
@@ -189,7 +195,10 @@ fn plate_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Std
     if op=="plate-send" || op=="plate-move" {return transfer_action(mut s,a,ai)?}
     let n=std.num.parse_u64(a.value) ?? 0
     let i=s.plates.active
-    if op=="plate-select" {
+    let removed=if op=="plate-delete" {workspace_plate_label(s,i+1)} else {""}
+    if op=="plate-delete" {
+        if a.value!="${i+1}" || !delete_active_plate(mut s) {return false}
+    } else if op=="plate-select" {
         if !switch_plate(mut s,n) {return false}
     } else if op=="plate-from-selection" {
         if !plate_from_selection(mut s,a.value) {return false}
@@ -198,7 +207,7 @@ fn plate_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Std
     } else if op=="plate-undo" {
         if !a.value.is_empty() || !undo_plate_change(mut s) {return false}
     } else {
-        if plate_count(s)<2 || s.plates.changes.len()>=256 {return false}
+        if !workspace_open(s) || s.plates.changes.len()>=256 {return false}
         let id=plate_key(s,i+1)
         if op=="plate-rename" {
             if !valid_plate_name(a.value) || s.plates.rows[i].name==a.value {return false}
@@ -216,6 +225,7 @@ fn plate_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Std
     let label=workspace_plate_label(s,current_plate(s))
     s.notice=match op {
         "plate-from-selection"=>"Copied selection to $label   ·   Original plate kept"
+        "plate-delete"=>"Deleted $removed   ·   Undo plate before saving"
         "plate-copy"=>"Duplicated plate   ·   $label"
         "plate-order"=>"Moved $label to position $n"
         "plate-rename"=>"Renamed plate   ·   $label"
