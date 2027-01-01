@@ -1,0 +1,170 @@
+namespace engineering_slicer
+
+// Counts and measurements refer to the named check. A zero part, layer,
+// or deposit means there is no verified locator at that resolution.
+@derive(std.Json)
+struct ReviewFinding {
+    id:str, severity:str, source:str, title:str, detail:str
+    feature:str="", part:u64=0,layer:u64=0,deposit:u64=0,index:u64=0,count:u64=1
+    measured:Option<f64>=.None,limit:Option<f64>=.None,unit:str=""
+}
+
+@derive(std.Json)
+struct ReviewQueue {
+    status:str="unchecked", blocked:u64=0, warnings:u64=0, unknown:u64=0
+    findings:Vec<ReviewFinding>=[]
+}
+
+fn exact_review(r:ProjectCheck) -> bool {
+    r.exact && r.replay_checked && r.program_sha256.len()==64 && r.program_sha256==r.reopened_sha256
+}
+
+fn rank_findings(move rows:Vec<ReviewFinding>) -> ReviewQueue {
+    let q=ReviewQueue{status:"clear"}
+    for severity in ["blocked","unknown","warning"] {
+        for f in rows {
+            if f.severity!=severity {continue}
+            if q.findings.is_empty() {q.status=severity.clone()}
+            if severity=="blocked" {q.blocked+=1}
+            else if severity=="unknown" {q.unknown+=1} else {q.warnings+=1}
+            q.findings.push(f.clone())
+        }
+    }
+    move q
+}
+
+fn outline_findings(mut rows:Vec<ReviewFinding>,a:OutlineCheck) {
+    if !a.checked {
+        rows.push(ReviewFinding{id:"outline",source:"geometry",severity:"unknown",title:"Outline unchecked",detail:"Check the source shape."})
+        return
+    }
+    if a.missing_planes>0 {
+        rows.push(ReviewFinding{id:"outline",source:"geometry",severity:"warning",title:"Short outline",feature:"outer wall",
+            detail:"${a.side} short by ${mm3dp(a.short_mm)} mm",part:a.part,layer:a.layer,index:first_location(a,"missing_edge"),
+            measured:.Some(a.short_mm),limit:.Some(a.limit_mm),unit:"mm",count:a.missing_planes})
+    }
+    for kind in ["skipped_loop","unmeasured"] {
+        let skip=kind=="skipped_loop"
+        let n=if skip {a.folded_walls} else {a.unmeasured}
+        if n==0 {continue}
+        let i=first_location(a,kind)
+        let f=ReviewFinding{id:if skip {"loops"} else {"unmeasured"},source:"geometry",severity:if skip {"warning"} else {"unknown"},
+            title:if skip {"Skipped wall loops"} else {"Outline incomplete"},feature:"wall",index:i,count:n,
+            detail:if skip {"$n loops skipped"} else {"$n unmeasured sections"}}
+        if i>0 && i<=a.locations.len() {f.layer=a.locations[i-1].layer;f.part=a.locations[i-1].part}
+        rows.push(move f)
+    }
+}
+
+fn opening_findings(mut rows:Vec<ReviewFinding>,b:BoreReview) {
+    for i in 0..b.zones.len() {
+        let z=b.zones[i]
+        if !z.attention && z.measured && z.opening_mm>0.0 {continue}
+        let loss=z.section_mm-z.opening_mm
+        let n=i+1
+        let f=ReviewFinding{id:"opening-$n",source:"opening",severity:if !z.measured {"unknown"} else if z.opening_mm<=0.0 {"blocked"} else {"warning"},
+            title:if !z.measured {"Opening unverified"} else if z.opening_mm<=0.0 {"Closed opening"} else {"Narrow opening"},
+            detail:"Axis ${z.axis} lacks wall evidence",part:z.part,feature:z.role.clone(),index:n}
+        if z.measured {
+            f.layer=z.tight_layer
+            f.detail="Ø ${mm3dp(z.opening_mm)} of ${mm3dp(z.section_mm)} mm"
+            f.measured=.Some(loss)
+            f.limit=.Some(0.05)
+            f.unit="mm diameter loss"
+        }
+        rows.push(move f)
+    }
+    if b.partial {
+        rows.push(ReviewFinding{id:"opening-limit",source:"opening",severity:"unknown",title:"Opening limit reached",
+            detail:"Only 64 regions checked."})
+    }
+}
+
+fn peak_reading(peak:f64,limit:f64,unit:str) -> str {
+    let high=mm3dp(peak)
+    let cap=mm3dp(limit)
+    if high==cap && peak>limit {return "Peak above $cap $unit"}
+    "$high / $cap $unit"
+}
+
+fn review_queue(r:ProjectCheck) -> ReviewQueue {
+    if r.stage.is_empty() {return ReviewQueue{}}
+    let rows=Vec.new<ReviewFinding>()
+    if r.stage=="download" {
+        rows.push(ReviewFinding{id:"archive",severity:"blocked",source:"file",title:"Archive failed",detail:"Check the saved file again."})
+    } else if r.stage=="narrow_tip" {
+        rows.push(ReviewFinding{id:"tip",severity:"blocked",source:"geometry",title:"Missing tip",
+            detail:if r.narrow_tip_sections==1 {"One narrow top section"} else {"${r.narrow_tip_sections} narrow top sections"},count:r.narrow_tip_sections,
+            layer:r.tip_layer,part:r.tip_part,index:r.tip_index,feature:"last deposited layer"})
+    } else if !r.passed && r.stage!="export" {
+        rows.push(ReviewFinding{id:"replay",severity:"blocked",source:"project",title:"Project check failed",
+            detail:"Check stage · ${r.stage}",feature:r.stage.clone()})
+    }
+    // The tip overlay refers to a skipped source section. It can be shown
+    // even when the missing layer caused replay to fail. Deposited paths
+    // from a different program must never be offered on the active plate.
+    if !exact_review(r) {
+        if rows.is_empty() {
+            rows.push(ReviewFinding{id:"unverified",severity:"blocked",source:"project",title:"Replay incomplete",detail:"Check this project again."})
+        }
+        return rank_findings(move rows)
+    }
+    if r.stage!="download" && r.download.attempted && !r.download.matched {
+        rows.push(ReviewFinding{id:"file-match",severity:"warning",source:"file",title:"Archive mismatch",detail:"Could not verify that file."})
+    }
+    let m=r.motion
+    if r.flow_excess>0 {
+        rows.push(ReviewFinding{id:"flow",severity:"blocked",source:"motion",title:"Flow above limit",feature:"extrusion",
+            layer:m.flow_layer,deposit:m.flow_deposit,part:m.flow_part,count:r.flow_excess,
+            measured:.Some(m.flow_mm3_s),limit:.Some(m.limit_mm3_s),unit:"mm³/s",
+            detail:peak_reading(m.flow_mm3_s,m.limit_mm3_s,"mm³/s")})
+    }
+    if r.wipe_excess>0 {
+        rows.push(ReviewFinding{id:"wipe",severity:"blocked",source:"motion",title:"Wipe above limit",feature:"retraction",
+            layer:m.wipe_layer,count:r.wipe_excess,measured:.Some(m.wipe_mm_s),limit:.Some(30.0),unit:"mm/s",
+            detail:peak_reading(m.wipe_mm_s,30.0,"mm/s")})
+    }
+    let gaps=r.wall_checks.unresolved
+    if !gaps.is_empty() {
+        rows.push(ReviewFinding{id:"wall-clearance",severity:"blocked",source:"geometry",title:"Wall clearance",
+            detail:"${gaps.len()} unresolved layers",feature:"outer wall",layer:gaps[0],count:gaps.len()})
+    }
+    if !r.cycle_checked || !r.retractions_checked {
+        rows.push(ReviewFinding{id:"cycle",severity:"blocked",source:"motion",title:"Unverified motion",
+            detail:if !r.cycle_checked {"Check the machine cycle."} else {"Check filament travel."}})
+    }
+    if r.under_target>0 || r.uncovered>0 {
+        rows.push(ReviewFinding{id:"bridges",severity:"blocked",source:"geometry",title:"Bridge landings",feature:"bridge",
+            detail:"${r.under_target} short · ${r.uncovered} uncovered"})
+    }
+    if r.clearance.wider_conflicts>0 || r.clearance.nominal_conflicts>0 {
+        rows.push(ReviewFinding{id:"clearance",severity:"blocked",source:"geometry",title:"Pin interference",
+            detail:"${r.clearance.wider_conflicts} wider bead conflicts"})
+    }
+    let w=r.walls
+    if w.attention {
+        rows.push(ReviewFinding{id:"walls",severity:"warning",source:"contact",title:"Isolated walls",feature:w.role.clone(),
+            layer:w.layer,part:w.part,deposit:w.deposit,measured:.Some(w.longest_mm),unit:"mm",
+            detail:"Longest span ${mm3dp(w.longest_mm)} mm"})
+    } else if !w.checked {
+        rows.push(ReviewFinding{id:"wall-check",severity:"unknown",source:"contact",title:"Wall contact",detail:"Contact was not measured."})
+    }
+    let a=r.support
+    if a.checked && a.miss_mm>0.0 {
+        rows.push(ReviewFinding{id:"support",severity:"warning",source:"support",title:"Support gaps",feature:"support",
+            layer:a.layer,part:a.part,deposit:a.deposit,measured:.Some(a.miss_mm),unit:"mm",
+            detail:"${mm3dp(a.miss_mm)} mm total past 0.4 mm"})
+    }
+    if a.separate_planes>0 {
+        rows.push(ReviewFinding{id:"support-separate",severity:"unknown",source:"support",title:"Separated support",
+            detail:"${a.separate_planes} planes need review",count:a.separate_planes,feature:"support"})
+    }
+    outline_findings(mut rows,r.outline)
+    opening_findings(mut rows,r.bores)
+    let q=rank_findings(move rows)
+    if !r.checked_export_available && q.blocked==0 {
+        q.findings.push(ReviewFinding{id:"export",severity:"blocked",source:"project",title:"Export held",detail:"Review the project check."})
+        return rank_findings(move q.findings)
+    }
+    move q
+}

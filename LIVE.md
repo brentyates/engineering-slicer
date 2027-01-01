@@ -20,6 +20,14 @@ Inspection includes `feature_seconds` for the entire estimated X1C program. Each
 
 The offline `viewer_copy` tool verifies a raw machine program against the saved archive. Inspect it as text only. Bambu Studio 02.08.02.61 quit while opening a verified test copy on macOS.
 
+## Inspect a project check
+
+After the check completes, read `review_status`, `review_count` and `review_focus` in status. The current review can be `unchecked`, `blocked`, `unknown`, `warning` or `clear`. Use `checked_export_available` for the offline export decision. Never infer permission to export from the status or the absence of warnings.
+
+Inspection, CLI `check-project` and headless MCP `check_project` return `review.findings`. Each entry gives its ID, source, severity, feature, description, count and available measurements. The layer, part and deposit are one-based. Zero indicates that the check did not establish that location. A missing limit is distinct from a zero threshold.
+
+To inspect a finding in the window, read the current target and revision. Choose an ID from the result with a positive layer. Send a live step such as `{"action":"review-focus","value":"support"}`. Inspect again for `state.review_focus`, the layer range and `deposit_detail`. Focusing resets path filters and shows the relevant material, including the previous layer for wall and support contact. A wipe is a retraction and has no positive extrusion number. The tip view marks a skipped section above the last deposited layer. The command only changes the view. A new edit, project or slice invalidates earlier findings. Always repeat inspection after a check.
+
 ## Check recovery status
 
 Read `recovery` on the live state. During `pending` or `invalid` the app accepts only status for that window. Its target still belongs to the startup plate. The recovery preview and its decisions stay in the native window. Read status again after a decision. Restoring creates a fresh document target and invalidates prior checks and export permissions.
@@ -68,6 +76,7 @@ A processed request does not imply that project checks passed.
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
 | slice-start | Queue a fresh slice and return its job ID immediately. |
 | slice-cancel | Request cooperative cancellation of the active slice. |
+| review-focus | Select an ID from the current review with a verified layer. Requires the latest revision. |
 | check-start | Queue replay of the current preview. |
 | check-cancel | Cancel the active check and keep the preview. |
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |

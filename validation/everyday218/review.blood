@@ -1,0 +1,125 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeReview {
+    findings:u64, cli_matched:bool, wall_layer:u64, wall_deposit:u64, wall_feature:str, support_layer:u64
+    support_deposit:u64, part:u64, feature:str
+    checked_revision:u64, edited_revision:u64, resliced_revision:u64, stale_rejected:bool
+}
+
+fn unchecked(v:std.json.Value) -> bool {
+    check_unapproved(v) && text(v,"review_status")=="unchecked" &&
+        field(v,"review_count").as_u64()==.Some(0) && field(v,"review_focus").as_str()==.Some("")
+}
+
+fn warning(rows:std.json.Value,id:str) -> std.json.Value {
+    let found=std.json.Value.Null
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        if text(row,"id")!=id {continue}
+        if found.is_object() || text(row,"severity")!="warning" {return .Null}
+        found=move row
+    }
+    move found
+}
+
+fn focus_checked(peer:NativePeer,prev:std.json.Value,row:std.json.Value,rows:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let id=text(row,"id")
+    let layer=count(row,"layer")
+    if layer<2 || layer>count(prev,"layers") {return .Null}
+    let focused=edit(peer,prev,"review-focus",id)
+    if !same_review(prev,focused,count(prev,"revision")+1,layer,count(row,"deposit")) ||
+        text(focused,"review_focus")!=id || count(focused,"review_count")!=rows.len() ||
+        text(focused,"review_status")!="warning" || count(focused,"layer_floor")!=layer-1 {return .Null}
+    let view=inspect_range(peer,focused,layer-1)
+    if !yes(view,"ok") || text(field(view,"state"),"review_focus")!=id ||
+        field(field(view,"review"),"findings").encode()!=rows.encode() {return .Null}
+    move view
+}
+
+fn check_native_review(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let target=text(initial,"target")
+    let input=text(initial,"input_sha256")
+    outcome.reason="The supported ledge audit lacks a worst support location."
+    let .Some(a)=outcome.audit else {return}
+    if a.support_miss_mm<=0.0 || a.worst_support_layer<2 || a.worst_support_layer>159 || a.worst_support_deposit==0 {return}
+    outcome.reason="The CLI findings did not match the ledge archive's warnings."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let queue=field(cli.value,"review")
+    let rows=field(queue,"findings")
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 ||
+        text(queue,"status")!="warning" || !rows.is_array() || rows.len()<2 {return}
+    let wall=warning(rows,"walls")
+    let support=warning(rows,"support")
+    if count(wall,"layer")!=161 || count(wall,"part")!=1 || count(wall,"deposit")!=a.worst_wall_deposit ||
+        count(support,"layer")!=a.worst_support_layer || measure(support,"measured")!=a.support_miss_mm ||
+        count(support,"deposit")!=a.worst_support_deposit || count(support,"part")!=1 {return}
+
+    outcome.reason="Slice or check failed to reproduce the audited 180-layer ledge."
+    let first=edit(peer,initial,"slice-start")
+    if !yes(first,"ok") || text(job(first),"kind")!="slice" || count(job(first),"id")==0 {return}
+    let sliced=wait_job(peer,target,count(job(first),"id"))
+    if text(job(sliced),"phase")!="completed" || count(sliced,"layers")!=180 ||
+        text(sliced,"input_sha256")!=input || !check_unapproved(sliced) {return}
+    let second=edit(peer,sliced,"check-start")
+    if !yes(second,"ok") || text(job(second),"kind")!="check" ||
+        count(job(second),"id")<=count(job(first),"id") {return}
+    let base=wait_job(peer,target,count(job(second),"id"))
+    if text(job(base),"phase")!="completed" || text(base,"input_sha256")!=input ||
+        text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"check_passed") ||
+        !yes(base,"checked_export_available") || !empty_file_receipt(peer,base) {return}
+
+    outcome.reason="The native review queue differed from the CLI findings."
+    let before=edit(peer,base,"inspect","1")
+    let review=field(before,"review")
+    if !yes(before,"ok") || text(review,"status")!="warning" || text(base,"review_status")!="warning" ||
+        count(base,"review_count")!=rows.len() || field(review,"findings").encode()!=rows.encode() {return}
+    outcome.reason="Wall focus failed to retain the reviewed ledge on layers 160 and 161."
+    let walls=focus_checked(peer,base,wall,rows)
+    let marker=field(walls,"deposit_detail")
+    if !yes(walls,"ok") || count(marker,"number")!=a.worst_wall_deposit ||
+        count(marker,"part")!=1 || text(marker,"feature")!="Overhang wall" {return}
+    outcome.reason="Support focus failed to select the audited extrusion without changing approval."
+    let view=focus_checked(peer,field(walls,"state"),support,rows)
+    let detail=field(view,"deposit_detail")
+    if !yes(view,"ok") || count(detail,"number")!=a.worst_support_deposit ||
+        count(detail,"part")!=1 || text(detail,"feature")!="support" {return}
+
+    outcome.reason="A plate edit failed to clear the current findings, focus or approval."
+    let focused=field(view,"state")
+    let prepare=edit(peer,focused,"prepare")
+    if !yes(prepare,"ok") || text(prepare,"target")!=target || text(prepare,"mode")!="prepare" {return}
+    let n=count(base,"walls")+1
+    let changed=edit(peer,prepare,"set","walls=$n")
+    if !yes(changed,"ok") || text(changed,"target")!=target || count(changed,"walls")!=n ||
+        text(changed,"input_sha256")==input || text(changed,"input_sha256").len()!=64 ||
+        count(changed,"undo")!=count(base,"undo")+1 || !yes(changed,"dirty") || !unchecked(changed) {return}
+    let after=edit(peer,changed,"inspect","1")
+    let cleared=field(after,"review")
+    let empty=field(cleared,"findings")
+    if !yes(after,"ok") || text(cleared,"status")!="unchecked" || !empty.is_array() || empty.len()!=0 {return}
+    outcome.reason="The stale finding was accepted or changed the edited plate."
+    let stale=edit(peer,focused,"review-focus","walls")
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") {return}
+    // Prepare can reject any navigation. Recheck the old finding by ID
+    // on a new Preview where navigation would otherwise be available.
+    outcome.reason="Re-slicing the edited ledge revived an old review or approval."
+    let retry=edit(peer,changed,"slice-start")
+    if !yes(retry,"ok") || text(job(retry),"kind")!="slice" || count(job(retry),"id")<=count(job(base),"id") {return}
+    let fresh=wait_job(peer,target,count(job(retry),"id"))
+    if text(job(fresh),"phase")!="completed" || text(fresh,"mode")!="preview" || !unchecked(fresh) ||
+        text(fresh,"input_sha256")!=text(changed,"input_sha256") || count(fresh,"undo")!=count(changed,"undo") {return}
+    outcome.reason="The fresh, unchecked preview still allowed focusing an old finding."
+    let missing=edit(peer,fresh,"review-focus","support")
+    if field(missing,"ok").as_bool()!=.Some(false) {return}
+    let final_state=status(peer)
+    if !yes(final_state,"ok") || !unchecked(final_state) || text(final_state,"target")!=target ||
+        count(final_state,"revision")!=count(fresh,"revision") || count(final_state,"layer")!=count(fresh,"layer") || text(final_state,"input_sha256")!=text(changed,"input_sha256") {return}
+    outcome.review=.Some(NativeReview{findings:rows.len(),cli_matched:true,wall_layer:count(wall,"layer"),
+        wall_deposit:count(marker,"number"),wall_feature:text(marker,"feature"),
+        support_layer:count(support,"layer"),support_deposit:count(detail,"number"),part:count(detail,"part"),
+        feature:text(detail,"feature"),checked_revision:count(base,"revision"),edited_revision:count(changed,"revision"),
+        resliced_revision:count(fresh,"revision"),stale_rejected:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

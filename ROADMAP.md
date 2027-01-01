@@ -33,7 +33,7 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 228
+## Evidence at Build 229
 
 | Demonstrated offline | What is still open |
 |---|---|
@@ -42,11 +42,12 @@ The gates are release decisions. The work list below includes planned improvemen
 | [X1C setup](printer_setup.blood), independent plate choice, compatibility notes, [single-spool project colors](spool_colour.blood) and filament preview. The original rail kept its checked program after a SuperTack to Textured PEI round trip. | Explain the origin of inherited settings, compare entire presets, cover additional material profiles and verify changes with a user. |
 | [Process search and direct entry](number_editor.blood), 19 numeric controls with units, live inspection, comparison and reset. An isolated rail recovered its input and program hashes after seven changes and resets. | Choice comparisons, profile compatibility and migration, advanced speed and support controls, everyday user walkthrough |
 | [Mixed objects](validation/plate206/README.md), [object overrides](validation/process207/README.md), [face placement](validation/face213/README.md), [checked cuts and flips](validation/split217/README.md) | Round-trip whole workspaces, scoped edits, import transparency, more reliable nesting and complex-model recovery |
-| [Layer handles](layer_slider_checks.blood), [direct layer, range, Z and move entry](preview_jump_checks.blood), [feature times](feature_time_checks.blood), [move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Unified review, full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
+| [Layer handles](layer_slider_checks.blood), [direct layer, range, Z and move entry](preview_jump_checks.blood), [feature times](feature_time_checks.blood), [move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
+| [Preview review](review_queue.blood) links grouped findings to verified layers and moves. The [live ledge test](validation/everyday218/review.blood) matched CLI findings and rejected stale selections after editing and slicing again. | Individual spans, complete finding coverage, visibly historical reports and comparisons after fixes |
 | [Public fixture checks](validation/everyday218/README.md) now include independent archive inspection for a 320-layer curved housing and a 180-layer ledge with support. | Explain the ledge's layer 161 wall warning and support distance misses. Verify backing and removal on hardware only after authorization. |
 | [Checked project replay](project_check_checks.blood) and independent Studio comparisons. Four rail cases replayed exactly internally. All twelve Studio exports differed from us on layer 1. | Raw G-code viewer compatibility is open after a Studio 02.08.02.61 crash. General Studio byte parity is unproven. Hardware qualification has not started. |
 | [Two-slot rehearsal](ams_rehearsal_checks.blood), [feature intent](intent.blood), [joint probes](joint_probe.blood), [tuning](tuning.blood) | Checked multicolor output and measured engineering improvements remain open. |
-| [Blood evaluation](BLOOD.md) records 1,027 passing native tests in 56.40 s with local fixtures during concurrent development, a 7,096-move preflight and matching program hashes in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
+| [Blood evaluation](BLOOD.md) records 1,035 passing native tests in 69.83 s with local fixtures during concurrent development, a 7,096-move preflight and matching program hashes in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
 
 ## Next four changes
 
@@ -54,12 +55,12 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Continue the [walkthrough](FAMILIARITY.md) with side-by-side mouse and trackpad comparisons. Connect the review warnings to their affected layers and moves in one queue. Check selection and clearing after a settings change. |
+| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Continue the [walkthrough](FAMILIARITY.md) with side-by-side mouse and trackpad comparisons. Make the relevant process setting easy to find from a selected warning. Show how the new result differs after applying limits and checking again. Verify undo. |
 | 2 | Project continuity (A4–A5) | Qualify offline project exchange with Studio while keeping reviewed G-code unchanged. Measure memory and responsiveness on large projects with deep undo. Exercise recovery on different app builds and keep a version 1 fixture for the first schema migration. Confirm the [save panel protections](desktop_files_checks.blood) against native macOS extension behavior. |
 | 3 | Background comparison and import (A2–A3) | Cancel a trial and a large file open. Keep the current plate, selection, history and last valid preview intact. Discard results if another document opens. |
 | 4 | Repeated interruption and public coverage (A3, E1, K1, L1) | Automate close and reopen mid-job, measure memory and input latency, and repeat the [public runner](validation/everyday218/README.md) with missing profiles and deliberately invalid input. |
 
-Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-intended-plate) and verified staged saves. [Build 219](BLOOD.md#build-219-background-slicing) added the slice worker, cooperative cancellation and a measured native interruption case. [Build 220](BLOOD.md#build-220-background-project-checks) extended this to project replay with matching CLI approval and printer program. A2 and A3 stay open until the other jobs and lifecycle tests pass. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
+Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-intended-plate) and verified staged saves. [Build 219](BLOOD.md#build-219-background-slicing) added the slice worker, cooperative cancellation and a measured native interruption case. [Build 220](BLOOD.md#build-220-background-project-checks) extended this to project replay with matching CLI approval and printer program. A2 and A3 stay open until the other jobs and lifecycle tests pass. Follow with the import report, remaining review findings and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
 
 ## A · A Mac app that can own real work
 

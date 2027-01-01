@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+test "review queue orders export holds, missing evidence and warnings separately from replay" {
+    assert review_queue(ProjectCheck{}).status=="unchecked"
+    let digest="17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24"
+    let r=ProjectCheck{stage:"complete",passed:true,exact:true,replay_checked:true,cycle_checked:true,retractions_checked:true,
+        checked_export_available:true,program_sha256:digest.clone(),reopened_sha256:digest.clone(),
+        walls:PlateWalls{checked:true},outline:OutlineCheck{checked:true}}
+    assert review_queue(r).status=="clear"
+    r.walls.attention=true
+    r.walls.layer=14
+    r.walls.longest_mm=7.2
+    r.bores=BoreReview{checked:true,partial:true,zones:[
+        BoreZone{part:1,axis:1,first:1,last:14,measured:true,tight_layer:7,section_mm:4.0,opening_mm:0.0,attention:true},
+        BoreZone{part:2,axis:1,first:1,last:7,section_mm:5.0,attention:true}]}
+    r.checked_export_available=false
+    let q=review_queue(r)
+    assert q.status=="blocked" && q.blocked==1 && q.warnings==1 && q.unknown==2
+    assert q.findings[0].id=="opening-1" && q.findings[0].layer==7
+    assert q.findings[1].id=="opening-2" && q.findings[1].layer==0
+    assert q.findings[3].id=="walls" && q.findings[3].deposit==0
+    r.reopened_sha256=""
+    r.stage="comparison"
+    r.passed=false
+    let failed=review_queue(r)
+    assert failed.status=="blocked" && failed.findings.len()==1 && failed.findings[0].layer==0
+    assert peak_reading(12.0001,12.0,"mm³/s").contains("above")
+    for bad in ["","0","opening-0","opening-01","opening-65","missing","walls,1"] {
+        assert !valid_finding_id(bad)
+    }
+    assert live_help("review-focus").description.contains("finding")
+    let request=std.json.Value.parse(r#"{"action":"review-focus","value":"walls"}"#)?
+    assert parse_live_step(request,1)?.action=="review-focus"
+}
+
+test "review queue native buttons locate both ledge findings and reject a changed target" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--support","--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let r=live_summary(s)
+        assert r.review_status=="warning" && r.review_count==2 && r.checked_export_available
+        assert s.d.review_marks.support.is_some() && s.d.review_marks.wall.is_some()
+        assert !desktop_action(mut s,LiveAction{action:"review-focus",value:"walls"},true)?
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=ui.Id.root().child("root").child("work").child("slicing-result")
+        for id in ["walls","support"] {
+            let wall=id=="walls"
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(panel.child("finding-$id").child("-review-focus-$id")) else {assert false;return}
+            assert b.x>=802.0 && b.x+b.w<=1048.0 && b.y>0.0 && b.y+b.h<=720.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="review-focus" && s.events[0].value==id
+            let a=s.events[0].clone()
+            s.events.clear()
+            s.d.visibility=PathVisibility{support:false,walls:false}
+            window_command(mut s,a)
+            let live=live_summary(s)
+            assert live.review_focus==id && live.layer==if wall {161u64} else {2u64}
+            assert live.deposit==if wall {23u64} else {7u64}
+            assert visible_cursor(s.d) && live.layer_floor+1==live.layer && !live.layer_single
+            assert live.program_sha256==r.program_sha256 && live.checked_export_available && live.content_revision==r.content_revision
+            assert !live.dirty && live.undo==0 && live.redo==0
+            let _=desktop_frame(s,false)
+        }
+        let old=s.revision
+        let layer=s.d.current
+        s.d.project_check.reopened_sha256="changed"
+        assert !desktop_action(mut s,LiveAction{action:"review-focus",value:"walls",revision:old},true)?
+        assert s.d.current==layer && s.d.cursor.number==7 && s.revision==old
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert live_summary(s).review_status=="unchecked" && current_review(s).is_empty()
+        assert !desktop_action(mut s,LiveAction{action:"review-focus",value:"walls",revision:old},true)?
+    }
+}
+
+test "review queue finds a missing tip and real motion holds without granting approval" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for f in ["examples/tapered-tip.obj","examples/coupon.stl"] {
+            let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack","--orientation","z"])?)?}
+            slice_for_review(mut s.d)?
+            editor_check(mut s.d,0.03)
+            let baseline=live_summary(s)
+            assert baseline.review_status=="blocked" && !baseline.checked_export_available
+            if f.ends_with(".obj") {
+                assert desktop_action(mut s,LiveAction{action:"review-focus",value:"tip",revision:s.revision},true)?
+                assert current_tip(s.d)>0 && s.d.current==38 && s.d.range_view.single
+            } else {
+                assert desktop_action(mut s,LiveAction{action:"review-focus",value:"flow",revision:s.revision},true)?
+                assert s.d.current==37 && s.d.cursor.number==3 && s.d.shading=="flow"
+                assert desktop_action(mut s,LiveAction{action:"review-focus",value:"wipe",revision:s.revision},true)?
+                assert s.d.current==31 && s.d.cursor.number==0 && s.d.show_retract
+            }
+            let result=live_summary(s)
+            assert !result.checked_export_available && !result.dirty && result.program_sha256==baseline.program_sha256
+        }
+    }
+}
