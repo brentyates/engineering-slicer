@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+// Basis vectors are the two projected axes of the ring. Their order
+// follows the positive plate rotations in angled_mesh.
+@derive(Copy)
+struct RotationRing {center:XY,u:XY,v:XY,radius:f64}
+struct RotationGrab {axis:str,ring:RotationRing,start:XY}
+
+fn rotation_ring(cam:Viewport,p:Placement,axis:str) -> RotationRing {
+    let at=screen(cam,V{x:p.center_x,y:p.center_y,z:p.size.z*0.5})
+    let ex=XY{x:cam.c,y: -cam.s*cam.st}
+    let ey=XY{x: -cam.s,y: -cam.c*cam.st}
+    let ez=XY{x:0.0,y: -cam.ct}
+    let a=if axis=="x" {ey} else if axis=="y" {ez} else {ex}
+    let b=if axis=="x" {ez} else if axis=="y" {ex} else {ey}
+
+    // In orthographic projection the major radius stays fixed and the
+    // signed minor radius is the determinant. Lift just that radius for
+    // an edge-on view to keep the two sides independently draggable.
+    let det=a.x*b.y-a.y*b.x
+    let u=a
+    let v=b
+    if det.abs()<0.24 {
+        let sign=if det.abs()<1e-8 {if axis=="y" {1.0f64} else {-1.0}} else if det>0.0 {1.0f64} else {-1.0}
+        let lift=(0.24*sign-det)/(1.0-det*det)
+        let keep=1.0-lift*det
+        u=XY{x:keep*a.x+lift*b.y,y:keep*a.y-lift*b.x}
+        v=XY{x:keep*b.x-lift*a.y,y:keep*b.y+lift*a.x}
+    }
+    let radius=(length(p.size)*cam.scale*0.5+32.0).clamp(170.0,330.0)
+    RotationRing{center:XY{x:at.x,y:at.y},u,v,radius}
+}
+
+fn ring_point(r:RotationRing,degrees:f64) -> XY {
+    let (s,c)=std.f64.sin_cos(degrees*std.f64.PI/180.0)
+    XY{x:r.center.x+r.radius*(c*r.u.x+s*r.v.x),y:r.center.y+r.radius*(c*r.u.y+s*r.v.y)}
+}
+
+fn ring_coordinates(r:RotationRing,x:f64,y:f64) -> XY {
+    let a=x-r.center.x
+    let b=y-r.center.y
+    let det=r.u.x*r.v.y-r.v.x*r.u.y
+    XY{x:(a*r.v.y-b*r.v.x)/det,y:(b*r.u.x-a*r.u.y)/det}
+}
+
+// Use the inverse projection rather than the apparent angle on the
+// screen. A quarter turn stays a quarter turn even at a shallow tilt.
+fn rotation_delta(g:RotationGrab,x:f64,y:f64) -> f64 {
+    let a=g.start
+    let b=ring_coordinates(g.ring,x,y)
+    if b.x*b.x+b.y*b.y<1e-10 {return 0.0}
+    std.f64.atan2(a.x*b.y-a.y*b.x,a.x*b.x+a.y*b.y)*180.0/std.f64.PI
+}
+
+fn ring_name(i:u64) -> str {if i==0 {"x"} else if i==1 {"y"} else {"z"}}
+fn ring_ink(i:u64) -> u32 {if i==0 {0xd2303du32} else if i==1 {0x00824bu32} else {0x1767d5u32}}
+
+fn rotation_labels(cam:Viewport,p:Placement) -> Vec<XY> {
+    let labels=Vec.new<XY>()
+    for i in 0..3u64 {
+        let r=rotation_ring(cam,p,ring_name(i))
+        let start=if i==0 {30.0f64} else if i==1 {120.0f64} else {225.0f64}
+        let chosen=ring_point(r,start)
+        let best= -1e9f64
+        for k in 0..24u64 {
+            let q=ring_point(r,start+k.to_f64()*15.0)
+            let edge=q.x.min(1440.0-q.x).min(q.y).min(1080.0-q.y)
+            let space=segment_distance_sq(q,r.center,r.center).sqrt()
+            for prior in labels {space=space.min(segment_distance_sq(q,prior,prior).sqrt())}
+            let score=(edge-25.0).min(space-66.0)
+            if score>best {best=score;chosen=q}
+            if score>=0.0 {break}
+        }
+        labels.push(chosen)
+    }
+    move labels
+}
+
+fn rotation_grab(cam:Viewport,p:Placement,axis:str,x:f64,y:f64) -> Option<RotationGrab> {
+    if !(x>=0.0 && x<1440.0 && y>=0.0 && y<1080.0) {return .None}
+    let q=XY{x,y}
+    let labels=rotation_labels(cam,p)
+    let best=14.0*14.0
+    let hit:Option<RotationGrab>=.None
+    for i in 0..3u64 {
+        let name=ring_name(i)
+        let r=rotation_ring(cam,p,name)
+        let start=ring_coordinates(r,x,y)
+        if segment_distance_sq(q,labels[i],labels[i])<=26.0*26.0 {
+            return .Some(RotationGrab{axis:move name,ring:r,start})
+        }
+        // Distance in screen points gives the same pickup tolerance on
+        // a foreshortened rim and a face-on one.
+        let nearest=1e12f64
+        let a=ring_point(r,0.0)
+        for j in 1..=120u64 {
+            let b=ring_point(r,j.to_f64()*3.0)
+            nearest=nearest.min(segment_distance_sq(q,a,b))
+            a=b
+        }
+        if nearest<best || (name==axis && nearest<=best+0.25) {
+            best=nearest
+            hit=.Some(RotationGrab{axis:move name,ring:r,start})
+        }
+    }
+    move hit
+}
+
+fn ring_scaled(q:XY,unit:f64) -> XY {XY{x:q.x*unit,y:q.y*unit}}
+
+fn rotation_rim(mut c:Canvas,r:RotationRing,i:u64,selected:bool,degrees:f64,unit:f64) {
+    let ink=ring_ink(i)
+    let white=0xffffffu32
+    let width=if selected {5.5f64} else {3.0f64}
+    // Outlines keep all three rings visible against both model and grid.
+    for pass in 0..2u64 {
+        let weight=if pass==0 {width+3.0} else {width}
+        let color=if pass==0 {white} else {ink}
+        let a=ring_scaled(ring_point(r,0.0),unit)
+        for j in 1..=120u64 {
+            let b=ring_scaled(ring_point(r,j.to_f64()*3.0),unit)
+            stroke(mut c,a,b,weight*unit,color)
+            a=b
+        }
+    }
+    if !selected {return}
+    for j in 0..24u64 {
+        let angle=j.to_f64()*15.0
+        let at=ring_point(r,angle)
+        let dx=at.x-r.center.x
+        let dy=at.y-r.center.y
+        let span=(if j%3==0 {14.0f64} else {7.0f64})/(dx*dx+dy*dy).sqrt().max(1.0)
+        let end=XY{x:at.x+dx*span,y:at.y+dy*span}
+        stroke(mut c,ring_scaled(at,unit),ring_scaled(end,unit),5.5*unit,white)
+        stroke(mut c,ring_scaled(at,unit),ring_scaled(end,unit),2.7*unit,ink)
+    }
+    let pivot=ring_scaled(r.center,unit)
+    let tip=ring_scaled(ring_point(r,degrees),unit)
+    stroke(mut c,pivot,tip,5.0*unit,white)
+    stroke(mut c,pivot,tip,2.5*unit,ink)
+    stroke(mut c,pivot,pivot,14.0*unit,white)
+    stroke(mut c,pivot,pivot,8.0*unit,ink)
+    stroke(mut c,tip,tip,20.0*unit,white)
+    stroke(mut c,tip,tip,14.0*unit,ink)
+}
+
+fn rotation_handles(mut c:Canvas,cam:Viewport,p:Placement,axis:str,degrees:f64) {
+    let unit=c.width.to_f64()/1440.0
+    let full=cam
+    full.cx/=unit
+    full.cy/=unit
+    full.scale/=unit
+    for selected in [false,true] {
+        for i in 0..3u64 {
+            let name=ring_name(i)
+            if (axis==name)!=selected {continue}
+            rotation_rim(mut c,rotation_ring(full,p,name),i,selected,degrees,unit)
+        }
+    }
+    let labels=rotation_labels(full,p)
+    for i in 0..3u64 {
+        let at=ring_scaled(labels[i],unit)
+        let size=if ring_name(i)==axis {43.0f64} else {36.0f64}
+        stroke(mut c,at,at,(size+6.0)*unit,0xffffff)
+        stroke(mut c,at,at,size*unit,ring_ink(i))
+        axis_label(mut c,at,i,8.0*unit,0xffffff)
+    }
+}

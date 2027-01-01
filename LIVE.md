@@ -117,6 +117,8 @@ A processed request does not imply that project checks passed.
 | highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
 | lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
 | dismiss-faces | Leave the face panel without changing geometry. A manual selection must be completed in the window. |
+| preview-rotate | Stage a rotation such as `x,-22.5` for the user to review. Requires the current revision. |
+| preview-transform | Stage a transform such as `percent=130` for the user to review. Requires the current revision. |
 | rotate-part | Use a plate axis and signed degrees, e.g. `z,-22.5`. Magnitude must be at least 0.001° and below 360°. |
 | transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
 | shift-inside | In Prepare, translate all parts together when `clearance.can_shift` is true. Read signed margins and `dx_mm`, `dy_mm` first. |
@@ -153,6 +155,12 @@ Use `outline-layer` for the worst missing edge or first finding. Check `outline_
 After **Compare G-code** or `live compare-file`, inspect `comparison` using `live inspect` or `slicer_inspect`. An empty status means there is no comparison for this preview. Check `status` for byte equality (`exact`) before looking at layer and deposit. Decimal strings preserve small extrusion differences. Missing axis words stay blank. The locator uses positive XY extrusion moves in marked relative-extrusion layers. It can miss changes in unmarked programs. No file path, arbitrary feature comment or G-code line is sent to MCP. A slice-changing edit clears the result. Switching tabs without editing preserves it.
 
 After a manual export or verification, `slicer_inspect` and `live inspect` show the latest `file_check`. The status is empty before any check, `archive` for the exact 3MF saved from this review, `program` for matching G-code without a confirmed archive match, and `failed` for rejected files. Inspect the hashes and `viewer_verified` separately. These results describe the last readback. Later changes on disk require another check. Review geometry warnings even when the saved file matches. File destinations and confirmation stay in the window.
+
+## Preview a transform together
+
+Select one part in Prepare. Read its target and current revision. To show a proposal, end a live batch with `{"action":"preview-rotate","value":"z,75"}` or `{"action":"preview-transform","value":"percent=130"}`. The preview actions use the same input formats as the immediate edits `rotate-part` and `transform`. Keep the immediate actions for changes you intend to commit directly.
+
+Read `state.handle_preview` in inspection for the tool, proposed flag, drag state, value, dimensions in mm and any warning. The ordinary object list still describes the committed plate. A proposal advances the window revision while leaving the document and its history intact. The user can adjust it and choose Apply or Cancel in the window. The app rejects further live edits until the user finishes. Read the current state again before proceeding.
 
 ## Replay plate edits offline
 

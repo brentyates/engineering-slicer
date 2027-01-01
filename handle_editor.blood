@@ -1,0 +1,242 @@
+namespace engineering_slicer
+
+struct TurnDraft {
+    pending:bool=false,axis:str="z",degrees:str="0"
+    preview:Option<RotationPreview>=.None
+}
+
+struct HandleGesture {
+    scale:Option<ScaleGrab>=.None,rotation:Option<RotationGrab>=.None
+    saved:TransformDraft=TransformDraft{},axis:str="",degrees:str=""
+    x:f64=0.0,y:f64=0.0,moved:bool=false
+    last:f64=0.0,total:f64=0.0
+}
+
+fn handle_editor(s:Workbench) -> bool {s.transform.pending || s.turn.pending}
+fn holding_handle(s:Workbench) -> bool {s.grip.scale.is_some() || s.grip.rotation.is_some()}
+
+fn begin_handle(mut s:Workbench,x:f64,y:f64) -> bool {
+    let cam=camera_projection(s.d)
+    let grip=HandleGesture{x,y}
+    if s.turn.pending {
+        let p=s.d.plan.parts[s.d.active]
+        let hit=rotation_grab(cam,p,s.turn.axis,x,y)
+        let .Some(g)=move hit else {return false}
+        grip.axis=s.turn.axis.clone()
+        grip.degrees=s.turn.degrees.clone()
+        if g.axis==s.turn.axis {grip.total=std.num.parse_f64(s.turn.degrees) ?? 0.0}
+        if !(grip.total.abs()<360.0) {grip.total=0.0}
+        grip.rotation=.Some(move g)
+    } else if s.transform.pending {
+        let .Some(t)=draft_target(s) else {return false}
+        grip.scale=scale_grab(cam,t,x,y)
+        if grip.scale.is_none() {return false}
+        grip.saved=s.transform.clone()
+    } else {return false}
+    s.grip=move grip
+    s.button=0
+    true
+}
+
+fn handle_sample(mut s:Workbench,x:f64,y:f64,snap:bool) {
+    if !s.grip.moved && (s.grip.x-x).abs().max((s.grip.y-y).abs())<3.0 {return}
+    s.grip.moved=true
+    let sample=LiveAction{action:"grip-frame"}
+    if s.grip.scale is .Some(g) {
+        sample.value=mm3dp(scale_percent(g,x,y,snap))
+    } else if s.grip.rotation is .Some(g) {
+        let angle=rotation_delta(g,x,y)
+        let delta=angle-s.grip.last
+        if delta>180.0 {delta-=360.0}
+        if delta< -180.0 {delta+=360.0}
+        s.grip.last=angle
+        s.grip.total+=delta
+        let step=if snap {15.0f64} else {0.1}
+        let degrees=(s.grip.total/step).round()*step
+        degrees-=(degrees/360.0).trunc()*360.0
+        sample.value="${g.axis},${std.json.encode((degrees*10.0).round()/10.0)}"
+    } else {return}
+    // One rotation bounds pass per host frame, regardless of mouse frequency.
+    let n=s.events.len()
+    if n>0 && s.events[n-1].action=="grip-frame" {s.events[n-1]=move sample}
+    else {s.events.push(move sample)}
+}
+
+fn end_handle(mut s:Workbench,cancel:bool) {
+    if cancel && s.grip.moved {
+        if s.grip.scale.is_some() {
+            s.transform=s.grip.saved.clone()
+        } else if s.grip.rotation.is_some() {
+            s.turn.axis=s.grip.axis.clone()
+            s.turn.degrees=s.grip.degrees.clone()
+            refresh_turn(mut s)
+        }
+        let n=s.events.len()
+        if n>0 && s.events[n-1].action=="grip-frame" {s.events.truncate(n-1)}
+        s.revision+=1
+        s.events.push(LiveAction{action:"drag-end"})
+    }
+    s.grip=HandleGesture{}
+    s.button=0
+}
+
+fn handle_pointer(mut s:Workbench,e:ui.InputEvent,x:f64,y:f64) -> bool {
+    if !handle_editor(s) {return false}
+    if holding_handle(s) {
+        match e.kind {
+            .Move=>handle_sample(mut s,x,y,e.mods.shift)
+            .Up{..}=>{handle_sample(mut s,x,y,e.mods.shift);end_handle(mut s,false)}
+            .Cancel=>end_handle(mut s,true)
+            _=>{}
+        }
+        return true
+    }
+    if e.kind is .Down{button,..} {
+        if button==.Left && !e.mods.ctrl && begin_handle(mut s,x,y) {return true}
+        s.button=if button==.Left && !e.mods.ctrl {1i64} else {2i64}
+        s.x=x-720.0
+        s.y=y-540.0
+        return true
+    }
+    false
+}
+
+fn refresh_turn(mut s:Workbench) {
+    let degrees=std.num.parse_f64(s.turn.degrees) ?? 0.0
+    s.turn.preview=rotation_preview(s.d,s.turn.axis,degrees)
+}
+
+fn turn_warning(s:Workbench) -> str {
+    if s.turn.preview is .Some(p) {return p.warning.clone()}
+    if (std.num.parse_f64(s.turn.degrees) ?? 1.0)==0.0 {return "No change"}
+    "Use a signed angle smaller than 360°"
+}
+
+fn open_handles(mut s:Workbench,rotate:bool) {
+    s.place_mode=false
+    s.page=2
+    s.search_text=""
+    s.setup_panel=""
+    s.button=0
+    s.grip=HandleGesture{}
+    s.d.camera.orbit=true
+    if rotate {s.turn=TurnDraft{pending:true}}
+    else {
+        let p=s.d.plan.parts[s.d.active]
+        s.transform=TransformDraft{pending:true,axis:p.axis,rotation:p.item.turns.to_i64()*90,
+            amount:mm3dp(p.item.scale*100.0),x:mm3dp(p.center_x),y:mm3dp(p.center_y)}
+    }
+    s.notice=if rotate {"Drag a colored ring or type an angle."} else {"Drag a corner or set one size. Other dimensions scale with it."}
+}
+
+fn handle_available(s:Workbench,rotate:bool) -> bool {
+    !s.d.preview && !multi(s) && !document_draft(s) && !slice_active(s) && !cut_preview_visible(s.d) &&
+        s.confirm.is_empty() && s.d.choice.bytes.is_empty() && (!rotate || can_pose_part(s.d))
+}
+
+// Local and proposed edits use the same controls. AI proposals never grant
+// an agent permission to accept or dismiss an in-progress manual draft.
+fn propose_handles(mut s:Workbench,a:LiveAction) -> bool {
+    let rotate=a.action=="preview-rotate"
+    if a.revision==0 || !handle_available(s,rotate) {return false}
+    if rotate {
+        let input:Option<(str,f64)>=try rotation_input(a.value)
+        let .Some((axis,angle))=move input else {return false}
+        let preview=rotation_preview(s.d,axis,angle)
+        if preview.is_none() {return false}
+        open_handles(mut s,true)
+        s.turn.axis=move axis
+        s.turn.degrees=std.json.encode(angle)
+        s.turn.preview=move preview
+    } else {
+        let parsed:Option<TransformDraft>=try read_transform(a.value)
+        let .Some(t)=move parsed else {return false}
+        open_handles(mut s,false)
+        if !t.amount.is_empty() {
+            s.transform.edited_size=true
+            s.transform.amount=t.amount.clone()
+            s.transform.mode=t.mode.clone()
+        }
+        if t.rotation>=0 {s.transform.rotation=t.rotation}
+        if t.axis>=0 {s.transform.axis=t.axis}
+        if !t.x.is_empty() {s.transform.x=t.x.clone();s.transform.exact_x=true}
+        if !t.y.is_empty() {s.transform.y=t.y.clone();s.transform.exact_y=true}
+    }
+    s.proposed=true
+    s.revision+=1
+    s.notice="AI proposal   ·   Adjust, apply or cancel in the window."
+    true
+}
+
+fn handle_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if !handle_editor(s) {
+        let rotate=op=="edit-rotation"
+        if !handle_available(s,rotate) {s.notice="Finish editing and select one part first.";return}
+        open_handles(mut s,rotate)
+        s.revision+=1
+        return
+    }
+    if op=="cancel-transform" || op=="cancel-rotation" {
+        s.turn=TurnDraft{}
+        s.transform=TransformDraft{}
+        s.grip=HandleGesture{}
+        s.proposed=false
+        s.button=0
+        s.notice="Kept original part"
+        s.revision+=1
+        return
+    }
+    if op=="grip-frame" {
+        if s.turn.pending {
+            let fields=a.value.split(",")
+            if fields.len()!=2 {return}
+            s.turn.axis=fields[0].clone()
+            s.turn.degrees=fields[1].clone()
+            refresh_turn(mut s)
+        } else {
+            s.transform.mode="percent"
+            s.transform.amount=a.value.clone()
+            s.transform.edited_size=true
+        }
+        s.revision+=1
+        return
+    }
+    if holding_handle(s) {return}
+    if among(["orbit","pan","zoom"],op) {
+        gesture(mut s.d.camera,a)
+        s.revision+=1
+        return
+    }
+    if among(["fit","iso","top","front","bed"],op) {
+        s.d.camera=if op=="bed" {plate_camera()} else {standard_camera(op)}
+        s.revision+=1
+        return
+    }
+    if s.transform.pending {
+        let revision=s.revision
+        transform_command(mut s,a)
+        if !s.transform.pending {s.proposed=false}
+        else if revision==s.revision && op.starts_with("transform-") {s.revision+=1}
+        return
+    }
+    if op=="rotation-axis" || op=="rotation-input" {
+        if op=="rotation-axis" {s.turn.axis=a.value.clone()} else {s.turn.degrees=a.value.clone()}
+        refresh_turn(mut s)
+        s.revision+=1
+        return
+    }
+    if op=="apply-rotation" {
+        let why=turn_warning(s)
+        if !why.is_empty() {s.notice=why.clone();return}
+        let value="${s.turn.axis},${s.turn.degrees}"
+        if !(desktop_action(mut s,LiveAction{action:"rotate-part",value},false) ?? false) {
+            s.notice="Rotation rejected. Check geometry and plate clearance."
+            return
+        }
+        s.turn=TurnDraft{}
+        s.proposed=false
+        return
+    }
+    s.notice="Apply or cancel the rotation first."
+}

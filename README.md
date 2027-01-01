@@ -60,11 +60,18 @@ One private file under `~/Library/Application Support/Engineering Slicer/Recover
 
 ## Prepare several parts
 
-In Prepare, use **Scale** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
+Select one part in **Prepare**. Use the toolbar above the bed or press **R** for Rotate, **S** for Scale or **F** for Lay on face.
 
-In Prepare, select a part and choose **Rotate / Lay on face** above the plate. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. For an exact turn, select X, Y or Z, enter signed degrees and choose **Rotate**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
+- **Rotate** by dragging an X, Y or Z ring. Shift snaps to 15° increments. For an exact angle, choose the axis and enter signed degrees.
+- **Scale** uniformly by dragging a corner. Shift snaps to 5% increments. You can also type one final dimension in mm or a percentage and set the up axis, quarter turns and XY center.
 
-Both commands keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
+Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
+
+**Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
+
+For **Lay on face**, select a part and press **F**. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
+
+Rotate and Lay on face keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
 
 In Prepare, select a part and choose **Cut**. Enter the height above the bed and choose **Lower**, **Upper** or **Both**. Red marks material to remove. With both pieces kept, green marks the lower piece and blue marks the upper. The lower stays in place and the upper moves to a free spot on the plate.
 

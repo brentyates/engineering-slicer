@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 226 coverage
+## Build 227 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -13,7 +13,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Prepare and file controls | Open, add, replace, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Selected Studio plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
-| Toolbar above bed | Copy, arrange, XY move handles, scale, rotate, lay on face, cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
+| Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five familiar categories, local presets, search across 25 settings, direct entry and reset for 19 numbers | Comparison is limited to numbers | Compare choices and inherited values, migrate profiles |
 | Process → Objects | Selection, individual wall and infill overrides | Per-object setting coverage | Full object, part and modifier tree |
@@ -37,13 +37,15 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
 | Change speeds, supports and adhesion | Speed, Support and Others | Verify first-layer and other speeds against the preview. Support still exposes a switch. Check that a rejected brim width preserves object placement. |
 | Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |
-| Arrange and resize | Toolbar over the bed, then object settings | Command-click two parts, use Move handles and keyboard nudges, try a collision and undo. Verify keyboard behavior and toolbar icons against Studio. Check rotate and scale handles. |
+| Arrange and resize | Toolbar over the bed, then object settings | Command-click two parts, use Move handles and keyboard nudges, try a collision and undo. Verify keyboard behavior and toolbar icons against Studio. Try grabbing a ring edge-on and scaling a small part. Check Shift snapping and Escape. |
 | Inspect a slice | Slice plate at upper right, Preview tab, Slicing Result and line-type colors on the right | Verify camera gestures, color and time breakdowns, layer-range handles, travel and seam visibility. Test bottom, top and one interior layer. |
 | Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
 | Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+In Build 227, a Mac window running in light mode accepted R, a Shift drag to 75° around Z, Return, S and a Shift drag to 130%. The dimensions and preview changed before each commit. Two undos restored the original input. Escape dismissed separate scale and rotation proposals from live MCP without changing the part. These were synthesized mouse and key events. A walkthrough with a person using both a mouse and a trackpad remains open.
 
 The [native scene test](studio_workspace_checks.blood) checks navigation, process categories, object access and slider input at several widths. A [compact layout test](printer_setup_checks.blood) opens the printer and filament controls and selects a bed and display color. The [numeric field test](number_editor_checks.blood) types a search, opens Wall loops, applies a value and resets it through Changed. The [public acceptance runner](validation/everyday218/README.md) verifies the review program and intervening edits. Neither proves a human found the controls naturally.
 

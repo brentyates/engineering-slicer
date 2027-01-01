@@ -1,0 +1,128 @@
+namespace engineering_slicer
+
+test "handle editor status truncation respects UTF-8 in model names and dimensions" {
+    assert ellipsis("75°",3)=="75…"
+    assert ellipsis("75°",4)=="75°"
+    assert ellipsis("寸法",1)=="…"
+    assert ellipsis("寸法",4)=="寸…"
+    assert ellipsis("a🔩b",3)=="a…"
+    assert ellipsis("a🔩b",5)=="a🔩…"
+    let msg="Part 1   /   40.772 × 73.864 × 10.4 mm   /   130%   /   0°"
+    for i in 0..msg.len() {assert ellipsis(msg,i).ends_with("…")}
+}
+
+test "handle editor rotation and scale proposals stay visible, editable and reversible" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let f="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        let id=input_identity(s.d)
+        let assets=s.d.board.assets.len()
+        assert !desktop_action(mut s,LiveAction{action:"preview-rotate",value:"x,45"},true)?
+        let req=parse_live_step(std.json.Value.parse(r#"{"action":"preview-rotate","value":"z,75"}"#)?,s.revision)?
+        assert desktop_action(mut s,req,true)?
+        assert s.proposed && s.turn.pending && s.d.undo.is_empty() && !s.dirty && s.d.board.assets.len()==assets
+        assert !desktop_action(mut s,LiveAction{action:"duplicate",revision:s.revision},true)?
+        assert !desktop_action(mut s,LiveAction{action:"rotate-part",value:"x,45",revision:s.revision},true)?
+        assert input_identity(s.d)==id && handle_preview(s).tool=="rotate"
+        window_command(mut s,LiveAction{action:"cancel-rotation"})
+        assert !s.proposed && !handle_editor(s) && !s.dirty && !desktop_action(mut s,req,true)?
+        assert desktop_action(mut s,LiveAction{action:"preview-rotate",value:"z,30",revision:s.revision},true)?
+        window_command(mut s,LiveAction{action:"rotation-input",value:"75"})
+        let size=handle_preview(s).size_mm
+        assert size.y>56.0 && size.x<32.0
+        window_command(mut s,LiveAction{action:"apply-rotation"})
+        assert !s.turn.pending && !s.proposed && s.dirty && s.d.undo.len()==1
+        assert s.d.mark.label.contains("AI proposal") && s.d.plan.parts[0].size.x==size.x && s.d.plan.parts[0].size.y==size.y
+        let turned=input_identity(s.d)
+        let second=parse_live_step(std.json.Value.parse(r#"{"action":"preview-transform","value":"percent=130"}"#)?,s.revision)?
+        assert desktop_action(mut s,second,true)?
+        assert s.proposed && s.transform.pending && handle_preview(s).value=="percent=130"
+        assert (handle_preview(s).size_mm.z-10.4).abs()<1e-6 && input_identity(s.d)==turned
+        assert !desktop_action(mut s,LiveAction{action:"transform",value:"percent=50",revision:s.revision},true)?
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert s.d.undo.len()==2 && s.d.board.items[0].scale==1.3 && !handle_editor(s) && !s.proposed
+        let shell=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==turned
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==id && !s.dirty
+        assert desktop_action(mut s,LiveAction{action:"preview-transform",value:"percent=900",revision:s.revision},true)?
+        assert !handle_preview(s).warning.is_empty()
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert s.transform.pending && s.d.undo.is_empty() && input_identity(s.d)==id
+        window_command(mut s,LiveAction{action:"cancel-transform"})
+        assert !s.transform.pending && !s.proposed && s.d.redo.len()==2
+    }
+}
+
+test "handle editor toolbar dispatches native drags and cancels at compact and wide widths" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let f="examples/bolt-rail.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack"])?)?}
+            s.d.camera=plate_camera()
+            let id=input_identity(s.d)
+            let shell=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(840,width,if width==1120.0 {720.0} else {900.0})
+            defer scene.close()
+            scene.prefer(.Instant)
+            let stage=ui.Id.root().child("root").child("work").child("stage")
+            let bar=stage.child("bed-tools")
+            for rotate in [true,false] {
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(button)=scene.rect_of(bar.child(if rotate {"-edit-rotation-"} else {"tool-edit-transform-"})) else {assert false;return}
+                assert button.x>366.0 && button.x+button.w<=width
+                scene.input(mut s,.Down{x:button.x+5.0,y:button.y+5.0})
+                scene.input(mut s,.Up{x:button.x+5.0,y:button.y+5.0})
+                assert s.events.len()==1
+                let open=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,open)
+                assert handle_editor(s)
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(model)=scene.rect_of(stage.child("bed-frame").child("viewport").child("model")) else {assert false;return}
+                let cam=camera_projection(s.d)
+                let p=s.d.plan.parts[0]
+                let from=XY{x:0.0,y:0.0}
+                let to=from
+                if rotate {
+                    let ring=rotation_ring(cam,p,"z")
+                    from=ring_point(ring,225.0)
+                    to=ring_point(ring,315.0)
+                } else {
+                    let .Some(t)=draft_target(s) else {assert false;return}
+                    from=scale_grips(cam,t)[0]
+                    let center=screen_point(cam,t.center.x,t.center.y)
+                    to=XY{x:from.x+0.3*(from.x-center.x),y:from.y+0.3*(from.y-center.y)}
+                }
+                let x=model.x+(from.x/1440.0).to_f32()*model.w
+                let y=model.y+(from.y/1080.0).to_f32()*model.h
+                let u=model.x+(to.x/1440.0).to_f32()*model.w
+                let v=model.y+(to.y/1080.0).to_f32()*model.h
+                scene.input(mut s,.Down{x,y})
+                assert holding_handle(s)
+                scene.input(mut s,.Move{x:u,y:v})
+                scene.input(mut s,.Up{x:u,y:v})
+                assert !holding_handle(s) && s.events.len()==1 && s.events[0].action=="grip-frame"
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                let preview=handle_preview(s)
+                assert preview.warning.is_empty() && !s.dirty && s.d.undo.is_empty()
+                if rotate {assert (preview.size_mm.y-54.0).abs()<1e-6}
+                else {assert (preview.size_mm.y-23.4).abs()<1e-5}
+                let _=desktop_frame(s,true)
+                let _=desktop_frame(s,false)
+                scene.input(mut s,.Key{key:.Escape})
+                assert s.events.len()==1
+                let cancel=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,cancel)
+                assert !handle_editor(s) && !s.dirty && input_identity(s.d)==id
+            }
+        }
+    }
+}
