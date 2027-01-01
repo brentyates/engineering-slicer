@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 291 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 292 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -15,7 +15,7 @@ The runner reports one JSON record with corpus version `everyday218/v60`. Per-ca
 | [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
 | X1C preflight | The app's own preflight succeeds with the installed templates. |
 | Rail | Compare four cut poses, check the 3.8 mm and 4.2 mm split and isolated-wall improvement, then save and independently read back the selected program. |
-| Tapered wedge | Check and package commands both report a narrow-tip hold. No checked printer archive is written. |
+| [Tapered wedge](thin_tips.blood) | The unmodified wedge stays held at 39 layers. The opt-in version must reach layer 40 with one verified line, match the MCP project and pass archive readback. Native Undo restores the hold. |
 | Mixed plate | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. The saved program passes exact replay and archive readback. |
 | Curved housing | Reopen the 3,584-triangle housing. Check 320 layers, fitted arcs within 0.012 mm, wall seams and absence of support. Match the estimated arc count to the checked program and archive. |
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
@@ -721,6 +721,28 @@ The runner launches a 24-copy rail plate. It orbits during the first slice and c
 After that preview is installed, the runner orbits and cancels a background project check. It starts a second check, returns to Prepare, and changes the wall count. The cancelled and superseded checks must leave no approval or file receipt. The runner then slices the new input and waits for a fresh project check to grant checked-export approval and report its program digest. During the motion replay stage it measures the time for a live zoom request and verifies the new zoom survives completion. The runner independently creates the edited 24-part project with the CLI and requires matching program digests, exact replay and the same export decision.
 
 The reviewed preview must accept `layer-view` with `range=5,10` in one window revision. The runner selects move 2, steps back and forward, then inspects the inclusive range and the extrusion's part and feature. Moving only the lower boundary to layer 6 must keep the move selected. Moving the upper boundary to layer 11 must clear the marker. Each step must preserve the document target, content revision, undo and redo counts, unsaved state, checked job, input and program digests, and export approval. See `native.check.preview` for the inspected layer and move details and final revision.
+
+### Check a thin tip without turning the wedge
+
+The [upright wedge](../../examples/tapered-tip.obj) measures 24 × 16 × 8 mm. The final horizontal cut at 7.90 mm is 0.30 mm wide. Leave **Detect thin tips** off for the control. The project check and checked packaging must refuse the 39-layer result. Keep that project intact and enable the option on a separate copy.
+
+```sh
+app=build/engineering-slicer
+dir=$(mktemp -d)
+"$app" export examples/tapered-tip.obj --orientation z --machine x1c --plate supertack \
+  --limit-flow true --limit-wipes true -o "$dir/wedge.3mf"
+"$app" check-project "$dir/wedge.3mf" --plate supertack > "$dir/held.json" || test "$?" = 1
+jq -e '.layers == 39 and .stage == "narrow_tip" and (.checked_export_available | not)' "$dir/held.json"
+"$app" export examples/tapered-tip.obj --orientation z --machine x1c --plate supertack \
+  --limit-flow true --limit-wipes true --thin-tips true -o "$dir/thin-tips.3mf"
+"$app" check-project "$dir/thin-tips.3mf" --plate supertack > "$dir/check.json"
+jq -e '.passed and .exact and .layers == 40 and .top_mm == 8 and
+       .thin_tips.lines == 1 and .thin_tips.verified' "$dir/check.json"
+```
+
+The runner compares the new editable bytes with an offline MCP `export` using `thin_tips: true`. It saves the checked archive for the enabled copy only and reopens it for matching. See `cases[2].thin_tips` for its digests. The parent case keeps the original held program digest.
+
+With `--native` the isolated window opens the unmodified wedge, checks the hold and applies `set thin-tips=on` in Prepare. The changed settings list must show a single edit. Slice and check must match the enabled CLI program. After Undo, a new check must reproduce the original digest and block export again. The experiment checks generated motion only. Physical tip width and strength remain untested.
 
 ### Cancel and retry angle checks on a mixed plate
 

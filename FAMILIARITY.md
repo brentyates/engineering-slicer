@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 291 coverage
+## Build 292 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -35,6 +35,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength → Infill | Choose Grid, Cubic, Zig-zag, Rectilinear or Gyroid by name. Search, compare, reset and save the pattern. | [Gyroid](validation/gyroid288/README.md) defaults to straight chords. Density may vary across small regions. | Explicit overlap and additional fill families |
+| Quality → Advanced | [Detect thin tips](README.md#check-a-missing-tip-without-rotating-the-part) below wall order. Search, Changed, Reset and Undo. | One final cut with supported convex strips. Show selects the first stroke and the layer below. | General variable width walls and physical tip evidence |
 | Quality → Precision | Fit arcs, Gyroid arcs and arc tolerance. Search for Gyroid arcs or choose Gyroid to reveal it. | [Preview](validation/gyroid289/README.md) shows the move savings and jumps to the largest fit error. | Confirm the interaction with a mouse on the Mac and inspect printed infill. |
 | Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First layer, outer and inner walls, sparse and solid infill, top, bridge, gap, support, interface and travel. Cooling and motion limits below. | Standard X1C SuperTack. Support fields explain Auto and when a target is inactive. | Acceleration and overhang speed editing |

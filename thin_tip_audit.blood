@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+// Reconstruct a single bead from its planned centreline, without sharing
+// stroke_width, wall_rate or the emitter's area and speed calculations.
+// The e word is relative and is rounded only after integrating the line.
+fn thin_tip_filament(line:Stroke,ratio:f64,packaged:bool) -> f32 {
+    let section=0.20*(line.width.to_f64()-(1.0-std.f64.PI/4.0)*0.20)
+    let e=dist(line.a,line.b)*(section*ratio)/(std.f64.PI*0.875*0.875)
+    let scale=if packaged {100000.0f64} else {1000000.0f64}
+    ((e*scale).round()/scale).to_f32()
+}
+
+fn thin_tip_feed(line:Stroke,job:Job,plan:Plan,i:u64,cooling:u64,packaged:bool) -> f32 {
+    let target=job.outer_speed.min(15.0)
+    if line.speed>0.0 {target=target.min(line.speed)}
+    let f=target*60.0
+    if !packaged {f=f.floor()}
+    if !line.fixed_speed && cooling>0 && cooling<=f.floor().to_u64() {f=cooling.to_f64()}
+    let limit=job.finish
+    if in_finish_band(limit,i+1) && (limit.radius_mm==0 ||
+        circle_intersects(limit,finish_center(limit,plan.finish_axis,i+1,plan.step),
+            printed_point(line.a,2.0),printed_point(line.b,2.0),false,false,0.0,0.0)) {
+        f=f.min(limit.speed.to_f64()*60.0)
+    }
+    ((f*1000.0).round()/1000.0).to_f32()
+}
+
+// Compare the actual coordinates to the planned micron grid without
+// rounding a second time. A shifted sub-micron command must not pass.
+fn thin_tip_grid(actual:XY,planned:XY) -> bool {
+    let command=printed_point(planned,2.0)
+    actual.x.to_f32()==command.x.to_f32() && (actual.y-2.0).to_f32()==command.y.to_f32()
+}
+
+// Called on a single emit buffer slice, before it can be flushed. Follow
+// all object deposits in order. Other outer walls have identical labels
+// and cannot be distinguished from these paths by a feature search.
+fn check_thin_tip_motion(src:[u8],plate:PlateLayer,i:u64,job:Job,plan:Plan,start:XY,packaged:bool)
+    -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
+    let number=i+1
+    let wanted=0u64
+    let total=0u64
+    for obj in plate.objects {
+        for line in obj.lines {
+            if line.kind==.Tip && line.width!=0.0f32 {
+                let w=micron(line.width.to_f64())
+                if line.dry || line.arc!=0 || w<240 || w>378 || (w.to_f64()/1000.0).to_f32()!=line.width ||
+                    i==0 || obj.part>=plan.parts.len() || plan.parts[obj.part].layers!=number || layer_h(plan,i)!=0.20 {
+                    reject("Invalid thin tip path at layer $number.")?
+                }
+                wanted+=1
+            }
+            if !line.dry {total+=1}
+        }
+    }
+    if wanted==0 {return 0}
+    let prior=printed_point(start,2.0)
+    let p=XY{x:prior.x,y:prior.y+2.0}
+    let z=0.0f32
+    let feed=0.0f32
+    let width=plate.previous_width
+    let wall=packaged && (plate.previous_kind==.Wall || plate.previous_kind==.Tip)
+    let label=0u64
+    let at=0u64
+    let obj=0u64
+    let idx=0u64
+    let read=0u64
+    let verified=0u64
+    while at<src.len() {
+        let end=std.num.min(src.len(),std.bytes.find(src,at,src.len(),"\n"))
+        let row=src[at..end]
+        at=end+1
+        if at_bytes(row,0,"; FEATURE: ") {wall=std.bytes.eq(row,"; FEATURE: Outer wall")}
+        if at_bytes(row,0,"; LINE_WIDTH: ") {width=std.num.parse_f64(std.text.from_utf8_slice(row[14..])?)?}
+        if at_bytes(row,0,"; OBJECT_ID: ") {label=std.num.parse_u64(std.text.from_utf8_slice(row[13..])?) ?? 0}
+        if row.len()<3 || row[0]!=71 || row[1]<48 || row[1]>51 || row[2]!=32 {continue}
+        let w=motion_words(row[3..])
+        if w.has_f {feed=w.f}
+        if w.has_z {z=w.z}
+        if !w.has_x && !w.has_y {continue}
+        let a=p
+        if w.has_x {p.x=w.x.to_f64()}
+        if w.has_y {p.y=w.y.to_f64()+2.0}
+        if !w.has_e || w.e<=0.0 {continue}
+        while obj<plate.objects.len() {
+            if idx>=plate.objects[obj].lines.len() {obj+=1;idx=0;continue}
+            if !plate.objects[obj].lines[idx].dry {break}
+            idx+=1
+        }
+        if obj>=plate.objects.len() {reject("Extra deposit on thin tip layer $number.")?}
+        let part=plate.objects[obj].part
+        let line=plate.objects[obj].lines[idx]
+        idx+=1
+        read+=1
+        let arc=line.arc!=0
+        let id=if packaged {plan.parts[part].label_id} else {part+1}
+        if w.malformed || w.extra || w.has_p || !w.has_x || !w.has_y || row[1]==48 ||
+            arc!=(row[1]>=50) || w.has_i!=arc || w.has_j!=arc || label!=id ||
+            z!=layer_z(plan,i).to_f32() || !seat_endpoint(p,line.b) || dist(a,line.a)>0.002 {
+            reject("Deposit $read differs from the plan on thin tip layer $number.")?
+        }
+        if line.kind!=.Tip || line.width==0.0f32 {continue}
+        if !wall || !thin_tip_grid(a,line.a) || !thin_tip_grid(p,line.b) || seat_endpoint(a,p) || w.has_z ||
+           (packaged && width.to_f32()!=line.width) ||
+           w.e!=thin_tip_filament(line,job.flow_ratio,packaged) ||
+           feed!=thin_tip_feed(line,job,plan,i,plate.cooling_feed,packaged) {
+            reject("Thin tip width, motion, extrusion or feed changed at deposit $read on layer $number.")?
+        }
+        verified+=1
+    }
+    if verified!=wanted || read!=total {reject("Missing deposits on thin tip layer $number.")?}
+    verified
+}

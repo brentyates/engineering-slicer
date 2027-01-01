@@ -298,6 +298,16 @@ To allow rearrangement, add `--refit true` to the whole-plate command and choose
 build/engineering-slicer probe-walls editable.3mf --part 2 --layers 1,2
 ```
 
+## Check a missing tip without rotating the part
+
+Keep the original orientation and choose **Process → Global → Quality → Advanced → Detect thin tips**. You can also search for **missing tip**. Slice again and check the project. In Preview, choose **Show** on **Experimental thin tip** to see the first narrow move and the layer below. Check the minimum coverage and largest gap. Undo returns to the prior setting. The option starts off. Enabled editable 3MFs require a reader for project version 7.
+
+This is a limited experiment for single-spool X1C, 0.4 mm, SuperTack, stock PLA and Classic walls at 0.20 mm with a 0.42 mm outer width. It tries one otherwise empty final cut per part. Each of up to eight separate convex strips must fit one line 0.240–0.378 mm wide and 0.8–32 mm long. The rounded footprint must fit inside the cut and the material below it, cover at least 90% of that strip and leave no point more than 0.50 mm away. The slicer checks continuous backing under the centerline and verifies the emitted moves. It caps the speed at 15 mm/s. A skipped cut still holds checked export. Narrow extrusion has no physical qualification. These area and distance estimates describe nominal geometry only.
+
+Try the [upright wedge](validation/everyday218/README.md) with `--thin-tips true` on export or `thin_tips` set to true over MCP. It reaches layer 40 instead of 39. The setting is excluded from Studio reference comparisons.
+
+**Rebuilt outer walls** is a separate warning. When both motion limits are enabled, the ordinary X1C path can retry an unresolved compound outline by subtracting disks swept along its edges. Inspect the first repaired layer and any skipped loops, unsupported spans and outline warnings before considering the file. A successful clearance check only covers the tested paths.
+
 ## Inspect skipped wall loops
 
 In **Preview → Slicing Result**, look for **Skipped inner loops** or **Skipped outer loops**. Select **Show** and use **Prev** and **Next** to visit only those loops, including ones on other parts and layers. The pink crosses mark vertices of rejected centerlines. The ring identifies the focused mark. With an uncovered mark, a dashed line ends at the nearest planned model bead.

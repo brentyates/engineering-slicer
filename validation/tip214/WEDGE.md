@@ -2,6 +2,8 @@
 
 On the [24 × 16 × 8 mm wedge](../../examples/tapered-tip.obj), the cut at 7.9 mm is only 0.30 mm wide. No Classic wall fits. Both slicers report 8.0 mm in the header and stop model extrusion at 7.8 mm. An explicit 0.25° turn about Y moves the top cut into a wider region. Both slicers then deposit at 8.0 mm. The rotated model is about 8.052 mm tall. It has an isolated wall warning. Inspect the first layer and the actual part dimensions before using this orientation.
 
+Build 292 also offers [Detect thin tips](../../README.md#check-a-missing-tip-without-rotating-the-part) for this wedge. The experimental path keeps the original orientation and deposits one 0.299 mm line at Z 8.0. Leave this option off to repeat the reference comparison below.
+
 ## Repeat in the native app
 
 ```sh

@@ -1,0 +1,82 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ThinTipRun {
+    lines:u64, verified:bool, layers:u64, top_mm:f64
+    mcp_identical:bool, program_sha256:str, archive_sha256:str
+    native_sha256:str="", native_undo_sha256:str=""
+}
+
+// The parent case still describes the stock hold, including its program
+// hash and absent archive. Only the opt-in copy can earn a file receipt.
+fn verify_thin_tips(app:str,dir:str,original:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"tapered-tip.obj")
+    let project=std.path.join(dir,"thin-tips.3mf")
+    let remote=std.path.join(dir,"thin-mcp.3mf")
+    let archive=std.path.join(dir,"thin-tips.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/tapered-tip.obj")?)?
+    let args=options("export",input)
+    for arg in ["--thin-tips","true","-o",project.clone()] {args.push(arg.clone())}
+    outcome.reason="Could not export the upright wedge with thin tips enabled."
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="CLI and MCP thin-tip projects must agree and differ from the held control."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"tapered-tip.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"thin_tips":true,"output":"thin-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() || !std.sys.Fs.exists(remote)? ||
+        std.sys.Fs.read(remote)?!=std.sys.Fs.read(project)? || std.sys.Fs.read(original)?==std.sys.Fs.read(project)? {return}
+    outcome.reason="The enabled wedge must replay exactly with one verified line on layer 40."
+    let check=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let v=check.value
+    let trace=field(v,"thin_tips")
+    if !ready(check) || !exact(v) || count(v,"layers")!=40 || count(v,"scheduled_layers")!=40 ||
+        measure(v,"top_mm")!=8.0 || field(v,"narrow_tip_sections").as_u64()!=.Some(0) ||
+        count(trace,"lines")!=1 || !yes(trace,"verified") || text(v,"program_sha256")==outcome.program_sha256 {return}
+    let copy=Case{name:"thin tip archive"}
+    checked(app,project,archive,mut copy)?
+    if copy.status!="passed" {outcome.reason=copy.reason.clone();return}
+    if copy.program_sha256!=text(v,"program_sha256") {return}
+    outcome.thin_tips=.Some(ThinTipRun{lines:count(trace,"lines"),verified:yes(trace,"verified"),
+        layers:count(v,"layers"),top_mm:measure(v,"top_mm"),mcp_identical:true,
+        program_sha256:copy.program_sha256.clone(),archive_sha256:copy.archive_sha256.clone()})
+    if native {spawn_native(app,mut outcome,original,"thin-tips")?;return}
+    outcome.status="passed"
+    outcome.reason="Stock wedge held. Only the opt-in copy produced a checked archive."
+}
+
+fn stock_tip_hold(v:std.json.Value,hash:str) -> bool {
+    yes(v,"ok") && field(v,"thin_tips").as_bool()==.Some(false) && text(v,"review_status")=="blocked" &&
+        field(v,"checked_export_available").as_bool()==.Some(false) && text(v,"program_sha256")==hash
+}
+
+fn native_thin_tips(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.thin_tips.clone() else {return}
+    outcome.reason="The original wedge did not reproduce the CLI hold in the isolated window."
+    let held=replay_layers(peer,initial,39,mut outcome)
+    if !stock_tip_hold(held,outcome.program_sha256) {return}
+    outcome.reason="Detect thin tips must change only one setting and invalidate the old check."
+    let prepare=edit(peer,held,"prepare")
+    let changed=process_edit(peer,prepare,"set","thin-tips=on",1)
+    if !yes(changed,"thin_tips") || text(changed,"target")!=text(initial,"target") {return}
+    let page=process_page(peer,changed,1)
+    if !change_row(field(page,"choice_changes"),"thin-tips","Off","On") {return}
+    outcome.reason="Native slicing with thin tips did not reproduce the checked CLI program."
+    let checked=replay_layers(peer,changed,40,mut outcome)
+    if !yes(checked,"check_passed") || !yes(checked,"checked_export_available") ||
+        text(checked,"program_sha256")!=report.program_sha256 || !empty_file_receipt(peer,checked) {return}
+    report.native_sha256=text(checked,"program_sha256")
+    outcome.reason="Undo did not restore the original wedge and its 39-layer hold."
+    let focused=edit(peer,checked,"review-focus","thin-tips")
+    if !yes(focused,"ok") || text(focused,"review_focus")!="thin-tips" || count(focused,"layer")!=40 ||
+        count(focused,"deposit")!=1 || text(focused,"program_sha256")!=report.program_sha256 {return}
+    let undo=edit(peer,focused,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || text(undo,"target")!=text(initial,"target") ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || field(undo,"dirty").as_bool()!=.Some(false) ||
+        field(undo,"undo").as_u64()!=.Some(0) || count(undo,"redo")!=1 {return}
+    let restored=replay_layers(peer,undo,39,mut outcome)
+    if !stock_tip_hold(restored,outcome.program_sha256) {return}
+    report.native_undo_sha256=text(restored,"program_sha256")
+    outcome.thin_tips=.Some(move report)
+    outcome.status="passed"
+    outcome.reason="Stock wedge held. The opt-in copy replayed exactly and Undo restored the hold."
+}

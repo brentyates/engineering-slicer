@@ -2,6 +2,7 @@ namespace engineering_slicer
 
 @derive(std.Json)
 struct Stats {
+    thin_tips:ThinTipReport=ThinTipReport{}
     width_min_mm:f64=0.0, width_max_mm:f64=0.0
     gyroid_fit:GyroidFit=GyroidFit{}
     support_interface:SupportInterface=SupportInterface{}
@@ -106,13 +107,13 @@ fn locked_roof(line:Stroke,job:Job) -> bool {
 }
 
 fn path_width(line:Stroke,solid_width:f64) -> f64 {
-    if line.kind==.Brim {return line.width.to_f64()}
+    if line.kind==.Brim || line.kind==.Tip {return line.width.to_f64()}
     if line.kind==.Gap || ((line.kind==.Bridge || line.kind==.Skin || line.kind==.Floating) && line.width>0.0f32) { line.width.to_f64() } else { solid_width }
 }
 
 fn stroke_width(job: Job, kind: Kind, i: u64,layers:u64,solid_width:f64) -> f64 {
     if job.nozzle_mm==0.6 && kind==.Bridge {return job.solid_line_width}
-    if (kind==.Skin || kind==.Bridge || kind==.Floating || kind==.Gap) && solid_width>0.0 { return solid_width }
+    if (kind==.Skin || kind==.Bridge || kind==.Floating || kind==.Gap || kind==.Tip) && solid_width>0.0 { return solid_width }
     if kind==.Brim && solid_width>0.0 && job.brim_type=="slotted_landings" {return solid_width}
     if i == 0 { return job.first_width }
     if kind==.Skin && i+1<layers { return job.solid_line_width }
@@ -365,7 +366,7 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
             prior_interface=line.top_interface
             prev = line.kind
         }
-        if job.nozzle_mm==0.6 || packaged && (feature_change || feed_set!=f || line.kind==.Gap || (line.kind==.Brim && line.width>0.0f32) || ((line.kind==.Skin || line.kind==.Floating) && line.width>0.0f32)) {
+        if job.nozzle_mm==0.6 || packaged && (feature_change || feed_set!=f || line.kind==.Gap || (job.thin_tips && line.kind==.Tip) || (line.kind==.Brim && line.width>0.0f32) || ((line.kind==.Skin || line.kind==.Floating) && line.width>0.0f32)) {
             let width = bead_width
             if last_width!=width {
                 b.push_str("; LINE_WIDTH: ")
@@ -451,6 +452,11 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
         }
         if line.pin_diameter>0.0 && packaged {b.push_str("; LINE_WIDTH: 0.4\n")}
         stats.strokes += 1
+        if line.kind==.Tip && line.width>0.0f32 && stats.thin_tips.layer==0 {
+            stats.thin_tips.layer=i+1
+            stats.thin_tips.part=layer.part+1
+            stats.thin_tips.deposit=stats.strokes-layer_start
+        }
         if selected {stats.finish_moves+=1}
         let used=if (line.crossing_cap>0 || (selected && job.finish.radius_mm>0)) && reduced>0 {reduced} else {f}
         stats.seconds += len*60.0/used.to_f64()
@@ -740,6 +746,7 @@ fn run_supported_control(job: Job, plan: Plan, sections: Vec<Vec<Section>>, cach
                     }
                     for r in paths.wall_check.inner_restored {stats.wall_checks.inner_restored.push(r)}
                     if paths.wall_check.restored is .Some(record) {stats.wall_checks.restored.push(record)}
+                    if paths.wall_check.swept {stats.wall_checks.swept.push(i+1)}
                     if paths.wall_check.rebuilt {stats.wall_checks.rebuilt.push(i+1)}
                     if paths.wall_check.unresolved {stats.wall_checks.unresolved.push(i+1)}
                     if paths.solid_core {stats.solid_core_layers.push(i+1)}
@@ -840,7 +847,11 @@ fn run_supported_control(job: Job, plan: Plan, sections: Vec<Vec<Section>>, cach
                     }
                 }
                 let prior_strokes=stats.strokes
+                if job.thin_tips {check_thin_tip_base(batch[k],sections,i,plan,jobs,mut stats.thin_tips)?}
                 emit(mut buf,mut stats,mut pos,batch[k],i,job,plan,scripts)
+                if job.thin_tips {
+                    stats.thin_tips.checked_lines+=check_thin_tip_motion(buf.view_of()[offset..],batch[k],i,job,plan,start_xy,!scripts.change.is_empty())?
+                }
                 batch[k].deposits=stats.strokes-prior_strokes
                 if keep && stats.support_interface.last_layer==i+1 {
                     batch[k].interface_part=first_interface_part(batch[k])
@@ -878,6 +889,16 @@ fn run_supported_control(job: Job, plan: Plan, sections: Vec<Vec<Section>>, cach
             }
             if keep && scripts.change.is_empty() { for layer in move batch { layers.push(move layer) } }
             start = stop
+        }
+        if job.thin_tips {
+            let expected=0u64
+            for part in sections {
+                if !part.is_empty() {expected+=part[part.len()-1].thin.len()}
+            }
+            if expected!=stats.thin_tips.lines || expected!=stats.thin_tips.checked_lines {
+                reject("Thin tip motions do not match the planned and backed sections.")?
+            }
+            stats.thin_tips.verified=stats.thin_tips.lines>0
         }
         if fine {check_fine_totals(stats.strand)?}
         if ribs {check_rib_totals(stats.strand)?}

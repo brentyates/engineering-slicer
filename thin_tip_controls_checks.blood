@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+test "thin tip controls share Quality search, toggle and reset at both light window sizes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/tapered-tip.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{process_tab:1,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+            capture_process(mut s,"Opened plate")
+            let sh=ui.Window.headless(.Light)
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(996,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            let row=panel.child("row-thin-tips")
+            let hits=process_results(s.d.job,"missing tip")
+            assert hits.len()==1 && hits[0].key=="thin-tips" && hits[0].tab==0 && hits[0].value=="Off"
+            assert process_hit(s.d.job,"thin-tips",true).is_none()
+            window_command(mut s,LiveAction{action:"process-pick",value:"thin-tips"})
+            assert s.process_tab==0
+            for id in [row.child("-set-thin-tips=on"),row.child("-reset-setting-thin-tips")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..40u64 {
+                    if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<height-85.0 {break}
+                    scene.input(mut s,.Wheel{x:initial.x+4.0,y:520.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<height-30.0
+                let .Some(note)=scene.rect_of(panel.child("thin-tip-note")) else {assert false;return}
+                assert note.y>b.y && note.x+note.w<=366.0 && note.y+note.h<height-30.0
+                scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                if event.action=="set" {
+                    let rows=changed_choices(s)
+                    assert s.d.job.thin_tips && rows.len()==1 && rows[0].key=="thin-tips" && rows[0].can_reset
+                }
+            }
+            assert !s.d.job.thin_tips && global_change_count(s)==0 && s.d.undo.len()==2
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)? && s.d.job.thin_tips
+        }
+    }
+}
+
+test "thin tip controls require explicit live selection and preserve versioned projects and recovery history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/tapered-tip.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        let before=input_identity(s.d)
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let plain=zip.Archive.from_bytes(bytes)?
+        assert project_info(plain)?.version==1 && !live_summary(s).thin_tips
+        assert !std.text.from_utf8(plain.bytes(project_metadata(),zip.Options.default())?)?.contains("thin_tips")
+        let revision=s.revision
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"set","value":"thin-tips=on"}"#)?,revision)?
+        assert find_live("thin-tips").contains("thin-tips=on")
+        assert !desktop_action(mut s,LiveAction{action:"set",value:step.value.clone()},true)?
+        s.connected=false
+        assert !desktop_action(mut s,step,true)?
+        s.connected=true
+        assert desktop_action(mut s,step,true)? && live_summary(s).thin_tips && input_identity(s.d)!=before
+        assert !desktop_action(mut s,step,true)? && s.revision==revision+1
+        assert !can_compare_heights(s.d) && !number_available(s.d.job,"height",false)
+        let other=recipe_current(s.d.job,1)
+        other.layer_mm=0.16
+        stage_preset(mut s,PortableRecipe{name:"Fine",preset:move other},false)
+        let .Some(review)=current_preset_review(s) else {assert false;return}
+        assert review.problem.contains("0.20 mm")
+        s.preset_review=.None
+        let edited=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert project_info(zip.Archive.from_bytes(edited)?)?.version==7 && saved_job(edited,false)?.thin_tips
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && !s.d.job.thin_tips
+        assert before==input_identity(s.d) && bytes==model_archive(s.d.board,s.d.plan,s.d.job)?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==7
+        let back=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert !back.job.thin_tips && back.redo.len()==1
+        history(mut back,false)?
+        assert back.job.thin_tips
+    }
+}
+
+test "thin tip controls keep Studio comparisons separate and reject unsupported processes and malformed inputs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/tapered-tip.obj"
+        let o=arguments(["plan",path.clone(),"--plate","supertack","--machine","x1c","--thin-tips","true"])?
+        assert to_job(o,"plan","balanced")?.thin_tips
+        let bad:Option<Job>=try to_job(o,"compare","balanced")
+        assert bad.is_none()
+        for field in ["layer","reference","experimental","outer_width","thin_tips"] {
+            let changed=o.clone()
+            let value=match field {"layer"=>"0.16","reference"=>"test.gcode","experimental"=>"true","outer_width"=>"0.45",_=>"yes"}
+            changed.data.insert(field.clone(),move value)
+            let forbidden:Option<Job>=try to_job(changed,"plan","balanced")
+            assert forbidden.is_none()
+        }
+        for value in ["thin-tips=1","thin-tips=on=off","thin-tips=true","thin-tips=off "] {
+            let invalid:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"set","value":"VALUE"}"#.replace("VALUE",value))?,1)
+            assert invalid.is_none()
+        }
+        let tmp=std.r#test.TempDir.with_prefix("tip-args")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        std.sys.Fs.write_atomic(std.path.join(root,"wedge.obj"),std.sys.Fs.read(path)?)?
+        let request=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export","arguments":{"model":"wedge.obj","thin_tips":"true","output":"bad.3mf"}}}"#
+        assert rpc(request,root).contains("Expected a boolean for thin_tips")
+        assert !std.sys.Fs.exists(std.path.join(root,"bad.3mf"))?
+    }
+}

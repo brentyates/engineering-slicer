@@ -1,0 +1,169 @@
+namespace engineering_slicer
+
+// A single capsule in plate coordinates. Fit and check the actual rounded
+// endpoints on the same micron grid used to write the machine program.
+@derive(Copy)
+struct ThinTipPath {
+    a:XY,b:XY,width:f32,source_mm2:f64,swept_mm2:f64,max_gap_mm:f64
+}
+
+@derive(Copy,std.Json)
+struct ThinTipReport {
+    lines:u64=0,sections:u64=0,checked_lines:u64=0,verified:bool=false
+    source_mm2:f64=0.0,swept_mm2:f64=0.0,uncovered_mm2:f64=0.0
+    min_coverage:f64=0.0,max_gap_mm:f64=0.0,min_width_mm:f64=0.0
+    layer:u64=0,part:u64=0,deposit:u64=0
+}
+
+fn thin_tip_normal_projection(p:XY,a:XY,u:XY) -> f64 {
+    (p.y-a.y)*u.x-(p.x-a.x)*u.y
+}
+
+// Require every vertex to lie to the left of every directed edge.
+// This excludes reflex corners, negative rings, and self-crossings. A
+// convex strip admits a proof of clearance using just the two endpoints.
+fn thin_tip_strip(p:Vec<XY>,u:XY,r:f64,area:f64) -> Option<ThinTipPath> {
+    let n=p.len()
+    let lo=0.0f64
+    let hi=0.0f64
+    for q in p {
+        let x=thin_tip_normal_projection(q,p[0],u)
+        lo=lo.min(x)
+        hi=hi.max(x)
+    }
+    let center=(lo+hi)*0.5
+    // Anchor the line on the machine grid before clipping. An odd
+    // width can put the ideal axis at a half-micron coordinate.
+    let at=taper_at(p[0],XY{x: -u.y,y:u.x},center)
+    let first= -1000.0f64
+    let last=1000.0f64
+    let a=p[n-1]
+    for b in p {
+        let length=dist(a,b)
+        let base=((b.x-a.x)*(at.y-a.y)-(b.y-a.y)*(at.x-a.x))/length
+        let change=((b.x-a.x)*u.y-(b.y-a.y)*u.x)/length
+        let need=r+0.00045-base
+        if change.abs()<1e-10 {
+            if need>1e-9 {return .None}
+        } else if change>0.0 {first=first.max(need/change)}
+        else {last=last.min(need/change)}
+        a=b
+    }
+    if last-first<0.8 {return .None}
+    let start=taper_at(at,u,first)
+    let end=taper_at(at,u,last)
+    let span=dist(start,end)
+    if span<0.80 || span>32.0 {return .None}
+    let far=0.0f64
+    for b in p {
+        let length=dist(a,b)
+        let v=XY{x:(b.x-a.x)/length,y:(b.y-a.y)/length}
+        if thin_tip_normal_projection(start,a,v)<r+0.00001 ||
+           thin_tip_normal_projection(end,a,v)<r+0.00001 {return .None}
+        far=far.max(segment_distance_sq(b,start,end))
+        a=b
+    }
+    // Distance to a convex capsule is convex. Its maximum on the polygon
+    // occurs at a vertex. No sampled-area estimate is used for acceptance.
+    let swept=2.0*r*span+std.f64.PI*r*r
+    let miss=(far.sqrt()-r).max(0.0)
+    if swept>area || swept<0.90*area || miss>0.50 {return .None}
+    .Some(ThinTipPath{a:start,b:end,width:(2.0*r).to_f32(),source_mm2:area,swept_mm2:swept,max_gap_mm:miss})
+}
+
+fn thin_tip_island(raw:Vec<i64>,box:SeatBounds) -> Option<ThinTipPath> {
+    if box.stop-box.first>257 {return .None}
+    let p=Vec.new<XY>()
+    let k=box.first+1
+    while k<box.stop {p.push(point(raw,k));k+=2}
+    let length=0.0f64
+    let u=XY{x:0.0,y:0.0}
+    let twice=0.0f64
+    let a=p[p.len()-1]
+    for b in p {
+        let d=dist(a,b)
+        if d<0.0009 {return .None}
+        let v=XY{x:(b.x-a.x)/d,y:(b.y-a.y)/d}
+        for q in p {if thin_tip_normal_projection(q,a,v)< -1e-9 {return .None}}
+        if d>length {length=d;u=v}
+        twice+=(a.x-p[0].x)*(b.y-p[0].y)-(b.x-p[0].x)*(a.y-p[0].y)
+        a=b
+    }
+    if twice<=0.0 {return .None}
+    let lo=0.0f64
+    let hi=0.0f64
+    for q in p {
+        let t=thin_tip_normal_projection(q,p[0],u)
+        lo=lo.min(t)
+        hi=hi.max(t)
+    }
+    // Search whole-micron widths, widest first. Never enlarge a strip
+    // to the minimum printable width. Reduce slightly for endpoint rounding.
+    let w=(((hi-lo)*1000.0+1e-7).floor()-1.0).min(378.0).to_i64()
+    let stop=std.num.max(w-5,240)
+    while w>=stop {
+        let fit=thin_tip_strip(p,u,w.to_f64()*0.0005,twice*0.5)
+        if fit.is_some() {return fit}
+        w-=1
+    }
+    .None
+}
+
+// This is a source-region test on the same micron grid, separate from
+// the backing check against rounded wall and infill paths below.
+fn thin_tip_over_model(fit:ThinTipPath,border:Vec<Edge>) -> bool {
+    if winding(border,fit.a.x*1000.0,fit.a.y*1000.0)<=0 {return false}
+    for e in border {
+        let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+        let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+        if gap_between(fit.a,fit.b,a,b)<fit.width.to_f64()*0.5+0.00001 {return false}
+    }
+    true
+}
+
+fn thin_tip_paths(source:Vec<i64>,below:Vec<i64>) -> Vec<ThinTipPath> {
+    if source.is_empty() || source.len()>2056 || below.is_empty() || below.len()>65536 {return []}
+    let boxes=island_bounds(source)
+    if boxes.is_empty() || boxes.len()>8 {return []}
+    let border=edges(below)
+    let result=Vec.new<ThinTipPath>()
+    for box in boxes {
+        if !island_separate(box,boxes,true) {return []}
+        let .Some(fit)=thin_tip_island(source,box) else {return []}
+        // Require the full bead to lie over the previous material region.
+        if !thin_tip_over_model(fit,border) {return []}
+        result.push(fit)
+    }
+    move result
+}
+
+fn record_thin_tip(mut report:ThinTipReport,fit:ThinTipPath) {
+    let coverage=fit.swept_mm2/fit.source_mm2
+    if report.lines==0 || report.min_coverage>coverage {report.min_coverage=coverage}
+    let width=micron(fit.width.to_f64()).to_f64()*0.001
+    if report.lines==0 || report.min_width_mm>width {report.min_width_mm=width}
+    report.lines+=1
+    report.source_mm2+=fit.source_mm2
+    report.swept_mm2+=fit.swept_mm2
+    report.uncovered_mm2+=fit.source_mm2-fit.swept_mm2
+    report.max_gap_mm=report.max_gap_mm.max(fit.max_gap_mm)
+}
+
+// Check the actual model paths on the preceding layer, including across
+// parallel batch boundaries. Reserve a further 20 microns on either side
+// of the entire centreline in addition to taper_backed's chord allowance.
+fn check_thin_tip_base(plate:PlateLayer,sections:Vec<Vec<Section>>,i:u64,plan:Plan,jobs:Vec<Job>,mut report:ThinTipReport)
+    needs {std.sys.Stdio} fails {std.Malformed} {
+    for obj in plate.objects {
+        let p=obj.part
+        if i+2!=plan.parts[p].layers || i+1>=sections[p].len() || sections[p][i+1].thin.is_empty() {continue}
+        let beads=taper_beads(obj,jobs[p],i,plan.parts[p].layers)
+        for m in mut beads {m.err+=0.020}
+        for fit in sections[p][i+1].thin {
+            let local=taper_local(beads,fit.a,fit.b)
+            if !taper_backed(fit.a,fit.b,local) {reject("Thin tip lacks continuous backing on part ${p+1}, layer ${i+2}. Change orientation or turn off Detect thin tips.")?}
+            record_thin_tip(mut report,fit)
+        }
+        report.sections+=1
+    }
+}
