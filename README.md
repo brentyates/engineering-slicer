@@ -264,15 +264,18 @@ Workspaces support ordinary single-spool X1C 0.4 mm plates in slot 1. The file i
 
 Open two or more plates. Choose **Slice all** beside **Slice plate**. The top strip shows the current tab, operation and elapsed time. **Cancel all** keeps the previous previews. The app checks one plate at a time and replaces the results together. A rerun can reuse a checked preview that still matches its input. An edit to one plate leaves the other plates available.
 
-**Results** shows the estimated print time and PLA weight for each plate, plus totals. The total includes plates on hold when estimates are available. Click a plate name to inspect its layers and findings. **Manage plates** returns to the tab controls. A finished run can include both warnings and blocked plates. Check each plate before using **Export 3MF**. Export still applies to the selected plate only.
+**To slice only some plates**, open **Plates → Results**. Click **+** below each name to mark it. A checkmark means the plate is included. Use the arrows to browse more plates without switching the active one. Choose **Slice selected** to check the marked plates in tab order. The other tabs keep their current previews and history. **Clear** removes the marks and restores whole-workspace totals. The selection follows plate reordering and stays local to this open workspace.
+
+**Results** shows the estimated print time and PLA weight for each plate, plus totals for the marked plates or, with no marks, the whole workspace. Totals include plates on hold when estimates are available. Click a plate name to inspect its layers and findings. **Manage plates** returns to the tab controls. A finished run can include both warnings and blocked plates. Check each plate before using **Export 3MF**. Export still applies to the selected plate only.
 
 To replay every plate from a saved workspace without opening the window, use the CLI or the headless MCP tool `check_workspace` with a relative `model` under its root.
 
 ```sh
 build/engineering-slicer check-workspace Project.esplates
+build/engineering-slicer check-workspace Project.esplates --plates 1,3
 ```
 
-The report includes the workspace digest, plate settings for the build surface, individual program digests, review findings and combined estimates. A completed report with a failed check returns exit 1 and MCP marks the result as an error. Read the full report even then. `passed` requires every plate to pass exact replay. Review `needs_review`, `all_export_available` and `estimates_complete` separately. This command writes no files and cannot approve a physical print.
+The report includes the workspace digest, plate settings for the build surface, individual program digests, review findings and combined estimates. A completed report with a failed check returns exit 1 and MCP marks the result as an error. Read the full report even then. `passed` requires every requested plate to pass exact replay. `--plates` takes distinct one-based tab numbers. The report keeps the original numbers, lists `requested_plates` and counts all tabs in `workspace_count`. For a subset, `whole_workspace` and `all_export_available` are false. Use `requested_export_available` to check eligibility for that subset. Review `needs_review`, `all_export_available` and `estimates_complete` separately. This command writes no files and cannot approve a physical print.
 
 ### Transfer parts between plates
 

@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 304 coverage
+## Build 305 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -16,7 +16,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Starts with PLA 1 and fresh settings. Review up to 23 global settings and apply selected changes | Object overrides, full profiles, painted regions and modifiers |
 | [Local recovery](README.md#review-a-recovery-copy) | Previous and Next above the preview, Inspect history, plate names and Show changes. Restore copy (⌘R), Keep for later, Review recovery in the footer and Discard… | Whole workspace, one active tab, unsaved edits with retained history. Recheck before export. | Selective recovery of individual plates |
 | Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
-| Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
+| Slice all next to Slice plate, [Slice selected](README.md#slice-and-review-a-workspace) under Plates → Results | Mark plates with +, page through results, see time and PLA totals for the selection, check warnings and export holds. Clear restores all totals. | Reuse verified previews within the same session. One job at a time. | Job scheduling |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation, [uniform scaling](README.md#scale-several-objects-together) and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, independent group dimensions and custom mirror planes |

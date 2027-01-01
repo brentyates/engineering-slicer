@@ -1,0 +1,175 @@
+namespace engineering_slicer
+
+test "slice selected accepts unique tabs, preserves tab order and rejects invalid live requests" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        assert requested_plates("12,7,1",12)?==[1u64,7u64,12u64]
+        assert requested_plates("12,11,10,9,8,7,6,5,4,3,2,1",12)?.len()==12
+        assert find_live("slice-plates").contains("1,3")
+        let s=proposal_test_plate()?
+        assert duplicate_plate(mut s)?
+        for op in ["slice-plates-start","slice-plates"] {
+            for value in ["","all","1,,2","01","0,1","1,1","13","1,","-1","1, 2","1.0"] {
+                let step=std.json.Value.parse(std.json.encode(LiveAction{action:op.clone(),value:value.clone()}))?
+                let invalid:Option<LiveAction>=try parse_live_step(step,s.revision)
+                assert invalid.is_none()
+            }
+            for value in ["1,3","2,2","all"] {
+                assert !desktop_action(mut s,LiveAction{action:op.clone(),value:value.clone(),revision:s.revision},true)?
+            }
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:"1"},true)?
+        }
+        assert !slice_active(s) && s.plate_run.tickets.is_empty()
+    }
+}
+
+test "slice selected checks parked tabs and keeps the active unsliced selection and its history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        if preview_scripts(s.d).is_none() {return}
+        assert duplicate_plate(mut s)? && duplicate_plate(mut s)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"select-parts",value:"2,1"},false)?
+        let before=input_identity(s.d)
+        let rev=s.revision
+        let target=live_target(s)
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"slice-plates-start","value":"3,1"}"#)?,rev)?
+        assert desktop_action(mut s,step,true)?
+        assert s.slice_job.plate_numbers==[1u64,3u64] && s.slice_job.plate_count==2 && s.slice_job.plate_number==1
+        assert finish_test_trial(mut s)
+        let rows=live_plates(s)
+        assert rows[0].checked && rows[2].checked && rows[0].program_sha256!=rows[2].program_sha256
+        assert !rows[1].checked && rows[1].selected && !s.d.preview && s.d.layers.is_empty()
+        assert s.slice_job.plate_index==2 && s.slice_job.plate_number==3 && s.slice_job.value==workspace_plate_label(s,3)
+        assert live_summary(s).marked_plates==[1u64,3u64] && selected_parts(s)==[2u64,1u64]
+        assert s.d.undo.is_empty() && input_identity(s.d)==before && s.revision==rev+2 && live_target(s)==target
+        assert !desktop_action(mut s,step,true)?
+        assert queue_plate_batch(mut s,false,"3") && s.slice_job.reused==1
+        assert s.slice_job.plate_number==3 && s.slice_job.plate_index==1 && finish_test_trial(mut s)
+        assert marked_plates(s)==[3u64] && !s.d.preview
+        assert queue_all_plates(mut s,false) && s.slice_job.reused==2 && finish_test_trial(mut s)
+        assert s.d.preview && marked_plates(s).is_empty() && current_plate(s)==2
+    }
+}
+
+test "slice selected drops all pending work on pause, cancellation, reorder, edit or worker failure" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for reason in ["pause","cancel","reorder","edit","failure"] {
+            let s=proposal_test_plate()?
+            assert duplicate_plate(mut s)? && duplicate_plate(mut s)?
+            assert queue_plate_batch(mut s,true,"1,3")
+            let id=s.slice_job.id
+            let first=batch_snapshot(s)
+            slice_for_review(mut first)?
+            s.slice_job.phase="running"
+            complete_slice(mut s,id,.Some(move first))
+            assert s.plate_run.pending.len()==1 && s.slice_job.plate_number==3 && s.slice_job.plate_index==2
+            assert !live_plates(s)[0].checked && s.d.layers.is_empty()
+            let last=batch_snapshot(s)
+            slice_for_review(mut last)?
+            s.slice_job.phase="running"
+            if reason=="pause" {s.connected=false}
+            if reason=="cancel" {assert desktop_action(mut s,LiveAction{action:"slice-cancel"},false)?}
+            if reason=="reorder" {reorder_plate(mut s,0,1)}
+            if reason=="edit" {s.plates.parked[0].d.input_sha256=""}
+            if reason=="failure" {
+                complete_slice(mut s,id,.None)
+                assert s.notice.starts_with("Plate 3 failed")
+            } else {complete_slice(mut s,id,.Some(move last))}
+            assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else if reason=="failure" {"failed"} else {"superseded"})
+            assert s.plate_run.pending.is_empty() && marked_plates(s).is_empty()
+            for row in live_plates(s) {assert row.layers==0 && !row.checked}
+        }
+    }
+}
+
+test "slice selected marks follow a plate across reordering and disappear when its addition is undone" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        window_command(mut s,LiveAction{action:"plate-copy"})
+        window_command(mut s,LiveAction{action:"plate-copy"})
+        window_command(mut s,LiveAction{action:"plate-results"})
+        let stale=LiveAction{action:"plate-mark",value:"3",revision:s.revision}
+        window_command(mut s,stale)
+        assert marked_plates(s)==[3u64]
+        window_command(mut s,LiveAction{action:"plate-order",value:"1"})
+        assert marked_plates(s)==[1u64]
+        window_command(mut s,stale)
+        assert marked_plates(s)==[1u64]
+        window_command(mut s,LiveAction{action:"plate-undo"})
+        assert marked_plates(s)==[3u64]
+        window_command(mut s,LiveAction{action:"plate-undo"})
+        assert marked_plates(s).is_empty()
+        window_command(mut s,LiveAction{action:"plate-copy"})
+        assert marked_plates(s).is_empty() && plate_count(s)==3
+    }
+}
+
+test "slice selected uses Results controls at compact and wide widths without changing the active tab" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32,1660.0f32] {
+            let s=proposal_test_plate()?
+            for _ in 1..12 {window_command(mut s,LiveAction{action:"plate-copy"})}
+            window_command(mut s,LiveAction{action:"plate-select",value:"1"})
+            window_command(mut s,LiveAction{action:"plate-results"})
+            let start=live_target(s)
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1105,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let strip=workspace_root().child("plate-strip")
+            let end=plate_tab_range(12,1,width-80.0)
+            let (_,last)=end
+            let next=last+1
+            for i in 0..4u64 {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if i==0 {strip.child("result-2").child("pick").child("-plate-mark-2")}
+                    else if i==1 {strip.child("next-result-page-$next")}
+                    else if i==2 {strip.child("result-$next").child("pick").child("-plate-mark-$next")}
+                    else {strip.child("totals").child("actions").child("-slice-plates-start-2,$next")}
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>0.0 && button.x+button.w<=width && button.y+button.h<=108.0
+                if i==3 {
+                    let .Some(clear)=scene.rect_of(strip.child("totals").child("actions").child("-plate-clear-")) else {assert false;return}
+                    let .Some(totals)=scene.rect_of(strip.child("totals")) else {assert false;return}
+                    assert clear.x+clear.w<=totals.x+totals.w
+                }
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                assert current_plate(s)==1 && live_target(s)==start
+            }
+            assert slicing_workspace(s) && s.slice_job.plate_numbers==[2u64,next] && s.slice_job.plate_number==2
+            assert cancel_slice(mut s,false)
+        }
+    }
+}
+
+test "slice selected checks the saved subset only and keeps skipped plates out of totals" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if (x1c_folder() ?? "").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("plate-subset")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let path="$root/Pair.esplates"
+        let bytes=encode_plates(plate_pair_fixture()?)?
+        std.sys.Fs.write_atomic(path,bytes)?
+        let all=workspace_command(arguments(["check-workspace",path.clone()])?,"")?
+        let second=workspace_command(arguments(["check-workspace",path.clone(),"--plates","2"])?,"")?
+        assert all.whole_workspace && all.requested_plates==[1u64,2u64]
+        assert !second.whole_workspace && !second.all_export_available && second.workspace_count==2 && second.requested_plates==[2u64]
+        assert second.plates.len()==1 && std.json.encode(second.plates[0])==std.json.encode(all.plates[1])
+        assert second.requested_export_available==all.plates[1].export_available
+        assert second.grams==all.plates[1].grams && second.estimated_seconds==all.plates[1].estimated_seconds
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Pair.esplates","plates":"2"}}}"#
+        assert rpc(req,root).contains(std.json.encode(second))
+        for value in [r#""1,1""#,r#""3""#,r#""all""#,r#""""#,r#""0""#,"null","true","2","[1,2]"] {
+            assert rpc(req.replace(r#""2""#,value),root).contains(r#""isError":true"#)
+        }
+        assert std.sys.Fs.read(path)?==bytes
+    }
+}

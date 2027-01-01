@@ -7,7 +7,7 @@ struct PlateTicket {
 }
 struct PlateOutput {index:u64,d:Desk}
 struct PlateRun {
-    serial:u64=0,tickets:Vec<PlateTicket>=[],pending:Vec<PlateOutput>=[]
+    serial:u64=0,workspace_count:u64=0,tickets:Vec<PlateTicket>=[],pending:Vec<PlateOutput>=[]
 }
 
 fn slice_and_review(mut d:Desk,scripts:MachineScripts,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> bool
@@ -31,12 +31,30 @@ fn batch_ticket(mut d:Desk,key:u64,slot:u64) -> Option<PlateTicket> {
 }
 
 fn queue_all_plates(mut s:Workbench,ai:bool) -> bool needs {std.sys.Clock} {
+    queue_plate_batch(mut s,ai,"all")
+}
+
+fn plate_batch(kind:str) -> bool {kind=="slice-all" || kind=="slice-plates"}
+
+// Explicit lists are a set. Walk in tab order on the desktop and when
+// checking a saved workspace so the report and accumulated totals agree.
+fn requested_plates(value:str,count:u64) -> Vec<u64> fails {std.Malformed} {
+    if count==0 || count>PLATE_LIMIT || value.len()>26 {fail std.Malformed{at:0}}
+    let requested=parse_group(value,count)?
+    let ordered=Vec.new<u64>()
+    for n in 1..=count {if in_group(requested,n) {ordered.push(n)}}
+    move ordered
+}
+
+fn queue_plate_batch(mut s:Workbench,ai:bool,value:str) -> bool needs {std.sys.Clock} {
     let count=plate_count(s)
     if count<2 || count>PLATE_LIMIT || slice_active(s) || document_draft(s) || jumping(s) || s.layer_grab.active ||
         !s.confirm.is_empty() || s.pending_group.is_some() || (ai && !s.connected) {return false}
-    let run=PlateRun{serial:s.plates.serial}
+    let numbers=requested_plates(value,count) ?? []
+    if numbers.is_empty() {return false}
+    let run=PlateRun{serial:s.plates.serial,workspace_count:count}
     let reused=0u64
-    for n in 1..=count {
+    for n in numbers {
         let key=plate_key(s,n)
         let slot=parked_index(s,key)
         let ticket:Option<PlateTicket>=if n==current_plate(s) {batch_ticket(mut s.d,key,std.u64.MAX)}
@@ -46,14 +64,19 @@ fn queue_all_plates(mut s:Workbench,ai:bool) -> bool needs {std.sys.Clock} {
         if t.reuse {reused+=1}
         run.tickets.push(move t)
     }
+    // Bind even a parked-only batch to the document the user saw.
+    cache_input(mut s.d)
+    let total=numbers.len()
+    let all=value=="all"
+    let label=if all {"Slice all plates"} else {"Slice plates ${selection_ids(numbers)}"}
     s.plate_run=move run
     s.slice_started=std.sys.Clock.now()
-    s.slice_job=SliceJob{id:s.slice_job.id+1,kind:"slice-all",phase:"queued",stage:"Preparing",target:live_target(s),
-        input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,plate_count:count,reused}
+    s.slice_job=SliceJob{id:s.slice_job.id+1,kind:if all {"slice-all"} else {"slice-plates"},phase:"queued",stage:"Preparing",target:live_target(s),
+        input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,plate_count:total,plate_numbers:move numbers,reused}
     next_plate_job(mut s,0)
     s.plates.visible=true
-    s.notice="Slicing and checking $count plates"
-    record(mut s,ai,"Slice all plates",true)
+    s.notice=label.clone()
+    record(mut s,ai,label,true)
     true
 }
 
@@ -64,13 +87,15 @@ fn next_plate_job(mut s:Workbench,start:u64) {
         // No engine work when every approval is current. Still expose
         // a valid progress row until the window accepts the completed job.
         s.slice_job.plate_index=i
-        s.slice_job.value=workspace_plate_label(s,i)
+        s.slice_job.plate_number=s.slice_job.plate_numbers[i-1]
+        s.slice_job.value=workspace_plate_label(s,s.slice_job.plate_number)
         s.slice_job.plate_input_sha256=s.plate_run.tickets[i-1].digest.clone()
         s.slice_job.stage="Reusing checks"
         return
     }
     s.slice_job.plate_index=i+1
-    s.slice_job.value=workspace_plate_label(s,i+1)
+    s.slice_job.plate_number=s.slice_job.plate_numbers[i]
+    s.slice_job.value=workspace_plate_label(s,s.slice_job.plate_number)
     s.slice_job.plate_input_sha256=s.plate_run.tickets[i].digest.clone()
     s.slice_job.stage="Preparing"
     s.slice_job.phase="queued"
@@ -81,14 +106,16 @@ fn plate_still_matches(t:PlateTicket,d:Desk) -> bool {
 }
 
 fn all_plates_match(s:Workbench) -> bool {
-    if s.slice_job.kind!="slice-all" {return true}
+    if !plate_batch(s.slice_job.kind) {return true}
     let run=s.plate_run
-    if run.serial!=s.plates.serial || run.tickets.len()!=plate_count(s) || run.tickets.len()!=s.slice_job.plate_count {return false}
+    if run.serial!=s.plates.serial || run.workspace_count!=plate_count(s) || run.tickets.len()!=s.slice_job.plate_count ||
+        run.tickets.len()!=s.slice_job.plate_numbers.len() || run.tickets.is_empty() {return false}
     for i in 0..run.tickets.len() {
         let t=run.tickets[i]
-        if t.key!=plate_key(s,i+1) {return false}
+        let n=s.slice_job.plate_numbers[i]
+        if t.key!=plate_key(s,n) {return false}
         if t.slot==std.u64.MAX {
-            if i+1!=current_plate(s) || !plate_still_matches(t,s.d) {return false}
+            if n!=current_plate(s) || !plate_still_matches(t,s.d) {return false}
         } else if t.slot>=s.plates.parked.len() || s.plates.parked[t.slot].id!=t.key ||
             !plate_still_matches(t,s.plates.parked[t.slot].d) {return false}
     }
@@ -128,15 +155,25 @@ fn publish_all_plates(mut s:Workbench) {
             remember_review(mut s)
         } else {install_parked_preview(mut s.plates.parked[slot],move item.d)}
     }
-    s.group.clear()
-    s.place_mode=false
+    if in_group(s.slice_job.plate_numbers,current_plate(s)) {
+        s.group.clear()
+        s.place_mode=false
+    }
     s.plates.visible=true
     s.plates.results=true
+    let selected=s.slice_job.kind=="slice-plates"
+    for i in 0..s.plates.rows.len() {
+        s.plates.rows[i].marked=selected && in_group(s.slice_job.plate_numbers,i+1)
+    }
+    s.plates.result_center=if selected && !in_group(s.slice_job.plate_numbers,current_plate(s)) {s.slice_job.plate_numbers[0]} else {0u64}
     let issues=0u64
-    for p in live_plates(s) {if !p.export_available || p.review!="clear" {issues+=1}}
-    let n=plate_count(s)
-    let note=if issues>0 {"$n plates   ·   $issues need review"} else {"$n plates checked"}
-    if issues==1 {note="$n plates   ·   1 needs review"}
+    for p in live_plates(s) {
+        if in_group(s.slice_job.plate_numbers,p.number) && (!p.export_available || p.review!="clear") {issues+=1}
+    }
+    let n=s.slice_job.plate_count
+    let subject=if n==1 {"Plate ${s.slice_job.plate_numbers[0]}"} else if n==plate_count(s) {"$n plates"} else {"$n of ${plate_count(s)} plates"}
+    let note=if issues>0 {"$subject   ·   $issues need review"} else {"$subject checked"}
+    if issues==1 {note=if n==1 {"$subject needs review"} else {"$subject   ·   1 needs review"}}
     if s.slice_job.reused>0 {note.push("   ·   ${s.slice_job.reused} reused")}
     finish_slice(mut s,"completed",note)
 }

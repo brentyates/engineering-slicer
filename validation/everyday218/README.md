@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 304 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 305 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v66`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
+The runner reports one JSON record with corpus version `everyday218/v67`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
 
 | Case | Pass condition |
 |---|---|
@@ -501,13 +501,14 @@ Start with the [Studio fixture](#reproduce-the-studio-plate) and its source dige
 ```sh
 "$app" studio-parts "$out/Studio plates.3mf" --all-plates true --source-sha256 "$digest" -o "$out/Together.esplates"
 "$app" check-workspace "$out/Together.esplates"
+"$app" check-workspace "$out/Together.esplates" --plates 2
 ```
 
 The [workspace case](studio_workspace.blood) requires **Plate 2** in the first tab and **Plate 5** in the second. The plate labels follow the metadata even though the unrotated post on plate 5 appears first in the build. Its center must land at (128, 128) mm and its dimensions must be 20 × 12 × 6 mm. The three items on plate 2 must keep the original two mesh sources.
 
 The runner compares saved bytes and conversion reports across CLI and MCP and replays each workspace through both interfaces. The two 30-layer programs must agree with the individual plate controls. An incorrect digest and the overlapping variant must each leave no workspace. With `--refit true` the overlapping posts must move and the separate post must retain its program.
 
-Read `studio_workspace` on case 28 (zero-based). With `--headless` the runner also opens the saved workspace in an isolated window, checks the linked posts, runs Slice all and switches tabs. Both previews must match the individual CLI controls. A successful window check sets `native_replay` to true. The window starts from the converted workspace. Exercise the file chooser separately to verify the initial conversion.
+Read `studio_workspace` on case 28 (zero-based). `subset_verified` compares the CLI and MCP reports for tab 2 alone. The report must contain exactly the second row from the full check, including the source name **Plate 5**. Only that row contributes to time and PLA. With `--headless` the runner also opens the saved workspace in an isolated window, checks the linked posts, runs Slice all and switches tabs. Both previews must match the individual CLI controls. A successful window check sets `native_replay` to true. The window starts from the converted workspace. Exercise the file chooser separately to verify the initial conversion.
 
 ### Turn two linked posts together
 
@@ -596,7 +597,7 @@ Copying those same posts to plate 2 must reproduce the moved destination while l
 
 The [native Slice all case](slice_all.blood) opens the [linked posts and bridge](#turn-two-linked-posts-together) as plate 1 and adds the [two-foot project](#inspect-two-missing-contacts) as plate 2. The first `slice-all-start` should check both, leave plate 2 selected in Preview and show the same digests and reviews as separate CLI checks. Each request must keep one job ID and expose no partial results during polling. The start and the final commit each advance the window revision once.
 
-Change Elephant foot to zero on plate 2 and switch back to plate 1. The second run should reuse the first preview and replace only the second. The revised digest must match a separate CLI export using `--foot-compensation 0` followed by `check-project`. Add the narrow-tip wedge as plate 3. The third run should reuse both existing previews and hold the wedge for review.
+Change Elephant foot to zero on plate 2 and switch back to plate 1. The second run should reuse the first preview and replace only the second. The revised digest must match a separate CLI export using `--foot-compensation 0` followed by `check-project`. Add the narrow-tip wedge as plate 3. Return to plate 2 and submit `slice-plates-start` with `3,1`. Check `subset_plates` for [1, 3] and `subset_reused` for 1. Tab 3 should be at position 2 of 2. Require the skipped second tab to keep its active checked preview, settings, program, target and undo depth. The wedge must retain its export hold. Switch to tab 3. The third full run should reuse both earlier successful previews and recheck the wedge.
 
 Read `slice_all` on case 26 (zero-based). Expect reuse counts of 0, 1 and 2 and final reviews of clear, warning and blocked in tab order. Only plates 1 and 2 should be eligible for export. The case compares each tab's time and PLA estimates with live inspection. It requires empty file receipts throughout.
 

@@ -33,7 +33,7 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 304
+## Evidence at Build 305
 
 | Demonstrated offline | What is still open |
 |---|---|
@@ -87,6 +87,7 @@ The gates are release decisions. The work list below includes planned improvemen
 | [Recovered outer walls](validation/everyday218/README.md#inspect-the-restored-outer-wall) and [replay of all 14 converted plates](BLOOD.md#build-253-open-outer-walls). The previously failing plate now reaches all 140 layers. | Two missing-tip holds persist. Verify swept bead coverage and clearance after final motion planning. Review the isolated spans and skipped loops before considering a physical trial. |
 | [Whole Studio workspaces](validation/everyday218/README.md#import-both-studio-plates) with source numbering, linked instances within each tab and optional rearrangement. [Five local conversions](BLOOD.md#build-252-studio-workspace-conversion) covered 14 plates. | Cross-plate links, profiles, the full list of omitted source attributes, and conversion of unsupported volumes. |
 | [Split and merge](validation/everyday218/README.md#merge-and-split-disconnected-objects) with fixed neighboring geometry, 30-layer CLI, MCP and live agreement after reopening, and [exact undo of transformed copies](shell_objects_checks.blood). | Floating volumes, mixed per-volume overrides, a parts tree and asynchronous work on very large meshes. |
+| [Slice selected plates](slice_selected_checks.blood) with local marks, selected totals and tab-order progress. [Live checks](validation/everyday218/slice_all.blood) leave the active plate unchanged while checking tabs 1 and 3. [Saved workspace](validation/everyday218/studio_workspace.blood) checks include a CLI and MCP subset comparison. | Scheduling, peak memory on large workspaces and personal walkthrough |
 | [Slice all plates](validation/everyday218/README.md#slice-all-plates-and-reuse-checked-previews), reuse valid previews, cancel without publishing partial results, show estimates and replay [a saved workspace](README.md#slice-and-review-a-workspace) via CLI or MCP. | Frame latency and peak memory at 12 large plates, interruption during archive work, human navigation. |
 | [Move or copy linked parts](validation/everyday218/README.md#move-linked-posts-between-plates) with fixed neighbors, destination settings and [paired undo after reopening](transfer_checks.blood). | Transfer to a brand new tab, empty source plates, tight shapes that require nesting and transfer of feature-specific instructions. |
 | [Independent plates](validation/everyday218/plates.blood), [workspace save and reopen](plates_document_checks.blood) and [recovery](plates_recovery_checks.blood). Reopening and checking two variations reproduced both program digests. | Studio settings, multi-slot workspaces and memory profiling at the twelve-plate limit. |

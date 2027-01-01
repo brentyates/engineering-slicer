@@ -180,11 +180,15 @@ Build 220 uses the same job slot for project checks. After slicing, use `check-s
 
 ### Follow a workspace slice
 
+To check a subset, send `slice-plates-start` with `value` such as `"3,1"`, a fresh revision and the current target. Use `slice-plates` to wait. Numbers refer to the current one-based tab order, even if an imported tab has a name like “Plate 5”. Duplicate or missing numbers are rejected. A completed run marks the requested rows in Results. `marked_plates` lists the current marks, which can also be changed locally. `plate_number` at the top level still identifies the active tab.
+
+In `slice_job`, `plate_numbers` is the requested list in tab order. `plate_index` counts progress within that list, `plate_count` is its size and `plate_number` is the workspace tab being processed. For example, if tab 1 was reused and 3 needs checking, the job starts on tab 3 at position 2 of 2. The active tab can be outside this list and stay in Prepare. Previous results remain visible until the whole batch finishes.
+
 Use `slice-all-start` with a fresh revision and target on a supported multi-plate document. Poll the same job ID and target. The window remains on the selected plate. Read `slice_job.plate_index`, `plate_count`, `value` (tab name), `plate_input_sha256`, `stage` and `elapsed_ms`. The ordinary `input_sha256` remains the selected plate's input. `reused` counts verified previews reused across all tabs. Their layer selections and previous receipts stay intact. A queued job with every plate reused can finish on the next frame. Use `slice-cancel` to stop the entire run. Pause supersedes an AI run.
 
 Use `slice-all` for the same operation with a client-side wait. Prefer polling for long runs. The job advances the revision once at start and once at completion unless the user interacts. Cancellation, a stale input or a failed worker drops staged results. `completed` means the results are available. A blocked replay can still be among them. Inspect `plates` by position, including `checked`, `review`, `findings`, `export_available`, `program_sha256`, `estimated_seconds` and `grams`. Zero estimates mean unavailable. Use `plate-select`, read its new target and inspect the actual findings. Export eligibility in the table describes the last published checks. Export requires an idle job and the native window.
 
-For a separate read-only replay of a saved file under the headless MCP root use `check_workspace` with `{"model":"Project.esplates"}`. Each plate uses its saved settings. The returned `workspace_sha256` identifies the file. Preserve `structuredContent` even on `isError` to report each plate's outcome. See the [workspace guide](README.md#slice-and-review-a-workspace).
+For a separate read-only replay of a saved file under the headless MCP root use `check_workspace` with `{"model":"Project.esplates"}`. To check two specific tabs, pass `{"model":"Project.esplates","plates":"1,3"}`. Each plate uses its saved settings. The returned `workspace_sha256` identifies the file. Preserve `structuredContent` even on `isError` to report each plate's outcome. See the [workspace guide](README.md#slice-and-review-a-workspace).
 
 ### Follow a comparison
 
@@ -228,6 +232,7 @@ A processed request does not imply that project checks passed.
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
+| slice-plates, slice-plates-start | Check one or more tabs in a multi-plate workspace. Use a comma-separated value such as `1,3`. Cancel with `slice-cancel`. |
 | slice-all, slice-all-start | Slice and replay every supported plate, reusing unchanged successful checks. Follow one job ID. Cancel with `slice-cancel`. |
 | object-visibility | Prepare only. Send `hide:2,1` or `only:2,1` in the exact order of `selected_parts`. Use `show:1,3` or `all` to reveal. Hiding never excludes an instance from the slice. |
 | plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
