@@ -1,0 +1,153 @@
+namespace engineering_slicer
+
+// Independent of the fitted Bend list. Recover the decimal XY and IJ words
+// on their actual micron grid, including the approach to each sparse run.
+@derive(Copy)
+struct GyroidCommand {a:XY,b:XY,center:XY,turn:f64,filament:f64,travel:bool}
+
+fn gyroid_decimal(n:f32) -> f64 {(n.to_f64()*1000.0).round()/1000.0}
+
+fn gyroid_commands(code:str) -> Vec<Vec<GyroidCommand>> {
+    let layers=Vec.new<Vec<GyroidCommand>>()
+    let at=XY{x:0.0,y:0.0}
+    let sparse=false
+    let travel=true
+    for row in code.lines() {
+        if row=="; MACHINE_END_GCODE_START" {break}
+        if row=="; CHANGE_LAYER" {layers.push([]);sparse=false;travel=true}
+        if row.starts_with("; FEATURE: ") {sparse=row=="; FEATURE: Sparse infill"}
+        if layers.is_empty() || !(row.starts_with("G0 ") || row.starts_with("G1 ") ||
+                row.starts_with("G2 ") || row.starts_with("G3 ")) {continue}
+        let w=motion_words(row[3..])
+        if !w.has_x && !w.has_y {continue}
+        let next=XY{x:if w.has_x {gyroid_decimal(w.x)} else {at.x},
+            y:if w.has_y {gyroid_decimal(w.y)+2.0} else {at.y}}
+        if sparse && w.e>0.0 {
+            assert !w.malformed && w.has_x && w.has_y && dist(at,next)>0.0009
+            let turn=if row.starts_with("G2 ") {-1.0f64} else if row.starts_with("G3 ") {1.0f64} else {0.0f64}
+            assert (turn!=0.0 && w.has_i && w.has_j) || (row.starts_with("G1 ") && !w.has_i && !w.has_j)
+            let center=XY{x:at.x+gyroid_decimal(w.i),y:at.y+gyroid_decimal(w.j)}
+            layers[layers.len()-1].push(GyroidCommand{a:at,b:next,center,turn,travel,
+                filament:(w.e.to_f64()*100000.0).round()/100000.0})
+            travel=false
+        } else {travel=true}
+        at=next
+    }
+    move layers
+}
+
+fn gyroid_cross(c:XY,p:XY,q:XY) -> f64 {
+    (p.x-c.x)*(q.y-c.y)-(p.y-c.y)*(q.x-c.x)
+}
+
+// The distance minimum on a directed minor arc occurs at one end or
+// along the radial ray toward the hole center. Include the commanded
+// endpoint even when its radius differs slightly from the start radius.
+fn gyroid_hole_clearance(line:GyroidCommand,hole:XY) -> f64 {
+    if line.turn==0.0 {return segment_distance_sq(hole,line.a,line.b).sqrt()}
+    let c=line.center
+    let r=dist(c,line.a)
+    let near=dist(line.a,hole).min(dist(line.b,hole))
+    if line.turn*gyroid_cross(c,line.a,hole)>=0.0 && line.turn*gyroid_cross(c,hole,line.b)>=0.0 {
+        near=near.min((dist(c,hole)-r).abs())
+    }
+    near-(dist(c,line.b)-r).abs()
+}
+
+// Match an arc to a continuous interval of original commands. Ordering
+// around the center is strict. Radial error at both endpoints and the
+// clamped projection bounds the whole chord, including its interior.
+fn gyroid_match_turn(line:GyroidCommand,source:[GyroidCommand],start:u64,tol:f64) -> u64 {
+    let c=line.center
+    let r=dist(c,line.a)
+    let cross=line.turn*gyroid_cross(c,line.a,line.b)
+    let dot=(line.a.x-c.x)*(line.b.x-c.x)+(line.a.y-c.y)*(line.b.y-c.y)
+    assert r>0.0 && cross>0.0 && (dist(c,line.b)-r).abs()<=0.001000001
+    let length=std.f64.atan2(cross,dot)*r
+    let chords=0.0f64
+    let filament=0.0f64
+    let prev=line.a
+    for i in start..source.len() {
+        let q=source[i]
+        assert q.turn==0.0 && dist(prev,q.a)==0.0 && (i==start || !q.travel)
+        assert line.turn*gyroid_cross(c,q.a,q.b)>0.0
+        assert line.turn*gyroid_cross(c,line.a,q.b)>0.0 && line.turn*gyroid_cross(c,q.b,line.b)>=0.0
+        assert (dist(q.b,c)-r).abs()<=tol+1e-9
+        assert r-segment_distance_sq(c,q.a,q.b).sqrt()<=tol+1e-9
+        chords+=dist(q.a,q.b)
+        filament+=q.filament
+        if dist(q.b,line.b)==0.0 {
+            assert i>start && (length-chords).abs()<=0.0015*chords+1e-9
+            // E is rounded separately to five decimal places on each move.
+            let rounding=0.000005*(i-start+2).to_f64()
+            assert (line.filament-filament).abs()<=0.0015*filament+rounding+1e-8
+            return i+1
+        }
+        prev=q.b
+    }
+    assert false
+    start
+}
+
+fn gyroid_archive_code(mut d:Desk) -> Vec<u8> needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,zip.Error,std.json.Bad} {
+    slice_plate(mut d)?
+    if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {
+        return checked_plate(preview_archive(d,replay_fixture())?)?
+    }
+    command(mut d,"check-project")?
+    let check=d.project_check
+    assert check.passed && check.exact && check.replay_checked && check.checked_export_available
+    let code=checked_plate(checked_download(d,check.program_sha256,"supertack")?)?
+    assert hex_digest(std.crypto.sha256(code))==check.program_sha256
+    move code
+}
+
+test "gyroid motion compares emitted sparse IJ sweeps with every linear deposit and all rail openings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/bolt-rail.obj"
+        for resolution in ["0.012","0.006"] {
+            let args:Vec<str>=["studio",model.clone(),"--orientation","z","--plate","supertack","--pattern","gyroid",
+                "--arc-tolerance",resolution.clone(),"--density","0.15","--limit-flow","true","--limit-wipes","true"]
+            let control=workspace_for(model,arguments(args)?)?
+            args.push("--gyroid-arcs")
+            args.push("true")
+            let compact=workspace_for(model,arguments(args)?)?
+            assert !control.job.gyroid_arcs && compact.job.gyroid_arcs && compact.job.arc_fitting
+            assert compact.job.density==0.15 && control.job.density==compact.job.density
+            let plain=gyroid_archive_code(mut control)?
+            let fitted=gyroid_archive_code(mut compact)?
+            assert fitted.len()<plain.len()
+            let before=gyroid_commands(std.text.from_utf8_slice(plain.view_of())?)
+            let after=gyroid_commands(std.text.from_utf8_slice(fitted.view_of())?)
+            assert before.len()==40 && after.len()==before.len()
+            let part=compact.plan.parts[0]
+            let clockwise=0u64
+            let counter=0u64
+            let original_e=0.0f64
+            let new_e=0.0f64
+            for n in 0..before.len() {
+                let source=before[n].view_of()
+                for chord in source {assert chord.turn==0.0;original_e+=chord.filament}
+                let next=0u64
+                let radius=(if n<20 {4.2f64} else {2.2})+compact.job.sparse_width*0.5
+                for q in after[n] {
+                    assert next<source.len() && dist(source[next].a,q.a)==0.0 && source[next].travel==q.travel
+                    if q.turn==0.0 {
+                        assert dist(source[next].b,q.b)==0.0 && source[next].filament==q.filament
+                        next+=1
+                    } else {
+                        if q.turn<0.0 {clockwise+=1} else {counter+=1}
+                        next=gyroid_match_turn(q,source,next,compact.job.arc_tolerance)
+                    }
+                    for x in [-18.0f64,0.0,18.0] {
+                        let hole=XY{x:part.center_x+x,y:part.center_y}
+                        assert gyroid_hole_clearance(q,hole)>=radius
+                    }
+                    new_e+=q.filament
+                }
+                assert next==source.len()
+            }
+            assert clockwise>0 && counter>0 && original_e>0.0 && (new_e/original_e-1.0).abs()<0.002
+        }
+    }
+}

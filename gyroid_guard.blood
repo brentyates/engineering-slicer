@@ -1,0 +1,106 @@
+namespace engineering_slicer
+
+// Work in microns. Orient the sector counterclockwise regardless of G2/G3.
+// Reject a three-micron neighbourhood of the path to include the final
+// radial adjustment (at most one micron) and near-tangencies.
+@derive(Copy)
+struct GyroidSector {
+    center:XY, start:XY, end:XY, low:Point, high:Point
+    inner2:f64, outer2:f64, pad:f64
+}
+
+fn gyroid_boundary_contact(g:GyroidSector,es:Vec<Edge>) -> bool {
+    for e in es {
+        if (e.a.x<g.low.x && e.b.x<g.low.x) || (e.a.x>g.high.x && e.b.x>g.high.x) ||
+           (e.a.y<g.low.y && e.b.y<g.low.y) || (e.a.y>g.high.y && e.b.y>g.high.y) {continue}
+        let x=e.a.x.to_f64()-g.center.x
+        let y=e.a.y.to_f64()-g.center.y
+        let u=e.b.x.to_f64()-g.center.x
+        let v=e.b.y.to_f64()-g.center.y
+        // Intersect the edge with the two expanded radial half-planes.
+        let s0=g.start.x*y-g.start.y*x+g.pad
+        let s1=g.start.x*v-g.start.y*u+g.pad
+        let t0=x*g.end.y-y*g.end.x+g.pad
+        let t1=u*g.end.y-v*g.end.x+g.pad
+        if (s0<0.0 && s1<0.0) || (t0<0.0 && t1<0.0) {continue}
+        let lo=0.0f64
+        let hi=1.0f64
+        if s0<0.0 {lo=s0/(s0-s1)} else if s1<0.0 {hi=s0/(s0-s1)}
+        if t0<0.0 {lo=lo.max(t0/(t0-t1))} else if t1<0.0 {hi=hi.min(t0/(t0-t1))}
+        if lo>hi {continue}
+        // An edge crosses the annular band iff its radial range overlaps it.
+        // The minimum can be interior even when both ends lie far outside.
+        let dx=u-x
+        let dy=v-y
+        let ax=x+dx*lo
+        let ay=y+dy*lo
+        let bx=x+dx*hi
+        let by=y+dy*hi
+        if (ax*ax+ay*ay).max(bx*bx+by*by)<g.inner2 {continue}
+        let t=(-(x*dx+y*dy)/(dx*dx+dy*dy)).clamp(lo,hi)
+        let mx=x+t*dx
+        let my=y+t*dy
+        if mx*mx+my*my<=g.outer2 {return true}
+    }
+    false
+}
+
+fn gyroid_sector_clear(boundary:Slabs,g:GyroidSector) -> bool {
+    if boundary.tiles.cols!=0 {
+        let t=boundary.tiles
+        let x0=tile_x(t,g.low.x)
+        let x1=tile_x(t,g.high.x)
+        let y0=tile_y(t,g.low.y)
+        let y1=tile_y(t,g.high.y)
+        for j in y0..=y1 {
+            let offset=j*t.cols
+            for i in x0..=x1 {
+                if gyroid_boundary_contact(g,t.cells[offset+i]) {return false}
+            }
+        }
+    } else if !boundary.rows.is_empty() {
+        let lo=row_id(boundary,g.low.y)
+        let hi=row_id(boundary,g.high.y)
+        for i in lo..=hi {
+            if gyroid_boundary_contact(g,boundary.rows[i]) {return false}
+        }
+    } else if gyroid_boundary_contact(g,boundary.all) {return false}
+    true
+}
+
+fn gyroid_arc_inside(mask:GyroidMask,a:XY,b:XY,bend:Bend) -> bool {
+    if mask.boundary.all.is_empty() || !(bend.sweep.abs()>0.0 && bend.sweep.abs()<std.f64.PI) {return false}
+    for p in [a,b,bend.offset] {
+        if !(p.x.abs()<1e6 && p.y.abs()<1e6 && (arc_component(p.x)-p.x).abs()<1e-9 &&
+            (arc_component(p.y)-p.y).abs()<1e-9) {return false}
+    }
+    let x=(a.x*1000.0).round()
+    let y=(a.y*1000.0).round()
+    let u=(b.x*1000.0).round()
+    let v=(b.y*1000.0).round()
+    if x==u && y==v {return false}
+    let start=XY{x: -(bend.offset.x*1000.0).round(),y: -(bend.offset.y*1000.0).round()}
+    let center=XY{x:x-start.x,y:y-start.y}
+    let end=XY{x:u-center.x,y:v-center.y}
+    let r=(start.x*start.x+start.y*start.y).sqrt()
+    let r1=(end.x*end.x+end.y*end.y).sqrt()
+    if !(r>=500.0 && r<=2000000.0 && (r-bend.radius*1000.0).abs()<1e-6 && (r1-r).abs()<=1.00000001) {return false}
+    if bend.sweep<0.0 {
+        let swap=start
+        start=end
+        end=swap
+    }
+    let cross=start.x*end.y-start.y*end.x
+    if cross<=0.0 || (std.f64.atan2(cross,start.x*end.x+start.y*end.y)-bend.sweep.abs()).abs()>1e-8 {return false}
+    // A continuous path starting in odd parity can leave only by touching
+    // a boundary. Include every cardinal extremum between the radial rays.
+    if ray(mask.boundary,x,y)%2==0 {return false}
+    let left=if start.y>=0.0 && end.y<=0.0 {center.x-r} else {x.min(u)}
+    let right=if start.y<=0.0 && end.y>=0.0 {center.x+r} else {x.max(u)}
+    let bottom=if start.x<=0.0 && end.x>=0.0 {center.y-r} else {y.min(v)}
+    let top=if start.x>=0.0 && end.x<=0.0 {center.y+r} else {y.max(v)}
+    let low=Point{x:left.floor().to_i64()-5,y:bottom.floor().to_i64()-5}
+    let high=Point{x:right.ceil().to_i64()+5,y:top.ceil().to_i64()+5}
+    gyroid_sector_clear(mask.boundary,GyroidSector{center,start,end,low,high,
+        inner2:(r-3.0)*(r-3.0),outer2:(r+3.0)*(r+3.0),pad:3.0*r.max(r1)})
+}

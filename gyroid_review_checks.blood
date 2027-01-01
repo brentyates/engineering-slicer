@@ -1,0 +1,86 @@
+namespace engineering_slicer
+
+test "gyroid fit uses the earliest tied peak and integrates tangent alignment" {
+    let f=GyroidFit{}
+    let b=Bend{radius:1.0,sweep:std.f64.PI/2.0,offset:XY{x:0.0,y:1.0},error_mm:0.009,segments:4}
+    record_gyroid_fit(mut f,b,3,2,6)
+    record_gyroid_fit(mut f,b,5,1,1)
+    assert f.arcs==2 && f.moves_saved==6 && f.layer==3 && f.part==2 && f.deposit==6
+    assert (bend_alignment(b,0.0)-0.5).abs()<1e-9
+    assert (bend_alignment(b,std.f64.PI/4.0)-0.5-1.0/std.f64.PI).abs()<1e-9
+}
+
+test "gyroid peak survives a layer change and points to the reviewed sparse move" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--pattern","gyroid","--gyroid-arcs","true"])?)?}
+        capture_process(mut s,"Opened plate")
+        assert !show_gyroid_peak(mut s.d)
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let f=s.d.stats.gyroid_fit
+        assert f.arcs>0 && f.layer>1 && f.deposit>0 && f.max_error_mm>0.0 && f.max_error_mm<=0.012
+        assert s.d.stats.x1c_motion.sparse_arcs==f.arcs && f.moves_saved==31197-13979
+        assert s.d.project_check.passed && s.d.project_check.moves==13979 && s.d.project_check.replay_checked
+        assert std.json.encode(f)==std.json.encode(s.d.project_check.gyroid_fit)
+        assert inspect_live(s,1).contains(std.json.encode(f))
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"1",revision:s.revision},true)?
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"gyroid-peak"}"#)?,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,step,true)?
+        s.connected=true
+        assert !desktop_action(mut s,LiveAction{action:"gyroid-peak",revision:s.revision+1},true)?
+        assert !desktop_action(mut s,LiveAction{action:"gyroid-peak"},true)?
+        assert s.d.current==0
+        assert desktop_action(mut s,step,true)?
+        assert s.d.current+1==f.layer && s.d.cursor.number==f.deposit && s.d.range_view.single
+        let obj=s.d.layers[s.d.current].objects[s.d.cursor.object_index]
+        let line=obj.lines[s.d.cursor.line_index]
+        assert obj.part+1==f.part && line.kind==.Core && line.arc!=0
+        assert obj.arcs[line.arc.to_u64()-1].error_mm==f.max_error_mm
+        assert s.d.project_check.checked_export_available
+        for w in [1120.0f32,1440.0f32] {
+            let h=if w<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(994,w,h)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let root=workspace_root().child("work").child("slicing-result")
+            let .Some(b)=scene.rect_of(root.child("-gyroid-peak-")) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=w && b.y>0.0 && b.y+b.h<h
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_PATTERN_VIEWS") is .Some(dir) && !dir.is_empty() {
+            let name=std.path.join(dir,"peak.png")
+            if !std.sys.Fs.exists(name)? {std.sys.Fs.write_atomic(name,render_frame(s.d))?}
+        }
+    }
+}
+
+test "gyroid arc fitting obeys the master switch and keeps comparison and MCP inputs separate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/bolt-rail.obj"
+        let args:Vec<str>=["studio",model.clone(),"--orientation","z","--plate","supertack","--pattern","gyroid",
+            "--arc-fitting","false","--limit-flow","true","--limit-wipes","true"]
+        let plain=workspace_for(model,arguments(args)?)?
+        args.push("--gyroid-arcs")
+        args.push("true")
+        let off=workspace_for(model,arguments(args)?)?
+        assert off.job.gyroid_arcs && !off.job.arc_fitting
+        assert gyroid_archive_code(mut plain)?==gyroid_archive_code(mut off)?
+        assert off.stats.gyroid_fit.arcs==0 && !show_gyroid_peak(mut off)
+        let opts=arguments(["compare",model.clone(),"--pattern","gyroid","--gyroid-arcs","true"])?
+        assert to_job(opts,"plan","balanced")?.gyroid_arcs
+        let refused:Option<Job>=try to_job(opts,"compare","balanced")
+        assert refused.is_none()
+        let tmp=std.r#test.TempDir.with_prefix("gyroid-input")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        std.sys.Fs.write_atomic(std.path.join(root,"rail.obj"),std.sys.Fs.read(model)?)?
+        let bad=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"export","arguments":{"model":"rail.obj","pattern":"gyroid","gyroid_arcs":"true","output":"bad.3mf"}}}"#
+        assert rpc(bad,root).contains("Expected a boolean for gyroid_arcs")
+        assert !std.sys.Fs.exists(std.path.join(root,"bad.3mf"))?
+    }
+}

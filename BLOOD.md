@@ -1050,3 +1050,22 @@ Each benchmark used four Blood workers, a warmup and seven measured package runs
 At 75% the rail reached 413,778 deposits. Before compacting the paths, require a bound on deviation from the underlying curve and independent validation of the emitted arc extrema against the clipped region and bore clearances. Studio uses arcs in the sparse region. Its three rail captures also changed ordering in the first layer, an independent source of comparison failures.
 
 The incremental frozen release build took 3.09 s. All 1,532 native tests passed in 93.60 s and the 60 native everyday workflows passed in 72.86 s. The two suites overlapped with other work. The offline kit passed 25 tests and 31 bundle checks. Compared with Build 287, the 42 existing program digests were unchanged and the narrow wedge stayed held. Tests of the picker used light headless scenes at widths 1120 and 1440 and the actual renderer. Manual usability and printer behavior remain unverified.
+
+## Build 289 Gyroid arc fitting
+
+[Reproduce these measurements](validation/gyroid289/README.md) using Blood 0.0.28 and four workers on Apple Silicon. Seven runs of each variant gave identical machine programs and archives within that variant. The 0.012 mm comparison uses the same tolerance and wall settings for both variants. The fine variant reduces the shared tolerance to 0.006 mm.
+
+| Part | Gyroid | Median ms | p95 ms | G-code bytes | Predicted seconds |
+|---|---|---:|---:|---:|---:|
+| Rail | Straight | 25.13 | 25.32 | 1,349,797 | 1,188 |
+| Rail | 0.012 mm | 19.92 | 20.12 | 726,213 | 1,161 |
+| Rail | 0.006 mm | 22.38 | 22.57 | 992,368 | 1,169 |
+| Post | Straight | 52.16 | 58.21 | 3,530,115 | 1,601 |
+| Post | 0.012 mm | 34.12 | 40.63 | 1,530,818 | 1,510 |
+| Post | 0.006 mm | 44.02 | 48.26 | 2,321,736 | 1,542 |
+
+The fitter adds a search over at most twelve chords at a time. On both parts, the whole benchmark ran faster with fewer emitted moves. These short samples include concurrent development activity. They do not isolate the cost of fitting, establish sustained throughput, or measure physical print time.
+
+A compatibility regression surfaced during integration. The first motion audit serialized a new count whenever sparse arcs were present. The existing Starter Grid job already had 257 of them. Its G-code stayed exact while the ZIP changed. Restricting the sidecar field to jobs with fitted Gyroid restored the complete Starter archive. The readback still counts arcs in older files. Keep both archive and program checks in the development loop.
+
+The final incremental release compile took 9.74 s. The native test suite covered 1,541 cases, including a headless selection check at 1120 × 720 and 1440 × 900. The offline kit passed 25 tests and 31 signed-bundle checks. Across 42 earlier cases the program digests stayed unchanged and the wedge remained held. [Studio comparisons](validation/gyroid289/README.md) and physical qualification remain open.

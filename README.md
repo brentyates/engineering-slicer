@@ -48,7 +48,7 @@ After saving, return to **Device → Verify copy** to compare a transferred file
 
 Bambu documents [remote authorization and SD-card starts](https://blog.bambulab.com/firmware-update-introducing-new-authorization-control-system-2/) and [Bambu Connect and optional LAN Developer Mode](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/). Possible manual routes are opening the sliced file separately in Bambu Connect or reviewing a copy on microSD. Neither has been qualified with this app on an X1C. Engineering Slicer performs no printer discovery, transfer, control or print start. No firmware change or account is needed for the offline checks.
 
-Pairing a status accessory does not establish a printer's LAN Only or Developer Mode settings. They must be checked on the printer. The Device page never reads pairing credentials.
+[Panda Breath Auto Mode](https://global.bttwiki.com/Panda_Breath.html) follows the printer’s bed temperature setting. That can confirm status monitoring. To identify the available print routes, check LAN Only and Developer Mode separately on the X1C. Neither can be inferred from the accessory. The Device page never reads pairing credentials.
 
 ### Check a sliced file offline
 
@@ -66,7 +66,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 30 numbers and ten choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 30 numbers and eleven choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -456,7 +456,11 @@ On the standard single-spool X1C plate, try 1.21 mm above and 0.81 mm below. The
 
 Go to **Strength → Infill → Sparse infill pattern** and choose **Grid**, **Cubic**, **Zig-zag**, **Rectilinear** or **Gyroid**. Search for a pattern name to jump to this control. Grid remains the default. Set the density and direction below Strength, slice, choose **Single** in Preview and step between two middle layers. On the [rail](examples/bolt-rail.obj) try layers 10 and 11 and look around the three openings. The blue paths should change with height.
 
-Gyroid follows a continuous surface through the part. Direction rotates the surface in the XY plane. Density sets a target averaged over a full repeat. A small pocket can contain more or less material. At 0% there are no sparse lines. At 100% Gyroid uses alternating straight lines. Check close curves at high density for overlap. The current implementation uses short straight segments, which can substantially increase G-code size.
+Gyroid follows a continuous surface through the part. Direction rotates the surface in the XY plane. Density sets a target averaged over a full repeat. A small pocket can contain more or less material. At 0% there are no sparse lines. At 100% Gyroid uses alternating straight lines. Check close curves at high density for overlap. Gyroid uses short straight segments by default.
+
+For smaller files on the single-spool X1C with a 0.4 mm nozzle, select Gyroid and open **Quality → Precision**. Leave **Fit arcs** on and enable **Gyroid arcs**. The shared arc tolerance controls how far a fitted arc can deviate from the original segments. Uncertain runs keep their straight moves. In **Preview → Slicing Result**, choose **Show largest error** to inspect the layer and move with the largest deviation. Use **All** beside the move slider to see the rest of that layer. Changing the tolerance also affects wall fitting.
+
+[Compare the two tolerances](validation/gyroid289/README.md). At 0.012 mm, G-code was 46% smaller for the rail and 57% smaller for Post. Printer execution and part quality remain untested.
 
 [Reproduce the two-part evaluation](validation/gyroid288/README.md) or [use live control](LIVE.md#change-the-infill-pattern). The offline rail check still flags an isolated inner wall on layer 21. No strength or print qualification is implied.
 

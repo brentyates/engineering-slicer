@@ -724,3 +724,15 @@ Read the current target, revision, `pattern`, `infill_patterns` and `infill_patt
 Bind this edit to the current target and revision. Inspect again before slicing. In Preview use `layer-view` with `single`, then `layer` with `10` or `11` on the Z-up rail. Use `undo` to restore the prior process. Slice again before comparing. A saved approval belongs to one program and must be checked again.
 
 Offline MCP plan and export take `"pattern":"gyroid"`. [The test](gyroid_workflow_checks.blood) compares the complete editable file with the CLI export and reads the checked archived program. The [native review](gyroid_preview_checks.blood) compares the rendered previews as well as the machine bytes.
+
+## Inspect fitted Gyroid
+
+On a single-spool X1C 0.4 mm plate, use a grouped edit to change the pattern and enable the optional fit together. Submit these steps with the current window target and revision.
+
+```json
+[{"action":"set","value":"pattern=gyroid"},{"action":"set","value":"gyroid-arcs=on"}]
+```
+
+Inspect the new revision. Check `gyroid_arcs` and `gyroid_arcs_note`. The master **Fit arcs** setting must be on and the object must have sparse infill. Slice and read `gyroid_fit` from inspection page 1. When `arcs` is positive, submit `{"action":"gyroid-peak"}` without a value at the latest revision. It selects one layer and the deposited move at the maximum radial error. The layer, part and deposit numbers start at one. The error is reported in millimeters and displayed in microns. Ties keep the earliest move.
+
+Use `gyroid-arcs=off` to keep Gyroid with straight moves or undo the grouped edit to restore both choices. Recheck after changing the process. Offline export accepts `"gyroid_arcs":true` as a JSON boolean. Keep Studio reference jobs separate. [Review the test procedure](validation/gyroid289/README.md).
