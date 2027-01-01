@@ -1,0 +1,187 @@
+namespace tip_planes
+
+// These are commanded nozzle planes in mm, not measured print dimensions.
+@derive(std.Json)
+struct Report {
+    has_header:bool=false,header_z_mm:f64=0.0,header_layers:u64=0,scheduled_layers:u64=0,changes:u64=0
+    model_planes:u64=0,support_planes:u64=0,shared_planes:u64=0,support_only_planes:u64=0
+    model_z_mm:f64=0.0,support_z_mm:f64=0.0,header_minus_model_mm:Option<f64>=.None
+    model_moves:u64=0,support_moves:u64=0,adhesion_moves:u64=0,other_moves:u64=0
+    retract_moves:u64=0,prime_moves:u64=0,off_marker_moves:u64=0
+    model_z_planes_mm:Vec<f64>=[],support_z_planes_mm:Vec<f64>=[]
+}
+
+@derive(Copy,Eq)
+enum Role {Model,Support,Adhesion,Custom,Other}
+
+fn role(name:str) -> Role {
+    match name {
+        "Outer wall" | "Inner wall" | "Overhang wall" | "Gap infill" | "Sparse infill" |
+        "Internal solid infill" | "Top surface" | "Bottom surface" | "Floating vertical shell" |
+        "Bridge" | "Internal Bridge" | "Ironing" | "collar" | "tie" | "local" => .Model
+        "Support" | "support" | "Support interface" | "Support transition" => .Support
+        "Brim" | "Skirt" => .Adhesion
+        "Custom" | "Prime tower" | "Wipe tower" => .Custom
+        _=>.Other
+    }
+}
+
+struct State {
+    feature:Role=.Other,relative_e:bool=true,relative_xyz:bool=false
+    x:f64=0.0,y:f64=0.0,z:f64=0.0,e:f64=0.0,debt:f64=0.0,marker:f64=0.0
+    known_z:bool=false,model:Set<u64>,support:Set<u64>,report:Report=Report{}
+}
+
+fn number(text:[u8]) -> f64 fails {std.Malformed} {
+    if text.len()==0 || text.len()>32 {fail std.Malformed{at:0}}
+    let v=std.num.parse_f64(std.text.from_utf8_slice(text)?)?
+    if !(v.abs()<=10000000.0) {fail std.Malformed{at:0}}
+    v
+}
+
+// XY and extrusion coordinates are modal. In particular, a pure positive E
+// after a wipe is not a model deposit, even inside a model feature.
+fn motion(mut s:State,row:[u8],start:u64,arc:bool,reset:bool) fails {std.Malformed} {
+    let x=s.x
+    let y=s.y
+    let e=0.0f64
+    let center=false
+    let k=start
+    while k<row.len() {
+        while k<row.len() && row[k]<=32 {k+=1}
+        if k==row.len() || row[k]==59 {break}
+        let key=row[k]
+        k+=1
+        let begin=k
+        while k<row.len() && row[k]>32 && row[k]!=59 {k+=1}
+        let v=number(row[begin..k])?
+        match key {
+            88=>s.x=if !reset && s.relative_xyz {s.x+v} else {v}
+            89=>s.y=if !reset && s.relative_xyz {s.y+v} else {v}
+            90=>{
+                if !reset && s.relative_xyz && !s.known_z {fail std.Malformed{at:begin}}
+                s.z=if !reset && s.relative_xyz {s.z+v} else {v}
+                s.known_z=true
+            }
+            69=>{
+                e=if !reset && s.relative_e {v} else {v-s.e}
+                s.e+=e
+            }
+            73 | 74 | 82=>center=center || v!=0.0
+            _=>{}
+        }
+    }
+    if reset || e==0.0 {return}
+    if e<0.0 {s.debt-=e;s.report.retract_moves+=1;return}
+    let restored=e.min(s.debt)
+    s.debt-=restored
+    if e-restored<=1e-9 || (x==s.x && y==s.y && !(arc && center)) {
+        s.report.prime_moves+=1
+        return
+    }
+    if s.feature==.Custom {return}
+    if s.feature==.Other {s.report.other_moves+=1;return}
+    if s.feature==.Adhesion {s.report.adhesion_moves+=1;return}
+    if !s.known_z || !(s.z>0.0 && s.z<=250.0) {fail std.Malformed{at:start}}
+    if s.marker>0.0 && (s.marker-s.z).abs()>0.000501 {s.report.off_marker_moves+=1}
+    let plane=(s.z*1000.0).round().to_u64()
+    if s.feature==.Model {
+        let _=s.model.insert(plane)
+        s.report.model_moves+=1
+    } else {
+        let _=s.support.insert(plane)
+        s.report.support_moves+=1
+    }
+    if s.model.len()+s.support.len()>20000 {fail std.Malformed{at:start}}
+}
+
+fn scan(data:[u8],planes:bool) -> Report fails {std.Malformed} {
+    let s=State{model:Set.new<u64>(),support:Set.new<u64>()}
+    let raw=false
+    let at=0u64
+    while at<data.len() {
+        let end=std.num.min(data.len(),std.bytes.find(data,at,data.len(),"\n"))
+        let stop=end
+        while stop>at && data[stop-1]<=32 {stop-=1}
+        while at<stop && data[at]<=32 {at+=1}
+        let row=data[at..stop]
+        at=end+1
+        if row.len()==0 {continue}
+        if row[0]==59 {
+            if std.bytes.eq(row,"; MACHINE_END_GCODE_START") || std.bytes.eq(row,"; EXECUTABLE_BLOCK_END") {break}
+            if std.bytes.eq(row,"; ENGINEERING SLICER TOOLPATH BODY ONLY - NOT A STANDALONE PRINT") ||
+                std.bytes.eq(row,"; Engineering Slicer experimental generic Marlin PLA / 0.4 mm nozzle / 1.75 mm filament") {raw=true}
+            if std.bytes.eq(row,"; CHANGE_LAYER") {s.report.changes+=1;s.marker=0.0;continue}
+            if row.len()>16 && std.bytes.eq(row[..16],"; max_z_height: ") {
+                if s.report.header_z_mm!=0.0 {fail std.Malformed{at:end}}
+                s.report.header_z_mm=number(row[16..])?
+                if s.report.header_z_mm<=0.0 {fail std.Malformed{at:end}}
+            } else if row.len()>22 && std.bytes.eq(row[..22],"; total layer number: ") {
+                if s.report.header_layers!=0 {fail std.Malformed{at:end}}
+                s.report.header_layers=std.num.parse_u64(std.text.from_utf8_slice(row[22..])?) ?? 0
+                if s.report.header_layers==0 {fail std.Malformed{at:end}}
+            } else if row.len()>31 && std.bytes.eq(row[..31],"; layer num/total_layer_count: ") {
+                let slash=std.bytes.find(row,31,row.len(),"/")
+                if slash>=row.len() {fail std.Malformed{at:end}}
+                let total=std.num.parse_u64(std.text.from_utf8_slice(row[slash+1..])?) ?? 0
+                if total==0 || (s.report.scheduled_layers!=0 && total!=s.report.scheduled_layers) {fail std.Malformed{at:end}}
+                s.report.scheduled_layers=total
+            } else if s.report.changes>0 && row.len()>11 && std.bytes.eq(row[..11],"; FEATURE: ") {
+                s.feature=role(std.text.from_utf8_slice(row[11..])?.trim())
+            } else if row.len()>12 && std.bytes.eq(row[..12],"; Z_HEIGHT: ") {
+                s.marker=number(row[12..])?
+            }
+            continue
+        }
+        let k=0u64
+        while k<row.len() && row[k]>32 && row[k]!=59 {k+=1}
+        let cmd=row[..k]
+        if std.bytes.eq(cmd,"M83") {s.relative_e=true}
+        else if std.bytes.eq(cmd,"M82") {s.relative_e=false}
+        else if std.bytes.eq(cmd,"G90") {s.relative_xyz=false}
+        else if std.bytes.eq(cmd,"G91") {s.relative_xyz=true}
+        else if s.report.changes>0 {
+            let arc=std.bytes.eq(cmd,"G2") || std.bytes.eq(cmd,"G3")
+            let reset=std.bytes.eq(cmd,"G92")
+            if arc || reset || std.bytes.eq(cmd,"G1") || std.bytes.eq(cmd,"G0") {
+                motion(mut s,row,k,arc,reset)?
+            }
+        }
+    }
+    s.report.has_header=s.report.header_z_mm>0.0 && s.report.header_layers>0
+    if (!raw && !s.report.has_header) || s.model.len()==0 {fail std.Malformed{at:at}}
+    let r=move s.report
+    r.model_planes=s.model.len()
+    r.support_planes=s.support.len()
+    for k in s.model.items_view() {
+        let z=k.to_f64()/1000.0
+        r.model_z_mm=r.model_z_mm.max(z)
+        if planes {r.model_z_planes_mm.push(z)}
+    }
+    for k in s.support.items_view() {
+        let z=k.to_f64()/1000.0
+        r.support_z_mm=r.support_z_mm.max(z)
+        if s.model.contains(k) {r.shared_planes+=1}
+        if planes {r.support_z_planes_mm.push(z)}
+    }
+    r.model_z_planes_mm.sort()
+    r.support_z_planes_mm.sort()
+    r.support_only_planes=r.support_planes-r.shared_planes
+    if r.has_header {r.header_minus_model_mm=.Some(((r.header_z_mm-r.model_z_mm)*1000.0).round()/1000.0)}
+    move r
+}
+
+pub fn main() -> u8 fails {std.Malformed,std.sys.IoError} {
+    provide {std.sys.Host} {
+        let args=std.os.args()
+        let planes=args.len()>0 && args[0]=="--planes"
+        let first=if planes {1u64} else {0u64}
+        if args.len()<=first {std.sys.Stdio.write_err_bytes("Usage: tips [--planes] FILE.gcode ...\n")?;return 2}
+        for i in first..args.len() {
+            let data=std.sys.Fs.read_regular_bounded_nofollow(args[i],536870912)?
+            let r=scan(data.view_of(),planes)?
+            std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+        }
+        0
+    }
+}

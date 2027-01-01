@@ -1,0 +1,101 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct AngleRow {
+    rotation:str, size_mm:V, layers:u64, base_mm2:f64, top_mm2:f64, top_z_mm:f64
+    degrees:f64, attempted:bool=false, available:bool=false, program_sha256:str=""
+    missing_planes:u64=0, short_mm:f64=0.0, short_layer:u64=0, isolated_mm:f64=0.0, opening_attention:bool=false, omitted:u64=0
+    seconds:f64=0.0, grams_pla:f64=0.0, message:str=""
+}
+@derive(std.Json)
+struct AngleChoices {
+    part:u64=0, tested:u64=0, candidates:Vec<AngleRow>=[]
+    note:str="First and last section screen only. Applying a row requires a fresh slice and project check."
+}
+
+fn angle_eligible(board:Board,job:Job,plan:Plan,part:u64) -> bool {
+    part>0 && part<=plan.parts.len() && !plan.tools.preview_only && plan.band.blocks==0 &&
+        height_profile(board,job) && board.assets[plan.parts[part-1].item.source].shell_ends.is_empty()
+}
+
+fn end_section(mesh:Mesh,p:Placement,z:f64,layer:u64) -> Section {
+    let bin=Bin{index:layer,z,faces:[]}
+    let triangles=Vec.new<Tri>()
+    for t in mesh.faces {
+        let lo=t.a.z.min(t.b.z).min(t.c.z)
+        let hi=t.a.z.max(t.b.z).max(t.c.z)
+        if lo*p.item.scale+p.translation.z>z || hi*p.item.scale+p.translation.z<=z {continue}
+        bin.faces.push(triangles.len().to_u32())
+        triangles.push(Tri{a:locate(t.a,p),b:locate(t.b,p),c:locate(t.c,p)})
+    }
+    section(triangles,bin)
+}
+
+// Require material inside a full-width inset at both cuts. A point or
+// line touching the bed cannot score as a broad flat base. This is a
+// geometry screen. The ordinary motion and replay checks still decide.
+fn usable_end(s:Section,width:f64) -> f64 {
+    if !s.valid || s.paths.is_empty() {return 0.0}
+    let area=skin_area_mm2(s.paths)
+    if area<width*width {return 0.0}
+    let open=false
+    let inset=combine_checked(offset_boundary(s.paths,-0.5*width),[],.Positive,false,mut open)
+    if open || inset.is_empty() {return 0.0}
+    area
+}
+
+fn angle_screen(mesh:Mesh,job:Job,plan:Plan,i:u64,axis:str,degrees:f64) -> Option<AngleRow> {
+    let p=plan.parts[i].clone()
+    let trial:Option<Mesh>=try angled_mesh(mesh,p,axis,degrees)
+    let .Some(m)=move trial else {return .None}
+    p.axis=0
+    p.item.turns=0
+    p.size=pose_size(m,p.item.scale)
+    if p.size.z<job.initial_height+job.layer || p.size.z>job.height {return .None}
+    let left=p.center_x-p.size.x*0.5
+    let front=p.center_y-p.size.y*0.5
+    if !in_bounds(job,left,front,p.size.x,p.size.y) || (left-margin_mm(job)<18.0 && front-margin_mm(job)<28.0) {return .None}
+    for k in 0..plan.parts.len() {
+        if i!=k && too_close(job,p,plan.parts[k],p.center_x,p.center_y) {return .None}
+    }
+    p.translation=V{x:left-m.lo.x*p.item.scale,y:front-m.lo.y*p.item.scale,z: -m.lo.z*p.item.scale}
+    let layers=if job.layer==0.2 {1+( (p.size.z-job.initial_height)/job.layer ).round().to_u64()}
+        else {regular_plane_count(p.size.z,job.initial_height,job.layer)}
+    let last=job.initial_height+(layers-1).to_f64()*job.layer
+    if last>245.0 {return .None}
+    let top=usable_end(end_section(m,p,last-0.5*job.layer,layers-1),job.outer_width)
+    if top==0.0 {return .None}
+    let base=usable_end(end_section(m,p,job.initial_height*0.5,0),job.first_width)
+    if base==0.0 {return .None}
+    .Some(AngleRow{rotation:"$axis,${std.json.encode(degrees)}",degrees,size_mm:p.size,layers,base_mm2:base,top_mm2:top,top_z_mm:last})
+}
+
+fn end_score(r:AngleRow) -> f64 {
+    r.base_mm2.min(r.top_mm2)/(1.0+r.degrees.abs()*0.1)
+}
+
+fn angle_choices(board:Board,job:Job,plan:Plan,part:u64) -> AngleChoices {
+    let r=AngleChoices{part}
+    if !angle_eligible(board,job,plan,part) {return move r}
+    let mesh=board.assets[plan.parts[part-1].item.source]
+    // Keep only one transient oriented mesh, even on dense parts.
+    for angle in [0.25f64,0.5,1.0,2.0,3.0,5.0,7.5,10.0,15.0] {
+        for axis in ["x","y"] {
+            for sign in [1.0f64,-1.0] {
+                r.tested+=1
+                let row=angle_screen(mesh,job,plan,part-1,axis,sign*angle)
+                let .Some(q)=move row else {continue}
+                let pos=r.candidates.len()
+                r.candidates.push(move q)
+                while pos>0 && end_score(r.candidates[pos])>end_score(r.candidates[pos-1]) {
+                    let prev=r.candidates[pos-1].clone()
+                    r.candidates[pos-1]=r.candidates[pos].clone()
+                    r.candidates[pos]=move prev
+                    pos-=1
+                }
+            }
+        }
+    }
+    if r.candidates.len()>8 {r.candidates.truncate(8)}
+    move r
+}

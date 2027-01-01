@@ -49,6 +49,10 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
+| tip | Focus a skipped plane in Preview. Use the first ID in `tips.parts` or 0 to hide it. |
+| nearby-angles | Screen the current part. Read `angle_review.candidates`. |
+| check-angle | Supply a one-based candidate number. A completed check can report `available=false`. Read the candidate's message. |
+| apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
 | list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
 | highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
 | lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
@@ -114,6 +118,16 @@ For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Se
 Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
 
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
+
+## Inspect a missing tip
+
+On a sliced plate, read `tips.planes` and `tips.parts`. Each part has a first ID and counts of trimmed and empty top cuts. Supply a one-based ID to `tip`. The view jumps to the affected part's last deposited layer. Read `tips.selected` for the cut height, last deposition height, contour count, bounding span and center in plate mm. The pink overlay follows the camera. A large contour can have `complete=false`, in which case only the bounds center is marked. Use `tip` with value `0` to hide it.
+
+On an ordinary single-spool X1C SuperTack plate, run `nearby-angles` with the latest revision. The part must be a single mesh without separate solid groups. The screen ranks at most eight candidates by the smaller of their two end section areas, divided by 1 + 0.1 times the absolute angle in degrees. The screen ignores intermediate layers. It cannot establish adhesion, support access or final part tolerances.
+
+Run `check-angle` for a selected row. The window keeps the original plate intact while it slices and checks a copy. This is synchronous and can take several seconds. Inspect `missing_planes`, `short_mm`, `short_layer`, `isolated_mm`, `opening_attention` and `message` even when the result is available. Any omitted top section on the trial plate prevents application. Use `apply-angle` to take a checked choice. The next project check compares the program to the trial hash. Repeat the screen to refresh results after a change.
+
+Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 
 ## Choose a contact face
 

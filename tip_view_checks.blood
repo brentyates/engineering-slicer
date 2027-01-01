@@ -1,0 +1,84 @@
+namespace engineering_slicer
+
+test "a pyramid retains the exact tip cut without altering the production sections" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        // At Z 1.9 a 6 mm pyramid is 0.30 mm wide. The narrower copy
+        // reaches 0.15 mm, below the raw cut trimming threshold.
+        let source="v -R -R 0\nv R -R 0\nv R R 0\nv -R R 0\nv 0 0 2\nf 1 3 2\nf 1 4 3\nf 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\n"
+        for narrow in [false,true] {
+            let text=source.replace("R",if narrow {"1.5"} else {"3"})
+            let board=single_board(path,read_text_mesh(text,true)?)
+            let plan=arrange(board.assets,board.items,d.job)?
+            let refs=0u64
+            let idx=schedule(board,plan,plan.parts[0],mut refs)?
+            let expected=indexed_section(idx,idx.bins[9])
+            let tips=TipView{}
+            let sections=sections_with_tips(board,d.job,mut plan,mut tips)?
+            finish_tips(mut tips,plan)
+            assert tips.planes.len()==1 && plan.layers==9
+            let r=tips.planes[0].info
+            assert r.part==1 && r.skipped_layer==10 && r.last_layer==9 && r.trimmed==narrow
+            assert r.complete && r.contours==1 && (r.cut_z_mm-1.9).abs()<1e-9 && (r.last_z_mm-1.8).abs()<1e-9
+            assert std.json.encode(tips.paths)==std.json.encode(expected.paths)
+            if narrow {assert sections[0].len()==9 && plan.trimmed==1 && plan.empty_top==0}
+            else {
+                assert sections[0].len()==10 && plan.empty_top==1 && plan.trimmed==0
+                assert std.json.encode(sections[0][9].paths)==std.json.encode(expected.paths)
+            }
+        }
+    }
+}
+
+test "mixed plate tip focus uses the right last layer, ordered cuts and separate amber contours" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let edits=r#"[{"part":2,"rotate":90,"scale":0.75,"x":1,"y":0}]"#
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--copies","2","--edits",edits])?)?}
+        assert !focus_tip(mut s.d,1)
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert tip_summary(s.d).planes==0
+        let body=s.d.spool.clone()
+        let cuts=Section{valid:true,index:30,paths:[4,127000,127900,127100,127900,127100,128100,127000,128100,
+            4,128900,127900,129000,127900,129000,128100,128900,128100]}
+        let high=Section{valid:true,index:31,paths:[3,127000,127900,127100,127900,127100,128100]}
+        record_tip(mut s.d.tips,2,high,true)
+        record_tip(mut s.d.tips,2,cuts,false)
+        finish_tips(mut s.d.tips,s.d.plan)
+        let brief=tip_summary(s.d)
+        assert brief.planes==2 && brief.parts.len()==1 && brief.parts[0].first==1
+        assert brief.parts[0].trimmed==1 && brief.parts[0].empty_top==1 && brief.parts[0].last_layer==30
+        assert seek_deposit(mut s.d,1) && layer_view(mut s.d,"single")
+        let trial=parse_live_step(std.json.Value.parse(r#"{"action":"tip","value":"1"}"#)?,s.revision)?
+        assert desktop_action(mut s,trial,true)? && !desktop_action(mut s,trial,true)?
+        assert s.d.active==1 && s.d.current==29 && s.d.range_view.floor==30 && s.d.cursor.number==0
+        let .Some(r)=tip_summary(s.d).selected else {assert false;return}
+        assert r.skipped_layer==31 && r.contours==2 && !r.trimmed && (r.cut_z_mm-6.1).abs()<1e-8
+        let cam=projection(s.d.camera,s.d.job,s.d.plan,true)
+        let c=new_canvas(1440,1080)
+        tip_overlay(mut c,s.d,cam)
+        let edge=screen_point(cam,127.0,127.9)
+        let pixel=edge.y.round().to_u64()*1440+edge.x.round().to_u64()
+        assert c.pixels[pixel]==0xff70be && c.pixels[540*1440+720]==0x172128
+        assert !focus_tip(mut s.d,3) && current_tip(s.d)==1
+        assert desktop_action(mut s,LiveAction{action:"next"},false)?
+        assert current_tip(s.d)==0 && tip_summary(s.d).selected.is_none()
+        assert focus_tip(mut s.d,2) && current_tip(s.d)==2
+        assert focus_tip(mut s.d,0) && current_tip(s.d)==0 && !focus_tip(mut s.d,0)
+        assert !s.dirty && s.d.undo.is_empty() && std.bytes.eq(body.view_of(),s.d.spool.view_of())
+    }
+}
+
+test "large tip polygons retain bounds without copying partial geometry" {
+    let tips=TipView{}
+    let paths=Vec.new<i64>()
+    paths.push(32768)
+    for i in 0..32768u64 {paths.push(i.to_i64());paths.push(1000)}
+    record_tip(mut tips,1,Section{valid:true,index:5,paths:move paths},false)
+    assert tips.planes.len()==1 && !tips.planes[0].info.complete && tips.paths.is_empty()
+    assert (tips.planes[0].info.width_mm-32.767).abs()<1e-8
+    record_tip(mut tips,1,Section{valid:true,index:4,paths:[4,0,0]},false)
+    assert tips.planes.len()==1
+}

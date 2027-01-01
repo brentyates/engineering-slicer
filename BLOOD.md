@@ -2,6 +2,22 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 214 development batch
+
+The [wedge](validation/tip214/WEDGE.md) exposes the gap between a scheduled layer and actual extrusion. Three parallel tasks covered fill recovery, native tip inspection and the independent deposition scanner. Integration added a 36-angle geometry screen, staged replay, headless planning and the shared document actions. The final run on the M4 Max using the Build 210 command and fixtures passed 898 of 898 tests in 33.882 s. The standalone scanner passed three additional tests.
+
+One early angle screen formatted negative whole degrees using an unsigned length helper. Comparing each numeric angle to the command that would apply it exposed the mismatch. An integrated run also showed that the trial reported only motion time. It now uses the window's full preview estimate. For one private 86k-triangle part, a −0.25° Y adjustment changed the deposited count from 497 to 494 and removed one skipped top section. The native trial and applied preview agreed on 13,431.88 s, 33.27 g PLA and the program digest. The screen took about 0.09 s on an earlier CLI run. A complete CLI check took 7.03 s. The trial still showed edge gaps on 146 layers, a maximum shortfall of 22.638 mm and 344.96 mm of isolated walls. It is unsuitable as evidence of print quality.
+
+The three private poses from Build 213 were each sliced three times in Studio 02.08.02.61 using the installed Standard profile and normal automatic supports. The scanner counted positive model deposition separately from support. The following table lists Studio first in paired columns.
+
+| Pose | Header Z mm | Last model Z mm in both | Model planes in both | Support planes | Support-only planes | Studio repeats identical to first |
+|---|---:|---:|---:|---|---|---:|
+| A | 99.6 | 99.4 | 497 | 413 / 399 | 128 / 0 | 0 of 2 |
+| B | 99.4 | 99.0 | 495 | 129 / 120 | 4 / 0 | 0 of 2 |
+| C | 171.2 | 171.2 | 856 | 649 / 838 | 474 / 0 | 2 of 2 |
+
+All nine Studio comparisons differed at byte 24, instruction 1 and the first extrusion on layer 1. No complete layer blocks matched. The first two poses remain held for missing tips. Pose C had failed at layer 812. An open inset had left just a clockwise hole with signed area −9.291 mm². The existing repair verifies the hole stays empty and checks the resulting solid and sparse areas. Applying that repair on X1C Classic recovered the layer. Reopening reproduced all 24,039,048 bytes. A 55.121 mm outline shortfall on layer 814, skipped wall loops, isolated walls and opening warnings remain. The public regression uses a synthetic channel and bore. No private files or printer programs are distributed.
+
 ## Build 213 development batch
 
 Three parallel tasks developed the rigid transform, visible triangle selection and contact-plane search. Integration covered native controls, history, shared actions, headless plans and archive replay. Blood flagged an unhandled integer overflow during the first check. A rendering test initially looked for counterbores on the wrong side of the rail. The corrected fixture explicitly faces the original Z=0 side upward and checks both the recessed triangle and surrounding raised surface. The final native run passed 890 of 890 tests in 34.556 s on the M4 Max with the Build 210 command, profiles and private fixtures below. This measures local test turnaround.

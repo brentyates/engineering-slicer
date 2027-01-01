@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "nearby angles preserve the checked plate then apply one verified rotation and undo it" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let file="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let original=s.d.project_check.program_sha256.clone()
+        let before=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let spool=s.d.spool.clone()
+        let request=parse_live_step(std.json.Value.parse(r#"{"action":"nearby-angles"}"#)?,s.revision)?
+        assert !desktop_action(mut s,LiveAction{action:"nearby-angles"},true)?
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert s.d.angles.tested==36 && s.d.angles.part==1 && s.d.angles.candidates.len()==8
+        assert !desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"check-angle",value:"1",revision:s.revision},true)?
+        let row=s.d.angles.candidates[0].clone()
+        assert row.attempted && row.available && row.seconds>0.0 && row.grams_pla>0.0 && row.omitted==0
+        assert row.program_sha256!=original && s.d.project_check.program_sha256==original
+        assert std.bytes.eq(spool.view_of(),s.d.spool.view_of()) && s.d.undo.is_empty() && !s.dirty
+        assert desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true)?
+        assert s.dirty && s.d.undo.len()==1 && !s.d.preview && s.d.angles.part==0
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.program_sha256==row.program_sha256 && s.d.layers.len()==row.layers
+        assert s.d.gauge_sha256==row.program_sha256 && s.d.stats.estimated_total_seconds==row.seconds && s.d.stats.estimated_grams_pla==row.grams_pla
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==before && !s.dirty
+    }
+}
+
+test "nearby angles refuse invalid grids, stale selections and failed trials without touching the source" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(file,arguments(["studio",file.clone(),"--orientation","z","--plate","supertack"])?)?}
+        let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+        s.d.job.experimental=true
+        assert !can_screen(s.d)
+        s.d.job.experimental=false
+        assert !angle_eligible(s.d.board,s.d.job,s.d.plan,0)
+        assert desktop_action(mut s,LiveAction{action:"nearby-angles"},false)?
+        let seen=false
+        for row in s.d.angles.candidates {
+            let (_,degrees)=rotation_input(row.rotation)?
+            assert degrees==row.degrees && row.base_mm2>0.0 && row.top_mm2>0.0
+            if degrees== -1.0 {seen=true}
+        }
+        assert seen
+        s.d.angles.candidates[0].rotation="x,360"
+        assert desktop_action(mut s,LiveAction{action:"check-angle",value:"1",revision:s.revision},true)?
+        assert !s.d.angles.candidates[0].available && s.d.angles.candidates[0].attempted
+        assert !apply_angle(mut s.d,1)? && !apply_angle(mut s.d,9)?
+        assert !s.dirty && s.d.undo.is_empty() && model_archive(s.d.board,s.d.plan,s.d.job)?==original
+        assert desktop_action(mut s,LiveAction{action:"turn"},false)?
+        assert s.d.angles.part==0 && !apply_angle(mut s.d,1)?
+    }
+}
+
+test "nearby angles in headless plans respect the single spool profile and part number" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let o=arguments(["plan","examples/Post.obj","--machine","x1c","--orientation","z","--plate","supertack","--angle-choices","1"])?
+        let report=execute("plan",o,"")?
+        let .Some(r)=report.angle_review else {assert false;return}
+        assert r.tested==36 && !r.candidates.is_empty() && report.plan.parts[0].size.z==80.0
+        let invalid:Option<Report>=try execute("export",o,"")
+        assert invalid.is_none()
+        o.data.insert("angle_choices","2")
+        let absent:Option<Report>=try execute("plan",o,"")
+        assert absent.is_none()
+    }
+}
+
+test "nearby angles rescue a public wedge with a missing top without approving the original" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert !s.d.project_check.checked_export_available && s.d.project_check.stage=="narrow_tip" && s.d.layers.len()==39
+        assert desktop_action(mut s,LiveAction{action:"tip",value:"1"},false)?
+        let .Some(t)=tip_summary(s.d).selected else {assert false;return}
+        assert (t.width_mm-0.3).abs()<1e-6 && t.depth_mm==16.0 && t.skipped_layer==40
+        assert desktop_action(mut s,LiveAction{action:"nearby-angles"},false)?
+        assert s.d.angles.candidates[0].rotation=="y,0.25" && check_angle(mut s.d,1)?
+        assert s.d.angles.candidates[0].available && current_tip(s.d)==1 && !s.d.project_check.checked_export_available
+        assert desktop_action(mut s,LiveAction{action:"apply-angle",value:"1"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.layers.len()==40 && s.d.tips.planes.is_empty() && s.d.project_check.checked_export_available
+        assert s.d.project_check.program_sha256==s.d.gauge_sha256 && s.d.project_check.walls.attention
+    }
+}

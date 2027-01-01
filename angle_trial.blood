@@ -1,0 +1,93 @@
+namespace engineering_slicer
+
+fn can_screen(d:Desk) -> bool {
+    angle_eligible(d.board,d.job,d.plan,d.active+1) && !d.detail.passed
+}
+
+// Stage geometry separately from the live plate. Preserve the checked
+// program, selection, preview layers and history even on a failed slice.
+fn evaluate_angle(d:Desk,mut row:AngleRow) needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let trial=Desk{board:d.board.clone(),plan:d.plan.clone(),job:d.job.clone(),active:d.active,
+        machine:d.machine.clone(),model:d.model.clone(),studio_config:d.studio_config.clone(),
+        change_script:d.change_script.clone(),camera:Camera{},layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    row.message="Check mesh and plate clearance"
+    if !pose_part(mut trial,"rotate-part",row.rotation)? {return}
+    row.message="Unable to slice this angle"
+    slice_for_review(mut trial)?
+    row.omitted=trial.tips.planes.len()
+    row.missing_planes=trial.stats.outline.missing_planes
+    row.short_mm=trial.stats.outline.short_mm
+    row.short_layer=trial.stats.outline.layer
+    if row.omitted>0 {row.message="Skipped top sections remain";return}
+    if trial.plan.parts[trial.active].layers!=row.layers {row.message="Layer count changed";return}
+    editor_check(mut trial,0.03)
+    let r=trial.project_check
+    row.isolated_mm=r.walls.isolated_mm
+    row.opening_attention=r.bores.attention
+    row.seconds=if trial.stats.estimated_total_seconds>0.0 {trial.stats.estimated_total_seconds} else {trial.stats.motion_minutes*60.0}
+    row.grams_pla=if trial.stats.estimated_grams_pla>0.0 {trial.stats.estimated_grams_pla} else {trial.stats.grams_pla}
+    row.available=r.passed && r.checked_export_available && r.exact && r.replay_checked &&
+        !r.program_sha256.is_empty() && r.program_sha256==r.reopened_sha256
+    row.program_sha256=r.program_sha256.clone()
+    row.message=if !r.passed {r.message.clone()} else {r.export_note.clone()}
+}
+
+fn check_angle(mut d:Desk,n:u64) -> bool needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
+    if n==0 || n>d.angles.candidates.len() || d.angles.part!=d.active+1 || !can_screen(d) {return false}
+    let row=d.angles.candidates[n-1].clone()
+    if row.attempted {return false}
+    row.attempted=true
+    row.available=false
+    row.program_sha256=""
+    evaluate_angle(d,mut row) catch {std.Malformed=>{},_=>?}
+    d.status=if row.available {"Angle $n   /   ${row.message}"} else {"Kept current plate   /   ${row.message}"}
+    d.angles.candidates[n-1]=move row
+    true
+}
+
+fn apply_angle(mut d:Desk,n:u64) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if n==0 || n>d.angles.candidates.len() || d.angles.part!=d.active+1 || !can_screen(d) {return false}
+    let row=d.angles.candidates[n-1].clone()
+    if !row.attempted || !row.available || row.program_sha256.is_empty() || row.omitted>0 {return false}
+    let preview=d.preview
+    d.preview=false
+    errdefer d.preview=preview
+    if !pose_part(mut d,"rotate-part",row.rotation)? {d.preview=preview;return false}
+    d.gauge_sha256=row.program_sha256.clone()
+    d.camera=Camera{orbit:true}
+    d.status="Rotated part ${d.active+1}. Slice and recheck the plate."
+    true
+}
+
+fn angle_panel(d:Desk,mut v:ui.View<WindowAction>) {
+    let r=d.angles
+    heading(mut v,"angle-options","NEARBY ANGLES   /   PART ${r.part}")
+    caption(mut v,"angle-count","${r.tested} angles screened",14.0,0x91ebce)
+    caption(mut v,"angle-note","Ranked by end areas and tilt",12.0)
+    caption(mut v,"angle-summary","Check to slice without editing",12.0)
+    action_button(mut v,"page","Keep current angle",false,"2","angles")
+    if r.candidates.is_empty() {caption(mut v,"none-fit","No angle cleared both cuts",13.0,0xffbe7a)}
+    for i in 0..r.candidates.len() {
+        let row=r.candidates[i]
+        let label=if row.rotation.starts_with("x") {"X"} else {"Y"}
+        separator(mut v,"angle-line-$i")
+        v.row("angle-$i",ui.Box{gap:5.0,align:.Center}) {mut v =>
+            caption(mut v,"angle-title-$i","$label   ${std.json.encode(row.degrees)}°",15.0,0xffffff)
+            v.spacer("angle-gap-$i",.Fill,.Hug)
+            if row.available {action_button(mut v,"apply-angle","Apply",false,"${i+1}")}
+            else if !row.attempted {action_button(mut v,"check-angle","Check",false,"${i+1}")}
+            else {caption(mut v,"angle-held-$i","Held",12.0,0xffbe7a)}
+        }
+        caption(mut v,"angle-ends-$i","Base ${fixed2(row.base_mm2)}   ·   Top ${fixed2(row.top_mm2)} mm²",12.0)
+        caption(mut v,"angle-height-$i","${row.layers} layers   ·   Z ${mm3dp(row.top_z_mm)} mm",12.0)
+        if row.available {
+            caption(mut v,"angle-cost-$i","${duration_text(row.seconds)}   ·   ${fixed2(row.grams_pla)} g PLA",13.0,0x81dfbf)
+            if row.missing_planes>0 {caption(mut v,"angle-edge-$i","${row.missing_planes} layers with edge gaps",12.0,0xffbe7a)}
+            if row.missing_planes>0 && row.short_mm>0.0 {caption(mut v,"angle-short-$i","Worst gap ${fixed2(row.short_mm)} mm   ·   L${row.short_layer}",12.0,0xffbe7a)}
+            if row.isolated_mm>0.0 {caption(mut v,"angle-wall-$i","${fixed2(row.isolated_mm)} mm isolated walls",12.0,0xffbe7a)}
+            if row.opening_attention {caption(mut v,"angle-open-$i","Inspect openings",12.0,0xffbe7a)}
+        } else if row.attempted {
+            caption(mut v,"angle-block-$i",ellipsis(row.message,32),12.0,0xffbe7a)
+        }
+    }
+}

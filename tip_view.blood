@@ -1,0 +1,217 @@
+namespace engineering_slicer
+
+// The retained coordinates stay in the same micron plate frame as the
+// actual cut. Only bounds and section IDs go to document inspection.
+@derive(Copy,std.Json)
+struct TipDetail {
+    part:u64, trimmed:bool, skipped_layer:u64, cut_z_mm:f64=0.0
+    last_layer:u64=0, last_z_mm:f64=0.0
+    center_mm:XY, width_mm:f64, depth_mm:f64, contours:u64, complete:bool
+}
+
+@derive(Copy,std.Json)
+struct TipPart {
+    part:u64, first:u64, trimmed:u64=0, empty_top:u64=0
+    last_layer:u64, last_z_mm:f64
+}
+
+@derive(std.Json)
+struct TipSummary {
+    planes:u64=0, focus:u64=0, parts:Vec<TipPart>=[], selected:Option<TipDetail>=.None
+}
+
+@derive(Copy)
+struct TipPlane {info:TipDetail, begin:u64, end:u64}
+struct TipView {planes:Vec<TipPlane>=[], paths:Vec<i64>=[]}
+
+fn record_tip(mut tips:TipView,part:u64,s:Section,trimmed:bool) {
+    // At most 64 parts, each with three trimmed and three empty sections.
+    // Never keep a partial loop or join disconnected islands on overflow.
+    if part==0 || part>64 || !s.valid || s.paths.is_empty() || tips.planes.len()>=384 {return}
+    let paths=s.paths
+    let lo=XY{x:1e9,y:1e9}
+    let hi=XY{x: -1e9,y: -1e9}
+    let i=0u64
+    let contours=0u64
+    while i<paths.len() {
+        if paths[i]<3 || paths[i].to_u64()>(paths.len()-i-1)/2 {return}
+        let end=i+1+2*paths[i].to_u64()
+        i+=1
+        while i<end {
+            let p=point(paths,i)
+            lo.x=lo.x.min(p.x);lo.y=lo.y.min(p.y)
+            hi.x=hi.x.max(p.x);hi.y=hi.y.max(p.y)
+            i+=2
+        }
+        contours+=1
+    }
+    let begin=tips.paths.len()
+    let complete=paths.len()<=65536-begin
+    if complete {for x in paths {tips.paths.push(x)}}
+    let info=TipDetail{part,trimmed,skipped_layer:s.index+1,contours,complete,
+        center_mm:XY{x:(lo.x+hi.x)*0.5,y:(lo.y+hi.y)*0.5},width_mm:hi.x-lo.x,depth_mm:hi.y-lo.y}
+    tips.planes.push(TipPlane{info,begin,end:tips.paths.len()})
+}
+
+// Trimming visits the highest cut first. Present all skipped planes in
+// ascending part and layer order, without copying their coordinate arrays.
+fn finish_tips(mut tips:TipView,plan:Plan) {
+    for i in 0..tips.planes.len() {
+        let row=tips.planes[i]
+        let number=row.info.part
+        if number>plan.parts.len() {continue}
+        let top=plan.parts[number-1].layers
+        if top==0 {continue}
+        let k=row.info.skipped_layer-1
+        row.info.cut_z_mm=layer_z(plan,k)-0.5*layer_h(plan,k)
+        row.info.last_layer=top
+        row.info.last_z_mm=layer_z(plan,top-1)
+        let j=i
+        while j>0 {
+            let prior=tips.planes[j-1]
+            if prior.info.part<number || (prior.info.part==number && prior.info.skipped_layer<=k+1) {break}
+            tips.planes[j]=prior
+            j-=1
+        }
+        tips.planes[j]=row
+    }
+}
+
+fn current_tip(d:Desk) -> u64 {
+    let i=d.camera.tip
+    if !d.preview || i==0 || i>d.tips.planes.len() {return 0}
+    let r=d.tips.planes[i-1].info
+    if d.current+1!=r.last_layer || !visible_instance(d,r.part-1) {return 0}
+    i
+}
+
+fn tip_summary(d:Desk) -> TipSummary {
+    let r=TipSummary{}
+    if !d.preview {return r}
+    r.planes=d.tips.planes.len()
+    r.focus=current_tip(d)
+    if r.focus>0 {r.selected=.Some(d.tips.planes[r.focus-1].info)}
+    for i in 0..r.planes {
+        let row=d.tips.planes[i].info
+        let n=r.parts.len()
+        if n==0 || r.parts[n-1].part!=row.part {
+            r.parts.push(TipPart{part:row.part,first:i+1,last_layer:row.last_layer,last_z_mm:row.last_z_mm})
+        }
+        let j=r.parts.len()-1
+        if row.trimmed {r.parts[j].trimmed+=1} else {r.parts[j].empty_top+=1}
+    }
+    move r
+}
+
+fn focus_tip(mut d:Desk,index:u64) -> bool {
+    if !d.preview || index>d.tips.planes.len() {return false}
+    if index==0 {
+        if d.camera.tip==0 {return false}
+        d.camera.tip=0
+        d.status="Tip overlay hidden"
+        return true
+    }
+    let r=d.tips.planes[index-1].info
+    if r.last_layer==0 || r.last_layer>d.layers.len() || r.part>d.plan.parts.len() {return false}
+    d.current=r.last_layer-1
+    d.active=r.part-1
+    d.cursor=PreviewCursor{}
+    clamp_layer_view(mut d)
+    let cam=Camera{orbit:true,yaw:0.0,tilt:std.f64.HALF_PI,tip:index}
+    let scale=projection(cam,d.job,d.plan,true).scale
+    cam.zoom=((1080.0/(r.width_mm+6.0)).min(780.0/(r.depth_mm+6.0))/scale).clamp(0.1,16.0)
+    let center=screen_point(projection(cam,d.job,d.plan,true),r.center_mm.x,r.center_mm.y)
+    cam.pan_x=720.0-center.x
+    cam.pan_y=540.0-center.y
+    d.camera=move cam
+    d.status="Part ${r.part} · Last deposit L${r.last_layer} · Skipped cut at Z ${mm3dp(r.cut_z_mm)} mm"
+    true
+}
+
+// Leave the center clear for tips smaller than a pixel.
+fn tip_marker(mut c:Canvas,at:XY,unit:f64) {
+    for sign in [-1.0f64,1.0] {
+        let a=sign*10.0*unit
+        let b=sign*21.0*unit
+        for pass in 0..2u64 {
+            let width=(if pass==0 {6.0f64} else {3.0f64})*unit
+            let ink=if pass==0 {0x142028u32} else {0xff70beu32}
+            stroke(mut c,XY{x:at.x+a,y:at.y},XY{x:at.x+b,y:at.y},width,ink)
+            stroke(mut c,XY{x:at.x,y:at.y+a},XY{x:at.x,y:at.y+b},width,ink)
+        }
+    }
+}
+
+fn tip_overlay(mut c:Canvas,d:Desk,cam:Viewport) {
+    let i=current_tip(d)
+    if i==0 {return}
+    let row=d.tips.planes[i-1]
+    let r=row.info
+    let plane=cam
+    if d.camera.orbit && cam.ct>0.0001 {plane.cy-=(r.cut_z_mm-r.last_z_mm)*cam.ct*cam.scale}
+    let unit=c.width.to_f64()/1440.0
+    if !r.complete {
+        tip_marker(mut c,screen_point(plane,r.center_mm.x,r.center_mm.y),unit)
+        return
+    }
+    let path=d.tips.paths
+    let start=row.begin
+    let marked=0u64
+    while start<row.end {
+        let end=start+1+2*path[start].to_u64()
+        let p=point(path,end-2)
+        let a=screen_point(plane,p.x,p.y)
+        let left=a
+        let right=a
+        let k=start+1
+        while k<end {
+            let q=point(path,k)
+            let b=screen_point(plane,q.x,q.y)
+            stroke(mut c,a,b,5.0*unit,0x142028)
+            stroke(mut c,a,b,2.8*unit,0xff70be)
+            left.x=left.x.min(b.x);left.y=left.y.min(b.y)
+            right.x=right.x.max(b.x);right.y=right.y.max(b.y)
+            a=b
+            k+=2
+        }
+        if marked<64 {
+            tip_marker(mut c,XY{x:(left.x+right.x)*0.5,y:(left.y+right.y)*0.5},unit)
+            marked+=1
+        }
+        start=end
+    }
+}
+
+fn tip_controls(mut v:ui.View<WindowAction>,d:Desk) {
+    let n=d.tips.planes.len()
+    if !d.preview || n==0 {return}
+    let i=current_tip(d)
+    v.col("tip-review",ui.Box{gap:5.0}) {mut v =>
+        heading(mut v,"tip-title","SKIPPED TOP CUTS   /   $n")
+        if i==0 {
+            let first=1u64
+            for k in 0..n {
+                if d.tips.planes[k].info.part==d.active+1 {first=k+1;break}
+            }
+            let part=d.tips.planes[first-1].info.part
+            action_button(mut v,"tip","Inspect tip   ·   Part $part",false,"$first")
+        } else {
+            let r=d.tips.planes[i-1].info
+            let reason=if r.trimmed {"Trimmed"} else {"No wall fits"}
+            caption(mut v,"tip-part","Part ${r.part}   ·   $reason   ·   L${r.skipped_layer}",12.0,0xff70be)
+            caption(mut v,"tip-last","Last deposit L${r.last_layer}   ·   Z ${mm3dp(r.last_z_mm)} mm",12.0)
+            caption(mut v,"tip-z","Skipped cut   ·   Z ${mm3dp(r.cut_z_mm)} mm",12.0)
+            caption(mut v,"tip-xy","X ${mm3dp(r.center_mm.x)}   Y ${mm3dp(r.center_mm.y)} mm",12.0,0xb9cbd7)
+            caption(mut v,"tip-box","${mm3dp(r.width_mm)} × ${mm3dp(r.depth_mm)} mm span",12.0,0xff70be)
+            if !r.complete {caption(mut v,"tip-limited","Bounds marker only",12.0,0xff70be)}
+            v.row("tip-actions",ui.Box{align:.Center,gap:5.0}) {mut v =>
+                if n>1 {
+                    action_button(mut v,"tip","←",false,"${if i==1 {n} else {i-1}}","tip-prev")
+                    caption(mut v,"tip-index","$i / $n",12.0)
+                    action_button(mut v,"tip","→",false,"${if i==n {1u64} else {i+1}}","tip-next")
+                }
+                action_button(mut v,"tip","Hide",false,"0")
+            }
+        }
+    }
+}
