@@ -220,6 +220,9 @@ A processed request does not imply that project checks passed.
 | first-island | Focus a numbered missing first-layer contour and switch to layer one in Preview. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
 | difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
+| event | One-based non-deposit command on the current layer. Selects the event and enables Travel and Retract. |
+| event-prev, event-next | Step between visible events, skipping filtered paths. From the complete layer, start at the last or first event respectively. |
+| event-clear | Show the complete layer and keep the enabled overlays. |
 | deposit | One-based extrusion move in this preview layer. Use the current revision. |
 | deposit-prev, deposit-next | Step one extrusion backward or forward. From the full layer, next starts at the first move and prev backs up from the end. |
 | full-layer | Remove the move marker and restore every path on this layer. |
@@ -421,6 +424,16 @@ Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_l
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Include `--measure-paths true` or MCP `measure_paths: true` to obtain current contact. The geometric screen leaves candidate contacts null. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 
 Headless `compare_opening` accepts a relative editable `model`, an integer `opening`, a `rotation` such as `x,90` and optional `expect_sha256` from the original `check_project` program. It uses the saved settings, reevaluates a single X or Y rotation up to 90° and writes no files. Read `measured`, `trial.openings`, `trial.available`, `trial.message` and `trial.program_sha256`. Use the [CLI example](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) to compare the same trial.
+
+## Follow motion commands
+
+Inspect the current target and revision before selecting an event. In single-spool X1C Preview, check `motion_events.ready` and read `total` for this layer. With no event selected, `selected` is zero and `event` is null. Send `event` with a one-based number. Use `event-next` or `event-prev` with the updated revision. At a boundary or on a filtered target, a rejected step preserves the selection. A change of layer, an extrusion jump or a process edit clears it.
+
+The event's `after` field counts extrusions already completed on this layer. It can be zero. While stepping events, `state.deposit` is that same position and `deposit_detail` is null. Multiple commands may follow one extrusion. Use `motion_events.selected` to distinguish them. `counts` covers the entire layer. `event_counts` covers all layers. A wipe or retraction follows the departing path's visibility, a prime follows its destination and a travel or lift requires both paths visible.
+
+Coordinates in `from_mm` and `to_mm` use the X1C machine frame. Ignore the position if `known` is false. The plate display adds 2 mm to Y. `i_mm` and `j_mm` are arc offsets. `extrusion_mm` is the signed filament change. `feed_mm_min` is the active commanded feed. A `lift` can also lower Z. A `travel` can move Z together with XY.
+
+Offline MCP `inspect` accepts `x1c_audit` set to true, a one-based `event_layer` and optional `event_start`. Follow `motion_events.next` until zero. Compare the archive digest in `x1c_audit.program_sha256` with the live program before matching individual event numbers. `estimate` reports the same totals in `stats.event_counts`. Viewing events does not approve or export the project.
 
 ## Compare Preview metrics
 

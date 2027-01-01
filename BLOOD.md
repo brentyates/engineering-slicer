@@ -966,3 +966,20 @@ Use the linked mixed plate export at 0.16 mm. Repeat with the flags below. For e
 The planned slowdown uses the integer feed before final formatting. In the disabled case the planner reads 11668 mm/min and the writer retains the fractional nominal feed. Both display as 194.47 mm/s. The shortest timed layer at the higher floor was 432. The cooling calculation budgets path time and the separate motion estimator includes acceleration and waits. Neither measures temperature, fan RPM, part strength or surface quality. No printer test has resolved the layer 26 warning.
 
 With four workers the incremental frozen release took 5.630 s. The uncached native suite passed 1,465 tests in 80.05 s while other checks ran. All 56 everyday cases passed in 67.29 s including the cooling case in 1.134 s. The 25 offline tests and 31 bundled kit checks passed. Across 42 paired projects program digests matched Build 280, including the held wedge. Studio byte comparisons remain separate.
+
+## Build 282 Motion events
+
+The [predictor](prediction.blood) already decodes the complete quantized X1C program. It now counts movement in the same pass. The native slice asks it to retain only non-deposit events, each with the number of deposits already emitted on that layer. An archive query keeps event records only for the requested layer and serializes at most 128 per page. Estimates keep counts. The native trace still grows with movement count and its peak memory on a full-height dense plate remains unmeasured.
+
+Reproduce the [mixed plate checks](validation/everyday218/README.md#follow-the-nozzle-between-extrusions) with the pinned compiler and profiles. Check the saved archive with `--x1c-audit true --event-layer 100`. The native acceptance case independently classifies G0 through G3 rows, tracking modal feed and coordinates. It verifies every event on layer 100 against CLI, MCP and the running window. A separate command count on two larger local projects also agreed with archive inspection. Those inputs are private. Counts include scan primes between layer markers and exclude startup and shutdown.
+
+| Project | Layers | Deposits | Travel | Retract | Wipe | Prime | Lift |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed 0.20 | 400 | 22767 | 4981 | 2835 | 4131 | 2834 | 3234 |
+| Mixed 0.16 | 500 | 26195 | 5950 | 3404 | 5022 | 3403 | 3903 |
+| Local part | 899 | 210733 | 94610 | 64578 | 61401 | 64577 | 65476 |
+| Local assembly | 79 | 45087 | 13480 | 7635 | 12248 | 7634 | 7713 |
+
+The existing cursor clipping test removed a later object's paths. Indexing the full trace against that shorter view triggered a native bounds trap. The filter now marks the missing tail hidden. The original test passes unchanged. The [raster checks](event_draw_checks.blood) distinguish the real wipe departure from a straight connector and test projection of a rising arc. Hardware paths remain unobserved.
+
+With four workers, the incremental frozen build took 4.691 s. All 1,474 uncached native tests passed in 69.39 s and all 57 everyday cases passed in 68.02 s, including the new case in 1.197 s. All 25 offline tests and 31 kit checks passed. Across 42 comparisons with Build 281, program digests stayed the same and the wedge remained held. Studio comparisons remain separate.

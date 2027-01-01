@@ -1,0 +1,153 @@
+namespace engineering_slicer
+
+// Deposits and intervening motion commands have independent one-based
+// ordinals. An event cursor also retains the last completed extrusion, so
+// existing path filters and the layer renderer do not need a second plan.
+@derive(std.Json)
+struct EventDetail {
+    number:u64,kind:str,after:u64,command:str,known:bool
+    feed_mm_min:f64,extrusion_mm:f64,from_mm:V,to_mm:V,i_mm:f64,j_mm:f64
+}
+
+@derive(std.Json)
+struct EventInspection {
+    ready:bool=false,counts:EventCounts=EventCounts{},total:u64=0,selected:u64=0
+    event:Option<EventDetail>=.None
+}
+
+fn trace_ready(d:Desk) -> bool {
+    d.preview && !d.plan.tools.preview_only && d.job.machine=="x1c" && d.current<d.layers.len() &&
+        d.planes.len()==d.layers.len() && d.planes[d.current].counts.deposits==d.layers[d.current].deposits &&
+        d.stats.event_counts.deposits==d.stats.strokes && d.stats.strokes>0
+}
+
+fn event_total(d:Desk) -> u64 {
+    if trace_ready(d) {d.planes[d.current].events.len()} else {0}
+}
+
+fn selected_event(d:Desk) -> u64 {
+    if d.cursor.event>0 && d.cursor.event<=event_total(d) {d.cursor.event} else {0}
+}
+
+fn event_kind(k:u64) -> str {
+    match k {1=>"travel", 2=>"retract", 3=>"wipe", 4=>"prime", 5=>"lift", _=>"unknown"}
+}
+
+fn event_action(op:str) -> bool {
+    op=="event" || op=="event-next" || op=="event-prev" || op=="event-clear"
+}
+
+// Recover the emitter's 0.001 mm coordinate precision rather than
+// exposing float32 conversion noise in the inspection payload.
+fn event_coord(x:f32) -> f64 {(x.to_f64()*1000.0).round()/1000.0}
+
+fn event_xyz(p:TravelVector) -> V {
+    V{x:event_coord(p.x),y:event_coord(p.y),z:event_coord(p.z)}
+}
+
+fn event_detail(e:ProgramEvent,n:u64) -> EventDetail {
+    EventDetail{number:n,kind:event_kind(e.kind),after:e.after,command:"G${e.code}",known:e.known,
+        feed_mm_min:e.feed.to_f64(),extrusion_mm:(e.e.to_f64()*100000.0).round()/100000.0,from_mm:event_xyz(e.a),to_mm:event_xyz(e.b),
+        i_mm:event_coord(e.i),j_mm:event_coord(e.j)}
+}
+
+fn inspect_events(d:Desk) -> EventInspection {
+    if !trace_ready(d) {return EventInspection{}}
+    let n=selected_event(d)
+    let layer=d.planes[d.current]
+    let result=EventInspection{ready:true,counts:layer.counts,total:layer.events.len(),selected:n}
+    if n>0 {
+        let e=layer.events[n-1]
+        result.event=.Some(event_detail(e,n))
+    }
+    move result
+}
+
+fn last_path_shown(d:Desk,index:u64) -> bool {
+    let objects=d.layers[index].objects
+    let k=objects.len()
+    while k>0 {
+        k-=1
+        let obj=objects[k]
+        let j=obj.lines.len()
+        while j>0 {
+            j-=1
+            if !obj.lines[j].dry {return visible_instance(d,obj.part) && path_enabled(d.visibility,obj.lines[j].kind)}
+        }
+    }
+    false
+}
+
+// A wipe or retraction belongs to the departure path, a prime to
+// the arrival path. Hide cross-filter travel rather than drawing a
+// connector between nonconsecutive visible extrusions.
+fn event_filter(d:Desk) -> Vec<bool> {
+    let mask=Vec.with_capacity<bool>(event_total(d))
+    if !trace_ready(d) {return move mask}
+    let paths=Vec.with_capacity<bool>(deposit_count(d)+2)
+    paths.push(d.current==0 || last_path_shown(d,d.current-1))
+    for obj in d.layers[d.current].objects {
+        let part=visible_instance(d,obj.part)
+        for line in obj.lines {
+            if !line.dry {paths.push(part && path_enabled(d.visibility,line.kind))}
+        }
+    }
+    // A clipped or partially available layer can have fewer paths than
+    // its original trace. Preserve the visible prefix and hide its tail.
+    while paths.len()<=deposit_count(d) {paths.push(false)}
+    paths.push(true)
+    for e in d.planes[d.current].events {
+        if e.after>deposit_count(d) {mask.push(false);continue}
+        let before=paths[e.after]
+        let after=paths[e.after+1]
+        mask.push(if e.kind==2 || e.kind==3 {before} else if e.kind==4 {after} else {before && after})
+    }
+    move mask
+}
+
+fn event_mask(d:Desk) -> Vec<bool> {
+    let mask=event_filter(d)
+    let selected=selected_event(d)
+    for i in 0..mask.len() {
+        let e=d.planes[d.current].events[i]
+        let enabled=if e.kind==1 || e.kind==5 {d.show_travel} else {d.show_retract}
+        let reached=if selected>0 {i<selected} else {d.cursor.number==0 || e.after<d.cursor.number}
+        mask[i]=mask[i] && enabled && reached
+    }
+    move mask
+}
+
+fn step_event(mut d:Desk,op:str,n:u64) -> bool {
+    if !trace_ready(d) || !event_action(op) {return false}
+    let current=selected_event(d)
+    if op=="event-clear" {
+        if current==0 {return false}
+        d.cursor=PreviewCursor{}
+        return true
+    }
+    let mask=event_filter(d)
+    let target=n
+    if op=="event-next" || op=="event-prev" {
+        let forward=op=="event-next"
+        target=if forward || current>0 {current} else {mask.len()+1}
+        while true {
+            if forward {
+                if target>=mask.len() {return false}
+                target+=1
+            } else {
+                if target<=1 {return false}
+                target-=1
+            }
+            if mask[target-1] {break}
+        }
+    }
+    if target==0 || target>mask.len() || !mask[target-1] {return false}
+    let after=d.planes[d.current].events[target-1].after
+    if after==0 {d.cursor=PreviewCursor{}}
+    else if after!=d.cursor.number && !seek_deposit(mut d,after) {return false}
+    d.cursor.event=target
+    d.show_travel=true
+    d.show_retract=true
+    if d.camera.contact_part>0 {d.camera=Camera{contact:true}}
+    true
+}

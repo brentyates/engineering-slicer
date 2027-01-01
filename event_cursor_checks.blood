@@ -1,0 +1,75 @@
+namespace engineering_slicer
+
+test "paged archive event inspection preserves ordinals and captures only the requested layer" {
+    provide {std.sys.Host} {
+        let program="G90\nM83\n; CHANGE_LAYER\nG1 X1 Y2 Z.2 F600\nG1 X2 E.1\n; CHANGE_LAYER\n"
+        for _ in 0..65u64 {program.push("G1 E-.8 F1800\nG1 E.8\n")}
+        program.push("G1 X3 E.1\n; MACHINE_END_GCODE_START\n")
+        let t=predict_tools(std.bytes.of_str(program),false,false,true,2)
+        assert t.planes.len()==2 && t.planes[0].events.is_empty() && t.planes[1].events.len()==130
+        assert t.event_counts.deposits==2 && t.event_counts.prime==65 && t.event_counts.retract==65
+        let first=motion_page(t.planes[1],2,1)?
+        assert first.total==130 && first.events.len()==128 && first.next==129
+        let last=motion_page(t.planes[1],2,first.next)?
+        assert last.next==0 && last.events.len()==2 && last.events[0].number==129 && last.events[1].kind=="prime"
+        let beyond:Option<MotionPage>=try motion_page(t.planes[1],2,131)
+        assert beyond.is_none()
+    }
+}
+
+test "event keys scrub the layer in command order and changing the document removes its trace" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_plate(mut s.d)?
+        assert event_total(s.d)==0 && !step_event(mut s.d,"event",1)
+        enrich_preview(mut s.d)
+        assert set_layer_interval(mut s.d,100,100)
+        let n=event_total(s.d)
+        assert n>4
+        let identity=input_identity(s.d)
+        let initial=s.revision
+        let req=LiveAction{action:"event",value:"3",revision:initial}
+        s.connected=false
+        assert !desktop_action(mut s,req,true)?
+        s.connected=true
+        assert !desktop_action(mut s,LiveAction{action:"event",value:"1"},true)?
+        assert desktop_action(mut s,req,true)? && !desktop_action(mut s,req,true)?
+        assert s.d.show_travel && s.d.show_retract && selected_event(s.d)==3
+        assert !desktop_action(mut s,LiveAction{action:"event",value:"${n+1}",revision:s.revision},true)?
+        assert selected_event(s.d)==3 && deposit_info(s.d).is_none()
+        let scene=ui.Scene.open<WindowAction>(846,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        scene.input(mut s,.Key{key:.Right})
+        assert s.events.len()==1 && s.events[0].action=="event-next"
+        let next=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,next)
+        assert selected_event(s.d)==4
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        scene.input(mut s,.Key{key:.Char{ch:'e'}})
+        assert s.events.len()==1 && s.events[0].action=="jump-open" && s.events[0].value=="event"
+        let open=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,open)
+        assert jumping(s) && !layer_keys_enabled(s)
+        window_command(mut s,LiveAction{action:"jump-text",value:"2"})
+        window_command(mut s,LiveAction{action:"jump-go"})
+        assert !jumping(s) && selected_event(s.d)==2
+        window_command(mut s,LiveAction{action:"scrub-deposit",value:"1"})
+        assert selected_event(s.d)==1 && s.d.cursor.number==0 && visibility_stats(s.d).shown==0
+        let current=s.revision
+        assert !desktop_action(mut s,LiveAction{action:"event-prev",revision:current},true)?
+        assert s.revision==current && input_identity(s.d)==identity && s.d.undo.is_empty() && !s.dirty
+        assert desktop_action(mut s,LiveAction{action:"visibility",value:"solo=support",revision:current},true)?
+        assert selected_event(s.d)==0 && !step_event(mut s.d,"event-next",0)
+        assert set_number(mut s.d,"cooling-seconds","10")?
+        assert !trace_ready(s.d) && s.d.planes.is_empty()
+    }
+}

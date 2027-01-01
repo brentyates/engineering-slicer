@@ -1,0 +1,174 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SavedCounts {
+    deposits:u64=0,travel:u64=0,retract:u64=0,wipe:u64=0,prime:u64=0,lift:u64=0
+}
+
+@derive(Copy,std.Json)
+struct SavedPosition {x:f64=0.0,y:f64=0.0,z:f64=0.0}
+
+@derive(std.Json)
+struct SavedEvent {
+    number:u64,kind:str,after:u64,command:str,feed_mm_min:f64,extrusion_mm:f64
+    from_mm:SavedPosition,to_mm:SavedPosition,i_mm:f64,j_mm:f64
+}
+
+@derive(std.Json)
+struct MotionEventsRun {
+    program:SavedCounts=SavedCounts{},layer:u64=100,counts:SavedCounts=SavedCounts{}
+    archive_mcp_identical:bool=false,events:Vec<SavedEvent>=[],checked_events:u64=0,invalid_rejected:bool=false
+    initial_revision:u64=0,final_revision:u64=0
+}
+
+fn add_saved_count(mut c:SavedCounts,kind:str) {
+    match kind {
+        "travel"=>{c.travel+=1}
+        "retract"=>{c.retract+=1}
+        "wipe"=>{c.wipe+=1}
+        "prime"=>{c.prime+=1}
+        "lift"=>{c.lift+=1}
+        _=>{c.deposits+=1}
+    }
+}
+
+// Read the actual 400-layer mixed fixture, independently of the slicer's
+// event collector. Its tagged body uses absolute XYZ and relative E.
+// Carry both position and feed through the layer marker and adjacent wipes.
+fn saved_motion_events(path:str) -> MotionEventsRun needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let r=MotionEventsRun{}
+    let layer=0u64
+    let at=SavedPosition{}
+    let feed=0.0f64
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {layer+=1;continue}
+        if line=="; MACHINE_END_GCODE_START" && layer==400 {return move r}
+        if layer==0 || (!line.starts_with("G0 ") && !line.starts_with("G1 ") &&
+           !line.starts_with("G2 ") && !line.starts_with("G3 ")) {continue}
+        let dest=at
+        let e=0.0f64
+        let i=0.0f64
+        let j=0.0f64
+        let words=line.split(" ")
+        for word in words {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {dest.x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {dest.y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Z") {dest.z=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+            if word.starts_with("F") {feed=std.num.parse_f64(word[1..]) ?? 0.0}
+            if word.starts_with("I") {i=std.num.parse_f64(word[1..]) ?? 0.0}
+            if word.starts_with("J") {j=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        let xy=at.x!=dest.x || at.y!=dest.y
+        let arc=words[0]=="G2" || words[0]=="G3"
+        let kind=if e>0.0 {if xy || arc {"deposit"} else {"prime"}}
+            else if e<0.0 {if xy {"wipe"} else {"retract"}}
+            else if xy {"travel"} else if at.z!=dest.z || arc {"lift"} else {""}
+        if kind.is_empty() {continue}
+        add_saved_count(mut r.program,kind)
+        if layer==r.layer {
+            if kind!="deposit" {
+                let number=r.events.len()+1
+                r.events.push(SavedEvent{number,kind:kind.clone(),after:r.counts.deposits,
+                    command:words[0].clone(),feed_mm_min:feed,extrusion_mm:e,from_mm:at,to_mm:dest,i_mm:i,j_mm:j})
+            }
+            add_saved_count(mut r.counts,kind)
+        }
+        at=dest
+    }
+    MotionEventsRun{}
+}
+
+fn saved_counts_match(c:SavedCounts,v:std.json.Value) -> bool {
+    count(v,"deposits")==c.deposits && count(v,"travel")==c.travel && count(v,"retract")==c.retract &&
+        count(v,"wipe")==c.wipe && count(v,"prime")==c.prime && count(v,"lift")==c.lift
+}
+
+fn saved_point_matches(p:SavedPosition,v:std.json.Value) -> bool {
+    (measure(v,"x")-p.x).abs()<0.00005 && (measure(v,"y")-p.y).abs()<0.00005 &&
+        (measure(v,"z")-p.z).abs()<0.00005
+}
+
+fn saved_event_matches(e:SavedEvent,v:std.json.Value) -> bool {
+    let row=field(v,"event")
+    yes(v,"ready") && count(v,"selected")==e.number && yes(row,"known") &&
+        count(row,"number")==e.number && field(row,"after").as_u64()==.Some(e.after) &&
+        text(row,"kind")==e.kind && text(row,"command")==e.command &&
+        (measure(row,"feed_mm_min")-e.feed_mm_min).abs()<0.001 &&
+        (measure(row,"extrusion_mm")-e.extrusion_mm).abs()<0.00001 &&
+        (measure(row,"i_mm")-e.i_mm).abs()<0.00001 && (measure(row,"j_mm")-e.j_mm).abs()<0.00001 &&
+        saved_point_matches(e.from_mm,field(row,"from_mm")) && saved_point_matches(e.to_mm,field(row,"to_mm"))
+}
+
+fn no_event(peer:NativePeer,v:std.json.Value) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let events=field(edit(peer,v,"inspect","1"),"motion_events")
+    yes(events,"ready") && field(events,"selected").as_u64()==.Some(0) && field(events,"event").is_null()
+}
+
+fn check_native_events(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock,std.sys.Fs} fails {std.sys.IoError} {
+    let base=replay_layers(peer,initial,400,mut outcome)
+    if !yes(base,"ok") || text(base,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="Read the 13 travel, lift, wipe, retract and prime events on layer 100 of the saved program."
+    let path=std.path.join(std.path.parent(project) ?? "","mixed.gcode.3mf")
+    let r=saved_motion_events(path) ?? MotionEventsRun{}
+    if r.events.len()!=13 || r.counts.deposits!=21 || r.events[8].kind!="wipe" ||
+        r.events[8].after!=8 || (r.events[8].extrusion_mm+0.76).abs()>1e-6 {return}
+    outcome.reason="Native, CLI and audited archive event counts must match the commands in the saved program."
+    let cli=run(app,["estimate",project.clone(),"--plate","supertack"])?
+    let inspected=run(app,["inspect",path,"--x1c-audit","true","--event-layer","100"])?
+    let list=field(inspected.value,"motion_events")
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"model":"mixed.gcode.3mf","x1c_audit":true,"event_layer":100}}}"#
+    let via=plate_tool(app,std.path.parent(project) ?? "",request)?
+    if count(list,"layer")!=100 || count(list,"total")!=13 || field(list,"events").len()!=13 ||
+        field(via,"motion_events").encode()!=list.encode() || !saved_counts_match(r.counts,field(list,"counts")) {return}
+    r.archive_mcp_identical=true
+    let saved=field(inspected.value,"x1c_audit")
+    let current=edit(peer,base,"layer","100")
+    r.initial_revision=count(base,"revision")
+    let rev=r.initial_revision+1
+    if !same_review(base,current,rev,100,0) {return}
+    let page=edit(peer,current,"inspect","1")
+    let motion=field(page,"motion_events")
+    if !ready(cli) || !ready(inspected) || !yes(saved,"checked") || !yes(page,"ok") ||
+        text(saved,"program_sha256")!=outcome.program_sha256 ||
+        !saved_counts_match(r.program,field(field(cli.value,"stats"),"event_counts")) ||
+        !saved_counts_match(r.program,field(saved,"event_counts")) || !saved_counts_match(r.program,field(page,"event_counts")) ||
+        !yes(motion,"ready") || count(motion,"total")!=r.events.len() || !saved_counts_match(r.counts,field(motion,"counts")) {return}
+    // Include a helical rise, the XY transfer with a simultaneous Z hop and
+    // the short retract that finishes a travelling wipe.
+    for i in 0..r.events.len() {
+        let e=r.events[i]
+        outcome.reason="Motion event ${e.number} (${e.kind}) must preserve the program and match its machine coordinates, E and F."
+        let next=if i==0 || i==8 {edit(peer,current,"event","${e.number}")} else {edit(peer,current,"event-next")}
+        rev+=1
+        if !same_review(base,next,rev,100,e.after) {return}
+        let detail=edit(peer,next,"inspect","1")
+        let live=field(detail,"motion_events")
+        if !saved_event_matches(e,live) || field(live,"event").encode()!=(field(list,"events").at(i) ?? .Null).encode() {return}
+        r.checked_events+=1
+        current=move next
+    }
+    outcome.reason="Previous must return to event 12. An out-of-range event must preserve selection and revision."
+    let prev=edit(peer,current,"event-prev")
+    if !same_review(base,prev,rev+1,100,r.events[11].after) {return}
+    let rejected=edit(peer,prev,"event","14")
+    let state=status(peer)
+    if field(rejected,"ok").as_bool()!=.Some(false) || !same_review(base,state,rev+1,100,r.events[11].after) ||
+        !saved_event_matches(r.events[11],field(edit(peer,state,"inspect","1"),"motion_events")) {return}
+    r.invalid_rejected=true
+    outcome.reason="Clear and change of layer must return to full-layer inspection without a document edit."
+    let cleared=edit(peer,state,"event-clear")
+    if !same_review(base,cleared,rev+2,100,0) || !no_event(peer,cleared) {return}
+    let wipe=edit(peer,cleared,"event","9")
+    if !same_review(base,wipe,rev+3,100,8) {return}
+    let moved=edit(peer,wipe,"layer","101")
+    if !same_review(base,moved,rev+4,101,0) || !no_event(peer,moved) {return}
+    r.final_revision=count(moved,"revision")
+    outcome.motion_events=.Some(move r)
+    outcome.status="passed"
+    outcome.reason=""
+}

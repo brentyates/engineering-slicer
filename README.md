@@ -408,6 +408,22 @@ Use **Strength → Compare plate settings** to try wall count, infill or support
 
 Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers, support, placement and the six numeric support settings. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
+### Inspect travel and retraction
+
+Slice a single-spool X1C project with the local machine profiles available. In **Preview**, choose **Events** beside the bottom move slider. Drag the slider, use the wheel over it or press the left and right arrows. Press **E** to enter an event number. **M** still goes to an extrusion. **All** displays the complete layer. Changing layers leaves event selection. Event numbers follow the emitted program and keep their original positions when paths are hidden.
+
+**Travel** shows blue XY moves and violet lifts, including helical rises and descents. **Retract** shows pink retractions, amber wipes and mint primes. Selecting an event enables both overlays and shows paths through that command. The right panel gives machine coordinates. The bottom line shows the G-code command, signed filament change when present and the active feed in mm/min. The overlay converts machine Y to plate Y by adding 2 mm. Unknown startup positions are left undrawn.
+
+On the [mixed plate](validation/everyday218/README.md#follow-the-nozzle-between-extrusions), go to layer 100. Select event 9 to see the wipe after move 8. Advance to 10 for the remaining retraction, then 11 to see the diagonal travel with a simultaneous Z hop. The lead-in to a new layer can contain a wipe at the previous height. The event belongs to the new layer because the command follows its layer marker.
+
+To inspect a saved Engineering Slicer X1C archive, run this from the source root.
+
+```sh
+build/engineering-slicer inspect plate.gcode.3mf --x1c-audit true --event-layer 100
+```
+
+Read `motion_events.events`. A page contains at most 128 commands. For another page, supply `--event-start` with the number in `motion_events.next`. Zero ends the list. The whole program counts in `x1c_audit.event_counts` cover model layers only. Startup, shutdown and feed-only commands are excluded. These are commanded movements. Actual machine motion is unmeasured. Previews without a matching trace retain estimated travel and retraction overlays.
+
 ### Inspect cooling and minimum layer time
 
 On a single-spool X1C plate, open **Speed → Cooling**. **Minimum layer time** sets the slowdown target in seconds (0–600). Zero disables this slowdown. **Min print speed** sets the floor for the slowdown calculation (0.1–500 mm/s). A higher floor can keep a layer below the time target. Existing slower paths keep their lower speeds. The slicer adds no cooling pause. Search for “cooling” to find either setting. Changes invalidate the old slice, support Undo and persist in the editable 3MF. CLI options are `--cooling-seconds` and `--minimum-speed`.

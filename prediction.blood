@@ -11,7 +11,9 @@ struct SpeedBlock {
     entry:f32, junction:f32, full:bool, preparing:bool, feature:u64=TIME_OTHER, layer:u64=0
 }
 struct Schedule {
-    progress:bool=true
+    progress:bool=true,capture:bool=false
+    capture_layer:u64=0
+    planes:Vec<MotionPlane>=[],event_counts:EventCounts=EventCounts{}
     clock:Vec<FeatureTime>=[]
     layer_fans:Vec<LayerFans>=[]
     layer_seconds:Vec<f64>=[]
@@ -21,6 +23,7 @@ struct Schedule {
 struct LayerDelay {layer:u64,seconds:f64}
 struct Planner {
     fans:FanProgram=FanProgram{}
+    program_feed:f32=0.0,model_x:bool=false,model_y:bool=false
     layer:u64=0, layer_waits:Vec<LayerDelay>=[]
     feature:u64=TIME_OTHER,finishing:bool=false
     blocks:Vec<SpeedBlock> = [], wait:f32 = 0.0, preparation_wait:f32=0.0
@@ -302,6 +305,7 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
             out.layer_seconds.push(0.0)
             p.layer=out.layer_seconds.len()
             if !p.two_slot {
+                if out.capture {out.planes.push(MotionPlane{})}
                 out.layer_fans.push(LayerFans{})
                 p.fans.pending=true
                 p.fans.sampled=false
@@ -321,7 +325,7 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
     let home = std.bytes.eq(cmd,"G28")
     if move_id<4 || home {
         let w = motion_words(row[k..])
-        if w.f>0.0 { p.feed = w.f*(1.0f32/60.0f32) }
+        if w.f>0.0 { p.program_feed=w.f; p.feed = w.f*(1.0f32/60.0f32) }
         let target = p.point
         let e = p.e
         if home {
@@ -334,6 +338,15 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
             if w.has_y { target.y = if p.relative { p.point.y+w.y } else { w.y } }
             if w.has_z { target.z = if p.relative { p.point.z+w.z } else { w.z } }
             if w.has_e { e = if p.relative_e || p.relative { p.e+w.e.to_f64() } else { w.e.to_f64() } }
+        }
+        if !p.two_slot && p.layer>0 && move_id<4 {
+            trace_program_move(mut out,p,move_id,w,target,e)
+            // Calibration and conditional startup paths do not establish
+            // a model position. Wait until both absolute axes are known.
+            if !p.relative {
+                if w.has_x {p.model_x=true}
+                if w.has_y {p.model_y=true}
+            }
         }
         // Studio's analysis numbers G0 and home moves as well. Its export
         // cursor advances only on G1-G3 and starts at zero before the move.
@@ -397,10 +410,10 @@ fn predict_x1c(src:[u8]) -> Schedule {
     predict_tools(src,false)
 }
 
-fn predict_tools(src:[u8],two:bool,progress:bool=true) -> Schedule {
+fn predict_tools(src:[u8],two:bool,progress:bool=true,capture:bool=false,capture_layer:u64=0) -> Schedule {
     let p = Planner { two_slot:two,blocks:Vec.with_capacity<SpeedBlock>(257) }
     let capacity=if progress {src.len()/28} else {2u64}
-    let out = Schedule {progress,clock:feature_clock(),positions:Vec.with_capacity<u64>(capacity),elapsed:Vec.with_capacity<f32>(capacity)}
+    let out = Schedule {progress,capture:capture && !two,capture_layer,clock:feature_clock(),positions:Vec.with_capacity<u64>(capacity),elapsed:Vec.with_capacity<f32>(capacity)}
     out.elapsed.push(0.0)
     let pos = 0u64
     while pos<src.len() {
@@ -418,6 +431,7 @@ fn apply_prediction(mut stats:Stats,t:Schedule) {
         if row.seconds>0.0 {stats.feature_seconds.push(row.clone())}
     }
     stats.estimated_total_seconds = t.total
+    stats.event_counts=t.event_counts
     stats.layer_fans=t.layer_fans.clone()
     stats.layer_seconds=t.layer_seconds.clone()
     let layers=0.0f64

@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 281 coverage
+## Build 282 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -35,7 +35,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
-| Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Exact travel event inspection |
+| Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Physical comparison of gestures |
+| Preview → Events | Switch the bottom slider to emitted motion commands. Use E for direct entry and the arrow keys to step through travel, lift, wipe, retract and prime. | Single-spool X1C with a matching trace. Other previews label estimated overlays. | Direct picking in 3D and multi-spool command inspection |
 | Slicing Result → Fan speed, Aux fan and Slowdown | Inspect commanded fan levels, jump to changes, inspect the largest visible speed reduction and jump to the shortest layer below target | X1C single-spool Preview. Mixed or missing commands use gray. | Physical cooling and fan RPM remain unmeasured |
 | Slicing Result | Review holds, unknowns and warnings including support starts, recovered sections, rebuilt skin, bridge splits, recovered outer and inner walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and seven finding IDs with Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
@@ -190,6 +191,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Adjust support and inspect the gap
+
+Build 282 adds [motion event inspection](README.md#inspect-travel-and-retraction). On the mixed plate at 0.16 mm choose layer 46 and **Stack**, then press E and enter 346. Check that the highlighted travel crosses from the post to the rail at Z 7.8 mm after extrusion 425. Try **All**, then jump to layer 100 and compare events 9–11 to the saved file.
 
 Build 281 adds [cooling inspection](README.md#inspect-cooling-and-minimum-layer-time). On the 0.16 mm plate, use **Fan speed** on layer 2 to jump to layer 1. The command changes from 100% to 0%. On layer 100 select the post, **Slowdown** and **Largest drop**. Raise Min print speed to 37.5 mm/s and slice again. The target stays at 8 s. Click **Shortest** and compare the selected layer with the chart. Undo and check the plate again.
 
