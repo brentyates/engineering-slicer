@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 299 coverage
+## Build 300 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -55,7 +55,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Slicing Result → Coverage | Compare source and planned beads by part, show gaps and excess, fit the smallest patch, compare checked plate totals | 0.04 mm horizontal samples, finite difference overlay | Per-patch navigation, adhesion testing and exclusion-zone measurements |
 | Slicing Result → First layer | Fit all objects, locate missing model contact, step through islands and compare layers one and two in the same frame | Up to 64 reported locations. Bounds only for loops over 512 vertices | Adhesion prediction and physical tests |
 | Slicing Result → Openings | Browse by part, inspect the smallest diameter and its layer, compare model-only clearance, fit the plate again | Vertical round regions with wall evidence | Actual fit, support removal and arbitrary hole axes |
-| History and AI review | Step list with actor, before and after values and retained mesh counts, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | One representative change per step. Groups cover single-spool plate edits | Revise individual steps during review |
+| History and AI review | Step list with actor, before and after values and retained mesh counts, Current and Proposed views, Top and Isometric, estimates, findings, Apply group, Dismiss, Undo group and Pause | **Show changes** compares a retained step with its predecessor, five fields per page. Undo and redo steps can be inspected. Groups cover single-spool plate edits | Revise individual steps during review |
 | Upper right | Slice, check, cancel a slice, comparison or check, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -65,6 +65,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
 | Nest a copy | Open the [large elbow](examples/NestingElbow.obj) with Z up. Press ⌘D and choose Top. | Original centered, second center at (162, 162) mm, 2 mm between arms. Check the nested-parts note and undo once. |
+| Review an AI group | Open History and choose Show changes. Read both rails' centers and the second rail's overrides. Undo once and inspect the redo step. | Same values in both directions. Next and Back leave the document untouched. |
 | Duplicate an assembly | Select a pair, name it with ⌘G and press ⌘D. Inspect the new group in Objects. Delete the selection and undo once. | Check original positions, new membership, per-object settings and active selection. |
 | Frame and inspect a selection | ⌘-click two parts and choose Fit selection or ⇧Z. Orbit, zoom over a corner, pan, then choose Plate. | Try the same wheel and trackpad in Preview. Toggle ⇧V and check both directions. Verify the layer and selected move stay in place. |
 | Open and inspect a plate | New, Open or Recent above Prepare. Paste a Finder selection with ⇧⌘V. | Finder double-click and drop, camera shortcut comparison and dragging parts between plates |

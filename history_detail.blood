@@ -1,0 +1,184 @@
+namespace engineering_slicer
+
+// Compute only the requested transition. A checkpoint stores its meshes
+// once and already contains the two adjacent item lists and jobs.
+@derive(std.Json)
+struct StepField {object:u64,key:str,label:str,before:str,after:str,unit:str}
+
+@derive(std.Json)
+struct StepDetail {
+    ok:bool=true,target:str="",revision:u64=0,step:u64=0,previous:u64=0,label:str=""
+    fields:Vec<StepField>=[],inventory:bool=false
+}
+
+fn step_field(mut t:StepDetail,n:u64,key:str,label:str,a:str,b:str,unit:str="") {
+    t.fields.push(StepField{object:n,key:key.clone(),label:label.clone(),before:a.clone(),after:b.clone(),unit:unit.clone()})
+}
+
+fn step_process(mut t:StepDetail,a:Job,b:Job) {
+    if a.build_plate!=b.build_plate {step_field(mut t,0,"plate","Plate",setup_plate_label(a.build_plate),setup_plate_label(b.build_plate))}
+    for key in number_keys() {
+        let x=process_number_value(a,key)
+        let y=process_number_value(b,key)
+        if (x-y).abs()<1e-9 {continue}
+        let spec=process_number(key)
+        let old=if spec.auto && x==0.0 {"Auto"} else {history_mm(x)}
+        let now=if spec.auto && y==0.0 {"Auto"} else {history_mm(y)}
+        step_field(mut t,0,key,spec.label,old,now,spec.unit)
+    }
+    for key in choice_keys() {
+        if !choice_differs(a,b,key) {continue}
+        let .Some(old)=choice_hit(a,key) else {continue}
+        let .Some(now)=choice_hit(b,key) else {continue}
+        step_field(mut t,0,key,now.label,old.value,now.value)
+    }
+    let old=if a.palette.colours.is_empty() {"#335BEC"} else {a.palette.colours[0].clone()}
+    let now=if b.palette.colours.is_empty() {"#335BEC"} else {b.palette.colours[0].clone()}
+    if old!=now {step_field(mut t,0,"color","Filament color",old,now)}
+}
+
+// For a fixed up axis the cached bounds give the same size as evaluate()
+// without visiting faces. If an axis was automatic, show stored offsets
+// for both sides instead of speculating about the chosen orientation.
+fn step_centers(assets:Vec<Mesh>,items:Vec<Piece>,job:Job) -> Vec<XY> {
+    let sizes=Vec.new<V>()
+    for p in items {
+        let axis=if p.axis== -2 {job.orientation} else {p.axis}
+        if axis<0 {return []}
+        let mesh=assets[p.source]
+        let a=rotate(mesh.lo,axis)
+        let b=rotate(mesh.hi,axis)
+        let swap=p.turns%2==1
+        let x=(a.x-b.x).abs()*p.scale
+        let y=(a.y-b.y).abs()*p.scale
+        sizes.push(V{x:if swap {y} else {x},y:if swap {x} else {y},z:(a.z-b.z).abs()*p.scale})
+    }
+    let points=row_centers(sizes,job)
+    for i in 0..items.len() {
+        let p=items[i]
+        if p.keep_center {
+            let mesh=assets[p.source]
+            points[i].x=(mesh.lo.x+mesh.hi.x)*0.5
+            points[i].y=(mesh.lo.y+mesh.hi.y)*0.5
+        }
+        points[i].x+=p.dx
+        points[i].y+=p.dy
+    }
+    move points
+}
+
+fn step_walls(p:Piece) -> str {if p.walls==0 {"Global"} else {"${p.walls}"}}
+fn step_density(p:Piece) -> str {if p.density<0.0 {"Global"} else {history_mm(p.density*100.0)}}
+fn step_group(p:Piece) -> str {if p.selection_group.is_empty() {"None"} else {"“${p.selection_group}”"}}
+fn step_xy(p:XY) -> str {"${history_mm(p.x)}, ${history_mm(p.y)}"}
+fn step_mesh(m:Mesh) -> str {
+    "${history_mm(m.hi.x-m.lo.x)} × ${history_mm(m.hi.y-m.lo.y)} × ${history_mm(m.hi.z-m.lo.z)}"
+}
+
+fn step_object(mut t:StepDetail,n:u64,assets:Vec<Mesh>,a:Piece,b:Piece,prior:Job,next:Job) {
+    if a.name!=b.name {step_field(mut t,n,"name","Name",leaf_name(a.name),leaf_name(b.name))}
+    if a.source!=b.source {
+        let x=assets[a.source]
+        let y=assets[b.source]
+        step_field(mut t,n,"source","Source mesh","#${a.source+1} · ${history_source(a)}","#${b.source+1} · ${history_source(b)}")
+        if step_mesh(x)!=step_mesh(y) {step_field(mut t,n,"bounds","Source XYZ",step_mesh(x),step_mesh(y),"mm")}
+        if x.faces.len()!=y.faces.len() {step_field(mut t,n,"faces","Mesh faces","${x.faces.len()}","${y.faces.len()}")}
+    }
+    if a.filament!=b.filament {step_field(mut t,n,"slot","Filament slot","${a.filament}","${b.filament}")}
+    if a.selection_group!=b.selection_group {step_field(mut t,n,"group","Group",step_group(a),step_group(b))}
+    if a.arrange_fixed!=b.arrange_fixed {step_field(mut t,n,"pin","Pinned",toggle_text(a.arrange_fixed),toggle_text(b.arrange_fixed))}
+    if a.edit_locked!=b.edit_locked {step_field(mut t,n,"lock","Locked",toggle_text(a.edit_locked),toggle_text(b.edit_locked))}
+    if a.print_excluded!=b.print_excluded {step_field(mut t,n,"print","Printable",toggle_text(!a.print_excluded),toggle_text(!b.print_excluded))}
+    if a.walls!=b.walls {step_field(mut t,n,"walls","Wall loops",step_walls(a),step_walls(b))}
+    if a.density!=b.density {step_field(mut t,n,"infill","Infill",step_density(a),step_density(b),"%")}
+    if a.support_manual!=b.support_manual {step_field(mut t,n,"manual","Manual support",toggle_text(a.support_manual),toggle_text(b.support_manual))}
+    if a.support_paint!=b.support_paint {
+        let (ob,oe)=support_mark_counts(a)
+        let (nb,ne)=support_mark_counts(b)
+        let label=if ob==nb && oe==ne {"Repainted · Block / enforce"} else {"Blocked / enforced faces"}
+        step_field(mut t,n,"paint",label,"$ob / $oe","$nb / $ne")
+    }
+    if a.scale!=b.scale {step_field(mut t,n,"scale","Scale",history_mm(a.scale*100.0),history_mm(b.scale*100.0),"%")}
+    if a.turns!=b.turns {step_field(mut t,n,"turn","Turn","${a.turns*90}","${b.turns*90}","°")}
+    if history_axis(a,prior)!=history_axis(b,next) {step_field(mut t,n,"up","Up",history_axis(a,prior),history_axis(b,next))}
+}
+
+fn step_delta(assets:Vec<Mesh>,before:Vec<Piece>,prior:Job,after:Vec<Piece>,next:Job) -> StepDetail {
+    let t=StepDetail{}
+    step_process(mut t,prior,next)
+    if before.len()!=after.len() {
+        // Deleting row 1 renumbers every survivor. Report the two lists
+        // separately instead of making fictitious replacements or moves.
+        t.inventory=true
+        step_field(mut t,0,"objects","Objects","${before.len()}","${after.len()}")
+        for i in 0..before.len() {step_field(mut t,i+1,"prior-row","Previous list",leaf_name(before[i].name),"")}
+        for i in 0..after.len() {step_field(mut t,i+1,"next-row","New list","",leaf_name(after[i].name))}
+        return move t
+    }
+    if before.is_empty() {return move t}
+    let old=step_centers(assets,before,prior)
+    let now=step_centers(assets,after,next)
+    let absolute= !old.is_empty() && !now.is_empty()
+    for i in 0..after.len() {
+        let a=before[i]
+        let b=after[i]
+        step_object(mut t,i+1,assets,a,b,prior,next)
+        let x=if absolute {old[i]} else {XY{x:a.dx,y:a.dy}}
+        let y=if absolute {now[i]} else {XY{x:b.dx,y:b.dy}}
+        if (x.x-y.x).abs().max((x.y-y.y).abs())>1e-7 {
+            step_field(mut t,i+1,if absolute {"center"} else {"offset"},if absolute {"Center XY"} else {"Offset XY"},step_xy(x),step_xy(y),"mm")
+        }
+    }
+    move t
+}
+
+fn retained_detail(d:Desk,n:u64) -> Option<StepDetail> {
+    let index=d.undo.len()
+    for k in 0..index {
+        let i=k+1
+        if i<index && d.undo[i].mark.number==n {
+            let a=d.undo[i-1]
+            let b=d.undo[i]
+            let t=step_delta(d.board.assets,a.items,a.job,b.items,b.job)
+            t.step=n
+            t.label=b.mark.label.clone()
+            t.previous=a.mark.number
+            return .Some(move t)
+        }
+        if i==index && d.mark.number==n {
+            let a=d.undo[i-1]
+            let t=step_delta(d.board.assets,a.items,a.job,d.board.items,d.job)
+            t.step=n
+            t.label=d.mark.label.clone()
+            t.previous=a.mark.number
+            return .Some(move t)
+        }
+    }
+    for i in 0..d.redo.len() {
+        let b=d.redo[i]
+        if b.mark.number!=n {continue}
+        if i+1==d.redo.len() {
+            let t=step_delta(d.board.assets,d.board.items,d.job,b.items,b.job)
+            t.step=n
+            t.label=b.mark.label.clone()
+            t.previous=d.mark.number
+            return .Some(move t)
+        }
+        let a=d.redo[i+1]
+        let t=step_delta(d.board.assets,a.items,a.job,b.items,b.job)
+        t.step=n
+        t.label=b.mark.label.clone()
+        t.previous=a.mark.number
+        return .Some(move t)
+    }
+    .None
+}
+
+fn history_reply(s:Workbench,value:str) -> str {
+    let n=std.num.parse_u64(value) ?? 0
+    if n==0 || value!="$n" {return r#"{"ok":false,"error":"Choose a positive step number."}"#}
+    let .Some(t)=retained_detail(s.d,n) else {return r#"{"ok":false,"error":"This step or its predecessor is no longer available."}"#}
+    t.target=live_target(s)
+    t.revision=s.revision
+    std.json.encode(t)
+}

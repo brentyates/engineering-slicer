@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+fn detail_fixture() -> Workbench needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let s=proposal_test_plate()?
+    let steps=r#"[{"action":"select","value":"1"},{"action":"place","value":"86.25,92.75"},{"action":"select","value":"2"},{"action":"rename-object","value":"Drive rail & guide"},{"action":"place","value":"158.25,146.75"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"adhesion","value":"skirts=1,distance=3"}]"#
+    let request=atomic_test_request(s,steps)
+    if !live_ok(atomic_reply(mut s,request)) {fail std.Malformed{at:1}}
+    move s
+}
+
+fn step_value(t:StepDetail,n:u64,key:str) -> str {
+    for f in t.fields {if f.object==n && f.key==key {return f.after.clone()}}
+    ""
+}
+
+test "history detail shows every affected row of an AI group across recovery and both stacks" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=detail_fixture()?
+        let .Some(t)=retained_detail(s.d,1) else {assert false;return}
+        assert t.step==1 && t.previous==0 && t.label.starts_with("AI / ")
+        assert step_value(t,0,"skirts")=="1" && step_value(t,0,"skirt-distance")=="3"
+        assert step_value(t,1,"center")=="86.25, 92.75" && step_value(t,2,"center")=="158.25, 146.75"
+        assert step_value(t,2,"walls")=="4" && step_value(t,2,"infill")=="32.5"
+        assert step_value(t,2,"name")=="Drive rail & guide"
+        assert step_value(t,1,"name").is_empty() && step_value(t,0,"walls").is_empty()
+        let original=std.json.encode(t)
+        assert move_fixture(mut s,"set","walls=3")?
+        let .Some(prior)=retained_detail(s.d,1) else {assert false;return}
+        assert std.json.encode(prior)==original
+        assert move_fixture(mut s,"history-jump","0")?
+        let .Some(redo)=retained_detail(s.d,1) else {assert false;return}
+        assert std.json.encode(redo)==original && s.d.redo.len()==2
+        let .Some(later)=retained_detail(s.d,2) else {assert false;return}
+        assert later.previous==1 && step_value(later,0,"walls")=="3"
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        s.d=decode_checkpoint(encode_checkpoint(copy)?)?
+        let .Some(restored)=retained_detail(s.d,1) else {assert false;return}
+        assert std.json.encode(restored)==original
+        assert move_fixture(mut s,"set","walls=5")?
+        assert retained_detail(s.d,1).is_none() && retained_detail(s.d,2).is_none()
+        let .Some(branch)=retained_detail(s.d,3) else {assert false;return}
+        assert branch.previous==0 && step_value(branch,0,"walls")=="5"
+    }
+}
+
+test "history detail paginates in compact native History without jumping or invalidating the plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=detail_fixture()?
+        s.page=4
+        let identity=input_identity(s.d)
+        let revision=s.revision
+        let scene=ui.Scene.open<WindowAction>(990,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let panel=workspace_root().child("work").child("history-settings")
+        for op in ["step-details","step-more","step-back","step-details"] {
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let path=if op=="step-details" {panel} else {panel.child("detail-pages")}
+            let .Some(button)=scene.rect_of(path.child("-$op-1")) else {assert false;return}
+            assert button.x>=0.0 && button.x+button.w<=366.0 && button.y>=0.0 && button.y+button.h<=695.0
+            scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+            scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+            assert s.events.len()==1 && s.events[0].action==op
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            scene.invalidate()
+            assert s.revision==revision && s.d.mark.number==1 && input_identity(s.d)==identity
+            if !s.history_focus.is_empty() {
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let start=if op=="step-more" {5u64} else {0u64}
+                assert s.history_page*STEP_PAGE==start
+                assert scene.rect_of(panel.child("detail-pages")).is_some()
+                assert scene.rect_of(panel.child("detail-label-$start")).is_some()
+                assert scene.rect_of(panel.child("detail-$start-0")).is_some()
+            }
+        }
+        assert s.history_focus.is_empty() && s.d.undo.len()==1 && s.d.redo.is_empty()
+    }
+}
+
+test "history detail avoids false replacement claims for row deletion and handles automatic orientation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert edit_assembly(mut s.d,"delete-selection","1").is_empty()
+        let .Some(d)=retained_detail(s.d,1) else {assert false;return}
+        assert d.inventory && d.fields.len()==6 && step_value(d,0,"objects")=="2"
+        assert step_value(d,1,"source").is_empty() && step_value(d,2,"center").is_empty()
+        let prior=s.d.board.items.clone()
+        prior[0].axis= -1
+        let changed=prior.clone()
+        changed[0].dx+=1.0
+        changed[1].edit_locked=true
+        changed[1].selection_group="Plaque été"
+        let diff=step_delta(s.d.board.assets,prior,s.d.job,changed,s.d.job)
+        assert !step_value(diff,1,"offset").is_empty() && step_value(diff,1,"center").is_empty()
+        assert step_value(diff,2,"lock")=="On" && step_value(diff,2,"group").contains("été")
+    }
+}
+
+test "history detail rejects evicted and stale steps without changing a document" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        for i in 0..51u64 {assert move_fixture(mut s,"set","infill=${20+i}")?}
+        assert !live_ok(history_reply(s,"3")) && live_ok(history_reply(s,"4"))
+        for raw in ["","0","04","99","-1","4,5"] {assert !live_ok(history_reply(s,raw))}
+        let read=LiveAction{action:"history-detail",value:"4",target:live_target(s),revision:s.revision}
+        assert live_read_only(read.action) && live_refusal(s,read).is_empty()
+        assert move_fixture(mut s,"undo")?
+        assert live_refusal(s,read).contains("Revision changed")
+        s.connected=false
+        assert live_refusal(s,read).contains("paused")
+        for body in [r#"{"step":2}"#,r#"{"step":0,"target":"0123456789abcdef0123456789abcdef.1.1","revision":1}"#] {
+            let bad:Option<str>=try run_live_tool("slicer_history",std.json.Value.parse(body)?)
+            assert bad.is_none()
+        }
+    }
+}

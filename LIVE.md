@@ -433,6 +433,10 @@ Live status includes `active_sources` for distinct meshes used by the current pl
 
 In `inspect`, pair `timeline.changes` with `timeline.steps` by step number. Each summary describes one representative difference from its retained predecessor. An empty summary means there is no predecessor or no supported difference. Use the step label for authorship and the edits list for groups. A mesh dimension refers to the source bounding box in millimetres. Instance scale, rotation and bed placement are separate. XY offsets refer to the arranged or imported position.
 
+For a detailed comparison, use `live history-detail STEP REVISION TARGET` or the read-only MCP tool `slicer_history`. Supply a positive step from the timeline with a retained predecessor. The response includes `previous`, `step`, the actor label, `target`, `revision` and `fields`. Each field has a key, label, unit, before and after strings, and a one-based object number or zero for plate-wide settings. The direction stays the same after undo. This request does not move the history cursor.
+
+With fixed up axes, `center` gives XY bed coordinates in millimeters. If either layout uses automatic orientation, `offset` gives the saved XY shift instead. Mesh numbers refer only to the retained pool. When `inventory` is true, the row count changed. Compare the `prior-row` and `next-row` lists separately. With equal counts the comparison is by row. Even then, a repeated row number does not establish identity if a group removed an object and inserted another. Support paint reports counts, and mesh comparisons report changed sources, bounds and face counts. This view does not describe every triangle, intermediate action or experimental setting.
+
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
 
 ## Cut one copy horizontally
@@ -716,9 +720,10 @@ Groups support 1–12 [plate and process edits](atomic_plate.blood) on standard 
 
 ## MCP
 
-Use `live-mcp` for the visible document. The stdio adapter provides four tools.
+Use `live-mcp` for the visible document. The stdio adapter provides five tools.
 
 * `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
+* `slicer_history` reads a retained comparison with `{"step":1,"revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}`. Replace the sample IDs with current values.
 * `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations, missing islands, contact measurements and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages. See [large opening reviews](#large-opening-reviews) for paged findings.
 * `slicer_batch` runs 1–12 steps on the visible document. By default each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. For one reversible edit or a human decision, use [group review](#review-a-group-of-edits). Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
 * `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}` using the actual returned revision and target. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
