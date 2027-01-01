@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 297 coverage
+## Build 298 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -27,6 +27,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
+| [Clone and delete selection](README.md#clone-or-delete-a-selection) | ⌘D, multi-selection actions in Objects, Clone on the wide toolbar and right-click actions. Copies keep their relative positions and stay selected. | Single-spool X1C. Placement uses rectangular bounds. | Automatic overflow to another plate |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups and group spacing constraints during Arrange |
 | Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected lock or pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
 | Lock in Objects | Lock object, Unlock object and selection variants in the sidebar and right-click menu. Locked parts can serve as alignment references. | Standard single-spool X1C. Global process changes still apply. | Independent protection for individual properties |
@@ -63,6 +64,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 
 | Task | First place to look in Engineering Slicer | What still needs proof or work |
 |---|---|---|
+| Duplicate an assembly | Select a pair, name it with ⌘G and press ⌘D. Inspect the new group in Objects. Delete the selection and undo once. | Check original positions, new membership, per-object settings and active selection. |
 | Frame and inspect a selection | ⌘-click two parts and choose Fit selection or ⇧Z. Orbit, zoom over a corner, pan, then choose Plate. | Try the same wheel and trackpad in Preview. Toggle ⇧V and check both directions. Verify the layer and selected move stay in place. |
 | Open and inspect a plate | New, Open or Recent above Prepare. Paste a Finder selection with ⇧⌘V. | Finder double-click and drop, camera shortcut comparison and dragging parts between plates |
 | Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | Change only the plate, then apply the complete preset. Verify scope, temperature, conflicts and Undo. Pick a filament color and inspect it in Preview. |

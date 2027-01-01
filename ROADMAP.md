@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 297
+## Evidence at Build 298
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Clone and delete a selection](README.md#clone-or-delete-a-selection) preserves other placements. [Case 63](validation/everyday218/README.md#clone-and-delete-a-linked-selection) compares the checked five-part plate across live, CLI and MCP workflows and verifies undo. | Placement searches conservative rectangles on one plate. Overflow to another plate remains manual. |
 | [Camera controls](README.md#navigate-the-bed) cover orbit around a selection, cursor zoom, pan and local zoom direction. [Navigation checks](navigation_checks.blood) use headless scenes at three sizes. | Compare the physical mouse and trackpad with Studio, including wheel direction and fine movements. |
 | [Relink source](README.md#relink-a-moved-or-reopened-source) restores a session link for an unchanged STL or OBJ. The [headless tests](relink_checks.blood) cover reopening, moved files, independent copies, cancellation and changed geometry. | One selected source at a time. Reordered or revised triangles need separate review. |
 | [Empty projects](README.md#start-with-an-empty-plate) and [headless workflow runner](validation/everyday218/README.md#native-review-and-interruption) cover process selection before import, batch addition, undo back to zero, redo and exact CLI review. | A saved workspace still needs geometry on every tab. Windowless runs cannot verify native focus, Retina presentation or physical input devices. |

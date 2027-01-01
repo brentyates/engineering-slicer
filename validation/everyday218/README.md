@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 297 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 298 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v62`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--headless`, twenty-six additional cases run for a total of 62.
+The runner reports one JSON record with corpus version `everyday218/v63`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-six fixture cases. With `--headless`, twenty-six additional cases run for a total of 63.
 
 | Case | Pass condition |
 |---|---|
@@ -836,6 +836,12 @@ Choose **Preview → Speed** and find **G-code speeds**. Each row selects the fi
 
 The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is removed. Print rows skip the first layer, whose speeds are set separately. The travel row includes known XY moves without extrusion from layer one. Pure Z lifts, wipes and primes do not enter that row. The [sequence check](../../x1c_sequence.blood) also verifies lift and inherited transfer feed limits. Check `cases[60].speed_review` for the native selection and undo evidence. Support gaps on layer 2 and an isolated wall on layer 161 remain warnings. This is an offline comparison only.
 
+### Clone and delete a linked selection
+
+[Case 63](selection_copies.blood) uses the three-part Studio assembly from the turn case. It groups Bridge and Locator in order 3, 2 and clones the pair into rows 4 and 5. Both copies must have the same XY offset, a separate group name, the expected source links and the original overrides. The test checks every stationary center and compares the editable CLI and MCP files after cloning and after deletion. Deleting all printable objects must fail without leaving output.
+
+Read `cases[62].copies`. The five-part archive must replay exactly. Deleting the two copies must restore the three-part program digest. With `--headless`, a live selection in reverse order must be rejected without a new revision. Undoing the deletion once must restore the five-part input. Slicing and checking that revision must produce the same program as the CLI. The live fields stay false in CLI-only runs.
+
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 62 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-four passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 63 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-five passing cases and twenty-six skipped live cases. Neither failed plan should carry an archive digest.

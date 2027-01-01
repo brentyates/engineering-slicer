@@ -1,0 +1,146 @@
+namespace engineering_slicer
+
+test "assembly edits preserve linked sources, overrides and group spacing in one history step" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        s.d.active=2
+        assert rename_object(mut s.d,"Outside")?
+        assert set_object_process(mut s.d,"walls=4,infill=32.5")?
+        assert name_selection(mut s.d,"3,1:Clips")?
+        assert set_arrange_pin(mut s.d,"on:3")?
+        assert set_print_members(mut s.d,"off:1")?
+        assert set_object_lock(mut s.d,"on:1")?
+        assert desktop_action(mut s,LiveAction{action:"select-parts",value:"3,1"},false)?
+        let old=s.d.plan.parts.clone()
+        let before=input_identity(s.d)
+        let undo=s.d.undo.len()
+        let request=LiveAction{action:"clone-selection",value:"3,1",revision:s.revision,target:live_target(s)}
+        assert desktop_action(mut s,request,true)?
+        assert !desktop_action(mut s,request,true)?
+        assert s.dirty && s.d.undo.len()==undo+1 && s.d.active==3 && s.group==[4u64,5u64]
+        assert s.d.board.assets.len()==1 && source_count(s.d,0)==5 && reload_info(s.d).copies==5
+        for i in 0..3u64 {
+            let p=s.d.plan.parts[i]
+            assert (p.center_x-old[i].center_x).abs()<1e-7 && (p.center_y-old[i].center_y).abs()<1e-7
+        }
+        let a=s.d.plan.parts[3]
+        let b=s.d.plan.parts[4]
+        assert ((a.center_x-b.center_x)-(old[2].center_x-old[0].center_x)).abs()<1e-7
+        assert ((a.center_y-b.center_y)-(old[2].center_y-old[0].center_y)).abs()<1e-7
+        assert a.item.name=="Outside" && a.item.walls==4 && a.item.density==old[2].item.density
+        assert a.item.selection_group=="Clips (2)" && a.item.selection_group==b.item.selection_group
+        assert !a.item.arrange_fixed && !b.item.edit_locked && b.item.print_excluded
+        assert s.d.board.items[0].edit_locked && s.d.board.items[2].arrange_fixed
+        let copied=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"delete-selection",value:"4,5"},false)?
+        assert !multi(s) && s.d.board.items.len()==3 && s.d.undo.len()==undo+2
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==copied
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==copied
+    }
+}
+
+test "assembly edits reject stale order, locked removal, last printable removal and invalid row lists" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert set_print_members(mut s.d,"off:3")?
+        assert desktop_action(mut s,LiveAction{action:"select-parts",value:"2,1"},false)?
+        let before=input_identity(s.d)
+        for op in ["clone-selection","delete-selection"] {
+            assert live_tools().contains(op) && tools_list().contains(op)
+            for value in ["1,2","1","2,1,3","all","0,2","2,2","02,1","2,1,"] {
+                assert !desktop_action(mut s,LiveAction{action:op.clone(),value:value.clone(),target:live_target(s),revision:s.revision},true)?
+            }
+        }
+        assert !desktop_action(mut s,LiveAction{action:"delete-selection",value:"2,1"},false)?
+        assert s.notice.contains("printable") && input_identity(s.d)==before && s.d.undo.len()==1
+        assert set_object_lock(mut s.d,"on:1")?
+        assert !edit_assembly(mut s.d,"delete-selection","1,3").is_empty()
+        for value in ["all","0","1,1","1,4","1,","03"] {
+            assert !edit_assembly(mut s.d,"clone-selection",value).is_empty()
+        }
+        assert s.d.board.items.len()==3 && s.d.undo.len()==2
+    }
+}
+
+test "assembly edits keep independent assets separate and preserve the surviving center after deleting earlier rows" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        s.d.active=1
+        assert make_independent(mut s.d,"2")?
+        assert name_selection(mut s.d,"1,3:Pair")?
+        assert edit_assembly(mut s.d,"clone-selection","2,1").is_empty()
+        assert s.d.board.items[3].source==1 && s.d.board.items[4].source==0
+        assert s.d.board.items[4].selection_group.is_empty() && saved_members(s.d,1)==[1u64,3u64]
+        let old=s.d.plan.parts.clone()
+        s.d.hidden=[3u64]
+        assert edit_assembly(mut s.d,"delete-selection","1,4").is_empty()
+        assert s.d.board.items[0].source==1 && s.d.hidden==[2u64]
+        let keep=[1u64,2u64,4u64]
+        for i in 0..3u64 {
+            let p=s.d.plan.parts[i]
+            assert (p.center_x-old[keep[i]].center_x).abs()<1e-7 && (p.center_y-old[keep[i]].center_y).abs()<1e-7
+        }
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==input_identity(s.d)
+        history(mut restored,true)?
+        assert restored.board.items.len()==5 && mesh_usage(restored).active_sources==2
+    }
+}
+
+test "assembly edits support command D, selection buttons and the contextual menu in compact Prepare" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=mirror_test_plate()?
+            assert desktop_action(mut s,LiveAction{action:"select-parts",value:"2,1"},false)?
+            let scene=ui.Scene.open<WindowAction>(965,width,720.0)
+            defer scene.close()
+            let shell=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let bar=workspace_root().child("work").child("settings").child("edit-selection")
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(add)=scene.rect_of(bar.child("-clone-selection-2,1")) else {assert false;return}
+            assert add.x+add.w<=366.0 && add.y+add.h<680.0
+            scene.input(mut s,.Key{key:.Char{ch:'d'},mods:ui.Mods{cmd:true}})
+            assert s.events.len()==1 && s.events[0].action=="clone-selection" && s.events[0].value=="2,1"
+            let cmd=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,cmd)
+            assert s.group==[4u64,5u64] && s.dirty
+            window_command(mut s,LiveAction{action:"open-context",value:"4,501,306",revision:s.revision})
+            assert context_row(s.context,"clone-selection")>0 && context_row(s.context,"delete-selection")>0
+            window_command(mut s,LiveAction{action:"context-dismiss"})
+            scene.invalidate()
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let .Some(remove)=scene.rect_of(bar.child("-delete-selection-4,5")) else {assert false;return}
+            assert remove.x+remove.w<=366.0 && remove.y+remove.h<680.0
+            scene.input(mut s,.Down{x:remove.x+5.0,y:remove.y+5.0})
+            scene.input(mut s,.Up{x:remove.x+5.0,y:remove.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="delete-selection" && s.events[0].value=="4,5"
+            let del=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,del)
+            assert s.d.board.items.len()==3 && s.d.undo.len()==2
+        }
+    }
+}
+
+test "assembly edits reject a full bed and the sixty-fifth object without invalidating redo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack"])?)?
+        assert resize_result(mut d,"x=158,y=145").is_empty()
+        assert rename_object(mut d,"Draft")?
+        history(mut d,true)?
+        let before=input_identity(d)
+        assert edit_assembly(mut d,"clone-selection","1").contains("No room")
+        assert input_identity(d)==before && d.redo.len()==1 && d.undo.len()==1
+        history(mut d,true)?
+        assert layout_part(mut d,"grid","8,8,4")?
+        assert d.board.items.len()==64
+        let crowded=input_identity(d)
+        assert edit_assembly(mut d,"clone-selection","1").contains("64")
+        assert input_identity(d)==crowded && d.undo.len()==1
+    }
+}

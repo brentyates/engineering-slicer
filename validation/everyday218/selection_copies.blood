@@ -1,0 +1,109 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct CopyRun {
+    dx_mm:f64,dy_mm:f64,original_program_sha256:str,deleted_program_sha256:str
+    copied_program_sha256:str,mcp_identical:bool,empty_rejected:bool
+    live_verified:bool=false,undo_verified:bool=false,wrong_order_rejected:bool=false
+}
+
+// Copy Bridge and Locator in that order. Their absolute centers can move,
+// but only by a common translation. The first three must never move.
+fn copy_offset(rows:std.json.Value,live:bool) -> Option<(f64,f64)> {
+    if rows.len()!=5 {return .None}
+    let xs=[98.0f64,158.0f64,128.0f64,128.0f64,158.0f64]
+    let ys=[108.0f64,108.0f64,153.0f64,153.0f64,108.0f64]
+    let dx=0.0f64
+    let dy=0.0f64
+    for i in 0..5u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        let bridge=i==2 || i==3
+        let name=if i==0 {"Spacer post"} else if bridge {"Bridge"} else {"Locator"}
+        let label=if i==0 {""} else if i<3 {"Fixture"} else {"Fixture (2)"}
+        if text(item,"name")!=name || text(item,"selection_group")!=label {return .None}
+        if live {
+            if count(row,"source_instances")!=(if bridge {2u64} else {3u64}) ||
+                count(field(row,"process"),"walls")!=(if name=="Locator" {3u64} else {2u64}) {return .None}
+        } else if field(item,"source").as_u64()!=.Some(if bridge {1u64} else {0u64}) ||
+            field(item,"density").as_f64()!=.Some(if name=="Locator" {0.25} else {-1.0}) {return .None}
+        let x=measure(row,if live {"center_x_mm"} else {"center_x"})-xs[i]
+        let y=measure(row,if live {"center_y_mm"} else {"center_y"})-ys[i]
+        if i==3 {dx=x;dy=y}
+        if (x-dx).abs()>1e-6 || (y-dy).abs()>1e-6 {return .None}
+    }
+    if dx.abs().max(dy.abs())<1.0 {return .None}
+    .Some((dx,dy))
+}
+
+fn copy_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"turn-start.3mf")
+    let copied=std.path.join(dir,"clones.3mf")
+    let removed=std.path.join(dir,"clones-removed.3mf")
+    let remote=std.path.join(dir,"clones-mcp.3mf")
+    let steps=r#"[{"action":"group-objects","value":"3,2:Fixture"},{"action":"clone-selection","value":"3,2"}]"#
+    let remove=r#"[{"action":"delete-selection","value":"4,5"}]"#
+    let bad=r#"[{"action":"delete-selection","value":"1,2,3"}]"#
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"turn-start.3mf","plate_actions":STEPS,"output":"clones-mcp.3mf"}}}"#
+    outcome.reason="Deletion of every printable part was accepted or published a project."
+    let refused=turn_export(app,start,bad,copied)?
+    if refused.code==0 || refused.code>=254 || std.sys.Fs.exists(copied)? ||
+        !plate_tool(app,dir,request.replace("STEPS",bad),true)?.is_object() || std.sys.Fs.exists(remote)? {return}
+    outcome.reason="The new pair lost group membership, overrides, links or relative placement."
+    if !ready(turn_export(app,start,steps,copied)?) {return}
+    let .Some((dx,dy))=copy_offset(pin_rows(app,copied)?,false) else {return}
+    outcome.reason="CLI and MCP exported different editable copies."
+    if !plate_tool(app,dir,request.replace("STEPS",steps))?.is_object() || std.sys.Fs.read(copied)?!=std.sys.Fs.read(remote)? {return}
+    outcome.reason="Removing both copies failed to restore the original layout."
+    if !ready(turn_export(app,copied,remove,removed)?) || !group_rows(pin_rows(app,removed)?,false,"Fixture") {return}
+    let again=request.replace("turn-start.3mf","clones.3mf").replace("clones-mcp.3mf","removed-mcp.3mf")
+    if !plate_tool(app,dir,again.replace("STEPS",remove))?.is_object() ||
+        std.sys.Fs.read(removed)?!=std.sys.Fs.read(std.path.join(dir,"removed-mcp.3mf"))? {return}
+    let before=run(app,["check-project",start.clone(),"--plate","supertack"])?
+    let after=run(app,["check-project",removed.clone(),"--plate","supertack"])?
+    if !ready(before) || !ready(after) || !exact(before.value) || !exact(after.value) ||
+        text(before.value,"program_sha256")!=text(after.value,"program_sha256") {return}
+    checked(app,copied,std.path.join(dir,"clones.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Two new printable objects produced the old program."
+    if outcome.program_sha256==text(before.value,"program_sha256") {return}
+    outcome.copies=.Some(CopyRun{dx_mm:dx,dy_mm:dy,original_program_sha256:text(before.value,"program_sha256"),
+        deleted_program_sha256:text(after.value,"program_sha256"),copied_program_sha256:outcome.program_sha256.clone(),
+        mcp_identical:true,empty_rejected:true})
+    if native {spawn_native(app,mut outcome,start,"selection-copies")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_copies(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.copies.clone() else {return}
+    outcome.reason="The clone request accepted the wrong selection order or changed the original plate."
+    let pair=edit(peer,initial,"select-parts","3,2")
+    let named=process_edit(peer,pair,"group-objects","3,2:Fixture",0)
+    if !yes(named,"ok") || !pin_refusal(peer,named,"clone-selection","2,3") {return}
+    outcome.reason="The live copies did not match CLI placement, links or selected rows."
+    let more=process_edit(peer,named,"clone-selection","3,2",0)
+    if !yes(more,"ok") || field(more,"selected_parts").encode()!="[4,5]" || count(more,"mesh_sources")!=2 {return}
+    let .Some((dx,dy))=copy_offset(field(edit(peer,more,"inspect","1"),"objects"),true) else {return}
+    if (dx-result.dx_mm).abs()>1e-6 || (dy-result.dy_mm).abs()>1e-6 || !pin_refusal(peer,more,"delete-selection","5,4") {return}
+    outcome.reason="Deleting both copies or restoring them failed as one history step."
+    let less=process_edit(peer,more,"delete-selection","4,5",0)
+    if !live_group_rows(peer,less,"Fixture") {return}
+    let back=edit(peer,less,"undo")
+    if !yes(back,"ok") || text(back,"input_sha256")!=text(more,"input_sha256") ||
+        count(back,"undo")!=2 || count(back,"redo")!=1 {return}
+    outcome.reason="The restored copy did not reproduce the checked CLI program."
+    let checked_copy=replay_layers(peer,back,30,mut outcome)
+    if !yes(checked_copy,"check_passed") || !yes(checked_copy,"checked_export_available") ||
+        text(checked_copy,"program_sha256")!=result.copied_program_sha256 {return}
+    result.live_verified=true
+    result.undo_verified=true
+    result.wrong_order_rejected=true
+    outcome.copies=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

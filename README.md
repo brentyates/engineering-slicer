@@ -104,6 +104,14 @@ Object overrides appear separately below the global changes. Select an object to
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
 
+### Clone or delete a selection
+
+In Prepare, ⌘-click the parts you want together and press **⌘D**. You can also choose **Clone selection** in the right-click menu or under **Process → Objects** for a multi-selection. The new copies are selected in the same order. They move together to the closest space found by the rectangle search. Originals stay put. Press **M** to adjust the new set or **⇧Z** to frame it.
+
+Copies share the original meshes and inherit names, process overrides, support markings and print status. They start unlocked and unpinned. If you copy a whole named group, the copies get a new group name such as “Fixture (2)”. A partial group copies as ungrouped parts.
+
+To remove several objects at once, choose **Delete selection** in Objects or the right-click menu. All selected objects must be unlocked and at least one printable object must remain. Each clone or deletion takes one undo step. On a standard single-spool X1C plate the limit is 64 objects. The search can miss interlocking arrangements. If the copies cannot fit, try **Copy to new plate** for a subset.
+
 ### Navigate the bed
 
 **Fit selection (⇧Z)** keeps the current angle and centers the selected objects. In Prepare, ⌘-click to include more objects, then click **Fit selection** above the bed or right-click the selection. Drag to orbit around the center of the framed group. In Preview, ⇧Z frames the active part while keeping the layer and selected move. Finish Move or a pending edit first. Use **Plate** for the whole bed or **Fit part** for a top view that follows one part.
