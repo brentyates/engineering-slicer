@@ -5,7 +5,7 @@ namespace engineering_slicer
 struct Sequence {
     band:MixedGrid=MixedGrid{}
     notified:u64=0, cameras:u64=0, lifts:u64=0, heights:u64=0
-    step:f64=0.2, need_thickness:bool=false
+    step:f64=0.2, need_thickness:bool=false, bridge:bool=false, thick:bool=false
     transfers:u64=0, next_move:u64=0
     plane:bool=false, recovery:bool=false, closed:bool=false
 }
@@ -16,6 +16,7 @@ fn at_bytes(src:[u8],pos:u64,key:[u8]) -> bool {
 
 fn sequence_row(mut seq:Sequence,body:[u8],pos:u64,end:u64,n:u64,layers:u64,scheduled:u64,scripts:MachineScripts) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
     let row=body[pos..end]
+    let tagged=seq.step!=0.20 || seq.band.blocks>0
     if seq.need_thickness {
         let key="; LAYER_HEIGHT: "
         if !at_bytes(row,0,key) || row.len()>32 {reject("Missing X1C layer thickness at $n")?}
@@ -23,17 +24,47 @@ fn sequence_row(mut seq:Sequence,body:[u8],pos:u64,end:u64,n:u64,layers:u64,sche
         let target=if n==1 {0.20f64} else if n>1 && fine_plane(seq.band,n-1) {0.12} else {seq.step}
         // layer_tag rounds the difference between adjacent f32 Z values.
         if !((h-target).abs()<=0.000017) {reject("X1C layer thickness mismatch at $n")?}
+        if seq.step==0.16 || seq.step==0.24 {
+            // Distinguish a genuine f32 subtraction from an edited value
+            // that merely happens to be within the rounding tolerance.
+            let now=replay_z(seq.band,n,seq.step)
+            let expected=if n==1 {now} else {(now.to_f32()-replay_z(seq.band,n-1,seq.step).to_f32()).to_f64()}
+            let label=std.bytes.Bytes.new()
+            label.push_str("; LAYER_HEIGHT: 0")
+            decimal_word(mut label,expected,1000000)
+            if !std.bytes.eq(row,label.view_of()) {reject("Noncanonical X1C thickness at $n")?}
+        }
         seq.need_thickness=false
         return end+1
     }
     if row.len()==0 {return end+1}
-    if at_bytes(row,0,"; Z_HEIGHT: ") {
+    if grid_key(row,"Z_HEIGHT") {
         if n!=seq.heights+1 || !std.bytes.eq(row,"; Z_HEIGHT: ${mm3dp(replay_z(seq.band,n,seq.step))}") {
             reject("X1C height tag disagrees with layer $n")?
         }
-        seq.need_thickness=seq.step==0.12 || seq.band.blocks>0
+        seq.need_thickness=tagged
+        seq.thick=false
         seq.heights=n
         return end+1
+    }
+    if tagged && row[0]==59 {
+        if at_bytes(row,0,"; FEATURE: ") {seq.bridge=std.bytes.eq(row,"; FEATURE: Bridge")}
+        // Thick bridges override the bead thickness immediately before
+        // setting feed. They are not additional plane declarations.
+        if grid_key(row,"LAYER_HEIGHT") {
+            let thick=seq.bridge && std.bytes.eq(row,"; LAYER_HEIGHT: 0.4")
+            let target=if n==1 {0.20f64} else if n>1 && fine_plane(seq.band,n-1) {0.12} else {seq.step}
+            let restore=seq.thick && std.bytes.eq(row,"; LAYER_HEIGHT: ${mm3dp(target)}")
+            if n==0 || seq.cameras!=n || !at_bytes(body,end+1,"G1 F") || (!thick && !restore) {
+                reject("Unexpected X1C thickness label at $n")?
+            }
+            seq.thick=thick
+            return end+1
+        }
+        if grid_key(row,"layer_height") || grid_key(row,"initial_layer_print_height") || grid_key(row,"print_settings_id") ||
+           grid_key(row,"total layer number") || grid_key(row,"max_z_height") || grid_key(row,"curr_bed_type") {
+            reject("Unexpected X1C profile label in model")?
+        }
     }
     if at_bytes(row,0,"; layer num/total_layer_count: ") {
         if n!=seq.notified+1 || seq.cameras!=seq.notified || n!=seq.heights {reject("X1C layer change out of sequence at $n")?}

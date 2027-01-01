@@ -22,8 +22,30 @@ fn unwrap_grid(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u64,s
     unwrap_schedule(file,expected,mut clean,bed,n,scheduled,step,MixedGrid{})?
 }
 
+// Match a whole comment key even if the separator was altered. The
+// caller still requires canonical spelling and spacing of the full row.
+fn grid_key(row:[u8],name:[u8]) -> bool {
+    if row.len()==0 || row[0]!=59 {return false}
+    let k=1u64
+    while k<row.len() && (row[k]==32 || row[k]==9) {k+=1}
+    if !at_bytes(row,k,name) {return false}
+    k+=name.len()
+    k==row.len() || row[k]==32 || row[k]==9 || row[k]==61 || row[k]==58
+}
+
+// Older 0.20 files need not carry a layer_height key. A conflicting
+// second key or a profile that contradicts this choice fails below.
+fn saved_grid_step(header:[u8]) -> f64 {
+    for step in [0.12f64,0.16,0.24] {
+        if std.bytes.find(header,0,header.len(),"\n; layer_height = ${fixed2(step)}\n")<header.len() {return step}
+    }
+    0.20
+}
+
 fn unwrap_schedule(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u64,scheduled:u64,step:f64,g:MixedGrid) -> u64 needs {std.sys.Stdio} fails {std.Malformed} {
     let mixed=g.blocks>0
+    let strict=step!=0.20 || mixed
+    if !everyday_height(step) && step!=0.12 {reject("Unsupported X1C layer grid")?}
     if mixed {check_band(g,n)?}
     let tag=""
     let marker="; EXECUTABLE_BLOCK_START\n"
@@ -43,15 +65,18 @@ fn unwrap_schedule(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u
         let end=std.num.min(header.len(),std.bytes.find(header,at,header.len(),"\n"))
         let row=header[at..end]
         if row.len()>0 && row[0]!=59 {reject("Command before X1C executable block")?}
-        if at_bytes(row,0,"; curr_bed_type = ") {
+        if strict && (grid_key(row,"Z_HEIGHT") || grid_key(row,"LAYER_HEIGHT") || grid_key(row,"CHANGE_LAYER")) {
+            reject("X1C plane declarations precede executable")?
+        }
+        if grid_key(row,"curr_bed_type") {
             if !std.bytes.eq(row,"; curr_bed_type = ${plate_label(bed)}") {reject("X1C plate header mismatch")?}
             plates+=1
         }
-        if at_bytes(row,0,"; total layer number: ") {
+        if grid_key(row,"total layer number") {
             if !std.bytes.eq(row,"; total layer number: $n") {reject("X1C layer count mismatch")?}
             totals+=1
         }
-        if at_bytes(row,0,"; layer_height = ") {
+        if grid_key(row,"layer_height") {
             if !std.bytes.eq(row,"; layer_height = ${mm3dp(step)}") {reject("X1C layer profile mismatch")?}
             steps+=1
         }
@@ -59,23 +84,24 @@ fn unwrap_schedule(file:[u8],expected:[u8],mut clean:std.bytes.Bytes,bed:str,n:u
             if !mixed || !tag.is_empty() || row.len()>120 {reject("Unexpected mixed tag")?}
             tag=std.text.from_utf8_slice(row)?
         }
-        if step==0.12 || mixed {
-            if at_bytes(row,0,"; print_settings_id = ") {
-                if !std.bytes.eq(row,"; print_settings_id = Engineering Slicer ${fixed2(step)} mm") {reject("Unexpected X1C fine profile")?}
-                profiles+=1
+        if grid_key(row,"print_settings_id") {
+            if (strict || at_bytes(row,0,"; print_settings_id = Engineering Slicer")) &&
+               !std.bytes.eq(row,"; print_settings_id = Engineering Slicer ${fixed2(step)} mm") {
+                reject("Unexpected X1C layer profile")?
             }
-            if at_bytes(row,0,"; initial_layer_print_height = ") {
-                if !std.bytes.eq(row,"; initial_layer_print_height = 0.2") {reject("Unexpected initial height")?}
-                first+=1
-            }
+            profiles+=1
         }
-        if at_bytes(row,0,"; max_z_height: ") {
+        if grid_key(row,"initial_layer_print_height") {
+            if strict && !std.bytes.eq(row,"; initial_layer_print_height = 0.2") {reject("Unexpected initial height")?}
+            first+=1
+        }
+        if grid_key(row,"max_z_height") {
             if !std.bytes.eq(row,"; max_z_height: ${fixed2(replay_z(g,scheduled,step))}") {reject("X1C height mismatch")?}
             heights+=1
         }
         at=end+1
     }
-    if steps>1 || (mixed && step!=0.2) || ((step==0.12 || mixed) && (bed!="supertack" || n<2 || n!=scheduled || profiles!=1 || first!=1 || steps!=1)) {
+    if steps>1 || profiles>1 || first>1 || (mixed && step!=0.2) || (strict && (bed!="supertack" || n<2 || n!=scheduled || profiles!=1 || first!=1 || steps!=1)) {
         reject("Inconsistent X1C layer profile")?
     }
     if at!=split || plates!=1 || totals!=1 || heights!=1 {reject("Incomplete X1C header")?}
@@ -136,8 +162,7 @@ fn replay_saved(file:[u8],scripts:MachineScripts,box:[f64],bed:str,n:u64,strokes
     if !(top>=0.2 && top<=245.0) {reject("X1C scheduled Z exceeds limits")?}
     let split=std.bytes.find(file,0,file.len(),"; EXECUTABLE_BLOCK_START\n")
     if split>=file.len() {reject("Missing X1C executable")?}
-    let fine=std.bytes.find(file,0,split,"\n; layer_height = 0.12\n")<split
-    let step=if fine {0.12f64} else {0.20f64}
+    let step=saved_grid_step(file[..split])
     let scheduled=if g.blocks>0 {n} else {1+((top-0.20)/step).round().to_u64()}
     let count=unwrap_schedule(file,"",mut clean,bed,n,scheduled,step,g)?
     let code=std.bytes.Bytes.into_vec(move clean)
@@ -171,11 +196,36 @@ fn read_x1c(move data:Vec<u8>,scripts:MachineScripts,audit:bool,dest:str) -> Evi
 @derive(std.Json)
 struct ArchiveObjectGrid {bbox:Vec<f64>, id:u64, layer_height:f64, name:str}
 
+// Do not merge duplicate keys into a last-wins map before replay.
+fn x1c_plate_config(src:str) -> Options needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    let config=Options{data:Map.new<str,str>()}
+    let c=std.json.Cursor.new(src)
+    loop {
+        let .Some(f)=c.next_field()? else {break}
+        let key=f.key_str()?
+        if config.data.contains(key) {reject("Duplicate X1C plate metadata")?}
+        let value=if key=="bbox_objects" {std.text.from_utf8_slice(f.value.raw()?)?}
+            else {f.value.as_str() ?? std.text.from_utf8_slice(f.value.raw()?)?}
+        config.data.insert(move key,move value)
+    }
+    move config
+}
+
 fn check_object_grid(config:Options,step:f64) needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
     if !config.data.contains("bbox_objects") && step==0.20 {return}
-    let objects=std.json.decode<Vec<ArchiveObjectGrid>>(opt(config,"bbox_objects","[]"))?
+    let raw=opt(config,"bbox_objects","[]")
+    let objects=std.json.decode<Vec<ArchiveObjectGrid>>(raw)?
     if objects.is_empty() {reject("Missing X1C object layer metadata")?}
+    let rows=std.json.Cursor.new(raw)
+    let ids=Set.new<u64>()
     for obj in objects {
+        let .Some(row)=rows.next_elem()? else {fail std.Malformed{at:0}}
+        let names=Set.new<str>()
+        loop {
+            let .Some(f)=row.next_field()? else {break}
+            if !names.insert(f.key_str()?) {reject("Duplicate X1C object metadata")?}
+        }
+        if !ids.insert(obj.id) {reject("Ambiguous X1C object identity")?}
         if obj.layer_height!=step {reject("X1C object metadata disagrees with deposited layer spacing")?}
     }
 }
@@ -197,8 +247,7 @@ fn read_x1c_program(move data:Vec<u8>,scripts:MachineScripts,audit:bool,dest:str
         let _=files.insert(name.clone())
     }
     let code=archive_plate(archive)?
-    let config=Options{data:Map.new<str,str>()}
-    merge_json(mut config,std.text.from_utf8(archive.bytes("Metadata/plate_1.json",zip.Options.default())?)?)?
+    let config=x1c_plate_config(std.text.from_utf8(archive.bytes("Metadata/plate_1.json",zip.Options.default())?)?)?
     let bed=match opt(config,"bed_type","") {
         "supertack_plate"=>"supertack", "textured_plate"=>"textured-pei", _=>""
     }

@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+test "height choices reject unsupported grids, experiments and unmeasured rows" {
+    for value in ["0.16","0.20","0.2","0.24"] {assert valid_height_choice(value)}
+    for value in ["","0.12","0.18","0.25","0.24001","NaN","-0.16","0.16,0.2","2"] {
+        assert !valid_height_choice(value)
+    }
+    provide {std.sys.Host} {
+        let file="examples/coupon.stl"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z"])?)?
+        assert can_compare_heights(d) && !apply_height_choice(mut d,"0.16")?
+        for i in 0..9u64 {
+            let j=d.job.clone()
+            match i {
+                0=>j.experimental=true, 1=>j.layer=0.12, 2=>j.initial_height=0.16,
+                3=>j.fixed_layers=false, 4=>j.nozzle_mm=0.6, 5=>j.build_plate="textured-pei",
+                6=>j.sample_layers=1, 7=>j.stock_pla=false, _=>j.classic_walls=false
+            }
+            assert !height_profile(d.board,j)
+        }
+        d.board.items[0].filament=2
+        assert !can_compare_heights(d)
+        d.board.items[0].filament=1
+        d.comparison_height=HeightComparison{ready:true,current_mm:0.20,first_mm:0.20,top_layers:d.job.top,
+            bottom_layers:d.job.bottom,choices:[HeightEstimate{layer_mm:0.20,reason:"Rejected"},
+                HeightEstimate{layer_mm:0.16,reason:"No program"}]}
+        assert !apply_height_choice(mut d,"0.16")? && !apply_height_choice(mut d,"0.24")?
+        assert d.undo.is_empty() && d.job.layer==0.20
+        d.plan.parts[0].layers=38
+        d.plan.parts[0].trimmed=1
+        d.plan.parts[0].empty_top=1
+        let parts=height_parts(d.plan)
+        assert parts[0].trimmed==1 && parts[0].empty_top==1 && parts[0].layers==38
+        assert (parts[0].actual_mm-7.6).abs()<1e-8 && (parts[0].residual_mm+0.4).abs()<1e-8
+    }
+}
+
+test "height comparison preserves a checked plate and reapplies the exact chosen program with one undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let file="examples/coupon.stl"
+        let edits=r#"[{"part":2,"rotate":0,"scale":0.75,"x":1,"y":0}]"#
+        let local=r#"[{"part":2,"walls":4,"density":0.325}]"#
+        let s=Workbench{d:workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z",
+            "--copies","2","--edits",edits,"--overrides",local,"--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let original=std.json.encode(s.d.job)
+        let review=std.json.encode(s.d.project_check)
+        // Clicking the highlighted height must preserve the existing check.
+        assert desktop_action(mut s,LiveAction{action:"set",value:"height=0.20"},false)?
+        assert !s.dirty && s.d.undo.is_empty() && s.d.preview && std.json.encode(s.d.project_check)==review
+        let trial=parse_live_step(std.json.Value.parse(r#"{"action":"compare-heights"}"#)?,s.revision)?
+        assert desktop_action(mut s,trial,true)? && !desktop_action(mut s,trial,true)?
+        let r=s.d.comparison_height.clone()
+        assert r.ready && r.current_mm==0.20 && r.first_mm==0.20 && r.choices.len()==3
+        assert r.choices[1].estimate.program_sha256==s.d.project_check.program_sha256
+        assert r.choices[1].parts[0].layers==40 && r.choices[1].parts[1].layers==30
+        let fine=r.choices[0]
+        assert fine.measured && fine.layer_mm==0.16 && fine.estimate.layers==50 && fine.parts.len()==2
+        assert fine.parts[0].layers==50 && fine.parts[1].layers==37
+        assert (fine.parts[0].residual_mm-0.04).abs()<1e-7 && (fine.parts[1].residual_mm+0.04).abs()<1e-7
+        assert (fine.actual_mm-8.04).abs()<1e-7 && (fine.max_abs_residual_mm-0.04).abs()<1e-7
+        assert fine.estimate.seconds>0.0 && fine.estimate.grams_pla>0.0 && fine.estimate.program_sha256.len()==64
+        assert r.choices[2].layer_mm==0.24 && (r.choices[2].measured || !r.choices[2].reason.is_empty())
+        assert inspect_live(s,1).contains(fine.estimate.program_sha256)
+        assert std.json.encode(s.d.job)==original && std.json.encode(s.d.project_check)==review
+        assert !s.dirty && s.d.undo.is_empty() && s.d.preview && !apply_height_choice(mut s.d,"0.20")?
+        let commit=parse_live_step(std.json.Value.parse(r#"{"action":"apply-height","value":"0.16"}"#)?,s.revision)?
+        assert desktop_action(mut s,commit,true)? && !desktop_action(mut s,commit,true)?
+        assert s.dirty && s.d.undo.len()==1 && !s.d.preview && !s.d.comparison_height.ready
+        assert s.d.job.layer==0.16 && s.d.job.initial_height==0.20 && !s.d.job.experimental
+        assert s.d.job.top==r.top_layers && s.d.job.bottom==r.bottom_layers
+        assert instance_process(s.d,1).walls==4 && instance_process(s.d,1).infill_percent==32.5
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.program_sha256==fine.estimate.program_sha256
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert s.d.undo.is_empty() && std.json.encode(s.d.job)==original && !apply_height_choice(mut s.d,"0.16")?
+    }
+}
+
+test "headless plan reports all three height grids without applying a choice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let actions=r#"[{"action":"transform","value":"percent=75"}]"#
+        let o=arguments(["plan","examples/coupon.stl","--machine","x1c","--plate","supertack","--orientation","z",
+            "--plate-actions",actions,"--compare-heights","true"])?
+        let report=execute("plan",o,"")?
+        let .Some(r)=report.comparison_height else {assert false;return}
+        assert r.ready && r.choices.len()==3 && report.settings.layer==0.20 && report.plan.layers==30
+        let coarse=r.choices[2]
+        assert coarse.measured && coarse.layer_mm==0.24 && coarse.estimate.layers==25
+        assert (coarse.actual_mm-5.96).abs()<1e-7 && (coarse.parts[0].residual_mm+0.04).abs()<1e-7
+        assert coarse.estimate.program_sha256!=r.choices[1].estimate.program_sha256
+        let invalid:Option<Report>=try execute("export",o,"")
+        assert invalid.is_none()
+    }
+}

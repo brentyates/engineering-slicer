@@ -51,6 +51,8 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
 | shift-inside | In Prepare, translate all parts together when `clearance.can_shift` is true. Read signed margins and `dx_mm`, `dy_mm` first. |
+| compare-heights | No value. Supply the current revision. Read `comparison_height` in inspection. |
+| apply-height | Supply a measured choice such as `0.16` or `0.24` and the current revision. |
 | compare-process | Supply one or more of `walls=4,infill=30,supports=on` and the current revision. Read `comparison_process` in inspection. |
 | apply-process-choice | Apply the measured trial with the latest revision. Slice and check again. |
 | grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
@@ -107,6 +109,18 @@ For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Se
 Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
 
 The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
+
+## Compare layer heights
+
+```sh
+build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --compare-heights true
+```
+
+For headless MCP use `plan` with `compare_heights: true` and the same settings. Run reference and process comparisons separately. In a live window use `compare-heights` and inspect the result before applying. The comparison leaves the plate, undo history and existing project check intact. A complex plate can take several seconds.
+
+Read `comparison_height.choices`. Check `measured` and `reason` before using a row. Each measured row contains an `estimate` with program hash, time, material and warning, plus a `parts` list. A positive `residual_mm` means the final planned layer sits above the model top. This value excludes real-world shrinkage and printer error.
+
+With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respectively. At 0.24 mm the last plane is at 7.88 mm. The result keeps five top and three bottom layers by default. The separate [Studio study](validation/height212/README.md) varies the shell counts too. To change the live plate, use `apply-height`, then `slice` and `check-project` with successive revisions. Compare `state.program_sha256` to the chosen estimate and review warnings. One undo restores the previous height.
 
 ## Compare process settings
 

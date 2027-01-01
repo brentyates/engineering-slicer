@@ -2,6 +2,22 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 212 development batch
+
+Three parallel tasks covered the native comparison, project metadata and archive validation. Integration covered job eligibility, per-part slicing, shared actions and the CLI and MCP interfaces. The first integrated implementation could pass internal checks while adding an extra layer. [Independent Studio runs](validation/height212/README.md) exposed the half-layer boundary. Tests now cover both sides of the boundary and the exact tie.
+
+Using the Build 210 native test command below with private fixtures and installed profiles, 874 of 874 cases passed in 44.625 s. After guarding clicks on the active height, all 874 passed again in 30.169 s. The profile resolver passed its three separate tests. The timing variation and overlapping work do not establish a 10× productivity gain.
+
+The [height comparison](LIVE.md#compare-layer-heights) returned identical results from the live window, CLI and headless MCP for the rail. Applying each alternative reproduced its estimated program hash after slicing and checking. One undo restored the clean plate each time. The upright rail had isolated wall warnings for all three choices.
+
+| Height mm | Top Z mm | Estimated seconds | PLA g | Program SHA-256 |
+|---|---:|---:|---:|---|
+| 0.16 | 8.04 | 1269.60 | 4.18 | `B9342A059E149A02DD6CDB87F699FA60AE967F37F5C0B21156A36D16F146515A` |
+| 0.20 | 8.00 | 1168.46 | 4.33 | `81AA0EABC6522B5E3EC359C36A44681638087FD10E1C0704109C0E34AF59991F` |
+| 0.24 | 7.88 | 1114.96 | 4.45 | `49DDA27F399F030F8F1A46F53B833D7E7A71732532182E96112FCBEDD1EEAC64` |
+
+The CLI comparison took 0.070 s for the rail and 0.204 s for the mixed plate on one local run. The mixed project exported at 0.24 mm and reopened with the predicted program hash, 333 layers and a top Z of 79.88 mm. Wall and opening warnings remain. With the private fascia substituted for the rail and `--support` added, the same comparison took 12.051 s. All three choices reported a model edge out of reach. A coarser grid cost more time and material than 0.20 mm on this part. The window still runs comparisons synchronously. These are planning measurements only.
+
 ## Build 211 development batch
 
 The [mixed plate exercise](LIVE.md#arrange-and-check-a-mixed-plate) used one bolt rail, one coupon and one post. The live native window, CLI export followed by a fresh project check, and headless MCP plan baseline returned SHA-256 `8E4DE80CDE2B2A82B7EA230D883389BCD983FFCF79EB51FAD3689D387EB36FD2`. The program had 400 layers, 20,786 deposits and 569 arcs. Move 741 of 821 on the first layer had a planned peak flow of 4.501 mm³/s. Isolated walls on layer 21 and the round openings still need review. This is an offline replay result.

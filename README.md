@@ -48,11 +48,13 @@ Use **+ Add** to import several models and arrange the whole plate in one step. 
 
 On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift inside limits** moves the group together when a translation can clear the estimated boundaries. Check brims, supports and actual moves after slicing.
 
-**More → First layer** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary 0.20 mm X1C plates. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
+**More → First layer** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary X1C plates with a 0.20 mm first layer. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
+
+Choose **Process → Compare layer heights** to see estimated time, material and the largest part height error for 0.16, 0.20 and 0.24 mm. The first layer stays at 0.20 mm. Shell counts stay fixed, so skin thickness changes. **Apply** changes the height in one undo step. Slice again and check the project before exporting. [Try the rail comparison](LIVE.md#compare-layer-heights).
 
 Use **Process → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
-Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Store and apply 0.20 mm presets for ordinary X1C export. The window owns saving, replacing and deleting presets.
+Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
 In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
 

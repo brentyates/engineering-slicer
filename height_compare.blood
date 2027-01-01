@@ -1,0 +1,177 @@
+namespace engineering_slicer
+
+// One entry per instance in plate order. The final deposited plane may
+// differ from the scheduled top after section trimming and empty layers.
+@derive(std.Json)
+struct HeightPart {
+    part:u64, model_mm:f64, layers:u64, actual_mm:f64, residual_mm:f64
+    trimmed:u64, empty_top:u64
+}
+
+@derive(std.Json)
+struct HeightEstimate {
+    layer_mm:f64, measured:bool=false, reason:str=""
+    actual_mm:f64=0.0, max_abs_residual_mm:f64=0.0
+    parts:Vec<HeightPart>=[], estimate:ProcessEstimate=ProcessEstimate{}
+}
+
+@derive(std.Json)
+struct HeightComparison {
+    ready:bool=false, current_mm:f64=0.0, first_mm:f64=0.0
+    top_layers:u64=0, bottom_layers:u64=0, choices:Vec<HeightEstimate>=[]
+}
+
+fn height_parts(plan:Plan) -> Vec<HeightPart> {
+    let parts=Vec.new<HeightPart>()
+    for i in 0..plan.parts.len() {
+        let p=plan.parts[i]
+        let z=if p.layers==0 {0.0} else {layer_z(plan,p.layers-1)}
+        let delta=z-p.size.z
+        parts.push(HeightPart{part:i+1,model_mm:p.size.z,layers:p.layers,actual_mm:z,
+            residual_mm:if delta.abs()<1e-9 {0.0} else {delta},trimmed:p.trimmed,empty_top:p.empty_top})
+    }
+    move parts
+}
+
+fn height_profile(board:Board,j:Job) -> bool {
+    if board.items.is_empty() || !ordinary_grid_job(j) || !everyday_height(j.layer) ||
+        !can_compare_contact(j) || j.record_roofs || j.counterbore_hole_bridging!="none" {return false}
+    for item in board.items {if item.filament!=1 {return false}}
+    true
+}
+
+fn can_compare_heights(d:Desk) -> bool {
+    can_compare_process(d) && d.plan.band.blocks==0 && height_profile(d.board,d.job)
+}
+
+fn valid_height_choice(value:str) -> bool {
+    among(["0.16","0.20","0.2","0.24"],value)
+}
+
+// Diagnose an individual rejected grid without repeating the expensive
+// section or motion passes. Do not turn an I/O failure into a bad row.
+fn height_failure(board:Board,j:Job) -> str needs {std.sys.Stdio} {
+    let plan:Option<Plan>=try arrange(board.assets,board.items,j)
+    let .Some(p)=plan else {return "Cannot fit this layer grid"}
+    if p.layers==0 || p.first!=0.20 || (p.layers>1 && p.step!=j.layer) ||
+        (j.layer!=0.20 && p.layers<2) {return "Part too thin for this grid"}
+    if layer_z(p,p.layers-1)>245.0 {return "Top exceeds X1C Z limit"}
+    let bounds:Option<Vec<f64>>=try x1c_bounds(p,j)
+    if bounds.is_none() {return "Check X1C profile and margins"}
+    "Slice or program check failed"
+}
+
+fn measure_height(board:Board,job:Job,scripts:MachineScripts,config:str) -> HeightEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.sys.IoError} {
+    let estimate=measure_process(board,job,scripts,config) catch {
+        std.Malformed => {return HeightEstimate{layer_mm:job.layer,reason:height_failure(board,job)}}
+        _ => ?
+    }
+    if estimate.layers==0 || estimate.program_sha256.is_empty() || estimate.height_parts.len()!=board.items.len() {
+        return HeightEstimate{layer_mm:job.layer,reason:"Incomplete plate measurement"}
+    }
+    let parts=move estimate.height_parts
+    estimate.height_parts=[]
+    let highest=0.0f64
+    let worst=0.0f64
+    for p in parts {
+        if p.layers==0 {return HeightEstimate{layer_mm:job.layer,reason:"Part ${p.part} has no layers"}}
+        highest=highest.max(p.actual_mm)
+        worst=worst.max(p.residual_mm.abs())
+        if (p.trimmed>0 || p.empty_top>0) && estimate.warning.is_empty() {
+            estimate.warning="Review top of part ${p.part}"
+        }
+    }
+    HeightEstimate{layer_mm:job.layer,measured:true,actual_mm:highest,max_abs_residual_mm:worst,
+        parts:move parts,estimate:move estimate}
+}
+
+fn measure_heights(board:Board,job:Job,scripts:MachineScripts,config:str) -> HeightComparison needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    if !height_profile(board,job) {reject("Use a standard single-spool X1C SuperTack plate at 0.16, 0.20 or 0.24 mm")?}
+    let r=HeightComparison{ready:true,current_mm:job.layer,first_mm:job.initial_height,top_layers:job.top,bottom_layers:job.bottom}
+    let trial=job.clone()
+    for step in [0.16f64,0.20,0.24] {
+        trial.layer=step
+        // An imported Studio configuration describes only the original.
+        let row=if step==job.layer {measure_height(board,trial,scripts,config)?} else {measure_height(board,trial,scripts,"")?}
+        r.choices.push(move row)
+    }
+    move r
+}
+
+fn same_height_baseline(d:Desk,r:HeightComparison) -> bool {
+    if !r.ready || r.current_mm!=d.job.layer || r.first_mm!=d.job.initial_height ||
+        r.top_layers!=d.job.top || r.bottom_layers!=d.job.bottom {return false}
+    for row in r.choices {
+        if row.layer_mm!=r.current_mm {continue}
+        if d.preview && d.project_check.passed &&
+            (!row.measured || d.project_check.program_sha256!=row.estimate.program_sha256) {return false}
+        return !row.measured || same_process_cost(d.job,row.estimate)
+    }
+    false
+}
+
+fn compare_heights(mut d:Desk) -> bool needs {std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError,std.json.Bad} {
+    if !can_compare_heights(d) {return false}
+    let r=measure_heights(d.board,d.job,x1c_scripts()?,d.studio_config)?
+    if !same_height_baseline(d,r) {return false}
+    d.comparison_height=move r
+    true
+}
+
+fn apply_height_choice(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !valid_height_choice(value) || !can_compare_heights(d) || !same_height_baseline(d,d.comparison_height) {return false}
+    let height=std.num.parse_f64(value)?
+    if height==d.job.layer {return false}
+    let found=false
+    for row in d.comparison_height.choices {
+        if row.layer_mm==height && row.measured && !row.estimate.program_sha256.is_empty() &&
+            row.parts.len()==d.board.items.len() && same_process_cost(d.job,row.estimate) {found=true}
+    }
+    if !found {return false}
+    let state=snapshot(d)
+    state.job.layer=height
+    state.studio_config=""
+    apply_change(mut d,move state,"Applied ${fixed2(height)} mm. Slice and check the plate.",false)?
+    true
+}
+
+fn height_comparison_controls(d:Desk,mut v:ui.View<WindowAction>) {
+    if !can_compare_heights(d) {return}
+    let r=d.comparison_height
+    if !r.ready {
+        action_button(mut v,"compare-heights","Compare layer heights")
+        return
+    }
+    heading(mut v,"height-title","LAYER HEIGHT   /   ${fixed2(r.first_mm)} mm FIRST")
+    caption(mut v,"height-shells","Shell counts stay at ${r.top_layers} top, ${r.bottom_layers} bottom",12.0,0xabc2d0)
+    for row in r.choices {
+        let key=fixed2(row.layer_mm)
+        let current=row.layer_mm==r.current_mm
+        let cost=row.estimate
+        v.col("height-result-$key",ui.Box{gap:4.0}) {mut v =>
+            v.row("height-choice-$key",ui.Box{align:.Center,gap:6.0}) {mut v =>
+                caption(mut v,"height-mm-$key","$key mm",15.0,0xffffff)
+                if current {caption(mut v,"height-now-$key","Current",12.0,0x8be5c2)}
+                else if row.measured {
+                    v.spacer("height-gap-$key",.Fill,.Hug)
+                    action_button(mut v,"apply-height","Apply",false,key)
+                }
+            }
+            if row.measured {
+                caption(mut v,"height-time-$key","${duration_text(cost.seconds)}   ·   ${fixed2(cost.grams_pla)} g PLA",13.0,0x8be5c2)
+                caption(mut v,"height-z-$key","${cost.layers} layers   ·   Top ${mm3dp(row.actual_mm)} mm",12.0)
+                let worst=0u64
+                for i in 0..row.parts.len() {
+                    if row.parts[i].residual_mm.abs()>row.parts[worst].residual_mm.abs() {worst=i}
+                }
+                let part=row.parts[worst]
+                let label=if row.parts.len()==1 {"Height error"} else {"Max error   ·   Part ${part.part}"}
+                let sign=if part.residual_mm< -0.0005 {"−"} else if part.residual_mm>=0.0005 {"+"} else {""}
+                caption(mut v,"height-error-$key","$label   $sign${mm3dp(part.residual_mm.abs())} mm",12.0,0xabc2d0)
+                if !cost.warning.is_empty() {caption(mut v,"height-warn-$key",ellipsis(cost.warning,34),12.0,0xffbe7a)}
+            } else {caption(mut v,"height-reject-$key",row.reason,12.0,0xffbe7a)}
+        }
+    }
+    action_button(mut v,"dismiss-heights","Keep current height")
+    separator(mut v,"height-end")
+}

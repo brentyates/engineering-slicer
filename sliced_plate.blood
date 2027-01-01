@@ -13,7 +13,7 @@ fn thumbnail(board: Board,plan: Plan,job: Job,size: i64) -> Vec<u8> {
 
 fn metadata(key: str,value: str) -> str { "    <metadata key=\"$key\" value=\"${safe(value)}\"/>\n" }
 
-fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],bed:str) fails { zip.Error } {
+fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],job:Job) fails { zip.Error } {
     let prefix = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n"
     let objects = prefix.clone()
     let plate = std.text.join(["  <plate>\n",metadata("plater_id","1"),metadata("plater_name","Engineering Slicer"),metadata("locked","false")],"")
@@ -26,6 +26,9 @@ fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],be
     let mapping = Map.new<u64,u64>()
     let instances = Map.new<u64,u64>()
     let boxes = Vec.new<str>()
+    // Store the nominal profile height for every instance, matching the
+    // G-code and editable settings. The initial layer is independently 0.20.
+    let height=mm3dp(job.layer)
     for i in 0..plan.parts.len() {
         let p = plan.parts[i]
         let src = p.item.source
@@ -41,7 +44,7 @@ fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],be
         plate.push(std.text.join(["    <model_instance>\n",metadata("object_id","$obj"),metadata("instance_id","$n"),metadata("identify_id","$id"),"    </model_instance>\n"],""))
         info.push("    <object identify_id=\"$id\" name=\"${safe(p.item.name)}\" skipped=\"false\"/>\n")
         let bounds: Vec<f64> = [p.center_x-p.size.x/2.0,p.center_y-p.size.y/2.0,p.center_x+p.size.x/2.0,p.center_y+p.size.y/2.0]
-        boxes.push("{\"bbox\":${std.json.encode(bounds)},\"id\":$id,\"layer_height\":${mm3dp(plan.step)},\"name\":${std.json.encode(p.item.name)}}")
+        boxes.push("{\"bbox\":${std.json.encode(bounds)},\"id\":$id,\"layer_height\":$height,\"name\":${std.json.encode(p.item.name)}}")
     }
     objects.push(std.text.join([plate,"  </plate>\n  <assemble/>\n</config>"],""))
     info.push("    <filament id=\"1\" tray_info_idx=\"GFL99\" type=\"PLA\" color=\"#00AE42\" used_m=\"${mm3dp(stats.estimated_filament_mm/1000.0)}\" used_g=\"${fixed2(stats.estimated_grams_pla)}\" group_id=\"0\" nozzle_diameter=\"0.40\" volume_type=\"Standard\" used_for_object=\"true\" used_for_support=\"$support\" directly_used=\"true\"/>\n")
@@ -56,7 +59,7 @@ fn plate_metadata(mut archive: zip.Archive,plan: Plan,stats: Stats,box: [f64],be
     let bounds: Vec<f64> = [box[0],box[1],box[0]+box[2],box[1]+box[3]]
     let json = "{\"bbox_all\":${std.json.encode(bounds)},\"bbox_objects\":[${std.text.join(boxes,",")}],"
     json.push(r##""bed_type":"textured_plate","filament_colors":["#00AE42"],"filament_ids":[0],"first_extruder":0,"is_seq_print":false,"nozzle_diameter":0.4,"version":2}"##)
-    if bed=="supertack" {json=json.replace("textured_plate","supertack_plate")}
+    if job.build_plate=="supertack" {json=json.replace("textured_plate","supertack_plate")}
     archive.put("Metadata/plate_1.json",json,.Deflated)?
 }
 
@@ -135,7 +138,7 @@ fn build_archive(board:Board,plan:Plan,job:Job,program:std.bytes.Bytes,schedule:
     // Reuse the exact area which generated G29, including support roots.
     if box.len()!=4 {reject("No leveling area in the priced X1C program")?}
     let file=priced_gcode(plan,job,program,schedule,stats,config)?
-    let compatible = studio_motion(job) && !config.is_empty()
+    let compatible = use_studio_header(job,config)
     parallel= !serial && job.sample_layers==0 && file.len()>=262144 && std.tasks.Tasks.width()>1
     if parallel {return parallel_archive(board,plan,job,stats,box,file,compatible)?}
     verify_routes(plan,job,file.view_of())?
@@ -152,7 +155,7 @@ fn build_archive(board:Board,plan:Plan,job:Job,program:std.bytes.Bytes,schedule:
 
 fn archive_base(board:Board,plan:Plan,job:Job,stats:Stats,box:[f64],compatible:bool) -> zip.Archive fails {zip.Error} {
     let archive = project_zip(board,plan,job,true)?
-    plate_metadata(mut archive,plan,stats,box,job.build_plate)?
+    plate_metadata(mut archive,plan,stats,box,job)?
     if plan.band.blocks>0 {archive.put(band_entry(),save_band(plan),.Deflated)?}
     if !studio_motion(job) || job.build_plate=="supertack" {
         // Existing reviewed archive hashes include this sidecar. Inspect
@@ -214,7 +217,7 @@ fn priced_gcode(plan:Plan,job:Job,program:std.bytes.Bytes,schedule:Schedule,stat
     let model = duration_text(schedule.total-stats.estimated_prepare_seconds)
     let total = duration_text(schedule.total)
     let file = std.bytes.Bytes.with_capacity(program.len()+config.len()+4000)
-    let compatible = studio_motion(job) && !config.is_empty()
+    let compatible = use_studio_header(job,config)
     let generator = if compatible { "BambuStudio 02.09.02.65" } else { "Engineering Slicer 0.127.0 experimental X1C export. Hardware untested." }
     file.push_str("; HEADER_BLOCK_START\n; $generator\n; model printing time: $model; total estimated time: $total\n; total layer number: ${plan.layers}\n; total filament length [mm] : ${fixed2(stats.estimated_filament_mm)}\n; total filament volume [cm^3] : ${fixed2(schedule.volume_mm3)}\n; total filament weight [g] : ${fixed2(stats.estimated_grams_pla)}\n; filament_density: 1.24\n; filament_diameter: 1.75\n; max_z_height: ${fixed2(layer_z(plan,scheduled_layers(plan)-1))}\n; filament: 1\n; support_material_on_wipe_tower: 0\n")
     if plan.band.blocks>0 {
