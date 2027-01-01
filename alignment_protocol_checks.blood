@@ -1,0 +1,121 @@
+namespace engineering_slicer
+
+test "alignment protocol bounds explicit selections and keeps draft controls local" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let live=live_tools()
+        let headless=tools_list()
+        let _=std.json.Value.parse(live)?
+        let _=std.json.Value.parse(headless)?
+        assert headless.contains(r#""align-parts""#) && !headless.contains(r#""preview-align-parts""#)
+        let commands=find_live("align-parts")
+        assert commands.contains("front,2,1,3") && commands.contains("space-y") && commands.contains("alignment_targets")
+        let members="center-y"
+        for n in 1..=64u64 {members="$members,$n"}
+        for op in ["align-parts","preview-align-parts"] {
+            assert live.contains(op) && !among(atomic_actions(),op)
+            let a=LiveAction{action:op.clone(),value:members.clone()}
+            let step=std.json.Value.parse(std.json.encode(a))?
+            assert parse_live_step(step,11)?.value==members
+            let unguarded:Option<LiveAction>=try parse_live_step(step,0)
+            assert unguarded.is_none()
+            let atomic=std.json.Value.parse("{\"action\":\"$op\",\"value\":\"front,1,2\"}")?
+            let grouped:Option<LiveAction>=try atomic_step(atomic,1)
+            assert grouped.is_none()
+            for bad in ["","left,1","front,all","right,1,1","back,2,0","space-x,1,2,65","left,1,2,","$members,1"] {
+                a.value=bad.clone()
+                let rejected:Option<LiveAction>=try parse_live_step(std.json.Value.parse(std.json.encode(a))?,11)
+                assert rejected.is_none()
+            }
+        }
+        for op in ["edit-align","apply-align","cancel-align"] {
+            assert !among(live_actions(),op) && !headless.contains(op)
+        }
+    }
+}
+
+test "alignment protocol separates preview centers from the committed linked rails" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_center(mut s.d,0,XY{x:86.25,y:92.75})?
+        assert move_center(mut s.d,1,XY{x:158.25,y:146.75})?
+        assert set_arrange_pin(mut s.d,"on:1")?
+        assert desktop_action(mut s,LiveAction{action:"select-parts",value:"2,1",revision:s.revision},true)?
+        let before=input_identity(s.d)
+        let count=s.d.undo.len()
+        let rev=s.revision
+        for op in ["align-parts","preview-align-parts"] {
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:"front,1,2",revision:rev},true)?
+            assert !desktop_action(mut s,LiveAction{action:op.clone(),value:"front,2,1"},true)?
+        }
+        assert desktop_action(mut s,LiveAction{action:"preview-align-parts",value:"front,2,1",revision:rev},true)?
+        let info=std.json.Value.parse(inspect_live(s,1))?
+        assert info.get("alignment_pending")?.as_bool()==.Some(true) && info.get("alignment_proposed")?.as_bool()==.Some(true)
+        assert info.get("alignment_reference")?.as_u64()==.Some(1) && info.get("alignment_mode")?.as_str()==.Some("front")
+        assert info.get("alignment_problem")?.as_str()==.Some("")
+        assert info.get("state")?.get("selected_parts")?.encode()=="[2,1]"
+        let targets=info.get("alignment_targets")?
+        assert targets.len()==2
+        assert targets.at(1)?.get("number")?.as_u64()==.Some(2)
+        assert targets.at(1)?.get("center_y_mm")?.encode()=="92.75"
+        assert info.get("objects")?.at(1)?.get("center_y_mm")?.encode()=="146.75"
+        assert input_identity(s.d)==before && s.d.undo.len()==count && s.revision==rev+1
+        let blocked=LiveAction{action:"align-parts",value:"front,2,1",revision:s.revision,target:live_target(s)}
+        assert !live_refusal(s,blocked).is_empty()
+        alignment_command(mut s,LiveAction{action:"cancel-align"})
+        let cleared=std.json.Value.parse(inspect_live(s,1))?
+        assert cleared.get("alignment_pending")?.as_bool()==.Some(false) && cleared.get("alignment_targets")?.len()==0
+        assert input_identity(s.d)==before && s.d.undo.len()==count
+        assert desktop_action(mut s,LiveAction{action:"align-parts",value:"front,2,1",revision:s.revision},true)?
+        assert s.d.undo.len()==count+1 && std.json.encode(selected_parts(s))=="[2,1]"
+        assert s.d.plan.parts[1].center_y==92.75 && s.d.plan.parts[1].center_x==158.25
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert input_identity(s.d)==before
+    }
+}
+
+test "alignment protocol headless MCP applies ordered edits and rejects live previews" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let req=r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","machine":"x1c","orientation":"z","plate":"supertack","copies":2,"plate_actions":[{"action":"place","value":"86.25,92.75"},{"action":"select","value":"2"},{"action":"place","value":"158.25,146.75"},{"action":"arrange-pin","value":"on:1"},{"action":"align-parts","value":"front,2,1"},{"action":"rename-object","value":"Peer"}]}}}"#
+        let result=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let parts=result.get("structuredContent")?.get("plan")?.get("parts")?
+        assert parts.at(0)?.get("item")?.get("arrange_fixed")?.as_bool()==.Some(true)
+        assert parts.at(1)?.get("item")?.get("name")?.as_str()==.Some("Peer")
+        assert parts.at(0)?.get("center_y")?.encode()=="92.75"
+        assert parts.at(1)?.get("center_y")?.encode()=="92.75"
+        for bad in [req.replace("align-parts","preview-align-parts"),req.replace("front,2,1","front,3,1")] {
+            assert rpc(bad,root).contains(r#""isError":true"#)
+        }
+    }
+}
+
+test "alignment protocol pages draft targets by object number without reordering the selection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/step.obj"
+        let opts=arguments(["studio",path.clone(),"--machine","x1c","--plate","supertack","--orientation","z","--copies","64"])?
+        let s=Workbench{d:workspace_for(path,opts)?}
+        assert select_group(mut s,"select-parts","64,1,33,32")?
+        // Exercise both sides of the page boundary independently of the solver.
+        s.align=AlignDraft{pending:true,proposed:true,mode:"center-x",reference:64,
+            members:s.group.clone(),placed:s.d.plan.parts.clone()}
+        for n in s.group {s.align.placed[n-1].center_x=110.5}
+        for page in [1u64,2u64] {
+            let raw=inspect_live(s,page)
+            assert raw.len()+1<=196608
+            let info=std.json.Value.parse(raw)?
+            assert info.get("state")?.get("selected_parts")?.encode()=="[64,1,33,32]"
+            let targets=info.get("alignment_targets")?
+            assert targets.len()==2
+            assert targets.at(0)?.get("number")?.as_u64()==.Some((page-1)*32+1)
+            assert targets.at(1)?.get("number")?.as_u64()==.Some(page*32)
+            assert targets.at(0)?.get("center_x_mm")?.encode()=="110.5"
+            assert targets.at(1)?.get("center_x_mm")?.encode()=="110.5"
+        }
+        s.align.placed.clear()
+        s.align.problem="No valid positions"
+        let blocked=std.json.Value.parse(inspect_live(s,2))?
+        assert blocked.get("alignment_problem")?.as_str()==.Some("No valid positions")
+        assert blocked.get("alignment_targets")?.len()==0
+    }
+}

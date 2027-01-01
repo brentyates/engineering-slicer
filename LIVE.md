@@ -224,6 +224,8 @@ A processed request does not imply that project checks passed.
 | split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
 | merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
 | mirror | Reflect one or several meshes in Prepare. Use `x,2`, `y,2,1` or `z,all`. The first object becomes active. X and Y mirror the group around its bounds center. Z reflects each object through its own mid-height. Requires the current target and revision. Adds a mesh, so use one ordinary action outside atomic edit groups. |
+| align-parts | [Align or space selected objects](#align-or-space-selected-objects) in Prepare. Use `front,2,1,3` or `space-x,2,1,3`. The list must match `selected_parts` in order. One undo step. |
+| preview-align-parts | Same value. Open the alignment draft for the user to adjust and apply or cancel. Read `alignment_pending`, `alignment_problem` and `alignment_targets` in inspection. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
@@ -331,7 +333,7 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `arrange-pin` takes explicit object numbers independent of selection. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, align-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `arrange-pin` and `align-parts` take explicit object numbers independent of selection. The first member of `align-parts` becomes active. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `alignment_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
@@ -433,6 +435,19 @@ Use `live status` or inspect through live MCP. Confirm the source target, revisi
 For example, with parts 1 and 3 selected on plate 1, make the final batch step `{"action":"plate-move","value":"2:1,3"}`. At least one part must remain behind. Use `plate-send` to copy. The reply carries the new target and revision. Inspect both plates before continuing. Transfers use the [destination process and layout rules](README.md#transfer-parts-between-plates).
 
 Read `undo_with_plate` and `redo_with_plate`. Zero means the next action has no paired plate. A positive value identifies the other current tab position affected by that operation. Never discard someone else's later edit to force an undo through. If blocked, inspect both histories and report the dependency. Multi-step history jumps across coupled edits are refused. Any plate whose parts change needs a new slice and check.
+
+## Align or space selected objects
+
+In Prepare on a single-spool X1C plate, inspect the window target, revision and object list. Send `select-parts` with the desired members and check the returned `selected_parts`. Use that exact order after the mode. List 2–64 distinct one-based numbers explicitly. The `all` shorthand is unavailable for alignment. Keep the target and revision current at every step.
+
+For example, suppose part 1 is pinned for Arrange, with parts 2 and 3 on either side of it. With `selected_parts` equal to `[2,1,3]`, pass `front,2,1,3` to line up their front edges. This keeps the X coordinates and the pin fixed. The first selected pin supplies the reference. Without a pin, the first listed object supplies it. A second pin must already satisfy the proposed alignment.
+
+* `left`, `center-x` and `right` match the minimum X, center X or maximum X of the reference. `front`, `center-y` and `back` do the same along Y. These axes stay fixed to the bed as the camera moves.
+* `space-x` and `space-y` require at least three objects. The outermost centers along the chosen axis stay put. Each pinned object inside the span splits it into independent intervals. Free objects within an interval move to give equal edge gaps, accounting for each object's width or depth.
+
+For a visible proposal, end a live batch with `{"action":"preview-align-parts","value":"front,2,1,3"}`. Read `alignment_pending`, `alignment_mode`, `alignment_reference`, `alignment_proposed` and `alignment_problem` in inspection. During spacing, `alignment_spans` reports bounding member numbers, gap count and measured edge gap in mm for each interval on the selected axis. The committed centers remain in `objects`. A valid draft lists selected centers in `alignment_targets` on the same object pages. Match each by `number`. Wait for the user's decision in the window and inspect again.
+
+For a direct change, send `align-parts`. Success retains the selection and creates one Undo entry. A collision, incompatible pins or unchanged positions leave the document intact. Use an ordinary live action or batch. Atomic batches and named group proposals do not accept these actions. Slice and check the changed plate again before export.
 
 ## Turn several objects together
 

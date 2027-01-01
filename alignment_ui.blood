@@ -1,0 +1,243 @@
+namespace engineering_slicer
+
+// The provisional geometry is detached from the document. Apply replays
+// the same command against the original tab, edit and ordered selection.
+struct AlignDraft {
+    pending:bool=false, proposed:bool=false, mode:str="", problem:str=""
+    reference:u64=0, members:Vec<u64>=[], placed:Vec<Placement>=[]
+    target:str="", step:u64=0
+}
+
+fn alignment_matches(s:Workbench,value:str) -> bool {
+    let numbers=parse_alignment(value,s.d.board.items.len()) ?? []
+    if !multi(s) || numbers.len()!=s.group.len() {return false}
+    for i in 0..numbers.len() {if numbers[i]!=s.group[i] {return false}}
+    true
+}
+
+fn can_align_selection(s:Workbench) -> bool {
+    can_turn_selection(s) && !s.place_mode && s.confirm.is_empty() && s.d.choice.bytes.is_empty() &&
+        !s.context.open && !s.plates.renaming && !s.pending_group.is_some() && !jumping(s)
+}
+
+fn alignment_request(t:AlignDraft) -> str {
+    let value=t.mode.clone()
+    for n in t.members {value="$value,$n"}
+    move value
+}
+
+fn refresh_alignment(mut s:Workbench) {
+    let value=alignment_request(s.align)
+    s.align.placed.clear()
+    s.align.problem=alignment_failure(s.d,value)
+    if s.align.problem.is_empty() {
+        s.align.placed=aligned_centers(s.d,s.align.members,s.align.mode)
+        s.notice="Preview only   ·   Return applies one edit   ·   Esc cancels"
+    } else {s.notice=s.align.problem.clone()}
+    s.revision+=1
+}
+
+fn begin_alignment(mut s:Workbench,proposal:str) -> bool {
+    if !can_align_selection(s) {return false}
+    let ai= !proposal.is_empty()
+    if ai && (!alignment_matches(s,proposal) || !alignment_failure(s.d,proposal).is_empty()) {return false}
+    s.align=AlignDraft{pending:true,proposed:ai,members:s.group.clone(),
+        reference:align_reference(s.d,s.group),target:live_target(s),step:s.d.mark.number}
+    s.page=2
+    s.button=0
+    s.search_text=""
+    s.setup_panel=""
+    if ai {
+        s.align.mode=proposal.split(",")[0].clone()
+        refresh_alignment(mut s)
+    } else {
+        s.notice="Choose an edge, center or spacing to preview."
+        s.revision+=1
+    }
+    true
+}
+
+fn alignment_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    if !s.align.pending {
+        if op=="edit-align" && !begin_alignment(mut s,"") {s.notice="Select two or more objects in Prepare."}
+        return
+    }
+    if op=="cancel-align" {
+        s.align=AlignDraft{}
+        s.notice="Kept original positions"
+        s.revision+=1
+        return
+    }
+    if s.align.target!=live_target(s) || s.align.step!=s.d.mark.number || !multi(s) ||
+        std.json.encode(s.group)!=std.json.encode(s.align.members) {
+        s.notice="Plate or selection changed. Cancel and select again."
+        return
+    }
+    if among(["orbit","pan","zoom"],op) {gesture(mut s.d.camera,a);s.revision+=1;return}
+    if among(desktop_views(),op) {
+        let _=desktop_action(mut s,a,false) ?? false
+        return
+    }
+    if op=="align-mode" && among(["left","center-x","right","front","center-y","back","space-x","space-y"],a.value) {
+        s.align.mode=a.value.clone()
+        refresh_alignment(mut s)
+        return
+    }
+    if op=="apply-align" {
+        if s.align.placed.is_empty() {
+            s.notice=if s.align.problem.is_empty() {"Choose an alignment first."} else {s.align.problem.clone()}
+            return
+        }
+        let value=alignment_request(s.align)
+        let draft=move s.align
+        s.align=AlignDraft{}
+        s.proposed=draft.proposed
+        let applied=desktop_action(mut s,LiveAction{action:"align-parts",value},false) ?? false
+        s.proposed=false
+        if !applied {
+            s.align=move draft
+            s.notice="Alignment unchanged. Check clearance and plate limits."
+        }
+        return
+    }
+    s.notice="Apply or cancel the alignment first."
+}
+
+fn alignment_keys(s:Workbench,mut v:ui.View<WindowAction>) {
+    if !s.align.pending {return}
+    v.key(.Escape,ui.Mods{},.Command("cancel-align",""))
+    if !s.align.placed.is_empty() {v.key(.Enter,ui.Mods{},.Command("apply-align",""))}
+}
+
+fn align_spacing(mode:str) -> bool {mode=="space-x" || mode=="space-y"}
+
+@derive(std.Json)
+struct AlignmentSpan {first:u64,last:u64,gaps:u64,gap_mm:f64}
+
+// Report edge gaps between the actual transformed bounds in each interval.
+// A pinned object in the middle ends one interval and starts the next.
+fn alignment_spans(t:AlignDraft) -> Vec<AlignmentSpan> {
+    let spans=Vec.new<AlignmentSpan>()
+    if t.placed.is_empty() || !align_spacing(t.mode) {return move spans}
+    let order=alignment_order(t.placed,t.members,t.mode=="space-x")
+    let start=0u64
+    for end in 1..order.len() {
+        let last=order[end]
+        if end+1<order.len() && !t.placed[last.number-1].item.arrange_fixed {continue}
+        let first=order[start]
+        let next=order[start+1]
+        let gap=next.center-first.center-0.5*(first.width+next.width)
+        spans.push(AlignmentSpan{first:first.number,last:last.number,gaps:end-start,gap_mm:gap})
+        start=end
+    }
+    move spans
+}
+
+fn alignment_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let t=s.align
+    let i=t.reference-1
+    let fixed=s.d.board.items[i].arrange_fixed
+    if t.proposed {caption(mut v,"proposal","AI proposal   ·   Review before applying",14.0,0x00783d)}
+    heading(mut v,"align-title","ALIGN   /   ${t.members.len()} OBJECTS")
+    if align_spacing(t.mode) {
+        caption(mut v,"ends","End objects and pins stay in place.",13.0)
+    } else {
+        let kind=if fixed {"Pinned reference"} else {"Reference"}
+        caption(mut v,"reference","$kind  #${t.reference}   ·   ${ellipsis(s.d.board.items[i].name,19)}",13.0,0x00783d)
+    }
+    v.row("align-x",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"axis","X",13.0,0xb22e17)
+        action_button(mut v,"align-mode","Left",t.mode=="left","left")
+        action_button(mut v,"align-mode","Center",t.mode=="center-x","center-x")
+        action_button(mut v,"align-mode","Right",t.mode=="right","right")
+        if t.members.len()>2 {action_button(mut v,"align-mode","Equal gaps",t.mode=="space-x","space-x")}
+    }
+    v.row("align-y",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"axis","Y",13.0,0x00783d)
+        action_button(mut v,"align-mode","Front",t.mode=="front","front")
+        action_button(mut v,"align-mode","Center",t.mode=="center-y","center-y")
+        action_button(mut v,"align-mode","Back",t.mode=="back","back")
+        if t.members.len()>2 {action_button(mut v,"align-mode","Equal gaps",t.mode=="space-y","space-y")}
+    }
+    if !t.problem.is_empty() {
+        caption(mut v,"why",t.problem,12.0,0xb22e17)
+    } else if t.mode.is_empty() {
+        caption(mut v,"how","Choose a position to preview on the plate.",13.0)
+        caption(mut v,"tip","Select a reference first or pin it for Arrange.",12.0)
+    } else {
+        caption(mut v,"guide","Orange marks the original centers.",12.0)
+    }
+    v.row("align-commit",ui.Box{gap:6.0}) {mut v =>
+        if !t.placed.is_empty() {action_button(mut v,"apply-align","Apply alignment",true)}
+        action_button(mut v,"cancel-align","Cancel")
+    }
+    if t.placed.is_empty() {return}
+    separator(mut v,"align-line")
+    for span in alignment_spans(t) {
+        let label="#${span.first} to #${span.last}     ${span.gaps} × ${mm3dp(span.gap_mm)} mm"
+        caption(mut v,"space-${span.first}",label,13.0,0x00783d)
+    }
+    heading(mut v,"targets","PREVIEW   /   CENTER POSITIONS IN MM")
+    for n in t.members {
+        let p=t.placed[n-1]
+        let q=s.d.plan.parts[n-1]
+        let moved=(q.center_x-p.center_x).abs().max((q.center_y-p.center_y).abs())>1e-7
+        let what=if p.item.arrange_fixed {"Pinned"} else if moved {"Move"} else {"Keep"}
+        let pos="X ${mm3dp(p.center_x)}    Y ${mm3dp(p.center_y)}"
+        caption(mut v,"align-$n","#$n    $what     $pos",13.0,if moved {0x00783du32} else {0x505d62u32})
+    }
+}
+
+// These marks are drawn on the bed in the native window only. Use the
+// same projection as the meshes, including reduced resolution while panning.
+fn alignment_overlay(mut c:Canvas,s:Workbench,cam:Viewport) {
+    let t=s.align
+    if t.reference==0 || t.reference>s.d.plan.parts.len() {return}
+    let unit=c.width.to_f64()/1440.0
+    let paper=0xffffffu32
+    let green=0x00954cu32
+    let orange=0xe66c13u32
+    let anchor=s.d.plan.parts[t.reference-1]
+    if !t.placed.is_empty() {
+        if !align_spacing(t.mode) {
+            let x=among(["left","center-x","right"],t.mode)
+            let side=if t.mode=="left" || t.mode=="front" { -0.5f64} else if t.mode=="right" || t.mode=="back" {0.5f64} else {0.0f64}
+            let edge=if x {anchor.center_x+side*anchor.size.x} else {anchor.center_y+side*anchor.size.y}
+            let low=s.d.job.bed
+            let high=0.0f64
+            for n in t.members {
+                let p=t.placed[n-1]
+                let at=if x {p.center_y} else {p.center_x}
+                let radius=if x {p.size.y*0.5} else {p.size.x*0.5}
+                low=low.min(at-radius-7.0)
+                high=high.max(at+radius+7.0)
+            }
+            let a=if x {screen_point(cam,edge,low)} else {screen_point(cam,low,edge)}
+            let b=if x {screen_point(cam,edge,high)} else {screen_point(cam,high,edge)}
+            stroke(mut c,a,b,5.0*unit,paper)
+            stroke(mut c,a,b,2.5*unit,green)
+        }
+        for n in t.members {
+            let p=s.d.plan.parts[n-1]
+            let q=t.placed[n-1]
+            if (p.center_x-q.center_x).abs().max((p.center_y-q.center_y).abs())<=1e-7 {continue}
+            let a=screen_point(cam,p.center_x,p.center_y)
+            let b=screen_point(cam,q.center_x,q.center_y)
+            stroke(mut c,a,b,4.0*unit,paper)
+            stroke(mut c,a,b,2.0*unit,orange)
+            stroke(mut c,a,a,15.0*unit,paper)
+            stroke(mut c,a,a,11.0*unit,orange)
+            stroke(mut c,b,b,13.0*unit,paper)
+            stroke(mut c,b,b,9.0*unit,green)
+        }
+    }
+    for n in t.members {
+        let p=s.d.plan.parts[n-1]
+        if !p.item.arrange_fixed && (n!=t.reference || align_spacing(t.mode)) {continue}
+        let at=screen_point(cam,p.center_x,p.center_y)
+        stroke(mut c,at,at,26.0*unit,paper)
+        stroke(mut c,at,at,21.0*unit,green)
+        stroke(mut c,at,at,10.0*unit,paper)
+    }
+}

@@ -1,0 +1,171 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct AlignmentRun {
+    pin:u64=1,ordered_parts:Vec<u64>=[2,1,3],front_mm:f64=98.0
+    moved:u64=2,gap_mm:f64=19.5,bridge_x_mm:f64=135.5
+    mcp_identical:bool,collision_rejected:bool,noop_rejected:bool
+    aligned_program_sha256:str,spaced_program_sha256:str,manual_program_sha256:str
+}
+
+@derive(std.Json)
+struct NativeAlignmentRun {
+    pinned_input_sha256:str,aligned_input_sha256:str,restored_input_sha256:str
+    spaced_input_sha256:str,reopened_input_sha256:str,reopened_program_sha256:str
+    wrong_order_rejected:bool,collision_rejected:bool,noop_rejected:bool,undo_steps:u64
+    preview_bridge_y_mm:f64,preview_preserved:bool
+}
+
+// The posts are 20 mm deep and the bridge is 10 mm deep. A common
+// front edge at 98 mm therefore requires different center coordinates.
+// There are 63 mm between the posts and a 24 mm wide bridge in the gap.
+fn alignment_geometry(rows:std.json.Value,live:bool,stage:str) -> bool {
+    if !pin_flags(rows,live,stage!="start") {return false}
+    if stage=="start" || stage=="pinned" {
+        return assembly_geometry(rows,live,false,[98.0,173.0,128.0],[108.0,117.0,153.0])
+    }
+    let x=if stage=="spaced" {135.5f64} else {128.0}
+    assembly_geometry(rows,live,false,[98.0,173.0,x],[108.0,108.0,103.0])
+}
+
+fn layout_plan(app:str,path:str,stage:str) -> bool needs {std.sys.Process} fails {std.sys.IoError} {
+    let reply=run(app,["plan",path.clone()])?
+    let clearance=field(reply.value,"clearance")
+    ready(reply) && yes(clearance,"available") && yes(clearance,"inside") &&
+        alignment_geometry(field(field(reply.value,"plan"),"parts"),false,stage)
+}
+
+fn alignment_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"align-start.3mf")
+    let aligned=std.path.join(dir,"aligned.3mf")
+    let spaced=std.path.join(dir,"spaced.3mf")
+    let control=std.path.join(dir,"align-manual.3mf")
+    let setup=r#"[{"action":"select","value":"2"},{"action":"transform","value":"x=173,y=117"}]"#
+    outcome.reason="Could not offset Locator before aligning to the pinned post."
+    if !ready(turn_export(app,std.path.join(dir,"turn-start.3mf"),setup,start)?) ||
+        !layout_plan(app,start,"start")? {return}
+
+    let front=r#"[{"action":"arrange-pin","value":"on:1"},{"action":"align-parts","value":"front,2,1,3"}]"#
+    let both=front.replace("]",r#",{"action":"align-parts","value":"space-x,2,1,3"}]"#)
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"align-start.3mf","plate_actions":STEPS,"output":"alignment-mcp.3mf"}}}"#
+    let remote=std.path.join(dir,"alignment-mcp.3mf")
+    for bad in [front.replace("front,","left,"),both.replace("space-x,","front,")] {
+        outcome.reason="An overlapping or unchanged alignment succeeded or left an output file."
+        let rejected=turn_export(app,start,bad,aligned)?
+        if rejected.code==0 || rejected.code>=254 || std.sys.Fs.exists(aligned)? ||
+            !plate_tool(app,dir,request.replace("STEPS",bad),true)?.is_object() || std.sys.Fs.exists(remote)? {return}
+    }
+    outcome.reason="Front alignment lost the pinned reference, an edge, source link or override."
+    if !ready(turn_export(app,start,front,aligned)?) || !layout_plan(app,aligned,"front")? {return}
+    let first=run(app,["check-project",aligned.clone(),"--plate","supertack"])?
+    if !ready(first) || !exact(first.value) || count(first.value,"layers")!=30 {return}
+    outcome.reason="Spacing the reopened plate did not leave 19.5 mm on both sides of the bridge."
+    let space=r#"[{"action":"align-parts","value":"space-x,2,1,3"}]"#
+    if !ready(turn_export(app,aligned,space,spaced)?) || !layout_plan(app,spaced,"spaced")? {return}
+    outcome.reason="The MCP sequence did not reproduce the reopened CLI layout byte for byte."
+    if !plate_tool(app,dir,request.replace("STEPS",both))?.is_object() ||
+        std.sys.Fs.read(spaced)?!=std.sys.Fs.read(remote)? {return}
+
+    outcome.reason="The independent absolute positions failed replay or clearance checks."
+    let manual=r#"[{"action":"select","value":"2"},{"action":"transform","value":"y=108"},{"action":"select","value":"3"},{"action":"transform","value":"x=135.5,y=103"}]"#
+    if !ready(turn_export(app,start,manual,control)?) {return}
+    let absolute=run(app,["check-project",move control,"--plate","supertack"])?
+    if !ready(absolute) || !exact(absolute.value) || count(absolute.value,"layers")!=30 {return}
+    checked(app,spaced,std.path.join(dir,"spaced.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The checked program disagreed with manual placement or spacing left the program unchanged."
+    if outcome.program_sha256!=text(absolute.value,"program_sha256") ||
+        outcome.program_sha256==text(first.value,"program_sha256") {return}
+    outcome.alignment=.Some(AlignmentRun{mcp_identical:true,collision_rejected:true,noop_rejected:true,
+        aligned_program_sha256:text(first.value,"program_sha256"),spaced_program_sha256:outcome.program_sha256.clone(),
+        manual_program_sha256:text(absolute.value,"program_sha256")})
+    if native {spawn_native(app,mut outcome,start,"align-parts")?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn live_alignment(peer:NativePeer,v:std.json.Value,stage:str) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if !yes(v,"ok") || !unchecked(v) || text(v,"mode")!="prepare" {return false}
+    let seen=edit(peer,v,"inspect","1")
+    let clearance=field(seen,"clearance")
+    yes(seen,"ok") && yes(clearance,"inside") && alignment_geometry(field(seen,"objects"),true,stage)
+}
+
+fn alignment_group(v:std.json.Value) -> bool {
+    yes(v,"ok") && count(v,"selected")==2 && field(v,"selected_parts").encode()=="[2,1,3]"
+}
+
+fn check_native_alignment(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let path=std.path.join(std.path.parent(project) ?? "","spaced.3mf")
+    let cli=run(app,["check-project",path.clone(),"--plate","supertack"])?
+    outcome.reason="CLI replay of the spaced assembly failed."
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="The first linked instance did not retain its pin and original position."
+    if !live_alignment(peer,initial,"start") || count(initial,"selected")!=1 {return}
+    let fixed=process_edit(peer,initial,"arrange-pin","on:1",0)
+    if !live_alignment(peer,fixed,"pinned") || count(fixed,"undo")!=1 {return}
+    outcome.reason="A wrong-order or overlapping alignment was accepted or changed the window."
+    let group=edit(peer,fixed,"select-parts","2,1,3")
+    if !alignment_group(group) || text(group,"input_sha256")!=text(fixed,"input_sha256") ||
+        !pin_refusal(peer,group,"align-parts","front,1,2,3") ||
+        !pin_refusal(peer,group,"align-parts","left,2,1,3") {return}
+    outcome.reason="The first pin did not anchor the front edges, or a repeated alignment changed history."
+    let front=process_edit(peer,group,"align-parts","front,2,1,3",0)
+    if !alignment_group(front) || !live_alignment(peer,front,"front") || count(front,"undo")!=2 ||
+        !pin_refusal(peer,front,"align-parts","front,2,1,3") {return}
+    outcome.reason="One Undo did not restore the pinned assembly."
+    let restored=edit(peer,front,"undo")
+    if !live_alignment(peer,restored,"pinned") || text(restored,"input_sha256")!=text(fixed,"input_sha256") ||
+        count(restored,"undo")!=1 || count(restored,"redo")!=1 {return}
+    outcome.reason="Redo or spacing lost the original selection geometry."
+    let redo=edit(peer,restored,"redo")
+    if !live_alignment(peer,redo,"front") || text(redo,"input_sha256")!=text(front,"input_sha256") {return}
+    let selected=edit(peer,redo,"select-parts","2,1,3")
+    if !alignment_group(selected) {return}
+    let spaced=process_edit(peer,selected,"align-parts","space-x,2,1,3",0)
+    if !alignment_group(spaced) || !live_alignment(peer,spaced,"spaced") || count(spaced,"undo")!=3 {return}
+    outcome.reason="The live alignment and spacing did not reproduce the CLI program and findings."
+    let current=replay_layers(peer,spaced,30,mut outcome)
+    if !yes(inspect_cli_match(peer,current,cli.value),"ok") {return}
+    outcome.reason="Undo through spacing, alignment and the pin did not restore the clean document."
+    for stage in ["front","pinned","start"] {
+        let undo=edit(peer,current,"undo")
+        if !live_alignment(peer,undo,stage) {return}
+        current=move undo
+    }
+    if text(current,"input_sha256")!=text(initial,"input_sha256") || field(current,"dirty").as_bool()!=.Some(false) {return}
+    outcome.reason="Opening the saved layout changed the pin, centers, settings or checked program."
+    let opened=wait_open(peer,start_open(peer,current,"open",path))
+    if !live_alignment(peer,opened,"spaced") || text(opened,"input_sha256")!=text(spaced,"input_sha256") {return}
+    let verified=replay_layers(peer,opened,30,mut outcome)
+    if !yes(inspect_cli_match(peer,verified,cli.value),"ok") {return}
+    outcome.reason="The live proposal failed to stage a new target separately from the unchanged bridge."
+    let prepare=edit(peer,verified,"prepare")
+    if !live_alignment(peer,prepare,"spaced") {return}
+    let again=edit(peer,prepare,"select-parts","2,1,3")
+    if !alignment_group(again) {return}
+    let draft=edit(peer,again,"preview-align-parts","back,2,1,3")
+    if !alignment_group(draft) || count(draft,"revision")!=count(again,"revision")+1 ||
+        text(draft,"input_sha256")!=text(again,"input_sha256") || field(draft,"dirty").as_bool()!=.Some(false) ||
+        field(draft,"undo").as_u64()!=.Some(0) {return}
+    let page=edit(peer,draft,"inspect","1")
+    let targets=field(page,"alignment_targets")
+    let bridge=targets.at(2) ?? .Null
+    if !yes(page,"ok") || !yes(page,"alignment_pending") || !yes(page,"alignment_proposed") ||
+        count(page,"alignment_reference")!=1 || text(page,"alignment_mode")!="back" || targets.len()!=3 ||
+        count(bridge,"number")!=3 || measure(bridge,"center_y_mm")!=113.0 ||
+        !alignment_geometry(field(page,"objects"),true,"spaced") ||
+        !pin_refusal(peer,draft,"align-parts","back,2,1,3") {return}
+    outcome.native_alignment=.Some(NativeAlignmentRun{pinned_input_sha256:text(fixed,"input_sha256"),
+        aligned_input_sha256:text(front,"input_sha256"),restored_input_sha256:text(restored,"input_sha256"),
+        spaced_input_sha256:text(spaced,"input_sha256"),reopened_input_sha256:text(opened,"input_sha256"),
+        reopened_program_sha256:text(verified,"program_sha256"),wrong_order_rejected:true,collision_rejected:true,
+        noop_rejected:true,preview_preserved:true,
+        preview_bridge_y_mm:measure(bridge,"center_y_mm"),undo_steps:count(front,"undo")-count(fixed,"undo")})
+    outcome.reason=""
+    outcome.status="passed"
+}

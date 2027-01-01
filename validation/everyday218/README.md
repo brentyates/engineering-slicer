@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 264 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 265 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v38`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eighteen fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v39`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus nineteen fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -31,12 +31,21 @@ The runner reports one JSON record with corpus version `everyday218/v38`. Per-ca
 | Studio conversion diagnostics | List skipped settings and unsupported source features before import. Refuse the blocked archive without writing either output. Check the other conversion against the unmodified plate. |
 | Second wall on a tapered spur | Distinguish five covered inner-wall markers from six gaps on the narrower control. Preserve both Build 262 program digests through the CLI and MCP. |
 | Pinned post | Keep one linked post in place while arranging the other two parts. Reject an impossible gap, allow explicit movement and reproduce the checked layout after reopening. |
+| Align and space | Align two free parts against a pinned post, then space the assembly. Match independent absolute placement, clearance, program, archive replay and MCP bytes. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs and pinned posts.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts and alignment.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Align against a pinned post
+
+The [alignment case](alignment.blood) moves Locator to (173, 117) mm and pins the first post at (98, 108) mm. The bridge starts at (128, 153) mm. With objects selected in order 2, 1, 3, try `align-parts` with `front,2,1,3`. The first pin takes precedence over the first selection. Both 20 mm deep posts should now sit at Y = 108 mm. The 10 mm deep bridge should sit at Y = 103 mm, sharing their front edge at Y = 98 mm.
+
+Read `cases[40].alignment` for the checked programs. After reopening the aligned project, `space-x,2,1,3` should leave both posts in place and center the 24 mm wide bridge at X = 135.5 mm. Each edge gap is 19.5 mm. The runner checks clearance, links and process overrides. It compares the saved 3MF byte for byte with a single MCP sequence and checks the program against independent absolute placements. Aligning left would overlap the posts. A repeated front alignment would change nothing. Both must fail without a partial file.
+
+With `--native`, inspect `cases[40].native_alignment`. The running app must reject reversed selection order, a collision and a repeated alignment without altering history. One Undo must restore the pinned layout. Redo and spacing must match the CLI after slicing, checking and reopening. A final `preview-align-parts` proposal for the back edges should stage the bridge at Y = 113 mm while the saved center remains at Y = 103 mm. The pending proposal must prevent a direct AI edit.
 
 ## Pin one linked post
 
@@ -253,13 +262,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening twenty-nine isolated native windows in sequence with the compiled slicer from Build 264 or later.
+On a logged-in Mac, opt in to opening thirty isolated native windows in sequence with the compiled slicer from Build 265 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops) and [pinned post](#pin-one-linked-post) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post) and [alignment](#align-against-a-pinned-post) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -475,4 +484,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 40 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seventeen passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 41 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eighteen passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.

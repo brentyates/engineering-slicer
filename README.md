@@ -269,7 +269,7 @@ To make an opposite-hand part, clone the original and select the copy. Choose **
 
 For several objects, ⌘-click the members first. X and Y mirror their layout around the center of the selection bounds. Z keeps every base on the plate. Unselected copies stay as they were. Check the first layer and supports again, especially after Z. Try the [linked elbow example](validation/everyday218/README.md#mirror-one-linked-elbow).
 
-**Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
+**Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. The layout commands under Objects apply to the whole plate. Use **Align** above the bed to edit a selection. Each operation takes one undo step.
 
 For **Lay on face**, select a part and press **F**. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
 
@@ -282,6 +282,16 @@ In Prepare, select a part and choose **Cut**. Enter the height above the bed and
 **Check cut** slices a copy. **Compare flips** tries each way the selected pieces can sit on the bed. Choose a row and use **Preview placement** to inspect it. Review the dimensions, bed faces and warnings. **Apply cut** changes only the selected copy. Slice and check the new plate. One Undo restores the original. [Try the split rail](validation/split217/README.md).
 
 When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
+
+### Align selected objects
+
+In **Prepare**, select a reference, then Command-click the other objects or use the checkboxes in **Objects**. Click **Align** above the bed or right-click the selection and choose **Align and distribute…**. If a selected part is [pinned for Arrange](#keep-parts-in-place-during-arrange), it becomes the reference even when selected later. With several pins, all must already agree on the chosen edge or center.
+
+* To line up the ends of parts of different depths, choose **Y → Front**. **Y → Center** lines up their centers instead. Left and right use X. Front and back use Y. Camera rotation leaves these axes unchanged.
+* To even out the gaps between three or more parts, choose **Equal gaps** along X or Y. Each end stays put. A pinned object between the ends divides the row into spans, each with its own measured gap. Spacing uses the outside dimensions of each part on that axis.
+* Orange dots show the old centers. The green guide marks the matching edge or centerline. Check the proposed coordinates in the sidebar. Press Return to apply or Escape to cancel. If the layout conflicts with a neighbor or the plate boundary, choose another option. Undo reverses the entire alignment.
+
+This works on standard single-spool X1C plates. [Try it with two linked posts and a bridge](validation/everyday218/README.md#align-against-a-pinned-post) or [propose an alignment in the running app](LIVE.md#align-or-space-selected-objects).
 
 ### Keep parts in place during Arrange
 

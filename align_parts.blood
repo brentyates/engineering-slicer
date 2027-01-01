@@ -1,0 +1,163 @@
+namespace engineering_slicer
+
+// One-based numbers preserve selection order. The longest request is
+// "center-x" followed by a comma and each of the 64 object numbers.
+fn parse_alignment(value:str,count:u64) -> Vec<u64> fails {std.Malformed} {
+    if value.len()>191 {fail std.Malformed{at:0}}
+    let fields=value.split(",")
+    if fields.len()<3 || !among(["left","center-x","right","front","center-y","back","space-x","space-y"],fields[0]) {
+        fail std.Malformed{at:0}
+    }
+    let numbers=parse_group(value[fields[0].len()+1..],count)?
+    if numbers.len()<2 {fail std.Malformed{at:0}}
+    move numbers
+}
+
+fn align_reference(d:Desk,numbers:Vec<u64>) -> u64 {
+    for n in numbers {if d.board.items[n-1].arrange_fixed {return n}}
+    if numbers.is_empty() {0u64} else {numbers[0]}
+}
+
+// Sort on the chosen plate axis, independent of selection order and
+// camera orientation. Pins subdivide the span into independent intervals.
+// All widths are measured after scale and rotation.
+fn alignment_order(parts:Vec<Placement>,numbers:Vec<u64>,x:bool) -> Vec<LayoutEntry> {
+    let order=Vec.new<LayoutEntry>()
+    for n in numbers {
+        let p=parts[n-1]
+        order.push(LayoutEntry{number:n,center:if x {p.center_x} else {p.center_y},width:if x {p.size.x} else {p.size.y}})
+    }
+    order.sort_by {a,b=>if a.center==b.center {a.number.cmp(b.number)} else {a.center.cmp(b.center)}}
+    move order
+}
+
+fn space_members(mut parts:Vec<Placement>,numbers:Vec<u64>,x:bool,clearance:f64) -> str {
+    if numbers.len()<3 {return "Select at least three objects to space them."}
+    let order=alignment_order(parts,numbers,x)
+    let start=0u64
+    for end in 1..order.len() {
+        let b=order[end]
+        if end+1<order.len() && !parts[b.number-1].item.arrange_fixed {continue}
+        let a=order[start]
+        let edge=a.center+0.5*a.width
+        let free=b.center-0.5*b.width-edge
+        for j in start+1..end {free-=order[j].width}
+        let gap=free/(end-start).to_f64()
+        if gap+1e-7<clearance {return "Too little space between #${a.number} and #${b.number} for a ${mm3dp(clearance)} mm gap."}
+        for j in start+1..end {
+            let row=order[j]
+            let center=edge+gap+0.5*row.width
+            if x {parts[row.number-1].center_x=center} else {parts[row.number-1].center_y=center}
+            edge=center+0.5*row.width
+        }
+        start=end
+    }
+    ""
+}
+
+fn align_members(d:Desk,mut parts:Vec<Placement>,numbers:Vec<u64>,mode:str) -> str {
+    let x=among(["left","center-x","right","space-x"],mode)
+    if mode=="space-x" || mode=="space-y" {
+        return space_members(mut parts,numbers,x,layout_clearance(d.job))
+    }
+    let reference=align_reference(d,numbers)
+    let anchor=parts[reference-1].clone()
+    let side=if mode=="left" || mode=="front" { -0.5f64} else if mode=="right" || mode=="back" {0.5f64} else {0.0f64}
+    for n in numbers {
+        if n==reference {continue}
+        let p=parts[n-1]
+        let center=if x {anchor.center_x+side*(anchor.size.x-p.size.x)} else {anchor.center_y+side*(anchor.size.y-p.size.y)}
+        if p.item.arrange_fixed {
+            let prior=if x {p.center_x} else {p.center_y}
+            if (center-prior).abs()>1e-7 {return "Pinned #$reference and #$n conflict. Unpin one to align."}
+        } else if x {parts[n-1].center_x=center} else {parts[n-1].center_y=center}
+    }
+    ""
+}
+
+// Only centers change. Retain the original offsets of every other part,
+// including imported objects positioned relative to their mesh center.
+fn alignment_positions(d:Desk,numbers:Vec<u64>,mode:str) -> (Vec<Placement>,str) {
+    let parts=d.plan.parts.clone()
+    let issue=align_members(d,mut parts,numbers,mode)
+    if !issue.is_empty() {return ([],move issue)}
+    let changed=false
+    for n in numbers {
+        let i=n-1
+        let dx=parts[i].center_x-d.plan.parts[i].center_x
+        let dy=parts[i].center_y-d.plan.parts[i].center_y
+        if dx.abs().max(dy.abs())<=1e-7 {
+            parts[i].center_x=d.plan.parts[i].center_x
+            parts[i].center_y=d.plan.parts[i].center_y
+            continue
+        }
+        changed=true
+        parts[i].translation.x+=dx
+        parts[i].translation.y+=dy
+        parts[i].item.dx+=dx
+        parts[i].item.dy+=dy
+    }
+    if !changed {return (move parts,"The selected objects already have these positions.")}
+    (move parts,"")
+}
+
+fn aligned_centers(d:Desk,numbers:Vec<u64>,mode:str) -> Vec<Placement> {
+    let (parts,_)=alignment_positions(d,numbers,mode)
+    move parts
+}
+
+fn alignment_issue(d:Desk,parts:Vec<Placement>) -> str {
+    let bed=pack_bed(d,2.0)
+    for i in 0..parts.len() {
+        let p=parts[i]
+        let box=nest_box(p,p.center_x,p.center_y,0.0)
+        if box.left<bed.cut.x && box.front<bed.cut.y {return "Part ${i+1} would enter the front cutter area."}
+        if box.left<bed.box.left || box.right>bed.box.right || box.front<bed.box.front || box.back>bed.box.back {
+            return "Part ${i+1} would leave the printable area."
+        }
+        // The committed plan already cleared every stationary pair.
+        let moved=p.center_x!=d.plan.parts[i].center_x || p.center_y!=d.plan.parts[i].center_y
+        for j in 0..i {
+            let q=parts[j]
+            if !moved && q.center_x==d.plan.parts[j].center_x && q.center_y==d.plan.parts[j].center_y {continue}
+            if placement_conflict(d.board.assets,d.job,p,q,p.center_x,p.center_y,true) {
+                return "Parts ${j+1} and ${i+1} would be too close."
+            }
+        }
+    }
+    ""
+}
+
+fn alignment_failure(d:Desk,value:str) -> str {
+    let numbers=parse_alignment(value,d.board.items.len()) ?? []
+    if numbers.len()<2 || d.plan.parts.len()!=d.board.items.len() {return "Select at least two distinct objects."}
+    if !pack_available(d) || cut_preview_visible(d) {return "Use a single-spool X1C plate in Prepare."}
+    let (parts,issue)=alignment_positions(d,numbers,value.split(",")[0])
+    if !issue.is_empty() {return move issue}
+    alignment_issue(d,parts)
+}
+
+fn align_selected(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !alignment_failure(d,value).is_empty() {return false}
+    let numbers=parse_alignment(value,d.board.items.len())?
+    let mode=value.split(",")[0]
+    let parts=aligned_centers(d,numbers,mode)
+    let state=snapshot(d)
+    state.active=numbers[0]-1
+    state.job.intent.review.confirmed=false
+    for n in numbers {
+        state.items[n-1].dx=parts[n-1].item.dx
+        state.items[n-1].dy=parts[n-1].item.dy
+    }
+    let plan=arrange(d.board.assets,state.items,state.job) ?? {return false}
+    if !inspect_print_area(plan,state.job,false).inside {return false}
+    for i in 0..parts.len() {
+        let p=plan.parts[i]
+        let q=parts[i]
+        if p.axis!=q.axis || (p.center_x-q.center_x).abs().max((p.center_y-q.center_y).abs())>1e-7 {return false}
+    }
+    let label=if mode=="space-x" {"Equal X gaps"} else if mode=="space-y" {"Equal Y gaps"}
+        else {"Aligned to #${align_reference(d,numbers)}   ·   $mode"}
+    commit_change(mut d,move state,move plan,"$label   ·   ${numbers.len()} objects",true)
+    true
+}
