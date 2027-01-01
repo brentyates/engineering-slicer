@@ -1,0 +1,156 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SupportPlacementRun {
+    baseline_sha256:str,clipped_layers:u64,layer:u64,removed_mm2:f64
+    mixed_planes:u64=0,mixed_bed_mm:f64=0.0,mixed_removed_mm2:f64=0.0
+    ledge_sha256:str,ledge_planes:u64,ledge_moves:u64,ledge_bed_mm:f64
+    mcp_identical:bool,native_undo_sha256:Option<str>=.None
+}
+
+// Check both directions. A global support-off switch would pass the short
+// floor check but lose all the bed-supported lines under the ledge.
+fn support_placement_case(app:str,dir:str,native:bool,step:Case,ledge:Case,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"support-step.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/support-step.obj")?)?
+    let report=SupportPlacementRun{baseline_sha256:step.program_sha256.clone(),clipped_layers:0,layer:0,removed_mm2:0.0,
+        ledge_sha256:"",ledge_planes:0,ledge_moves:0,ledge_bed_mm:0.0,mcp_identical:false}
+    // Shorten only the floor. This time a bed tower and a shelf share
+    // the same part and height, so counting support planes is insufficient.
+    let raw=std.bytes.Bytes.new()
+    raw.push_bytes(std.sys.Fs.read(input)?)
+    let mixed=std.path.join(dir,"partial-floor.obj")
+    let source=raw.to_str() ?? ""
+    std.sys.Fs.write_atomic(mixed,source.replace("v 15.5 ","v 10 "))?
+    for name in ["step","ledge","mixed"] {
+        let floor=name=="step"
+        let project=std.path.join(dir,"plate-$name.3mf")
+        let archive=std.path.join(dir,"plate-$name.gcode.3mf")
+        let args=options("export",if floor {input.clone()} else if name=="mixed" {mixed.clone()} else {"examples/ledge.obj"})
+        for word in ["--support","--support-plate-only","true","-o"] {args.push(word.clone())}
+        args.push(project.clone())
+        outcome.reason="The $name lost the build plate restriction or disabled support after reopening."
+        if !ready(run(app,move args)?) {return}
+        let est=run(app,["estimate",project.clone(),"--plate","supertack"])?
+        let settings=field(est.value,"settings")
+        if !ready(est) || !yes(settings,"support") || !yes(settings,"support_plate_only") || yes(settings,"experimental") {return}
+        let candidate=Case{name:name.clone()}
+        checked(app,project,archive,mut candidate)?
+        if candidate.status!="passed" {outcome.reason="$name · ${candidate.reason}";return}
+        let .Some(replay)=candidate.replay else {return}
+        let inspect=run(app,["inspect",archive.clone(),"--x1c-audit","true","--support-gap-mm","0.0"])?
+        let support=field(inspect.value,"support_audit")
+        let stats=field(est.value,"stats")
+        let audit=audit_record(stats,inspect.value)
+        outcome.reason="Expected checked $name motion with no elevated support start."
+        if !ready(inspect) || !motion_matches(inspect.value,replay,candidate.program_sha256,if name=="ledge" {180u64} else {40u64}) ||
+            !yes(support,"checked") || field(support,"separate_planes").as_u64()!=.Some(0) ||
+            field(field(support,"landing"),"restarts").as_u64()!=.Some(0) {return}
+        if name=="mixed" {
+            let clipped=field(stats,"plate_support")
+            outcome.reason="Keep the bed half of the support on all 29 layers, removing only the projection above the shelf."
+            if candidate.program_sha256!="C5E9B8C72723738B8B63CD66960E842EA11BE92EA9A10C561C7C7E5E67F909EE" ||
+                audit.support_planes!=29 || count(support,"pairs")!=28 || measure(support,"miss_mm")!=0.0 ||
+                (measure(support,"bed_mm")-54.66).abs()>0.001 || count(clipped,"clipped_layers")!=19 ||
+                count(clipped,"layer")!=11 || (measure(clipped,"removed_mm2")-60.0).abs()>0.001 {return}
+            report.mixed_planes=audit.support_planes
+            report.mixed_bed_mm=measure(support,"bed_mm")
+            report.mixed_removed_mm2=measure(clipped,"removed_mm2")
+            continue
+        }
+        if !floor {
+            let .Some(original)=ledge.audit else {return}
+            outcome.reason="The bed-supported ledge must keep its original program through layer 159."
+            if candidate.program_sha256!=ledge.program_sha256 || audit.support_moves!=original.support_moves ||
+                audit.first_support_layer!=1 || audit.last_support_layer!=159 || audit.support_planes!=original.support_planes ||
+                count(support,"pairs")!=158 || measure(support,"bed_mm")<=0.0 || audit.support_moves==0 ||
+                count(field(inspect.value,"first_layer"),"support_moves")==0 {return}
+            report.ledge_sha256=candidate.program_sha256.clone()
+            report.ledge_planes=audit.support_planes
+            report.ledge_moves=audit.support_moves
+            report.ledge_bed_mm=measure(support,"bed_mm")
+            continue
+        }
+        outcome.reason="The short floor should lose all support paths while retaining the enabled setting."
+        if candidate.program_sha256==step.program_sha256 || field(stats,"support_layers").as_u64()!=.Some(0) ||
+            field(support,"planes").as_u64()!=.Some(0) || audit.support_moves!=0 || measure(support,"bed_mm")!=0.0 {return}
+        let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+        let placement=field(cli.value,"plate_support")
+        let findings=field(field(cli.value,"review"),"findings")
+        let row=warning(findings,"support-placement")
+        outcome.reason="Flag the missing support on the step at layer 11 and identify all 19 affected layers."
+        if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=candidate.program_sha256 ||
+            !yes(placement,"enabled") || count(placement,"clipped_layers")!=19 || count(placement,"part")!=1 ||
+            count(placement,"layer")!=11 || (measure(placement,"removed_mm2")-115.8).abs()>0.001 ||
+            text(row,"title")!="No support left" || count(row,"layer")!=11 || count(row,"part")!=1 || count(row,"count")!=19 ||
+            field(row,"deposit").as_u64()!=.Some(0) || measure(row,"measured")!=measure(placement,"removed_mm2") {return}
+        outcome.reason="CLI and MCP disagreed on the restricted step project, program or warning."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"support-step.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"support":true,"support_plate_only":true,"output":"plate-step-mcp.3mf"}}}"#
+        if !plate_tool(app,dir,request)?.is_object() ||
+            std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"plate-step-mcp.3mf"))? {return}
+        let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"plate-step-mcp.3mf","plate":"supertack"}}}"#)?
+        if !exact(remote) || text(remote,"program_sha256")!=candidate.program_sha256 ||
+            field(remote,"plate_support").encode()!=placement.encode() ||
+            field(remote,"review").encode()!=field(cli.value,"review").encode() {return}
+        report.clipped_layers=count(placement,"clipped_layers")
+        report.layer=count(placement,"layer")
+        report.removed_mm2=measure(placement,"removed_mm2")
+        report.mcp_identical=true
+        outcome.program_sha256=candidate.program_sha256.clone()
+        outcome.archive_sha256=candidate.archive_sha256.clone()
+        outcome.replay=.Some(replay)
+        outcome.audit=.Some(move audit)
+    }
+    outcome.support_placement=.Some(move report)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"support-step.3mf"),"support-placement")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_support_placement(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.support_placement.clone() else {return}
+    outcome.reason="The native step should start with normal support permitted on the model."
+    let prior=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let base=replay_layers(peer,initial,40,mut outcome)
+    if !ready(prior) || !exact(prior.value) || text(base,"program_sha256")!=report.baseline_sha256 ||
+        field(field(base,"normal_support"),"plate_only").as_bool()!=.Some(false) ||
+        !yes(inspect_cli_match(peer,base,prior.value),"ok") {return}
+    outcome.reason="On build plate only must be a single undoable support edit and clear the previous check."
+    let prepare=edit(peer,base,"prepare")
+    let changed=edit(peer,prepare,"adhesion","support-plate-only=on")
+    if !yes(prepare,"ok") || !yes(changed,"ok") || !unchecked(changed) || !yes(changed,"supports") ||
+        !yes(field(changed,"normal_support"),"plate_only") || count(changed,"undo")!=1 || !yes(changed,"dirty") ||
+        count(changed,"revision")!=count(prepare,"revision")+1 || text(changed,"target")!=text(initial,"target") ||
+        text(changed,"input_sha256")==text(initial,"input_sha256") {return}
+    let changes=process_page(peer,changed,1)
+    if !yes(changes,"ok") || !change_row(field(changes,"choice_changes"),"support-plate-only","Off","On") {return}
+    outcome.reason="Native preview and CLI must agree on the restricted step, including the missing support warning."
+    let path=std.path.join(std.path.parent(project) ?? "","plate-step.3mf")
+    let cli=run(app,["check-project",path,"--plate","supertack"])?
+    let current=replay_layers(peer,changed,40,mut outcome)
+    if !ready(cli) || !exact(cli.value) || text(current,"program_sha256")!=outcome.program_sha256 ||
+        !yes(field(current,"normal_support"),"plate_only") || !yes(inspect_cli_match(peer,current,cli.value),"ok") {return}
+    outcome.reason="Show must locate the omitted support layer with the floor visible and no fabricated move."
+    let focus=edit(peer,current,"review-focus","support-placement")
+    if !same_review(current,focus,count(current,"revision")+1,report.layer,0) ||
+        text(focus,"review_focus")!="support-placement" || count(focus,"selected")!=1 {return}
+    let view=inspect_range(peer,focus,report.layer-1)
+    if !yes(view,"ok") || field(view,"plate_support").encode()!=field(cli.value,"plate_support").encode() {return}
+    outcome.reason="The placement warning must reveal On build plate only and preserve the checked layer."
+    let shown=edit(peer,focus,"review-setting","support-placement")
+    if !same_review(current,shown,count(current,"revision")+2,report.layer,0) ||
+        text(shown,"review_setting")!="support-plate-only" || text(shown,"review_focus")!="support-placement" {return}
+    outcome.reason="Undo must restore the default placement, the original step program and its support start."
+    let undo=edit(peer,shown,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || field(undo,"dirty").as_bool()!=.Some(false) || count(undo,"redo")!=1 ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || !yes(process_page(peer,undo,0),"ok") ||
+        field(field(undo,"normal_support"),"plate_only").as_bool()!=.Some(false) {return}
+    let restored=replay_layers(peer,undo,40,mut outcome)
+    if !yes(inspect_cli_match(peer,restored,prior.value),"ok") {return}
+    report.native_undo_sha256=.Some(text(restored,"program_sha256"))
+    outcome.support_placement=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

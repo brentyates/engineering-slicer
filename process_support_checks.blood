@@ -117,3 +117,102 @@ test "support preset migration, validation and undo preserve explicit and automa
         assert rejected.is_none()
     }
 }
+
+test "plate only placement supports search, inspect, combined edits, reset and history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/support-step.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let key="support-plate-only"
+        let hits=process_results(s.d.job,"build plate only")
+        assert hits.len()==1 && hits[0].key==key && hits[0].tab==3 && hits[0].value=="Off"
+        for bad in ["support-plate-only=1","support-plate-only=true","support-plate-only=off,support-plate-only=on"] {
+            assert !valid_adhesion(bad) && !set_adhesion(mut s.d,bad)?
+        }
+        assert !s.d.job.support && s.d.undo.is_empty()
+        let batch="supports=on,support-plate-only=on"
+        assert desktop_action(mut s,LiveAction{action:"adhesion",value:batch.clone(),revision:s.revision},true)?
+        assert s.process_tab==3 && s.reveal_key==key && s.d.undo.len()==1
+        assert live_summary(s).normal_support.plate_only && adhesion_settings(s.d.job).support_plate_only
+        assert live_summary(s).normal_support.enabled && changed_choices(s).len()==2
+        assert !set_adhesion(mut s.d,batch)?
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:key.clone(),revision:s.revision},true)?
+        assert s.d.job.support && !s.d.job.support_plate_only && s.d.undo.len()==2
+        history(mut s.d,true)?
+        assert s.d.job.support && s.d.job.support_plate_only
+        history(mut s.d,true)?
+        assert !s.d.job.support && !s.d.job.support_plate_only
+        history(mut s.d,false)?
+        assert s.d.job.support && s.d.job.support_plate_only
+        assert set_adhesion(mut s.d,"supports=off")?
+        assert !s.d.job.support && s.d.job.support_plate_only
+        let other=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","textured-pei"])?)?
+        assert process_results(other.job,"build plate only").is_empty()
+        assert !set_adhesion(mut other,batch)? && !other.job.support && other.undo.is_empty()
+    }
+}
+
+test "plate only placement toggles in the compact native Support panel" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/support-step.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support"])?)?}
+        capture_process(mut s,"Opened plate")
+        let scene=ui.Scene.open<WindowAction>(841,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        let row=panel.child("row-support-plate-only")
+        window_command(mut s,LiveAction{action:"process-pick",value:"support-plate-only"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(b)=scene.rect_of(row.child("-adhesion-support-plate-only=on")) else {assert false;return}
+        assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1
+        let change=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,change)
+        assert s.d.job.support_plate_only && s.d.job.support && global_change_count(s)==1
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let reset=row.child("-reset-setting-support-plate-only")
+        assert scene.rect_of(reset).is_some()
+        scene.input(mut s,.Focus{id:reset})
+        scene.input(mut s,.Key{key:.Enter})
+        assert s.events.len()==1 && s.events[0].action=="reset-setting"
+        let back=s.events[0].clone()
+        window_command(mut s,back)
+        assert !s.d.job.support_plate_only && s.d.undo.len()==2 && global_change_count(s)==0
+    }
+}
+
+test "plate only placement upgrades v2 presets on save and rejects missing or out of version fields" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("placement-recipes")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let file=std.path.join(root.path(),"process-presets.json")
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        let legacy=r#"{"version":2,"entries":[{"slot":1,"layer_mm":0.2,"walls":2,"density":0.15,"pattern":"grid","top":4,"bottom":3,"supports":true,"support_angle":55,"support_top_gap":0.4,"support_xy_gap":0.5,"support_spacing":2.5}]}"#
+        std.sys.Fs.write_atomic(file,legacy)?
+        let shelf=read_recipes(root.path())?
+        assert !shelf.entries[0].support_plate_only && std.sys.Fs.read_text(file)?==legacy
+        let tuned=d.job.clone()
+        tuned.support_plate_only=true
+        tuned.support=true
+        assert change_recipes(mut shelf,root.path(),tuned,2,false)?
+        let current=std.sys.Fs.read_text(file)?
+        assert current.contains(r#""version":3"#)
+        let saved=read_recipes(root.path())?
+        assert apply_recipe(mut d,saved,"2")? && d.job.support_plate_only && d.job.support
+        assert apply_recipe(mut d,saved,"1")? && !d.job.support_plate_only && d.job.support_angle==55.0
+        history(mut d,true)?
+        assert d.job.support_plate_only && d.job.support_angle==0.0
+        for bad in [legacy.replace(r#""version":2"#,r#""version":3"#),current.replace(r#""version":3"#,r#""version":2"#)] {
+            std.sys.Fs.write_atomic(file,bad)?
+            let rejected:Option<RecipeShelf>=try read_recipes(root.path())
+            assert rejected.is_none()
+        }
+    }
+}

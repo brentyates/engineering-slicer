@@ -44,7 +44,7 @@ For a checked plate with elevated support starts, read `support.start` in `check
 
 To inspect a finding in the window, read the current target and revision. Choose an ID from the result with a positive layer. Send a live step such as `{"action":"review-focus","value":"support"}`. Inspect again for `state.review_focus`, the layer range and `deposit_detail`. Focusing resets path filters and shows the relevant material, including the previous layer for wall and support contact. A wipe is a retraction and has no positive extrusion number. The tip view marks a skipped section above the last deposited layer. The command only changes the view. A new edit, project or slice invalidates earlier findings. Always repeat inspection after a check.
 
-Use `{"action":"review-setting","value":"flow"}` to reveal the Speed controls. The IDs `wipe`, `support`, `support-separate`, `walls` and `tip` also have Process destinations. Use IDs from current findings only. Read `state.review_setting` for the displayed setting key. A navigation step advances the live revision and preserves the checked input, selected move and undo history.
+Use `{"action":"review-setting","value":"flow"}` to reveal the Speed controls. The IDs `wipe`, `support`, `support-separate`, `support-placement`, `walls` and `tip` also have Process destinations. Use IDs from current findings only. Read `state.review_setting` for the displayed setting key. A navigation step advances the live revision and preserves the checked input, selected move and undo history.
 
 On the standard X1C SuperTack setup in Prepare, use `{"action":"motion-limit","value":"flow=on"}` or `wipe=on` to enable an individual cap. Use `flow=off` or `wipe=off` to disable one. Requests for the current value are refused. Check `limit_flow` and `limit_wipes` in inspection first. In Preview, `apply-motion-limits` still enables both and rechecks when `can_apply_limits` is true.
 
@@ -510,7 +510,11 @@ Use `spool-color` on ordinary editable single-spool projects. Protected imports 
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` contains 23 numbers with ranges and seven choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` contains 23 numbers with ranges and eight choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+
+For **On build plate only**, send `{"action":"adhesion","value":"supports=on,support-plate-only=on"}` as one revision-checked edit. To leave Enable support unchanged send just `support-plate-only=on` or `support-plate-only=off`. Use `reset-setting support-plate-only` for the current reference. Read `state.normal_support.plate_only` for the saved switch and `state.normal_support.enabled` for support generation. The CLI accepts `--support --support-plate-only true` and headless MCP accepts `"support":true,"support_plate_only":true`.
+
+Read `plate_support` after slicing or in `check_project`. When enabled, `clipped_layers` counts affected part and layer combinations. `removed_mm2` is the largest single loss of planned support area. After checking, `review-focus support-placement` locates that layer and highlights the omitted footprint. The missing support has no deposit ordinal. Use `review-setting support-placement` to reveal the switch. Check `support_layers` before interpreting fewer gap warnings. A plate with zero supports cannot produce a paired gap reading.
 
 For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for availability, enabled state, effective angle, actual gap in layers and mm, XY clearance and line pitches. The raw numeric fields in `process_fields` use zero for Auto. An inactive support setting is retained. To enable support use `adhesion` with `supports=on` on a compatible plate. Use the current revision and target for every edit. For one undoable change send a `slicer_batch` with `atomic` set to true and four `set` steps.
 
