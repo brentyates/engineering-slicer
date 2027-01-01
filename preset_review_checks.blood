@@ -1,0 +1,131 @@
+namespace engineering_slicer
+
+test "portable preset review survives a changed source, checks on X1C and undoes in one step" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("process-panel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"Étui 7-5.esprocess")
+        let path="examples/Post.obj"
+        let args=arguments(["studio",path.clone(),"--orientation","y","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?
+        let s=Workbench{page:6,d:workspace_for(path,args)?}
+        s.d.job.top_thickness=1.21
+        s.d.job.bottom_thickness=0.81
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("$file.esprocess"))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,LiveAction{action:"preset-save"})
+        assert !std.sys.Fs.exists(file)? && !std.sys.Fs.exists("$file.esprocess")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        window_command(mut s,LiveAction{action:"preset-save"})
+        let .Some(saved)=read_portable(file) else {assert false;return}
+        assert saved.name=="Étui 7-5" && !s.dirty && s.d.undo.is_empty() && s.recipes.entries.is_empty()
+        let t=Workbench{page:6,d:workspace_for(path,args)?}
+        capture_process(mut t,"Opened plate")
+        let original=std.json.encode(t.d.job)
+        let rev=t.revision
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+        window_command(mut t,LiveAction{action:"preset-open"})
+        let .Some(preview)=current_preset_review(t) else {assert false;return}
+        assert preview.changes.len()==2 && preview.problem.is_empty() && preview.revision==rev+1
+        assert inspect_live(t,1).contains("Étui 7-5") && !inspect_live(t,1).contains(tmp.path()) && std.json.encode(t.d.job)==original && !t.dirty
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"recipe","value":"reviewed"}"#)?,preview.revision)?
+        assert !desktop_action(mut t,LiveAction{action:"recipe",value:"reviewed",revision:rev},true)?
+        t.connected=false
+        assert !desktop_action(mut t,step,true)?
+        t.connected=true
+        std.sys.Fs.write_atomic(file,"{}")?
+        assert desktop_action(mut t,step,true)? && !desktop_action(mut t,step,true)?
+        assert t.dirty && t.d.undo.len()==1 && t.page==0 && t.preset_review.is_none() && global_change_count(t)==0
+        assert t.number_source=="File · Étui 7-5" && t.history[0].contains("AI") && t.history[0].contains(saved.name)
+        assert t.d.job.limit_flow && t.d.job.limit_wipes && t.d.job.top_thickness==1.21 && t.d.job.bottom_thickness==0.81
+        assert desktop_action(mut t,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut t,LiveAction{action:"check-project"},false)?
+        assert t.d.project_check.checked_export_available && t.d.project_check.program_sha256=="64D349D66899B0A222E7F3B2695DA761E0B4AF7C515B6D7DE3C01E4BB1121556"
+        assert desktop_action(mut t,LiveAction{action:"undo"},false)?
+        assert std.json.encode(t.d.job)==original && !t.d.project_check.checked_export_available
+        t.page=6
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+        window_command(mut t,LiveAction{action:"preset-open"})
+        assert current_preset_review(t).is_none() && t.notice.contains("valid X1C") && std.json.encode(t.d.job)==original
+        assert desktop_action(mut t,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut t,LiveAction{action:"check-project"},false)?
+        assert t.d.project_check.checked_export_available && t.d.project_check.program_sha256=="1E7C4396FB0C6248A5694040C8F3420A934750AF30538191A3BDFD57D685D02E"
+    }
+}
+
+test "portable preset review native clicks compare a slot and preserve object overrides" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/bolt-rail.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{page:6,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+                "--copies","2","--overrides",r#"[{"part":2,"walls":4,"density":0.325}]"#])?)?}
+            let row=recipe_current(s.d.job,1)
+            row.walls=5
+            row.density=0.4
+            s.recipes.entries.push(row.clone())
+            let panel=workspace_root().child("work").child("settings")
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(987,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let start=s.revision
+            for id in [panel.child("preset-files").child("-preset-open-"),panel.child("preset-files").child("-preset-save-"),
+                    panel.child("preset-actions1").child("-preset-compare-1"),
+                    workspace_root().child("work").child("preset-review").child("pick-infill").child("-preset-toggle-infill"),
+                    workspace_root().child("work").child("preset-review").child("preset-review-actions").child("-recipe-reviewed")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..32u64 {
+                    if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<688.0 {break}
+                    scene.input(mut s,.Wheel{x:initial.x+3.0,y:552.0,dy: -1.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0
+                assert b.y+b.h<695.0
+                scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                if event.action=="preset-open" {ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)}
+                if event.action=="preset-save" {ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)}
+                window_command(mut s,event)
+            }
+            assert s.d.job.walls==5 && s.d.job.density!=0.4 && s.revision==start+3
+            assert instance_process(s.d,1).walls==4 && instance_process(s.d,1).infill_percent==32.5
+            assert s.d.undo.len()==1 && s.number_source=="Preset 1 (custom)" && s.preset_review.is_none()
+        }
+    }
+}
+
+test "portable preset review dismissal and incompatible or identical settings cannot commit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let path="examples/Post.obj"
+        let s=Workbench{page:6,d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        let r=recipe_current(s.d.job,1)
+        for i in 0..3u64 {
+            if i==1 {s.d.job.build_plate="cool";r.support_angle=55.0}
+            if i==2 {s.d.job.build_plate="supertack"}
+            stage_preset(mut s,PortableRecipe{name:"Supports",preset:r.clone()},false)
+            let .Some(view)=current_preset_review(s) else {assert false;return}
+            let a=LiveAction{action:"recipe",value:"reviewed",revision:s.revision}
+            if i<2 {
+                assert !view.problem.is_empty() && !desktop_action(mut s,a,true)?
+                window_command(mut s,LiveAction{action:"preset-dismiss"})
+            } else {
+                assert view.problem.is_empty()
+                window_command(mut s,LiveAction{action:"preset-toggle",value:"support-angle"})
+                let .Some(none)=current_preset_review(s) else {assert false;return}
+                assert none.keep.len()==1 && !none.problem.is_empty() && !desktop_action(mut s,a,true)?
+                window_command(mut s,LiveAction{action:"preset-toggle",value:"support-angle"})
+                let .Some(all)=current_preset_review(s) else {assert false;return}
+                assert all.keep.is_empty() && all.problem.is_empty() && !desktop_action(mut s,a,true)?
+                window_command(mut s,LiveAction{action:"page",value:"0"})
+                window_command(mut s,LiveAction{action:"page",value:"6"})
+            }
+            assert !desktop_action(mut s,a,true)? && s.preset_review.is_none() && s.d.undo.is_empty() && !s.dirty
+        }
+    }
+}

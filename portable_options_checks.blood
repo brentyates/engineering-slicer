@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+test "portable process inputs match native Apply and retain edits in an independent CLI export" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("portable-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model="examples/Post.obj"
+        let dest=std.path.join(tmp.path(),"edit.3mf")
+        let path=std.path.join(tmp.path(),"Rib 0.16.esprocess")
+        let base=workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack","--orientation","y","--limit-flow","true"])?)?
+        let r=recipe_current(base.job,1)
+        r.layer_mm=0.16
+        r.density=0.275
+        r.walls=3
+        r.top=6
+        r.bottom=4
+        r.pattern="cubic"
+        r.direction=.Some(-25.0)
+        r.inner_first=.Some(false)
+        r.top_thickness=.Some(1.2)
+        r.bottom_thickness=.Some(0.85)
+        r.supports=true
+        r.support_angle=40.0
+        r.support_plate_only=true
+        r.support_top_gap=0.2
+        r.support_xy_gap=0.5
+        r.support_spacing=2.5
+        r.support_interface_layers=2
+        r.support_interface_spacing=0.3
+        std.sys.Fs.write_atomic(path,portable_data("Rib 0.16",r))?
+        assert apply_named_recipe(mut base,r,"Test")?
+        let opened=workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack","--orientation","y","--limit-flow","true","--process-preset=$path"])?)?
+        assert input_identity(opened)==input_identity(base)
+        let o=arguments(["export",model.clone(),"--process-preset",path.clone(),"--orientation","y","--plate","supertack","--limit-flow","true","-o",dest.clone()])?
+        // Capture a single immutable value. A changed external file cannot alter this job.
+        std.sys.Fs.write_atomic(path,"{}")?
+        let report=execute("export",o,"")?
+        let saved=saved_job(std.sys.Fs.read(dest)?,false)?
+        assert saved.limit_flow && saved.build_plate=="supertack" && saved.initial_height==0.2
+        assert std.json.encode(recipe_current(saved,1))==std.json.encode(r)
+        assert std.json.encode(recipe_current(report.settings,1))==std.json.encode(r)
+    }
+}
+
+test "portable process inputs reject conflicting CLI sources and incompatible jobs" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("portable-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model="examples/coupon.stl"
+        let path=std.path.join(tmp.path(),"Ordinary.esprocess")
+        let o=arguments(["studio",model.clone(),"--plate","supertack"])?
+        let r=recipe_current(to_job(o,"slice","balanced")?,1)
+        r.support_plate_only=true
+        std.sys.Fs.write_atomic(path,portable_data("Ordinary",r))?
+        for extra in ["--walls=2","--support","--no-support","--experimental","--preset=balanced","--machine=a1",
+                      "--process-preset=$path","--process_preset=$path","--load-settings=profile.json","--reference=x.gcode",
+                      "--filament-ids=[2,1]","--direction=45","--process=x1c-06-pla","--layer=0.2","--skin=2"] {
+            let bad:Option<Options>=try arguments(["plan",model.clone(),"--process-preset",path.clone(),extra.clone()])
+            assert bad.is_none()
+        }
+        let check:Option<Options>=try arguments(["check-project","x.3mf","--process-preset",path.clone()])
+        let archived:Option<Options>=try arguments(["plan","x.3mf","--process-preset",path.clone()])
+        assert check.is_none() && archived.is_none()
+        let wrong=arguments(["plan",model.clone(),"--plate","textured-pei","--process-preset",path.clone()])?
+        let job:Option<Job>=try to_job(wrong,"plan","balanced")
+        assert job.is_none()
+    }
+}
+
+test "portable process inputs use the original inline MCP object and reject paths or ambiguity" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let root=std.path.resolve(".")?
+        let schema=std.json.Value.parse(tools_list())?.get("tools")?
+        for i in 0..schema.len() {
+            let item=schema.at(i)?
+            let name=item.get("name")?.as_str() ?? ""
+            let advertised=(item.get("inputSchema")?.get("properties")?.get("process_preset") ?? .Null).is_object()
+            assert advertised==among(["plan","prepare_project","orient","estimate","package","benchmark","slice","export"],name)
+        }
+        let o=arguments(["plan","examples/Post.obj","--plate","supertack"])?
+        let r=recipe_current(to_job(o,"plan","balanced")?,1)
+        r.walls=4
+        r.direction=.Some(75.0)
+        r.top_thickness=.Some(1.21)
+        let data=portable_data("Reinforced",r)
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/Post.obj","plate":"supertack","process_preset":PRESET}}}"#.replace("PRESET",data)
+        let result=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let j=result.get("structuredContent")?.get("settings")?
+        assert j.get("walls")?.as_u64()==.Some(4) && j.get("direction")?.as_f64()==.Some(75.0)
+        assert j.get("top_thickness")?.as_f64()==.Some(1.21)
+        for bad in [req.replace(data,r#""local.esprocess""#),req.replace(data,std.json.encode(data)),
+                    req.replace(data,"$data,\"process_preset\":$data"),req.replace(data,"$data,\"density\":0.2"),
+                    req.replace(r#""walls":4"#,r#""walls":2,"walls":4"#),
+                    req.replace("plan","inspect"),req.replace("plan","preflight")] {
+            let answer=rpc(bad,root)
+            assert answer.contains(r#""isError":true"#) || answer.contains("-32700")
+        }
+    }
+}

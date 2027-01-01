@@ -436,6 +436,14 @@ Choose **Quality → Compare layer heights** to see estimated time, material and
 
 Use **Strength → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
+### Compare and share process presets
+
+Open **Process → Global → Presets**. Choose **Save preset as…** to name a portable `.esprocess` file. Use **Open preset…** to review it on another plate. For a saved local slot choose **Compare**. Clear a checkmark to keep the plate’s current value, then choose **Apply preset**. One Undo restores the preceding process. **Back** leaves the plate unchanged.
+
+Try [Post shells](examples/Post-shells.esprocess) on the Y-up [Post](examples/Post.obj) with a standard X1C, 0.4 mm, SuperTack and PLA. Look for top and bottom thicknesses of 1.21 and 0.81 mm. The other settings already match a fresh 0.20 mm plate. [Replay with the CLI or MCP](validation/presets287/README.md).
+
+Preset files cover 18 global settings. They leave your printer, filament, plate, speeds, cooling, adhesion, motion limits, object overrides and placement alone. Saving a preset leaves an unsaved project dirty. An applied preset is a snapshot. Moving or replacing the file cannot change an existing project.
+
 Use **Presets** or **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers and minimum thicknesses, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
 ### Set minimum shell thickness

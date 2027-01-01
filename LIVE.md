@@ -299,7 +299,7 @@ A processed request does not imply that project checks passed.
 | grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
 | clone-near | Add a copy without moving existing parts. The older duplicate action rearranges the entire plate. |
 | layout | All parts. Use center, row, column, align-left, align-right, align-bottom, align-top, align-x, align-y, space-x or space-y. Spacing equalizes edge gaps. |
-| recipe | Apply a saved slot from 1 to 4. Inspect `recipes.entries` first. Preset changes leave object overrides intact. |
+| recipe | Apply a saved slot from 1 to 4 using `recipes.entries`, or use `reviewed` for the displayed `preset_review`. Preserves object overrides. |
 | layer-view | In Preview, use `range=5,10` for an inclusive interval in one revision, or `single`, `stack`, `floor=8`, `z=2.4`, `next=visible` or `prev=bridges`. Supply the revision. Height selects the first layer ending at or above the requested mm. Searches respect visibility and instance isolation. |
 | visibility | In Preview, `object` toggles isolation, `all` resets, `toggle=walls` and `solo=infill` filter groups. Other groups are skin, bridges, support, adhesion and other. Read `visibility_counts` for current-layer moves and hidden markers. |
 | place | In Prepare, set the selected part’s absolute center in plate mm. Supply X,Y as a single string and the current revision. |
@@ -614,6 +614,10 @@ When status shows `number_pending`, wait for the person to apply or cancel the d
 ## Review current settings and overrides
 
 Read `process_reference`, `number_changes`, `choice_changes`, `state.show_changes` and `state.process_change_count`. Use `{"action":"process-changes","value":"show"}` to put the comparison on screen. The count includes tracked global differences. Saving marks the current history step clean independently of this count.
+
+In **Process → Global → Presets** the person at the window can open a named file or choose Compare on a slot. Read `preset_review` from live inspection. It contains the original settings in `process.preset`, all proposed differences in `changes`, keys to leave alone in `keep` and the resulting settings in `effective`. Read `problem` before proposing an application. The preset name is visible to the session. The path stays local.
+
+To apply the displayed selection, use action `recipe` and value `reviewed` with the current target and revision. Each checkbox advances the revision. Dismissing the review or changing the plate invalidates the selection. A stale command, Pause, an incompatible setup or no change prevents application. Reinspect after an edit. Saving files and managing slots stay in the window. [Offline MCP](validation/presets287/README.md) accepts an inline preset object for a new job.
 
 A nonempty `applied_reference` identifies the most recent preset or import snapshot taken after applying its settings. The snapshot includes the values that were carried over. Use `process-reference` with `opened` for the original plate or `applied` for that snapshot. Both navigation actions advance the live revision and leave undo history and approval unchanged. Read inspection again before resetting. Saving or undoing a change keeps both references. Opening another document clears them.
 

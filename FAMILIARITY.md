@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 286 coverage
+## Build 287 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -21,7 +21,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and custom mirror planes |
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
-| Process → Global | Five categories, local presets, search and individual resets for 30 numbers and ten choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Global | Five categories, local presets, search and individual resets for 30 numbers and ten choices | Changed compares with the opened plate or last applied settings | Region overrides and full process profiles |
+| Process → Global → Presets | Save a named file, open it or compare a slot, choose individual changes, apply and undo | [18 settings and older slot defaults](validation/presets287/README.md). Find saved files in the Mac chooser. | In-app preset library search and inheritance |
 | Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
@@ -36,7 +37,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches, Minimum layer time and Min print speed under Cooling | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
-| Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
+| Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Speed and adhesion presets |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Physical comparison of gestures |
 | Preview → Plate and Seam | Click a path or ring on the current layer. Use Shift ← or Shift → to move between seam starts. The bottom slider and caption follow the selection. | Picking covers visible single-spool extrusions and traced events. Use All to restore clipped paths. | Verify dense overlapping paths by hand with both a mouse and a trackpad. |
@@ -72,6 +73,15 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
 | Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
+
+## Build 287 walkthrough
+
+1. Open [Post](examples/Post.obj) on an ordinary X1C SuperTack plate. Under **Process → Global → Presets**, open [Post shells](examples/Post-shells.esprocess). Compare the two thicknesses and clear the bottom one. Check that the summary says one change is selected.
+2. Apply once. Under Strength check the top minimum and the unchanged bottom setting. Use Changed to compare against Opened plate. Undo once. Reopen the preset and apply both changes.
+3. Use **Save preset as…** to give the result a new name. Cancel once, then save. Open it on another plate. Confirm the project still needs saving and object overrides remain in place.
+4. For a saved slot choose **Compare**. Return with **Back**, then repeat with Apply. Check scrolling and whether the current and proposed values are clear on a compact Mac window.
+
+Native tests used simulated Mac file dialogs with real temporary files and headless light windows at 1120 and 1440 points. A person still needs to verify the real panels and the comparison with Studio.
 
 ## Build 286 walkthrough
 

@@ -1,0 +1,173 @@
+namespace engineering_slicer
+
+// A preview owns the selected data, never a filename or a lazy file read.
+// Bind it to the visible plate and revision shared by the UI and live tools.
+@derive(std.Json)
+struct PresetReview {
+    revision:u64,label:str,process:PortableRecipe,changes:Vec<RecipeDelta>,problem:str
+    keep:Vec<str>,effective:ProcessPreset,local:bool
+}
+
+fn current_preset_review(s:Workbench) -> Option<PresetReview> {
+    if s.page==6 && s.preset_review is .Some(view) && view.revision==s.revision {return .Some(view.clone())}
+    .None
+}
+
+fn stage_preset(mut s:Workbench,process:PortableRecipe,local:bool) {
+    select_preset_settings(mut s,process,local,[])
+}
+
+fn toggle_preset_change(mut s:Workbench,key:str) {
+    let .Some(view)=current_preset_review(s) else {return}
+    let keep=Vec.new<str>()
+    let known=false
+    for row in view.changes {
+        if row.key==key {known=true}
+        if among(view.keep,row.key)!=(row.key==key) {keep.push(row.key.clone())}
+    }
+    if known {select_preset_settings(mut s,view.process,view.local,keep)}
+}
+
+fn select_preset_settings(mut s:Workbench,process:PortableRecipe,local:bool,keep:Vec<str>) {
+    let r=process.preset
+    if !recipe_valid(r) || !valid_object_name(process.name) {return}
+    let job=s.d.job.clone()
+    set_selected_values(mut job,r,keep)
+    let effective=recipe_current(job,r.slot)
+    let changes=recipe_deltas(s.d.job,r)
+    let problem=if !recipe_supported(s.d) {"Use a standard single-spool X1C process."}
+        else if !valid_support_settings(job) {"Custom supports need PLA on SuperTack."}
+        else if !recipe_shells_available(job,effective) {"Shell minimum unavailable for this setup."}
+        else if changes.is_empty() {"These settings already match."}
+        else if changes.len()==keep.len() {"Select a change to apply."} else {""}
+    let label=if local {"Preset ${r.slot}"} else {"File · ${process.name}"}
+    if !keep.is_empty() {label="$label (custom)"}
+    s.page=6
+    s.search_text=""
+    s.show_changes=false
+    s.reveal_key=""
+    s.revision+=1
+    s.notice="Review preset   /   $label"
+    s.preset_review=.Some(PresetReview{revision:s.revision,label:move label,process:process.clone(),changes:move changes,problem:move problem,keep:keep.clone(),effective:move effective,local})
+}
+
+fn preset_stem(leaf:str) -> str {
+    let suffix=".esprocess"
+    if leaf.len()<=suffix.len() || one_extension(leaf,suffix)!=leaf {return ""}
+    let name=leaf[..leaf.len()-suffix.len()].clone()
+    if !valid_object_name(name) {return ""}
+    move name
+}
+
+fn write_portable(path:str,data:str) -> EditableSave needs {std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    let .Some(process)=parse_portable(data) else {fail std.Malformed{at:0}}
+    if preset_stem(leaf_name(path))!=process.name {fail std.Malformed{at:0}}
+    let prior=save_destination(path)?
+    if prior is .Some(info) && !(info.kind is .File) {return .Changed}
+    let file={
+        let pending=std.sys.AtomicFile.create(path,384u32)?
+        errdefer std.sys.AtomicFile.abort(move pending)
+        std.sys.AtomicFile.write_all(pending,data)?
+        let temp=std.sys.AtomicFile.temp_path(pending).to_str()?
+        let disk=std.sys.Fs.read_regular_bounded_nofollow(temp,8192)?
+        if !std.bytes.eq(data,disk) {fail std.Malformed{at:0}}
+        move pending
+    }
+    if (save_destination(path) catch {_=>{std.sys.AtomicFile.abort(move file);return .Changed}})!=prior {
+        std.sys.AtomicFile.abort(move file)
+        return .Changed
+    }
+    try {
+        std.sys.AtomicFile.commit_durable_staged(move file,.Ordered)?
+        .Durable
+    } catch {
+        e => if e is .SyncDir{error:_} {.Unsynced} else {fail std.sys.AtomicCommitError.into_io_error(move e)}
+    }
+}
+
+fn preset_dialog(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Fs} fails {std.Malformed,std.sys.IoError,ui.desktop.Error} {
+    if a.action=="preset-toggle" {toggle_preset_change(mut s,a.value);return}
+    if a.action=="preset-dismiss" {
+        if s.preset_review.is_some() {s.preset_review=.None;s.revision+=1;s.notice="Kept current process"}
+        return
+    }
+    if a.action=="preset-compare" {
+        if find_recipe(s.recipes,recipe_slot(a.value)) is .Some(row) {
+            stage_preset(mut s,PortableRecipe{name:"Preset ${row.slot}",preset:move row},true)
+        }
+        return
+    }
+    if s.page!=6 || current_preset_review(s).is_some() {return}
+    if a.action=="preset-open" {
+        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some("Compare a process preset"),allowed_extensions:["esprocess"]})?
+        let .Some(paths)=files else {return}
+        if paths.len()==1 && std.text.lower(paths[0]).ends_with(".esprocess") && read_portable(paths[0]) is .Some(data) {
+            stage_preset(mut s,data,false)
+        } else {s.notice="Choose a valid X1C .esprocess file up to 8 KiB. Plate unchanged."}
+        return
+    }
+    if a.action!="preset-save" || !recipe_supported(s.d) {return}
+    let j=s.d.job
+    let options=ui.desktop.SaveFileOptions{title:.Some("Name this process preset"),
+        default_name:.Some("X1C ${fixed2(j.layer)} mm - ${j.walls} walls"),allowed_extensions:["esprocess"]}
+    for _ in 0..2u64 {
+        let .Some(path)=ui.desktop.save_file(options.clone())? else {return}
+        let leaf=leaf_name(path)
+        let name=preset_stem(leaf)
+        if name.is_empty() {
+            options.directory=.Some(std.path.parent(path) ?? ".")
+            options.title=.Some("Use a short name with one .esprocess extension")
+            let suggested=preset_stem(one_extension(leaf,".esprocess"))
+            if !suggested.is_empty() {options.default_name=.Some(move suggested)}
+            continue
+        }
+        let data=portable_data(name,recipe_current(j,1))
+        if data.is_empty() {s.notice="Cannot save these settings as a preset.";return}
+        let saved=write_portable(path,data)?
+        s.notice=if saved is .Durable {"Saved preset   /   $name"}
+            else if saved is .Unsynced {"Preset written but folder sync failed. Save again."}
+            else {"Destination changed. Choose another filename."}
+        return
+    }
+    s.notice="No file written. Use a name up to 96 UTF-8 bytes and one .esprocess extension."
+}
+
+fn portable_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    if document_draft(s) || slice_active(s) || !s.confirm.is_empty() {return}
+    process_section(mut v,"portable-title","Process files   ·   X1C 0.4 mm")
+    v.row("preset-files",ui.Box{gap:5.0}) {mut v =>
+        action_button(mut v,"preset-open","Open preset…")
+        if recipe_supported(s.d) {action_button(mut v,"preset-save","Save preset as…")}
+    }
+    caption(mut v,"scope","Layer height, walls, shells, infill and supports",12.0,0x465953)
+    caption(mut v,"scope-local","Keeps speeds, adhesion and object overrides.",12.0,0x465953)
+}
+
+fn preset_review_controls(view:PresetReview,mut v:ui.View<WindowAction>) {
+    process_section(mut v,"preset-header",ellipsis(view.label,34))
+    let r=view.process.preset
+    caption(mut v,"preset-caption",recipe_caption(view.effective),12.0)
+    caption(mut v,"preset-summary","Current → Preset   ·   ${view.changes.len()-view.keep.len()} of ${view.changes.len()} selected",13.0)
+    if r.direction.is_none() {caption(mut v,"legacy-paths","Keeps infill direction and wall order.",12.0)}
+    if r.top_thickness.is_none() {caption(mut v,"legacy-shells","Keeps shell minimums.",12.0)}
+    if !view.problem.is_empty() {caption(mut v,"preset-problem",view.problem,12.0,0x974711)}
+    v.row("preset-review-actions",ui.Box{gap:6.0}) {mut v =>
+        if view.problem.is_empty() {action_button(mut v,"recipe","Apply preset",true,"reviewed")}
+        action_button(mut v,"preset-dismiss","Back")
+    }
+    for row in view.changes {
+        separator(mut v,"preset-rule-${row.key}")
+        let selected= !among(view.keep,row.key)
+        v.row("pick-${row.key}",ui.Box{gap:5.0,align:.Center}) {mut v =>
+            action_button(mut v,"preset-toggle",if selected {"✓"} else {"□"},selected,row.key)
+            caption(mut v,"label-${row.key}",row.label,12.0,0x465953)
+            if !selected {caption(mut v,"keep","Keep current",11.0,0x805300)}
+        }
+        if row.before.len()+row.after.len()>34 {
+            caption(mut v,"old-${row.key}",row.before,12.0)
+            caption(mut v,"new-${row.key}","→   ${row.after}",12.0,0x007d34)
+        } else {
+            caption(mut v,"delta-${row.key}","${row.before}   →   ${row.after}",13.0,0x007d34)
+        }
+    }
+}
