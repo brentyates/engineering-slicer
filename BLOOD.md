@@ -1069,3 +1069,18 @@ The fitter adds a search over at most twelve chords at a time. On both parts, th
 A compatibility regression surfaced during integration. The first motion audit serialized a new count whenever sparse arcs were present. The existing Starter Grid job already had 257 of them. Its G-code stayed exact while the ZIP changed. Restricting the sidecar field to jobs with fitted Gyroid restored the complete Starter archive. The readback still counts arcs in older files. Keep both archive and program checks in the development loop.
 
 The final incremental release compile took 9.74 s. The native test suite covered 1,541 cases, including a headless selection check at 1120 × 720 and 1440 × 900. The offline kit passed 25 tests and 31 signed-bundle checks. Across 42 earlier cases the program digests stayed unchanged and the wedge remained held. [Studio comparisons](validation/gyroid289/README.md) and physical qualification remain open.
+
+## Build 290 commanded speed inspection
+
+[Reproduction and input files](validation/everyday218/README.md#inspect-commanded-speeds) use the public ledge and thin rib on a common 180-layer plate. The native program tracks the first peak of each class during the existing modal G-code replay. The inspection reads ten fixed records regardless of plate length. Preview uses layer-local deposit numbers or a travel event to select a path. Startup and shutdown commands are outside this measurement.
+
+| Four workers, seven release runs | Deposits | Median ms | p95 ms | G-code bytes | Archive bytes | Model estimate including startup, s |
+|---|---:|---:|---:|---:|---:|---:|
+| Default speeds | 10,567 | 9.07 | 9.35 | 946,357 | 74,897 | 2,556 |
+| Five adjusted speeds | 10,565 | 9.06 | 9.42 | 916,006 | 72,827 | 3,192 |
+
+All seven programs and archives within each variant matched. The timing difference is too small to interpret. Changing only outer wall speed accounted for the two-deposit difference. The slicer grades speeds near overhangs and can split a wall run. Single-setting checks also confirmed that Auto interface inherits an adjusted base speed, while setting only the interface target leaves the base peak unchanged. Applying the portable preset produced the same editable bytes as direct settings through CLI and MCP.
+
+Changing travel speed alone from 500 to 180 mm/s increased predicted duration from 2,329 to 2,352 s with cooling slowdown disabled. With the usual eight-second minimum it decreased from 2,556 to 2,514 s. The cooling calculation budgets travel before slowing deposits. The final estimate also accounts for acceleration. Repeat with `--travel-speed` set to 500, 350, 180, 100, 50 and 10 and `--cooling-seconds` set to 0 and 8 on the control. All twelve retained 10,567 deposits and approximately 15.62 g of material. This does not establish real printer timing.
+
+The incremental frozen release build took 5.12 s. All 1,552 native tests passed in 127.28 s, overlapping the 61 workflow cases that passed in 72.45 s. The signed local bundle passed 31 checks and the offline harness passed 25 tests. The CLI-only run passed 36 and skipped the 25 window-only cases. Without profiles all 61 reported unavailable. Replacing the rail in a temporary copy with a malformed mesh caused the expected two failures with no archive digests. The earlier 42 program hashes remained unchanged and the wedge stayed held.

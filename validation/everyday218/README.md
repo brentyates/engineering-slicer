@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 285 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 290 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,10 +8,11 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v59`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-four fixture cases. With `--native`, twenty-five additional cases run for a total of 60.
+The runner reports one JSON record with corpus version `everyday218/v60`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-five fixture cases. With `--native`, twenty-five additional cases run for a total of 61.
 
 | Case | Pass condition |
 |---|---|
+| [Ledge and rib speeds](command_speeds.blood) | Check editable CLI and MCP bytes, read five commanded peaks from the saved program, select each in a native window and undo back to the original program. |
 | X1C preflight | The app's own preflight succeeds with the installed templates. |
 | Rail | Compare four cut poses, check the 3.8 mm and 4.2 mm split and isolated-wall improvement, then save and independently read back the selected program. |
 | Tapered wedge | Check and package commands both report a narrow-tip hold. No checked printer archive is written. |
@@ -755,6 +756,36 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 2. Save a new editable project. Slice, check and select **Show** for the isolated wall. Reopen and repeat. Expect 400 layers, 22,071 moves and the inner wall on part 2 at layer 21, move 93. The first-layer walls of the rail and post should be unchanged by the replacement.
 3. Choose **Flip part #2** on the finding. This returns to Prepare and clears the previous check. Slice and check again. Expect 22,587 moves, no offline flags, about 55 s extra and 0.07 g more PLA. Verify the estimates and first layer. Undo restores the old input but requires checking it again. Save the flipped version separately to replay the new program. Hardware behavior remains untested.
 
+### Inspect commanded speeds
+
+[Case 61](command_speeds.blood) combines the ledge with a 1.2 mm thin rib so the same plate includes support interface and perimeter gap moves. Open the first project as a control. Compare with the second, or open the [example preset](../../examples/Ledge-speeds.esprocess) on the control.
+
+```sh
+set -e
+app="$PWD/build/engineering-slicer"
+dir="$(mktemp -d)"
+export BLOOD_THREADS=4
+set -- examples/ledge.obj --add examples/thin-rib.obj --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true
+"$app" export "$@" --support --support-interface-layers 2 -o "$dir/control.3mf"
+"$app" export "$@" --process-preset examples/Ledge-speeds.esprocess -o "$dir/adjusted.3mf"
+"$app" check-project "$dir/adjusted.3mf" --plate supertack > "$dir/check.json"
+jq -e 'select(.passed and .exact and .replay_checked) | .command_speeds' "$dir/check.json"
+"$app" benchmark "$@" --process-preset examples/Ledge-speeds.esprocess --runs 7
+```
+
+Choose **Preview → Speed** and find **G-code speeds**. Each row selects the first occurrence of its peak. Compare the numbers below with the command report. All feed rates are in mm/s.
+
+| Feature | Control peak | Adjusted peak | Adjusted moves | Layer | Deposit |
+|---|---:|---:|---:|---:|---:|
+| Outer wall | 159.12 | 65 | 755 | 2 | 1 |
+| Gap infill | 154.66 | 32 | 9 | 2 | 5 |
+| Support | 159.12 | 75 | 3,908 | 2 | 6 |
+| Support interface | 159.12 | 28 | 93 | 158 | 5 |
+| Travel | 500 | 180 | 4,528 | 1 | After 4 |
+
+The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is removed. Print rows skip the first layer, whose speeds are set separately. The travel row includes known XY moves without extrusion from layer one. Pure Z lifts, wipes and primes do not enter that row. The [sequence check](../../x1c_sequence.blood) also verifies lift and inherited transfer feed limits. Check `cases[60].speed_review` for the native selection and undo evidence. Support gaps on layer 2 and an isolated wall on layer 161 remain warnings. This is an offline comparison only.
+
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 60 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-one passing cases and twenty-five skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 61 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-four passing cases and twenty-five skipped windows. Neither failed plan should carry an archive digest.

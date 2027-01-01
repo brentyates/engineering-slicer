@@ -66,7 +66,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 30 numbers and eleven choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 35 numbers and eleven choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -80,7 +80,7 @@ To distinguish copies, go to **Prepare → Process → Objects**, select one nam
 
 Object overrides appear separately below the global changes. Select an object to see which values it inherits. An explicit value stays independent even when it matches Global. Choose **Use Global** beside either wall loops or infill to restore inheritance for that field. [Follow the coupon example](validation/everyday218/README.md#compare-process-settings-and-reset-one-at-a-time).
 
-**Speed** groups first-layer and other speeds. The X1C profile fixes the outer wall target at 200 mm/s. Flow and cooling can reduce actual speeds. Run **Check project** after slicing to verify output eligibility.
+**Speed** groups first-layer, other-layer and travel speeds. The standard single-spool X1C 0.4 mm SuperTack PLA process lets you change the outer wall, gap, support, interface and travel targets. In Preview choose **Speed**, then select a row under **G-code speeds** to see where that feature reached its highest commanded feed. Flow and cooling can lower the commanded speed. Run **Check project** to verify output eligibility. [Try the two-part example](#set-and-inspect-speeds).
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
 
@@ -442,7 +442,7 @@ Open **Process → Global → Presets**. Choose **Save preset as…** to name a 
 
 Try [Post shells](examples/Post-shells.esprocess) on the Y-up [Post](examples/Post.obj) with a standard X1C, 0.4 mm, SuperTack and PLA. Look for top and bottom thicknesses of 1.21 and 0.81 mm. The other settings already match a fresh 0.20 mm plate. [Replay with the CLI or MCP](validation/presets287/README.md).
 
-Preset files cover 18 global settings. They leave your printer, filament, plate, speeds, cooling, adhesion, motion limits, object overrides and placement alone. Saving a preset leaves an unsaved project dirty. An applied preset is a snapshot. Moving or replacing the file cannot change an existing project.
+Presets cover 18 global settings. Customizing an outer wall, gap, support, interface or travel speed on the standard SuperTack process includes all five speeds in the saved preset. Review each separately. Older presets and presets saved with all five speeds at their defaults leave those speeds alone. The printer, filament, plate, other speeds, cooling, adhesion, motion limits, object overrides and placement stay with the plate. Saving a preset leaves an unsaved project dirty. An applied preset is a snapshot. Moving or replacing the file cannot change an existing project.
 
 Use **Presets** or **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers and minimum thicknesses, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
@@ -554,3 +554,21 @@ Live protocol 2 requires the current window’s `target` and `revision` for ever
 * Multi-material and engineering experiments are incomplete. Keep them separate from the ordinary single-spool workflow.
 
 See [Contributing](CONTRIBUTING.md). Released under the [GNU AGPL version 3 only](LICENSE). See [notices and attribution](NOTICE.md).
+
+### Set and inspect speeds
+
+Open **Prepare → Process → Speed** on an ordinary X1C 0.4 mm SuperTack PLA plate. First layer speed stays independent. Enter any of the following settings in mm/s.
+
+| Field | Range | Where it applies |
+|---|---|---|
+| Outer wall | 5–200 | Ordinary outer walls above the bed. Overhangs have separate speed rules. |
+| Gap infill | 0–250 | Perimeter gaps. Zero disables these paths. Remaining top surface gaps use the flow limit at zero. |
+| Support | 5–150 or 0 | Base support after layer one. Zero follows sparse infill speed. Enable supports in Support. |
+| Support interface | 5–150 or 0 | Top interface after layer one. Zero follows the support target. Set at least one top interface layer. |
+| Travel | 10–500, whole numbers | Model transfers and lifts. A slower surface link keeps its feed. Wipes, retractions and machine scripts have separate rates. |
+
+Slice the plate and select **Preview → Slicing Result → Color scheme → Speed**. The color scale shows planned rates for the visible layer. **G-code speeds** compares targets with the maximum commanded feed for each feature across the complete plate. Print rows start on layer two. Travel measures XY transfers from the first layer. An em dash means the program has no matching moves. The rows require an X1C estimate.
+
+Select a peak to switch to its layer and move. Travel selects a motion event. Use **All** to restore the full layer. A commanded feed is a requested rate. Short moves and acceleration can prevent the printer from reaching it. Check minimum layer time when comparing estimates.
+
+Try [the ledge and rib workflow](validation/everyday218/README.md#inspect-commanded-speeds) or [the portable preset](examples/Ledge-speeds.esprocess). It enables supports and two top interface layers. Review all proposed changes and check the plate again after applying it. The sample has support and isolated wall warnings. It is an offline exercise.

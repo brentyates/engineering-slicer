@@ -137,7 +137,7 @@ fn extrusion_rate(job: Job,kind: Kind,i: u64,h: f64,layers: u64,solid_width:f64)
             else { depth*(w.to_f64()-(1.0-std.f64.PI/4.0)*depth) }
         area = section.to_f32().to_f64()*job.flow_ratio
     }
-    let target = if kind == .Tip { 15.0 }
+    let target = if kind == .Tip { if i>0 && ordinary_grid_job(job) {job.outer_speed.min(15.0)} else {15.0} }
         else if i == 0 && (kind == .Skin || kind == .Core) { job.first_fill_speed }
         else if i == 0 { job.initial_speed }
         else if kind == .Floating && job.roof_path=="cooled" { job.vertical_shell_speed }
@@ -176,6 +176,9 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
     let packaged = !scripts.change.is_empty()
     let labelled=packaged && plan.tools.preview_only
     let offset_y = if job.machine=="x1c" { 2.0f64 } else { 0.0f64 }
+    // The legacy standalone body uses a different default G0 rate.
+    let travel_speed=if packaged || job.travel_speed!=500.0 {job.travel_speed} else {150.0}
+    let travel_feed=(travel_speed*60.0).to_u64()
     let approach = packaged
     let layer_start=stats.strokes
     let supported = false
@@ -183,12 +186,19 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
         if i==0 { layer_tag(mut b,plan,0); b.push_str("G1 E-.8 F1800\n") }
         b.push_str(scripts.change.replace("{layer_num+1}","${i+1}").replace("{layer_num}","$i").replace("[total_layer_count]","${scheduled_layers(plan)}"))
         b.push_byte(10)
-        if i==0 { b.push_str("M106 S0\nM106 P2 S0\nM204 S6000\n");b.push_str(if labelled {"G1 Z1 F30000\n"} else {"G1 Z.4 F30000\n"}) }
+        if i==0 {
+            b.push_str("M106 S0\nM106 P2 S0\nM204 S6000\n")
+            b.push_str(if labelled {"G1 Z1"} else {"G1 Z.4"})
+            travel_word(mut b,travel_feed)
+            b.push_byte(10)
+        }
         else {
             if i==1 { b.push_str("M106 S255\nM106 P2 S178\n; open powerlost recovery\nM1003 S1\nM976 S1 P1 ; scan model before printing 2nd layer\nM400 P100\nG1 E.8\nG1 E-.8\nM204 S10000\n") }
             b.push_str("G17\nG3 Z")
             decimal_word(mut b,layer_z(plan,i-1)+0.4,1000)
-            b.push_str(" I1.217 J0 P1  F30000\n")
+            b.push_str(" I1.217 J0 P1 ")
+            travel_word(mut b,travel_feed)
+            b.push_byte(10)
         }
         if labelled {layer_ids(mut b,plan,plate,i+1,scripts.timelapse)} else {b.push_str(scripts.timelapse)}
     } else {
@@ -243,9 +253,20 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
         if line.dry {
             b.push_str("G1")
             xy(mut b,line.b,offset_y)
+            // Short links across a top surface inherit the print feed.
+            // Keep slower links intact and restore any capped feed before
+            // the next deposit or wipe, including fractional G1 F words.
+            let inherited=if packaged {held_feed} else {feed_set.to_f64()}
+            let cap=job.travel_speed<500.0 && inherited>travel_feed.to_f64()
+            if cap {travel_word(mut b,travel_feed)}
             b.push_byte(10)
+            if cap {
+                b.push_str("G1 F")
+                decimal_word(mut b,inherited,1000)
+                b.push_byte(10)
+            }
             stats.travel_mm += len
-            stats.seconds += len*60.0/feed_set.to_f64()
+            stats.seconds += len*60.0/(if cap {travel_feed} else {feed_set}).to_f64()
             pos = line.b
             index += 1
             continue
@@ -296,8 +317,8 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
                     if i>0 && acceleration!=10000 { b.push_str("M204 S10000\n") }
                 }
                 if i==0 { b.push_str("M204 S6000\n") }
-                if line.spiral_lift {spiral_travel(mut b,after,line.a,z,job.bed)}
-                else {raised_travel(mut b,after,line.a,z)}
+                if line.spiral_lift {spiral_travel(mut b,after,line.a,z,job.bed,travel_feed)}
+                else {raised_travel(mut b,after,line.a,z,travel_feed)}
             } else {
                 if retract { b.push_str(if job.machine == "x1c" { "G1 E-0.8 F1800\n" } else { "G1 E-0.6 F1800\n" }) }
                 if packaged {
@@ -307,7 +328,8 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
                 }
                 b.push_str(if packaged { "G1" } else { "G0" })
                 xy(mut b,line.a,offset_y)
-                b.push_str(if packaged { " F30000\n" } else { " F9000\n" })
+                travel_word(mut b,travel_feed)
+                b.push_byte(10)
                 if retract { b.push_str(if job.machine == "x1c" { "G1 E0.8 F1800\n" } else { "G1 E0.6 F1800\n" }) }
             }
             if retract {
@@ -315,7 +337,7 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
                 stats.seconds += if job.machine == "x1c" { 1.6/30.0 } else { 0.04 }
             }
             stats.travel_mm += d
-            stats.seconds += d/(if packaged { 500.0 } else { 150.0 })
+            stats.seconds += d/travel_speed
             feed_set = 0
             run = index
         }
@@ -485,7 +507,9 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
           if i+1==plan.layers {
               b.push_str("G17\nG3 Z")
               decimal_word(mut b,z+0.4,1000)
-              b.push_str(" I1.217 J0 P1  F30000\n")
+              b.push_str(" I1.217 J0 P1 ")
+              travel_word(mut b,travel_feed)
+              b.push_byte(10)
           }
       }
       if labelled {

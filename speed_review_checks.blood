@@ -1,0 +1,85 @@
+namespace engineering_slicer
+
+test "command speeds validate eligibility, override sparse speed and preserve first-layer precedence" {
+    provide {std.sys.Host} {
+        let f="examples/ledge.obj"
+        for bad in ["--travel-speed=10.5","--travel-speed=9","--travel-speed=501","--support-base-speed=4.99","--support-interface-speed=150.01"] {
+            let pair=bad.split("=")
+            let opts=arguments(["plan",f.clone(),"--plate","supertack",pair[0].clone(),pair[1].clone()])?
+            let r:Option<Job>=try to_job(opts,"plan","balanced")
+            assert r.is_none()
+        }
+        let o=arguments(["plan",f.clone(),"--plate","supertack","--speed","25","--travel-speed","145",
+            "--support-base-speed","60","--support-interface-speed","31.25","--outer-speed","12"])?
+        let j=to_job(o,"plan","balanced")?
+        assert valid_motion_speeds(j) && valid_outer_target(j)
+        let separate:Option<Job>=try to_job(o,"compare","balanced")
+        assert separate.is_none()
+        o.data.insert("plate","textured-pei")
+        let other:Option<Job>=try to_job(o,"plan","balanced")
+        assert other.is_none()
+        let line=Stroke{a:XY{x:20.0,y:10.0},b:XY{x:24.0,y:10.0},kind:.Support}
+        assert wall_rate(j,line,0,0.2,10,0.0).feed==3000
+        assert wall_rate(j,line,1,0.2,10,0.0).feed==3600
+        line.top_interface=true
+        assert wall_rate(j,line,1,0.2,10,0.0).feed==1875
+        j.support_interface_speed=0.0
+        assert wall_rate(j,line,1,0.2,10,0.0).feed==3600
+        j.support_base_speed=0.0
+        assert wall_rate(j,line,1,0.2,10,0.0).feed==1500
+        assert extrusion_rate(j,.Tip,2,0.2,10,0.0).feed==720
+    }
+}
+
+test "command speeds select ten actual moves in a checked plate with independent support and gap feeds" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let f="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack",
+            "--add","examples/thin-rib.obj","--support","--support-interface-layers","2","--outer-speed","65",
+            "--gap-speed","32","--support-base-speed","75","--support-interface-speed","28","--travel-speed","180",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        capture_process(mut s,"Opened plate")
+        assert !show_speed_peak(mut s.d,"outer")
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let r=s.d.project_check
+        assert r.checked_export_available && r.exact && r.moves==10565
+        let rates=r.command_speeds
+        assert rates.gap.moves==9 && rates.support.moves==3908 && rates.interface.moves==93
+        assert rates.gap.peak_mm_s==32.0 && rates.outer.peak_mm_s==65.0 && rates.travel.peak_mm_s==180.0
+        assert rates.interface.peak_mm_s==28.0 && rates.support.peak_mm_s==75.0
+        assert std.json.encode(rates)==std.json.encode(s.d.stats.x1c_motion.speeds)
+        let stale=LiveAction{action:"speed-peak",value:"outer",revision:s.revision}
+        s.connected=false
+        assert !desktop_action(mut s,stale,true)?
+        s.connected=true
+        assert !desktop_action(mut s,LiveAction{action:"speed-peak",value:"outer"},true)?
+        for key in speed_names() {
+            let sample=speed_sample(rates,key)
+            let step=parse_live_step(std.json.Value.parse("{\"action\":\"speed-peak\",\"value\":\"$key\"}")?,s.revision)?
+            assert desktop_action(mut s,step,true)?
+            assert s.d.current+1==sample.layer && s.d.range_view.single && s.d.shading=="speed"
+            assert s.d.cursor.number==sample.deposit && s.d.project_check.checked_export_available
+            if key=="travel" {
+                let n=selected_event(s.d)
+                assert n>0 && s.d.planes[s.d.current].events[n-1].feed==10800.0
+            } else {assert selected_event(s.d)==0}
+        }
+        assert !desktop_action(mut s,stale,true)?
+        let saved=s.d.cursor
+        assert !show_speed_peak(mut s.d,"invalid") && s.d.cursor.event==saved.event
+        for w in [1120.0f32,1440.0f32] {
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(990,w,if w<1200.0 {720.0f32} else {900.0f32})
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let root=workspace_root().child("work").child("slicing-result").child("command-speeds")
+            for key in speed_names() {
+                let .Some(b)=scene.rect_of(root.child("speed-$key").child("-speed-peak-$key")) else {assert false;return}
+                assert b.x>0.0 && b.x+b.w<=w
+            }
+        }
+    }
+}

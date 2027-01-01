@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+test "portable speed presets validate five fields and migrate local slots without changing existing bytes" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("speed-slots")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir=root.path()
+        let file=std.path.join(dir,"process-presets.json")
+        let model="examples/Post.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack"])?)?
+        let shelf=RecipeShelf{}
+        assert change_recipes(mut shelf,dir,d.job,1,false)?
+        let initial=std.sys.Fs.read_text(file)?
+        assert initial.contains(r#""version":6"#) && !initial.contains("speeds")
+        let old=portable_data("Legacy",shelf.entries[0])
+        assert !old.contains("speeds")
+        let tuned=d.job.clone()
+        tuned.outer_speed=52.5
+        tuned.gap_speed=0.0
+        tuned.travel_speed=165.0
+        tuned.support_base_speed=42.5
+        tuned.support_interface_speed=27.5
+        assert change_recipes(mut shelf,dir,tuned,2,false)?
+        let current=std.sys.Fs.read_text(file)?
+        assert current.contains(r#""version":7"#) && current.contains(r#""speeds":null"#)
+        let saved=read_recipes(dir)?
+        assert saved.entries[0].speeds.is_none() && saved.entries[1].speeds.is_some()
+        let data=portable_data("Slow",saved.entries[1])
+        let .Some(loaded)=parse_portable(data) else {assert false;return}
+        assert portable_data(loaded.name,loaded.preset)==data && data.contains(r#""version":7"#)
+        assert apply_recipe(mut d,saved,"2")?
+        assert std.json.encode(d.job)==std.json.encode(tuned)
+        assert !apply_recipe(mut d,saved,"1")? && std.json.encode(d.job)==std.json.encode(tuned)
+        assert change_recipes(mut shelf,dir,d.job,2,true)?
+        assert std.sys.Fs.read_text(file)?==initial && portable_data("Legacy",shelf.entries[0])==old
+        for bad in [data.replace(r#""version":7"#,r#""version":6"#),
+            data.replace(r#""outer_speed":52.5"#,r#""outer_speed":201"#),
+            data.replace(r#""gap_speed":0.0"#,r#""gap_speed":-1"#),
+            data.replace(r#""travel_speed":165.0"#,r#""travel_speed":165.5"#),
+            data.replace(r#""travel_speed":165.0"#,r#""travel_speed":501"#),
+            data.replace(r#""support_base_speed":42.5"#,r#""support_base_speed":4.9"#),
+            data.replace(r#""support_interface_speed":27.5"#,r#""support_interface_speed":150.1"#),
+            data.replace(r#""travel_speed":165.0,"#,""),
+            data.replace(r#""travel_speed":"#,r#""other":2,"travel_speed":"#),
+            data.replace(r#""travel_speed":"#,r#""travel_speed":80,"travel_speed":"#)] {
+            assert bad!=data && parse_portable(bad).is_none()
+        }
+    }
+}
+
+test "portable speed review applies a subset including an explicit reset to defaults and undoes together" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/Post.obj"
+        let s=Workbench{page:6,d:workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack"])?)?}
+        let source=s.d.job.clone()
+        source.travel_speed=180.0
+        s.d.job.outer_speed=71.25
+        s.d.job.gap_speed=0.0
+        s.d.job.support_base_speed=51.0
+        s.d.job.support_interface_speed=15.0
+        let original=std.json.encode(s.d.job)
+        let r=recipe_current(source,1)
+        let rows=recipe_deltas(s.d.job,r)
+        assert rows.len()==5 && rows[0].before=="71.25 mm/s" && rows[1].before=="Off"
+        assert rows[2].after=="Auto" && rows[3].after=="Auto" && rows[4].after=="180 mm/s"
+        stage_preset(mut s,PortableRecipe{name:"Targets",preset:r.clone()},false)
+        let stale=LiveAction{action:"recipe",value:"reviewed",revision:s.revision}
+        toggle_preset_change(mut s,"travel-speed")
+        let .Some(view)=current_preset_review(s) else {assert false;return}
+        assert view.problem.is_empty() && view.keep.len()==1 && view.effective.speeds.is_some()
+        assert !desktop_action(mut s,stale,true)?
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"reviewed",revision:s.revision},true)?
+        assert s.d.job.outer_speed==200.0 && s.d.job.gap_speed==250.0 && s.d.job.travel_speed==500.0
+        assert s.d.job.support_base_speed==0.0 && s.d.job.support_interface_speed==0.0 && s.d.undo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && std.json.encode(s.d.job)==original
+        s.d.job.build_plate="textured-pei"
+        r.walls=4
+        assert !apply_named_recipe(mut s.d,r,"incompatible")?
+        stage_preset(mut s,PortableRecipe{name:"Targets",preset:r.clone()},false)
+        let .Some(blocked)=current_preset_review(s) else {assert false;return}
+        assert blocked.problem.contains("SuperTack")
+    }
+}
+
+test "portable speed presets match CLI and MCP and reject conflicting settings only for speed owners" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("speed-transport")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let model="examples/Post.obj"
+        let path=std.path.join(tmp.path(),"Targets.esprocess")
+        let legacy=std.path.join(tmp.path(),"Legacy.esprocess")
+        let j=to_job(arguments(["plan",model.clone(),"--plate","supertack"])?,"plan","balanced")?
+        std.sys.Fs.write_atomic(legacy,portable_data("Legacy",recipe_current(j,1)))?
+        j.outer_speed=95.0
+        j.gap_speed=35.0
+        j.travel_speed=180.0
+        j.support_base_speed=70.0
+        j.support_interface_speed=30.0
+        let data=portable_data("Targets",recipe_current(j,1))
+        std.sys.Fs.write_atomic(path,data)?
+        let cli=arguments(["plan",model.clone(),"--plate","supertack","--process-preset",path.clone()])?
+        let job=to_job(cli,"plan","balanced")?
+        assert std.json.encode(recipe_speeds(job))==std.json.encode(recipe_speeds(j))
+        let old=arguments(["plan",model.clone(),"--plate","supertack","--process-preset",legacy.clone(),"--travel-speed","175"])?
+        assert to_job(old,"plan","balanced")?.travel_speed==175.0
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/Post.obj","plate":"supertack","process_preset":PRESET}}}"#.replace("PRESET",data)
+        let root=std.path.resolve(".")?
+        let response=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert response.get("isError")?.as_bool()==.Some(false)
+        let settings=response.get("structuredContent")?.get("settings")?
+        for key in recipe_speed_fields() {
+            assert settings.get(key)?.as_f64()==.Some(process_number_value(j,key.replace("_","-")))
+            let name=key.replace("_","-")
+            let denied:Option<Options>=try arguments(["plan",model.clone(),"--plate","supertack","--process-preset",path.clone(),"--$name=30"])
+            assert denied.is_none()
+            assert rpc(req.replace(data,"$data,\"$key\":30"),root).contains(r#""isError":true"#)
+        }
+        assert rpc(req.replace("supertack","textured-pei"),root).contains(r#""isError":true"#)
+    }
+}

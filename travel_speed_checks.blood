@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+test "travel speed follows model lifts and transfers without changing extrusion at fixed cooling" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let args:Vec<str>=["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--cooling-seconds","0"]
+        let plain=workspace_for(path,arguments(args)?)?
+        args.push("--travel-speed")
+        args.push("10")
+        let slow=workspace_for(path,arguments(args)?)?
+        assert slow.job.travel_speed==10.0 && plain.job.travel_speed==500.0
+        slice_plate(mut plain)?
+        slice_plate(mut slow)?
+        let scripts=replay_fixture()
+        let a=checked_plate(preview_archive(plain,scripts)?)?
+        let b=checked_plate(preview_archive(slow,scripts)?)?
+        let before=predict_tools(a,false,false,true)
+        let after=predict_tools(b,false,false,true)
+        assert before.planes.len()==40 && after.planes.len()==40 && after.total>before.total
+        assert before.event_counts.wipe>0 && before.event_counts.travel>40 && before.event_counts.lift>80
+        assert std.json.encode(before.event_counts)==std.json.encode(after.event_counts)
+        let x=layer_spans(a)
+        let y=layer_spans(b)
+        let original=DepositCursor{}
+        let reduced=DepositCursor{}
+        for i in 0..after.planes.len() {
+            let l=deposit_layer(a.view_of()[x[i].begin..x[i].end],mut original,i+1)?
+            let r=deposit_layer(b.view_of()[y[i].begin..y[i].end],mut reduced,i+1)?
+            assert l.model==r.model && l.feeds==r.feeds && r.known
+            let events=after.planes[i].events
+            assert events.len()==before.planes[i].events.len()
+            for j in 0..events.len() {
+                let e=events[j]
+                let p=before.planes[i].events[j]
+                assert e.kind==p.kind && e.e==p.e && e.after==p.after && e.code==p.code
+                assert e.b.x==p.b.x && e.b.y==p.b.y && e.b.z==p.b.z
+                if e.kind==1 || e.kind==5 {assert e.feed==p.feed.min(600.0)}
+                else {assert e.feed==p.feed}
+            }
+        }
+    }
+}
+
+test "travel speed replay rejects inconsistent helices and inherited high transfer rates" {
+    provide {std.sys.Host} {
+        let initial=replay_sample()?
+        let trip="G17\nG3 Z.6 I1.187 J-.27 P1  F30000\nG1 X91 Y114 Z.6\nG1 Z.2\n"
+        let file=initial.replace("G17\n","${trip}G17\n").replace("F30000","F8220")
+        let valid=replay_final(file,replay_fixture(),[88.0f64,113.0,80.0,30.0],"supertack",1,1)?
+        assert valid.motion.spiral_transfers==1 && valid.helical_lifts==1
+        for f in ["540","600.5","601","30060"] {
+            replay_reject(file,"F8220","F$f")?
+        }
+        replay_reject(file,"J-.27 P1  F8220","J-.27 P1  F8160")?
+        replay_reject(file,"J0 P1  F8220","J0 P1  F8160")?
+        replay_reject(file,"G1 X88 Y113","G1 F9000\nG1 X88 Y113")?
+        replay_reject(file,"G1 X91 Y114 Z.6","G1 X91 Y114 Z.6 F30000")?
+    }
+}
+
+test "travel speed writes short ramps, spiral hops and their straight fallback at the chosen rate" {
+    let b=std.bytes.Bytes.new()
+    let a=XY{x:100.0,y:100.0}
+    let c=XY{x:102.0,y:100.0}
+    raised_travel(mut b,a,c,0.8,8220)
+    spiral_travel(mut b,a,c,0.8,256.0,8220)
+    spiral_travel(mut b,c,c,0.8,256.0,8220)
+    let code=b.to_str()?
+    assert code.starts_with("G1 X102 Y98 Z1.2 F8220\nG1 Z.8\nG1 E.8 F1800\nG17\nG3 Z1.2")
+    assert code.contains("P1  F8220\nG1 X102 Y98 Z1.2\nG1 Z.8\nG1 E.8 F1800\n")
+    assert code.ends_with("G1 Z1.2 F8220\nG1 X102 Y98 Z1.2\nG1 Z.8\nG1 E.8 F1800\n")
+}
+
+test "travel speed limits dry top links, restores fractional print feed and budgets cooling time" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let a=XY{x:100.0,y:100.0}
+        let b=XY{x:104.0,y:100.0}
+        let c=XY{x:104.0,y:100.4}
+        let end=XY{x:100.0,y:100.4}
+        let layer=Layer{part:0,arcs:[],angle:0.0,lost:false,lines:[
+            Stroke{a,b,kind:.Top},Stroke{a:b,b:c,kind:.Top,dry:true},Stroke{a:c,b:end,kind:.Top}]}
+        let plate=PlateLayer{objects:[move layer]}
+        d.job.top_speed=62.125
+        let normal=CoolingState{}
+        cool_plate(mut plate,mut normal,d.job,d.plan,1)
+        assert plate.cooling_feed>0
+        let slower=CoolingState{}
+        d.job.travel_speed=10.0
+        cool_plate(mut plate,mut slower,d.job,d.plan,1)
+        assert plate.cooling_feed==0 && slower.transition>normal.transition
+        let out=std.bytes.Bytes.new()
+        let stats=Stats{}
+        let pos=XY{x:0.0,y:2.0}
+        emit(mut out,mut stats,mut pos,plate,1,d.job,d.plan,replay_fixture())
+        assert stats.strokes==2 && out.to_str()?.contains("G1 X104 Y98.4 F600\nG1 F3727.5\nG1 X100 Y98.4 E")
+    }
+}

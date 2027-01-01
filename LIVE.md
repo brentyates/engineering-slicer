@@ -584,7 +584,7 @@ For headless `prepare_project`, use numeric `direction` in degrees and `wall_ord
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 30 numbers with ranges and nine choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` lists up to 35 numbers with ranges and ten choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
@@ -736,3 +736,21 @@ On a single-spool X1C 0.4 mm plate, use a grouped edit to change the pattern and
 Inspect the new revision. Check `gyroid_arcs` and `gyroid_arcs_note`. The master **Fit arcs** setting must be on and the object must have sparse infill. Slice and read `gyroid_fit` from inspection page 1. When `arcs` is positive, submit `{"action":"gyroid-peak"}` without a value at the latest revision. It selects one layer and the deposited move at the maximum radial error. The layer, part and deposit numbers start at one. The error is reported in millimeters and displayed in microns. Ties keep the earliest move.
 
 Use `gyroid-arcs=off` to keep Gyroid with straight moves or undo the grouped edit to restore both choices. Recheck after changing the process. Offline export accepts `"gyroid_arcs":true` as a JSON boolean. Keep Studio reference jobs separate. [Review the test procedure](validation/gyroid289/README.md).
+
+## Locate commanded speed peaks
+
+Use the standard X1C 0.4 mm SuperTack PLA setup. Inspect the target and revision first. To adjust multiple speeds in one undoable edit, submit these steps together.
+
+```json
+[{"action":"set","value":"outer-speed=65"},
+ {"action":"set","value":"gap-speed=32"},
+ {"action":"set","value":"support-base-speed=75"},
+ {"action":"set","value":"support-interface-speed=28"},
+ {"action":"set","value":"travel-speed=180"}]
+```
+
+Use [Speed](README.md#set-and-inspect-speeds) for units, limits and Auto behavior. Support speeds do not enable supports. Inspect again, slice and wait for the job to finish. Read `command_speeds` on inspection page 1. Each entry gives `moves`, `peak_mm_s`, `layer` and `deposit`. Skip entries with zero moves. Printed features exclude layer one. For travel, deposit counts preceding deposits on that layer. For a print row it identifies the deposit itself.
+
+At the latest revision use `{"action":"speed-peak","value":"interface"}` to jump to that move. Allowed values are `outer`, `inner`, `sparse`, `solid`, `top`, `bridge`, `gap`, `support`, `interface` and `travel`. The action switches to single layer, clears path filters and preserves the check and undo history. Inspect again before the next command.
+
+Offline CLI flags have the same names as the assignments. MCP uses numbers with underscores, for example `"travel_speed":180`. Read `command_speeds` from check_project or `x1c_audit.motion.speeds` from an inspected archive. A version 7 preset supplies the five values together. Omit individual speed arguments when using it.

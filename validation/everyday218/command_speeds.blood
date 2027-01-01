@@ -1,0 +1,99 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SpeedReview {
+    baseline_sha256:str,features:Vec<str>=[],peak_mm_s:Vec<f64>=[],moves:Vec<u64>=[]
+    layers:Vec<u64>=[],deposits:Vec<u64>=[],native_selected:u64=0,native_undo_sha256:str=""
+    mcp_identical:bool=false
+}
+
+fn speed_review_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let base=std.path.join(dir,"rates-base.3mf")
+    let changed=std.path.join(dir,"rates.3mf")
+    let archive=std.path.join(dir,"rates.gcode.3mf")
+    for file in ["ledge.obj","thin-rib.obj"] {
+        let path=std.path.join(dir,"rates-$file")
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/$file")?)?
+    }
+    let args=options("export",std.path.join(dir,"rates-ledge.obj"))
+    for arg in ["--add",std.path.join(dir,"rates-thin-rib.obj"),"--support","--support-interface-layers","2"] {args.push(arg.clone())}
+    outcome.reason="Could not export the ledge and rib control."
+    let initial=args.clone()
+    initial.push("-o")
+    initial.push(base.clone())
+    if !ready(run(app,move initial)?) {return}
+    let control=run(app,["check-project",base.clone(),"--plate","supertack"])?
+    if !ready(control) || !exact(control.value) {return}
+    let report=SpeedReview{baseline_sha256:text(control.value,"program_sha256")}
+    for arg in ["--outer-speed","65","--gap-speed","32","--support-base-speed","75","--support-interface-speed","28","--travel-speed","180","-o",changed.clone()] {args.push(arg.clone())}
+    outcome.reason="The five speed targets did not produce an editable plate."
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="MCP and CLI speed settings did not preserve the same editable file."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"rates-ledge.obj","add":["rates-thin-rib.obj"],"machine":"x1c","plate":"supertack","orientation":"z","support":true,"support_interface_layers":2,"limit_flow":true,"limit_wipes":true,"outer_speed":65,"gap_speed":32,"support_base_speed":75,"support_interface_speed":28,"travel_speed":180,"output":"rates-mcp.3mf"}}}"#
+    let reply=plate_tool(app,dir,request)?
+    let remote=std.path.join(dir,"rates-mcp.3mf")
+    if !reply.is_object() || !std.sys.Fs.exists(remote)? || std.sys.Fs.read(remote)?!=std.sys.Fs.read(changed)? {return}
+    report.mcp_identical=true
+    checked(app,changed,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Archive replay did not confirm the expected X1C speed peaks."
+    let read=run(app,["inspect",archive.clone(),"--handoff","true"])?
+    if !ready(read) || !yes(read.value,"checksum_verified") || outcome.program_sha256==report.baseline_sha256 {return}
+    let speeds=field(field(field(read.value,"x1c_audit"),"motion"),"speeds")
+    report.features=["outer","gap","support","interface","travel"]
+    let values=[65.0f64,32.0,75.0,28.0,180.0]
+    for i in 0..report.features.len() {
+        let sample=field(speeds,report.features[i])
+        if count(sample,"moves")==0 || measure(sample,"peak_mm_s")!=values[i] {return}
+        report.moves.push(count(sample,"moves"))
+        report.peak_mm_s.push(values[i])
+        report.layers.push(count(sample,"layer"))
+        report.deposits.push(count(sample,"deposit"))
+    }
+    outcome.speed_review=.Some(move report)
+    if native {spawn_native(app,mut outcome,base,"command-speeds")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_speed_review(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.speed_review.clone() else {return}
+    let current=initial.clone()
+    let n=0u64
+    for value in ["outer-speed=65","gap-speed=32","support-base-speed=75","support-interface-speed=28","travel-speed=180"] {
+        outcome.reason="The running window did not accept $value as one process edit."
+        n+=1
+        current=process_edit(peer,current,"set",value,n)
+        if !yes(current,"ok") {return}
+    }
+    current=replay_layers(peer,current,180,mut outcome)
+    if !yes(current,"check_passed") {return}
+    outcome.reason="Native motion did not match the checked CLI and MCP plate."
+    if text(current,"program_sha256")!=outcome.program_sha256 {return}
+    let page=process_page(peer,current,5)
+    for i in 0..report.features.len() {
+        let key=report.features[i]
+        outcome.reason="The selected $key peak disagrees with the saved program."
+        let row=field(field(page,"command_speeds"),key)
+        if measure(row,"peak_mm_s")!=report.peak_mm_s[i] || count(row,"moves")!=report.moves[i] {return}
+        let point=edit(peer,current,"speed-peak",key)
+        if !same_checked_plate(current,point,count(current,"revision")+1,report.layers[i],report.deposits[i]) {return}
+        current=move point
+        report.native_selected+=1
+    }
+    outcome.reason="Undo failed to restore the original ledge and rib."
+    for _ in 0..5u64 {
+        current=edit(peer,current,"undo")
+        if !yes(current,"ok") || !unchecked(current) {return}
+    }
+    if text(current,"input_sha256")!=text(initial,"input_sha256") || field(current,"dirty").as_bool()!=.Some(false) {return}
+    let restored=replay_layers(peer,current,180,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.native_undo_sha256=text(restored,"program_sha256")
+    outcome.speed_review=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+test "everyday speeds support a single live edit group, undo, independent resets and device eligibility" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/ledge.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let keys=["outer-speed","gap-speed","support-base-speed","support-interface-speed","travel-speed"]
+        let terms=["outer wall speed","gap infill speed","support base speed","support interface speed","travel speed"]
+        let bad=["4.99","250.01","4.9","150.001","180.5"]
+        let old=live_summary(s).input_sha256
+        let rev=s.revision
+        let details=inspect_live(s,1)
+        assert find_live("travel-speed").contains("travel-speed=180")
+        let other=s.d.job.clone()
+        other.build_plate="textured-pei"
+        for i in 0..keys.len() {
+            let key=keys[i]
+            let hits=process_results(s.d.job,terms[i])
+            assert hits.len()==1 && hits[0].key==key && hits[0].tab==2 && hits[0].unit=="mm/s"
+            assert details.contains(std.json.encode(hits[0]))
+            assert process_hit(s.d.job,key,true).is_none() && process_hit(other,key).is_none()
+            assert !number_error(key,bad[i]).is_empty() && !set_number(mut s.d,key,bad[i])?
+            let request=LiveAction{action:"set",value:"$key=33"}
+            assert !desktop_action(mut s,request,true)?
+        }
+        assert s.revision==rev && s.d.undo.is_empty()
+        assert support_default_value(s.d.job,"support-base-speed")==mm3dp(s.d.job.speed)
+        let group=atomic_test_request(s,r#"[{"action":"set","value":"outer-speed=45.25"},{"action":"set","value":"gap-speed=0"},{"action":"set","value":"support-base-speed=32.5"},{"action":"set","value":"support-interface-speed=25"},{"action":"set","value":"travel-speed=180"}]"#)
+        s.connected=false
+        assert !live_ok(atomic_reply(mut s,group))
+        s.connected=true
+        assert live_ok(atomic_reply(mut s,group))
+        assert !live_ok(atomic_reply(mut s,group))
+        assert s.revision==rev+1 && s.d.undo.len()==1 && !s.d.job.support
+        assert s.d.job.outer_speed==45.25 && s.d.job.gap_speed==0.0 && s.d.job.travel_speed==180.0
+        assert s.d.job.support_base_speed==32.5 && s.d.job.support_interface_speed==25.0
+        assert global_change_count(s)==5 && changed_numbers(s).len()==5
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert global_change_count(s)==0 && live_summary(s).input_sha256==old
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"support-interface-speed",revision:s.revision},true)?
+        assert s.d.job.support_interface_speed==0.0 && support_default_value(s.d.job,"support-interface-speed")=="32.5"
+        assert s.process_tab==2 && s.reveal_key=="support-interface-speed"
+        for key in ["support-base-speed","outer-speed","travel-speed","gap-speed"] {
+            assert desktop_action(mut s,LiveAction{action:"reset-setting",value:key.clone(),revision:s.revision},true)?
+        }
+        assert global_change_count(s)==0 && live_summary(s).input_sha256==old
+    }
+}
+
+test "everyday speeds keep support and travel accessible in both light layouts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/ledge.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+            capture_process(mut s,"Opened plate")
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(996,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            s.guide.query="outer wall speed"
+            let guide=guide_results(s)
+            assert guide.len()==1 && guide[0].dest=="outer-speed" && guide[0].status=="Available"
+            window_command(mut s,LiveAction{action:"process-pick",value:"travel-speed"})
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let prev=0.0f32
+            for key in ["outer-speed","inner-speed","bridge-speed","gap-speed","support-base-speed","support-interface-speed","travel-speed","cooling-seconds"] {
+                let .Some(box)=scene.rect_of(panel.child("row-$key").child("value-$key")) else {assert false;return}
+                assert box.y>prev && box.x>0.0 && box.x+box.w<=366.0
+                prev=box.y
+            }
+            assert scene.rect_of(panel.child("support-speed-off")).is_some()
+            let field=panel.child("row-travel-speed").child("value-travel-speed")
+            for _ in 0..20u64 {
+                if scene.rect_of(field) is .Some(b) && b.y+b.h<height-120.0 {break}
+                scene.input(mut s,.Wheel{x:32.0,y:520.0,dy:28.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(ready)=scene.rect_of(field) else {assert false;return}
+            assert ready.y>0.0 && ready.y+ready.h<height-30.0
+            scene.input(mut s,.Focus{id:field})
+            scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+            let digits:Vec<u32>=['1','6','0']
+            for ch in digits {
+                scene.input(mut s,.Key{key:.Char{ch}})
+                assert s.events.len()==1
+                let typed=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,typed)
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            assert s.number_text=="160" && s.d.job.travel_speed==500.0 && s.d.undo.is_empty()
+            let .Some(b)=scene.rect_of(panel.child("apply-travel-speed").child("-number-apply-")) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<height-30.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="number-apply"
+            let apply=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,apply)
+            assert s.number_key.is_empty() && s.d.job.travel_speed==160.0 && s.d.undo.len()==1
+        }
+    }
+}
