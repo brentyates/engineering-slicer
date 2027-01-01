@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 262 coverage
+## Build 263 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -29,7 +29,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
-| Slicing Result | Review holds, unknowns and warnings including recovered walls below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
+| Slicing Result | Review holds, unknowns and warnings including recovered walls and skipped inner or outer loops below the estimate. Select Show to locate a finding. Follow a Process link, flip a flagged part, try wider angles for a missing tip or compare findings, time and PLA against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Slicing Result → Review & Compare | Background G-code and wall comparison, cancel, jump to a difference, purple file wall overlay, visible warning for different reference programs | One wall report and one G-code comparison at a time | Select a plate from a multi-plate reference archive |
 | Slicing Result → Coverage | Compare source and planned beads by part, show gaps and excess, fit the smallest patch, compare checked plate totals | 0.04 mm horizontal samples, finite difference overlay | Per-patch navigation, adhesion testing and exclusion-zone measurements |
 | Slicing Result → First layer | Fit all objects, locate missing model contact, step through islands and compare layers one and two in the same frame | Up to 64 reported locations. Bounds only for loops over 512 vertices | Adhesion prediction and physical tests |
@@ -168,6 +168,12 @@ Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio
 Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.
 
 Build 262 exercised the [import report](README.md#review-a-studio-import) in the native 1440 × 900 pt Mac window using simulated clicks. One 12-plate source had five conflicting volumes across plates 7 and 8. Plate 7 offered no conversion. Plate 9 opened separately with one item from slot 4, now in PLA slot 1. The native check and independent CLI conversion agreed on all 50 layers' program bytes and the warning about four skipped wall loops starting at layer 40. Cancel on a separate file with paint, a modifier and a disabled item preserved the original input. [Headless checks](studio_report_checks.blood) cover compact and wide layouts. Human review and actual mouse and trackpad use remain open.
+
+## Inspect a skipped loop
+
+From the checked Slicing Result, select Show and follow the highlighted cross with Next. Verify the [inner and outer examples](validation/everyday218/README.md#compare-skipped-inner-and-outer-loops). A pink cross marks a discarded centerline vertex. It does not by itself indicate a hole in the model.
+
+Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Inspect a recovered wall
 

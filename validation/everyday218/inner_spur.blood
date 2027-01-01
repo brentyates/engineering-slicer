@@ -1,0 +1,157 @@
+namespace everyday_acceptance
+
+// Build 262 control, captured before the wall-depth and bead diagnostics.
+// Only the second wall folds. On layers 3–7 the outer line at this Y
+// runs about 0.12 mm from the marker, within the 0.21 mm bead radius.
+const INNER_SPUR_PROGRAM:str="074F4BE761CD90678AC5C7464665D721A6D1F396D13B6AD75E20CD2CA53C046C"
+const OUTER_SPUR_PROGRAM:str="DD3F2880BD1660210EFA361DEB68D59A3809F0111538403BA37B4FD18A6B8B5C"
+
+@derive(std.Json)
+struct InnerSpurRun {
+    skipped_inner:u64, skipped_outer:u64, covered_points:u64
+    first_layer:u64,last_layer:u64,wall:u64,inset_mm:f64,x_mm:f64,y_mm:f64
+    control_program_sha256:str,control_outer:u64,control_gap_mm:f64,control_uncovered_radius_mm:f64
+    mcp_identical:bool, baseline_identical:bool,native_focus_layer:Option<u64>=.None
+}
+
+fn inner_spur_row(row:std.json.Value,cut:std.json.Value,n:u64) -> bool {
+    let mark=field(row,"skipped")
+    let point=field(mark,"point_mm")
+    let candidate=field(cut,"skipped_loops").at(0) ?? .Null
+    // Half the outer width plus mean spacing corrected for layer height.
+    let expected=0.21+0.435-(1.0-std.f64.PI/4.0)*0.2
+    if field(cut,"skipped_loops").len()!=1 ||
+        count(row,"number")!=n || count(row,"part")!=1 || count(row,"layer")!=n+2 ||
+        text(row,"kind")!="skipped_loop" || field(row,"point_mm").encode()!=point.encode() ||
+        count(mark,"wall")!=2 || count(mark,"vertices")<3 || (measure(mark,"inset_mm")-expected).abs()>1e-8 ||
+        (measure(point,"x")-136.35).abs()>1e-6 || (measure(point,"y")-125.124).abs()>1e-6 ||
+        !yes(mark,"inside") || text(mark,"coverage")!="covered" || measure(mark,"gap_mm")!=0.0 ||
+        measure(mark,"uncovered_radius_mm")!=0.0 {return false}
+    for key in ["wall","vertices","point_mm","bounds_mm","inset_mm"] {
+        if field(candidate,key).encode()!=field(mark,key).encode() {return false}
+    }
+    text(candidate,"coverage")=="unknown" && field(mark,"bounds_mm").is_object()
+}
+
+// Contrast a true gap on the original thin spur. The distance to the
+// nearest bead greatly exceeds the distance to the edge of the source.
+// Only the smaller distance can bound a disk of missing material.
+fn outer_spur_control(app:str,dir:str) -> std.json.Value needs {std.sys.Process} fails {std.sys.IoError} {
+    let project=std.path.join(dir,"outer-spur.3mf")
+    let args=options("export","examples/thin-spur.obj")
+    args.push("-o")
+    args.push(project.clone())
+    if !ready(run(app,move args)?) {return .Null}
+    let cli=run(app,["check-project",project,"--plate","supertack"])?
+    let outline=field(cli.value,"outline")
+    let review=field(cli.value,"review")
+    let finding=warning(field(review,"findings"),"loops")
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=OUTER_SPUR_PROGRAM ||
+        count(outline,"skipped_outer")!=6 || field(outline,"skipped_inner").as_u64()!=.Some(0) ||
+        count(finding,"count")!=6 || text(finding,"feature")!="outer wall" {return .Null}
+    let rows=field(outline,"locations")
+    let hits=0u64
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        if text(row,"kind")!="skipped_loop" {continue}
+        let mark=field(row,"skipped")
+        let p=field(mark,"point_mm")
+        let q=field(mark,"nearest_mm")
+        let dx=measure(p,"x")-measure(q,"x")
+        let dy=measure(p,"y")-measure(q,"y")
+        let gap=measure(mark,"gap_mm")
+        let radius=measure(mark,"uncovered_radius_mm")
+        if count(row,"layer")!=hits+3 || count(mark,"wall")!=1 || measure(mark,"inset_mm")!=0.21 ||
+            !yes(mark,"inside") || text(mark,"coverage")!="gap" || text(mark,"box_coverage")!="gap" ||
+            gap<6.88 || gap>6.90 || ((dx*dx+dy*dy).sqrt()-gap).abs()>1e-6 ||
+            (radius-0.109).abs()>1e-6 || radius>measure(mark,"boundary_mm") {return .Null}
+        hits+=1
+    }
+    if hits!=6 {return .Null}
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"outer-spur.3mf","plate":"supertack"}}}"#)?
+    if !exact(remote) || text(remote,"program_sha256")!=OUTER_SPUR_PROGRAM ||
+        field(remote,"outline").encode()!=outline.encode() || field(remote,"review").encode()!=review.encode() {return .Null}
+    move outline
+}
+
+fn inner_spur_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let project=std.path.join(dir,"inner-spur.3mf")
+    outcome.reason="Failed to export the Classic two-wall tapered spur."
+    let args=options("export","examples/inner-spur.obj")
+    args.push("-o")
+    args.push(project.clone())
+    let export=run(app,move args)?
+    let settings=field(export.value,"settings")
+    if !ready(export) || count(settings,"walls")!=2 || measure(settings,"outer_width")!=0.42 ||
+        measure(settings,"inner_width")!=0.45 || measure(settings,"layer")!=0.2 {return}
+    outcome.reason="The tapered spur no longer reproduces the Build 262 program."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=8 || text(cli.value,"program_sha256")!=INNER_SPUR_PROGRAM {return}
+    let outline=field(cli.value,"outline")
+    let rows=field(outline,"locations")
+    let review=field(cli.value,"review")
+    let finding=warning(field(review,"findings"),"loops")
+    outcome.reason="Expected five skipped inner loops and no missing plane or outer skip."
+    if !yes(outline,"checked") || !yes(outline,"attention") || count(outline,"folded_walls")!=5 ||
+        count(outline,"skipped_inner")!=5 || field(outline,"skipped_outer").as_u64()!=.Some(0) ||
+        field(outline,"missing_planes").as_u64()!=.Some(0) || rows.len()!=5 || count(finding,"count")!=5 ||
+        count(finding,"layer")!=3 || count(finding,"part")!=1 || text(finding,"feature")!="inner wall" {return}
+    outcome.reason="The quick probe and full review disagreed on wall depth, coordinates or bounds."
+    let probe=run(app,["probe-walls",project.clone(),"--layers","3,4,5,6,7,8"])?
+    let cuts=field(probe.value,"layers")
+    if !ready(probe) || cuts.len()!=6 {return}
+    for i in 0..cuts.len() {
+        let cut=cuts.at(i) ?? .Null
+        if count(cut,"layer")!=i+3 || !yes(cut,"inner_checked") || field(cut,"folded_loops").as_u64()!=.Some(0) {return}
+        if i==5 {
+            if field(cut,"skipped_loops").encode()!="[]" {return}
+        } else if !inner_spur_row(rows.at(i) ?? .Null,cut,i+1) {return}
+    }
+    outcome.reason="MCP disagreed with the CLI on the spur probe, checked program or marker coverage."
+    let quick=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_walls","arguments":{"model":"inner-spur.3mf","layers":"3,4,5,6,7,8"}}}"#)?
+    let check=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"inner-spur.3mf","plate":"supertack"}}}"#)?
+    if field(quick,"layers").encode()!=cuts.encode() || !exact(check) || text(check,"program_sha256")!=INNER_SPUR_PROGRAM ||
+        field(check,"outline").encode()!=outline.encode() || field(check,"review").encode()!=review.encode() {return}
+
+    outcome.reason="The narrower control did not reproduce the six uncovered outer markers."
+    let control=outer_spur_control(app,dir)?
+    let first=field(field(control,"locations").at(0) ?? .Null,"skipped")
+    if !first.is_object() {return}
+    let mark=field(rows.at(0) ?? .Null,"skipped")
+    let p=field(mark,"point_mm")
+    outcome.program_sha256=text(cli.value,"program_sha256")
+    outcome.replay=.Some(replay_record(cli.value))
+    outcome.inner_spur=.Some(InnerSpurRun{skipped_inner:count(outline,"skipped_inner"),skipped_outer:count(outline,"skipped_outer"),
+        covered_points:rows.len(),first_layer:count(finding,"layer"),last_layer:count(rows.at(4) ?? .Null,"layer"),
+        wall:count(mark,"wall"),inset_mm:measure(mark,"inset_mm"),x_mm:measure(p,"x"),y_mm:measure(p,"y"),
+        control_program_sha256:OUTER_SPUR_PROGRAM,control_outer:count(control,"skipped_outer"),
+        control_gap_mm:measure(first,"gap_mm"),control_uncovered_radius_mm:measure(first,"uncovered_radius_mm"),
+        mcp_identical:true,baseline_identical:true})
+    if native {spawn_native(app,mut outcome,project,"inner-spur")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_inner_spur(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.inner_spur.clone() else {return}
+    let base=replay_layers(peer,initial,8,mut outcome)
+    outcome.reason="Native replay of the tapered spur differed from the control."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || text(base,"program_sha256")!=INNER_SPUR_PROGRAM {return}
+    let current=base.clone()
+    for n in [1u64,5] {
+        outcome.reason="Native review did not preserve the checked spur while focusing skipped loop $n."
+        let next=if n==1 {edit(peer,current,"review-focus","loops")} else {edit(peer,current,"outline-point","5")}
+        if !same_review(base,next,count(current,"revision")+1,n+2,0) {return}
+        let page=inspect_cli_match(peer,next,cli.value)
+        if count(page,"outline_focus")!=n ||
+            field(field(page,"outline"),"locations").encode()!=field(field(cli.value,"outline"),"locations").encode() {return}
+        current=move next
+    }
+    report.native_focus_layer=.Some(count(current,"layer"))
+    outcome.inner_spur=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

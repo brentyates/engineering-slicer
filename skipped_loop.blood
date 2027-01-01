@@ -1,0 +1,151 @@
+namespace engineering_slicer
+
+// A rejected centerline candidate, never a model boundary or an extrusion.
+// Bounds and point are in plate millimeters before seam or arc fitting.
+@derive(std.Json)
+struct SkippedLoop {
+    wall:u64,inset_mm:f64,vertices:u64,point_mm:XY,bounds_mm:ProbeBounds
+    coverage:str="unknown",gap_mm:f64=0.0
+    inside:bool=false,boundary_mm:f64=0.0,uncovered_radius_mm:f64=0.0
+    nearest_mm:Option<XY>=.None,box_coverage:str="unknown"
+}
+
+// The nearest point on a directed arc is either a radial projection
+// within its sweep or one of its ends. Use the same center and direction
+// as arc_point. A chord is not evidence of deposited material.
+fn skipped_center(p:XY,line:Stroke,arcs:Vec<Bend>) -> XY {
+    let a=line.a
+    let b=line.b
+    if line.arc==0 {
+        let x=b.x-a.x
+        let y=b.y-a.y
+        let n=x*x+y*y
+        if n==0.0 {return a}
+        let u=(((p.x-a.x)*x+(p.y-a.y)*y)/n).clamp(0.0,1.0)
+        return XY{x:a.x+u*x,y:a.y+u*y}
+    }
+    let arc=arcs[line.arc.to_u64()-1]
+    let c=XY{x:a.x+arc.offset.x,y:a.y+arc.offset.y}
+    let d=dist(c,p)
+    let nearest=if bead_dist2(a,p)<=bead_dist2(b,p) {a} else {b}
+    if d>0.0 && directed_sweep(a,p,arc.offset,arc.sweep<0.0).abs()<=arc.sweep.abs() {
+        let k=dist(c,a)/d
+        let v=XY{x:c.x+k*(p.x-c.x),y:c.y+k*(p.y-c.y)}
+        if bead_dist2(v,p)<bead_dist2(nearest,p) {nearest=v}
+    }
+    nearest
+}
+
+fn skipped_bead_distance(p:XY,lines:Vec<Stroke>,arcs:Vec<Bend>,solid:f64,job:Job,i:u64,layers:u64) -> (f64,XY) {
+    let best=1e20f64
+    let nearest=p
+    for line in lines {
+        if line.dry || line.kind==.Skirt || line.kind==.Brim || line.kind==.Support {continue}
+        if line.arc==0 && line.a.x==line.b.x && line.a.y==line.b.y {continue}
+        let width=stroke_width(job,line.kind,i,layers,path_width(line,solid))
+        let v=skipped_center(p,line,arcs)
+        let gap=dist(p,v)-width*0.5
+        if gap<best {best=gap;nearest=v}
+    }
+    (best,nearest)
+}
+
+// Signed distance to the closest round-ended stroke is 1-Lipschitz.
+// Check the entire candidate box by bounding its distance at the center.
+// On an ambiguous bound, bisect the longer side. A single opposite witness
+// rules out a uniform result. A limit on work or resolution proves nothing.
+fn skipped_box(lo:XY,hi:XY,covered:bool,lines:Vec<Stroke>,arcs:Vec<Bend>,solid:f64,job:Job,i:u64,layers:u64,mut budget:u64) -> bool {
+    if lines.len()>budget {return false}
+    budget-=lines.len()
+    let c=XY{x:0.5*(lo.x+hi.x),y:0.5*(lo.y+hi.y)}
+    let (distance,_)=skipped_bead_distance(c,lines,arcs,solid,job,i,layers)
+    let margin=if covered {-distance} else {distance}
+    let radius=dist(c,hi)
+    if margin>radius+1e-9 {return true}
+    if margin<=0.0 || radius<0.001 {return false}
+    let x=hi.x-lo.x>=hi.y-lo.y
+    let left=if x {XY{x:c.x,y:hi.y}} else {XY{x:hi.x,y:c.y}}
+    let right=if x {XY{x:c.x,y:lo.y}} else {XY{x:lo.x,y:c.y}}
+    skipped_box(lo,left,covered,lines,arcs,solid,job,i,layers,mut budget) &&
+        skipped_box(right,hi,covered,lines,arcs,solid,job,i,layers,mut budget)
+}
+
+// Measure only this part, after seam placement. A point outside the cut
+// cannot diagnose missing model material. Distance to the planned beads
+// and to the section boundary bound a disk of uncovered model material.
+fn skipped_coverage(mut m:SkippedLoop,boundary:Vec<Edge>,lines:Vec<Stroke>,arcs:Vec<Bend>,solid:f64,job:Job,i:u64,layers:u64,mut budget:u64) {
+    let p=m.point_mm
+    let (best,nearest)=skipped_bead_distance(p,lines,arcs,solid,job,i,layers)
+    if best==1e20 || boundary.is_empty() {return}
+    let edge=1e20f64
+    for e in boundary {
+        let a=XY{x:e.a.x.to_f64()*0.001,y:e.a.y.to_f64()*0.001}
+        let b=XY{x:e.b.x.to_f64()*0.001,y:e.b.y.to_f64()*0.001}
+        edge=edge.min(segment_distance_sq(p,a,b))
+    }
+    m.boundary_mm=edge.sqrt()
+    m.inside=m.boundary_mm>1e-9 && winding(boundary,p.x*1000.0,p.y*1000.0)!=0
+    let box=m.bounds_mm
+    let x=(box.min_x-p.x).abs().max((box.max_x-p.x).abs())
+    let y=(box.min_y-p.y).abs().max((box.max_y-p.y).abs())
+    let reach=(x*x+y*y).sqrt()+1e-9
+    if best<=0.0 {
+        m.coverage="covered"
+        if -best>reach {m.box_coverage="covered"}
+    } else {
+        m.coverage="gap"
+        if best>reach {m.box_coverage="gap"}
+        m.gap_mm=best
+        let t=best/dist(p,nearest)
+        m.nearest_mm=.Some(XY{x:p.x+(nearest.x-p.x)*t,y:p.y+(nearest.y-p.y)*t})
+        if m.inside {m.uncovered_radius_mm=(best.min(m.boundary_mm)-1e-9).max(0.0)}
+    }
+    if m.box_coverage=="unknown" && skipped_box(XY{x:box.min_x,y:box.min_y},XY{x:box.max_x,y:box.max_y},best<=0.0,lines,arcs,solid,job,i,layers,mut budget) {
+        m.box_coverage=m.coverage.clone()
+    }
+}
+
+fn inspect_skipped_loops(mut layer:Layer,source:Vec<i64>,job:Job,i:u64,layers:u64) {
+    if layer.wall_check.marks.is_empty() || source.is_empty() {return}
+    let budget=250000u64
+    let refinement=250000u64
+    let cost=source.len()+layer.lines.len()
+    if cost>budget {return}
+    let boundary=edges(source)
+    for mark in mut layer.wall_check.marks {
+        if cost>budget {break}
+        budget-=cost
+        skipped_coverage(mut mark,boundary,layer.lines,layer.arcs,layer.solid_width,job,i,layers,mut refinement)
+    }
+}
+
+// Emphasize the focused cross without painting the discarded candidate as
+// a toolpath. A dashed segment ends at a model bead's edge on a known gap.
+fn skipped_highlight(mut c:Canvas,cam:Viewport,mark:SkippedLoop) {
+    let p=screen_point(cam,mark.point_mm.x,mark.point_mm.y)
+    let scale=if c.width==720 {0.5f64} else {1.0f64}
+    if mark.nearest_mm is .Some(edge) {
+        let q=screen_point(cam,edge.x,edge.y)
+        let n=(dist(p,q)/(16.0*scale)).ceil().clamp(1.0,256.0).to_u64()
+        for k in 0..n {
+            let t=k.to_f64()/n.to_f64()
+            let u=(k.to_f64()+0.52)/n.to_f64()
+            let a=XY{x:p.x+(q.x-p.x)*t,y:p.y+(q.y-p.y)*t}
+            let b=XY{x:p.x+(q.x-p.x)*u,y:p.y+(q.y-p.y)*u}
+            stroke(mut c,a,b,6.0*scale,0x16242d)
+            stroke(mut c,a,b,3.0*scale,0xffdc91)
+        }
+        stroke(mut c,q,q,14.0*scale,0x16242d)
+        stroke(mut c,q,q,8.0*scale,0xffdc91)
+    }
+    let radius=24.0*scale
+    for halo in [true,false] {
+        let a=XY{x:p.x+radius,y:p.y}
+        for k in 1..=48u64 {
+            let (sin,cos)=std.f64.sin_cos(k.to_f64()*std.f64.PI/24.0)
+            let b=XY{x:p.x+radius*cos,y:p.y+radius*sin}
+            stroke(mut c,a,b,if halo {6.0*scale} else {3.0*scale},if halo {0x16242d} else {0xffdc91})
+            a=b
+        }
+    }
+}

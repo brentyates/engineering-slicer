@@ -122,7 +122,17 @@ The chooser leaves rearrangement to the person at the window. When `refit` is tr
 
 For offline inspection use the separate `studio_parts` MCP tool. List the archive, then supply the listed `source_sha256`, `source_plate` and `whole_plate: true` with no `item` or `pose`. Include `refit: true` only when a different layout is wanted. Read `plate_import`. A new editable `.3mf` output is optional. This operation leaves the running window alone.
 
-Use offline `probe_walls` on a saved fixed-height Classic project with a single spool. Pass a project-relative `model`, a one-based `part` from Objects (required for multiple parts) and `layers` as an increasing comma-separated string of up to 32 layer numbers. Each cut includes up to 32 source contours and an omitted count. The probe measures outer walls. The full review also checks other model deposits. For an uncovered island, `outline.locations[].span_upper_mm` describes its width and `short_mm` describes the gap between model and bead extremes.
+Use offline `probe_walls` on a saved fixed-height Classic project with a single spool. Pass a project-relative `model`, a one-based `part` from Objects (required for multiple parts) and `layers` as an increasing comma-separated string of up to 32 layer numbers. Each cut includes up to 32 source contours and an omitted count. The probe measures outer bounds and can also check inner wall insets. The full review also checks other model deposits. For an uncovered island, `outline.locations[].span_upper_mm` describes its width and `short_mm` describes the gap between model and bead extremes.
+
+### Skipped wall measurements
+
+Use `probe_walls` or `probe-walls` to inspect selected cuts. The historical `folded_loops` count remains outer-only. Read `skipped_loops` and check `inner_checked` before interpreting the absence of a second-wall mark. The quick inner pass uses Classic fixed layers for the ordinary 0.4 mm X1C profile. First layers, unresolved or rebuilt shells, unsupported features and work limits can leave it unavailable. The probe reports skipped centerlines before fill and seam placement. It cannot establish bead coverage.
+
+In a checked slice, read `outline.skipped_inner`, `outline.skipped_outer` and `outline.locations[].skipped`. For a checked window use `review-focus loops` to open the first finding and `outline-point N` with the one-based location number to focus a specific mark. Refresh target and revision before the next action. These are view changes. The two numbers in the card's navigator count skipped loops only. The location numbers also include other geometry findings.
+
+* `wall` counts from 1 at the outside. `inset_mm` is cumulative. `point_mm` is one actual rejected vertex. `bounds_mm` encloses the candidate in plate coordinates.
+* `coverage` and `box_coverage` are independently reported as `covered`, `gap` or `unknown`. Unknown includes limited work and inconclusive subdivision. A gap at one point does not establish that a complete feature is missing.
+* For a known point result, `inside` means strictly inside the cut and `boundary_mm` gives the distance to its closest boundary. For a gap, `gap_mm` and `nearest_mm` locate the nearest nominal model bead edge. `uncovered_radius_mm` bounds a disk about an uncovered interior point that fits inside the source but misses planned beads. A zero radius or an unknown result proves no gap.
 
 ## Follow a background slice
 

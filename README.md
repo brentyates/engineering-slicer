@@ -210,6 +210,20 @@ To allow rearrangement, add `--refit true` to the whole-plate command and choose
 build/engineering-slicer probe-walls editable.3mf --part 2 --layers 1,2
 ```
 
+## Inspect skipped wall loops
+
+In **Preview → Slicing Result**, look for **Skipped inner loops** or **Skipped outer loops**. Select **Show** and use **Prev** and **Next** to visit only those loops, including ones on other parts and layers. The pink crosses mark vertices of rejected centerlines. The ring identifies the focused mark. With an uncovered mark, a dashed line ends at the nearest planned model bead.
+
+Wall 1 is the outside pass. Wall 2 is the next pass in. The requested inset measures from the source section to the intended centerline. A small return can fold back on itself when the slicer tries that inset. For each skipped loop, the card distinguishes three questions.
+
+* Was the marked point inside the source section?
+* Does another planned model bead cover it? If the point is inside and uncovered, how far away is the nearest bead edge?
+* Can the slicer establish coverage across the entire bounding box of the rejected loop? A covered point alone leaves this uncertain.
+
+A covered box can explain a skip. It cannot establish the strength or accuracy of the whole feature. This review uses the planned paths and nominal widths. Flow, actual extrusion, fitting tolerances and the rest of the part still need review. Warnings stay visible and export decisions are unchanged. [Compare the two synthetic examples](validation/everyday218/README.md#compare-skipped-inner-and-outer-loops) or inspect the [machine-readable measurements](LIVE.md#skipped-wall-measurements).
+
+## Inspect first-layer contact
+
 In **Preview → Slicing Result**, choose **First layer** to see the plate from above. A red pin marks a source island with no planned model bead. Click **2 missing** on the [two-foot example](validation/everyday218/README.md#inspect-two-missing-contacts) and use the arrows to visit each foot. Toggle **L1** and **L2** to compare the paths at the same position. Red marks the layer one source on both layers. The card shows the part number, a source vertex, the outer loop area and an upper bound on its narrowest width. **First layer** returns to the overview and **Fit** leaves the inspection.
 
 Choose **Coverage** beside **First layer** to compare the first source section of the selected part with its nominal model beads. Use the arrows to change parts. Teal shows the planned footprint. Pink marks uncovered source and purple marks beads extending past the shape. The percentage uses only the overlap. The area next to **Model contact** includes the purple portion. A rim of pink can be intentional when compensating for elephant foot. Click **Smallest** or **Inspect patch** to fit a connected patch. Choose **First layer** to see brim, skirt and support again.
