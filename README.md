@@ -36,7 +36,11 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** compares the 19 numeric settings with the plate as opened or the last preset or settings import you applied. **Reset** restores one number and can be undone. Saving keeps this comparison until you reopen the plate. Object overrides stay separate.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 19 numbers and eight choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+
+The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
+
+Object overrides appear separately below the global changes. Select an object to see which values it inherits. An explicit value stays independent even when it matches Global. Choose **Use Global** beside either wall loops or infill to restore inheritance for that field. [Follow the coupon example](validation/everyday218/README.md#compare-process-settings-and-reset-one-at-a-time).
 
 **Speed** groups first-layer and other speeds. The X1C profile fixes the outer wall target at 200 mm/s. Flow and cooling can reduce actual speeds. Run **Check project** after slicing to verify output eligibility.
 

@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct ChoiceChange {
+    key:str,label:str,before:str,after:str,tab:u64,can_reset:bool
+}
+
+fn choice_keys() -> Vec<str> {
+    ["arcs","seam","clockwise","pattern","limit-flow","limit-wipes","supports","brim"]
+}
+
+// Motion search has a single destination. Comparison keeps the two caps
+// separate because one can be reset while the other remains enabled.
+fn choice_hit(j:Job,key:str) -> Option<ProcessHit> {
+    if key=="limit-flow" || key=="limit-wipes" {
+        let flow=key=="limit-flow"
+        return .Some(ProcessHit{key:key.clone(),label:if flow {"Model flow limit"} else {"Wipe retraction limit"},
+            tab:2,value:toggle_text(if flow {j.limit_flow} else {j.limit_wipes})})
+    }
+    process_choice(j,key)
+}
+
+fn choice_differs(j:Job,base:Job,key:str) -> bool {
+    match key {
+        "arcs"=>j.arc_fitting!=base.arc_fitting
+        "seam"=>j.seam_position!=base.seam_position
+        "clockwise"=>j.print_in_clockwise!=base.print_in_clockwise
+        "pattern"=>j.pattern!=base.pattern
+        "limit-flow"=>j.limit_flow!=base.limit_flow
+        "limit-wipes"=>j.limit_wipes!=base.limit_wipes
+        "supports"=>j.support!=base.support
+        "brim"=>j.brim_type!=base.brim_type
+        _=>false
+    }
+}
+
+fn choice_adhesion(base:Job,key:str) -> str {
+    if key=="supports" {return if base.support {"supports=on"} else {"supports=off"}}
+    "brim=${adhesion_settings(base).brim}"
+}
+
+// Keep rendering inexpensive. Geometry and clearance are checked by the
+// normal edit path before a setting can be committed.
+fn can_reset_choice(d:Desk,base:Job,key:str) -> bool {
+    let j=d.job
+    if !choice_differs(j,base,key) || !recipe_supported(d) || !can_compare_contact(j) ||
+        !j.stock_pla || d.detail.passed || d.plan.band.blocks>0 || j.intent.review.confirmed ||
+        !d.studio_config.is_empty() || !d.change_script.is_empty() || !j.ams_profile.is_empty() ||
+        j.ams_fit_tower || j.ams_order!="studio" || j.auto_backing || j.bridge_backing || j.preserve_support ||
+        j.palette.colours.len()>1 || !j.palette.matrix.is_empty() {return false}
+    if key=="limit-flow" || key=="limit-wipes" {return ordinary_grid_job(j) && j.flow==12.0}
+    if key=="seam" {return among(["aligned","back","nearest","random","source"],base.seam_position)}
+    if key=="pattern" {return among(["grid","cubic","zig-zag"],base.pattern)}
+    if key=="brim" || key=="supports" {
+        if !can_set_adhesion(d) || (key=="brim" && !among(["no_brim","auto_brim","outer_only"],base.brim_type)) {return false}
+        let parsed:Option<AdhesionSettings>=try parse_adhesion(choice_adhesion(base,key),adhesion_settings(j))
+        return parsed.is_some()
+    }
+    true
+}
+
+fn changed_choices(s:Workbench) -> Vec<ChoiceChange> {
+    let rows=Vec.new<ChoiceChange>()
+    let .Some(base)=s.number_base else {return move rows}
+    for key in choice_keys() {
+        if !choice_differs(s.d.job,base,key) {continue}
+        let .Some(before)=choice_hit(base,key) else {continue}
+        let .Some(after)=choice_hit(s.d.job,key) else {continue}
+        rows.push(ChoiceChange{key:key.clone(),label:after.label.clone(),before:before.value.clone(),
+            after:after.value.clone(),tab:after.tab,can_reset:can_reset_choice(s.d,base,key)})
+    }
+    move rows
+}
+
+fn reset_choice(mut d:Desk,base:Job,key:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !can_reset_choice(d,base,key) {return false}
+    if key=="brim" || key=="supports" {return set_adhesion(mut d,choice_adhesion(base,key))?}
+    let state=snapshot(d)
+    match key {
+        "arcs"=>state.job.arc_fitting=base.arc_fitting
+        "seam"=>state.job.seam_position=base.seam_position.clone()
+        "clockwise"=>state.job.print_in_clockwise=base.print_in_clockwise
+        "pattern"=>state.job.pattern=base.pattern.clone()
+        "limit-flow"=>state.job.limit_flow=base.limit_flow
+        "limit-wipes"=>state.job.limit_wipes=base.limit_wipes
+        _=>return false
+    }
+    let .Some(hit)=choice_hit(base,key) else {return false}
+    apply_change(mut d,move state,"Reset ${hit.label} · ${hit.value}",false,true)?
+    true
+}

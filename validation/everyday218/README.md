@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 230 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 231 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v5`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v6`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,13 +39,21 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening three isolated native windows in sequence with the compiled slicer from Build 230 or later.
+On a logged-in Mac, opt in to opening four isolated native windows in sequence with the compiled slicer from Build 231 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all three scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all four scenarios as skipped. No native scenario writes a printer archive.
+
+### Compare process settings and reset one at a time
+
+The runner opens a fresh editable coupon with both motion limits enabled. It checks the initial program against the CLI and uses the opened plate as the reference. In Prepare, change wall loops to four, enable support, choose cubic infill, turn arc fitting off, select the back seam, enable clockwise walls, choose no brim and turn both motion limits off.
+
+Open **Process → Changed**. One number and eight choices should show their previous and current values. Opening and closing the comparison must leave document history intact. Under **Objects**, set wall loops to four and infill to zero. The explicit wall count still overrides the plate even though the values match. Inherit only walls. The zero infill override must remain until you separately restore it to Global. These local edits must leave the global change count at nine.
+
+The runner resets the wipe switch, rejects a second reset using the stale revision and undoes the first. It then resets each field in reverse order. Each input digest must match the corresponding intermediate plate. Zero global changes must coexist with unsaved edit history. Slice and check again. The original input digest, program digest, findings and export decision must match. The `changes` field on the `native coupon process changes and reset` case records the keys, digests and checks. This exercise uses live document commands.
 
 ### Review motion limits on a coupon
 

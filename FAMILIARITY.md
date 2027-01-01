@@ -15,8 +15,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
 | Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
-| Process → Global | Five familiar categories, local presets, search across 25 settings, direct entry and reset for 19 numbers | Comparison is limited to numbers | Compare choices and inherited values, migrate profiles |
-| Process → Objects | Selection, individual wall and infill overrides | Per-object setting coverage | Full object, part and modifier tree |
+| Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Objects | Effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
@@ -45,6 +45,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 231 adds [Changed](changed_settings.blood) beside Global and Objects. The [compact test](changed_settings_checks.blood) switches comparison references, resets one motion switch and opens the object with an explicit 0% infill. The [public coupon test](validation/everyday218/changes.blood) checks all eight choices and one number against the input after every edit. Ask a person to find a global value that a copy overrides, restore inheritance for only that field and explain why the document can still be unsaved after Changed reaches zero.
 
 Build 230 adds [links to Process](review_settings.blood) from five findings. In the [compact scene](review_history_checks.blood) a flow hold opens Speed, one click applies both caps and a read-only panel shows earlier findings. Verify that a person can distinguish the two caps from sparse infill speed, understand when measurements are unavailable, and use Undo to return to the previous plate.
 

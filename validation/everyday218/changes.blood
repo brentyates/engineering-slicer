@@ -1,0 +1,171 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeChanges {
+    reference:str,keys:Vec<str>,initial_input_sha256:str,changed_input_sha256:str,restored_input_sha256:str
+    initial_program_sha256:str,restored_program_sha256:str,undo_steps:u64,restored_revision:u64
+    partial_inheritance:bool,reset_undo:bool,stale_rejected:bool
+}
+
+fn process_edit(peer:NativePeer,prev:std.json.Value,op:str,value:str,n:u64) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let next=edit(peer,prev,op,value)
+    if !yes(next,"ok") || text(next,"target")!=text(prev,"target") || count(next,"revision")!=count(prev,"revision")+1 ||
+        text(next,"mode")!="prepare" || !unchecked(next) || !yes(next,"dirty") ||
+        field(next,"process_change_count").as_u64()!=.Some(n) || count(next,"undo")!=count(prev,"undo")+1 ||
+        field(next,"redo").as_u64()!=.Some(0) || text(next,"input_sha256").len()!=64 ||
+        text(next,"input_sha256")==text(prev,"input_sha256") {return .Null}
+    move next
+}
+
+fn process_view(peer:NativePeer,prev:std.json.Value,show:bool) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let next=edit(peer,prev,"process-changes",if show {"show"} else {"hide"})
+    if !yes(next,"ok") || count(next,"revision")!=count(prev,"revision")+1 ||
+        field(next,"show_changes").as_bool()!=.Some(show) {return .Null}
+    for key in ["target","input_sha256","content_revision","undo","redo","dirty","process_change_count","program_sha256","checked_export_available"] {
+        if field(next,key).encode()!=field(prev,key).encode() {return .Null}
+    }
+    move next
+}
+
+fn process_page(peer:NativePeer,v:std.json.Value,n:u64) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let page=edit(peer,v,"inspect","1")
+    let state=field(page,"state")
+    let nums=field(page,"number_changes")
+    let choices=field(page,"choice_changes")
+    if !yes(page,"ok") || text(page,"process_reference")!="Opened plate" ||
+        text(state,"target")!=text(v,"target") || count(state,"revision")!=count(v,"revision") ||
+        field(state,"show_changes").as_bool()!=field(v,"show_changes").as_bool() ||
+        field(state,"process_change_count").as_u64()!=.Some(n) || !choices.is_array() || !nums.is_array() ||
+        nums.len()+choices.len()!=n || text(state,"input_sha256")!=text(v,"input_sha256") {return .Null}
+    move page
+}
+
+fn change_row(rows:std.json.Value,key:str,before:str,after:str) -> bool {
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        if text(row,"key")==key {
+            return !text(row,"label").is_empty() && text(row,"before")==before && text(row,"after")==after &&
+                (key=="walls" || yes(row,"can_reset"))
+        }
+    }
+    false
+}
+
+fn instance_matches(page:std.json.Value,custom_walls:bool,custom_fill:bool) -> bool {
+    let row=field(page,"objects").at(0) ?? .Null
+    let p=field(row,"process")
+    count(row,"number")==1 && count(p,"walls")==4 && field(p,"custom_walls").as_bool()==.Some(custom_walls) &&
+        field(p,"custom_infill").as_bool()==.Some(custom_fill) &&
+        measure(p,"infill_percent")==if custom_fill {0.0} else {15.0}
+}
+
+fn check_native_changes(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The CLI did not approve the original limited coupon."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) {return}
+    outcome.reason="The initial coupon did not finish its slice and check on the same input and history step."
+    let checked=coupon_replay(peer,initial,mut outcome)
+    if !yes(checked,"ok") {return}
+    outcome.reason="The initial live review did not match the limited CLI coupon."
+    let original=coupon_inspect(peer,checked,cli.value)
+    if !yes(original,"ok") {return}
+    outcome.reason="The initial coupon did not report both motion limits."
+    if !yes(original,"limit_flow") || !yes(original,"limit_wipes") {return}
+    outcome.reason="The initial comparison did not report an unchanged opened plate."
+    if !yes(process_page(peer,checked,0),"ok") {return}
+    outcome.reason="Returning to Prepare did not preserve the initial input and invalidate approval."
+    let current=edit(peer,checked,"prepare")
+    let input=text(initial,"input_sha256")
+    if !yes(current,"ok") || text(current,"target")!=text(initial,"target") || !unchecked(current) ||
+        text(current,"input_sha256")!=input || text(current,"mode")!="prepare" {return}
+
+    // Capture every intermediate input so a later reset has to match the
+    // whole plate, including settings outside the visible comparison list.
+    let keys:Vec<str>=["walls","supports","pattern","arcs","seam","clockwise","brim","limit-flow","limit-wipes"]
+    let before=["2","Off","grid","On","aligned","Off","Auto","On","On"]
+    let after=["4","On","cubic","Off","back","On","None","Off","Off"]
+    let inputs:Vec<str>=[input.clone()]
+    let n=keys.len()
+    for i in 0..n {
+        let key=keys[i]
+        let op=match key {
+            "walls"=>"set"
+            "brim"=>"adhesion"
+            "limit-flow" | "limit-wipes"=>"motion-limit"
+            _=>"increase"
+        }
+        let value=match key {
+            "walls"=>"walls=4"
+            "brim"=>"brim=none"
+            "limit-flow"=>"flow=off"
+            "limit-wipes"=>"wipe=off"
+            _=>key.clone()
+        }
+        outcome.reason="Editing $key failed to change one global setting in one step."
+        current=process_edit(peer,current,op,value,i+1)
+        if !yes(current,"ok") {return}
+        inputs.push(text(current,"input_sha256"))
+    }
+
+    outcome.reason="Changed did not show the expected numeric and choice rows without editing the plate."
+    let visible=process_view(peer,current,true)
+    let report=process_page(peer,visible,n)
+    if !yes(report,"ok") || !instance_matches(report,false,false) {return}
+    for i in 0..n {
+        let key=keys[i]
+        outcome.reason="The $key comparison lacks its reference, current value or reset."
+        let rows=field(report,if i==0 {"number_changes"} else {"choice_changes"})
+        if !change_row(rows,key,before[i],after[i]) {return}
+    }
+    outcome.reason="Closing Changed modified the document or left the comparison visible."
+    current=process_view(peer,visible,false)
+    if !yes(current,"ok") {return}
+
+    outcome.reason="An explicit wall count equal to Global or a zero infill override was lost."
+    let object=process_edit(peer,current,"object-process","walls=4,infill=0",n)
+    if !instance_matches(process_page(peer,object,n),true,true) {return}
+    outcome.reason="Inheriting the global wall count also changed the object's zero infill."
+    let partial=process_edit(peer,object,"object-process","walls=plate",n)
+    if !instance_matches(process_page(peer,partial,n),false,true) {return}
+    outcome.reason="Clearing the final object override did not restore all global settings."
+    current=process_edit(peer,partial,"object-process","infill=plate",n)
+    if !instance_matches(process_page(peer,current,n),false,false) || text(current,"input_sha256")!=inputs[n] {return}
+
+    outcome.reason="Resetting the wipe switch changed a second setting or left the old revision usable."
+    let reset=process_edit(peer,current,"reset-setting","limit-wipes",n-1)
+    if text(reset,"input_sha256")!=inputs[n-1] {return}
+    let stale=edit(peer,current,"reset-setting","limit-flow")
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("Revision changed") {return}
+    outcome.reason="Undo failed to restore the full comparison and its original changed input."
+    let undone=edit(peer,reset,"undo")
+    let restored=process_page(peer,undone,n)
+    if !yes(undone,"ok") || text(undone,"target")!=text(current,"target") ||
+        count(undone,"undo")!=count(current,"undo") || count(undone,"redo")!=1 ||
+        text(undone,"input_sha256")!=inputs[n] || !yes(restored,"ok") ||
+        field(restored,"choice_changes").encode()!=field(report,"choice_changes").encode() ||
+        field(restored,"number_changes").encode()!=field(report,"number_changes").encode() {return}
+    current=move undone
+    for j in 0..n {
+        let i=n-1-j
+        let key=keys[i]
+        outcome.reason="Resetting $key did not restore the matching earlier input and change count."
+        current=process_edit(peer,current,"reset-setting",key,i)
+        if text(current,"input_sha256")!=inputs[i] {return}
+    }
+    outcome.reason="Resetting every field must clear Changed but preserve unsaved history and reproduce the original program."
+    if !yes(process_page(peer,current,0),"ok") || !yes(current,"dirty") {return}
+    let final_state=coupon_replay(peer,current,mut outcome)
+    if !yes(coupon_inspect(peer,final_state,cli.value),"ok") || text(final_state,"input_sha256")!=input {return}
+    outcome.program_sha256=text(final_state,"program_sha256")
+    outcome.changes=.Some(NativeChanges{reference:text(report,"process_reference"),keys:move keys,
+        initial_input_sha256:input,changed_input_sha256:inputs[n].clone(),restored_input_sha256:text(final_state,"input_sha256"),
+        initial_program_sha256:text(checked,"program_sha256"),restored_program_sha256:outcome.program_sha256.clone(),
+        undo_steps:count(final_state,"undo"),restored_revision:count(final_state,"revision"),
+        partial_inheritance:true,reset_undo:true,stale_rejected:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

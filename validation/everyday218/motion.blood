@@ -17,23 +17,44 @@ fn coupon_export(app:str,path:str,limits:bool) -> Reply needs {std.sys.Process} 
 
 // Replay on the original plate and again after undo. Require new jobs even
 // when the content hash is back to its original value.
-fn coupon_replay(peer:NativePeer,start:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+fn coupon_replay(peer:NativePeer,start:std.json.Value,mut outcome:Case) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let prior=outcome.reason.clone()
     let current=start.clone()
     let target=text(start,"target")
     let input=text(start,"input_sha256")
     for kind in ["slice","check"] {
         let request=edit(peer,current,"$kind-start")
         let id=count(job(request),"id")
-        if !yes(request,"ok") || id<=count(job(current),"id") || text(job(request),"kind")!=kind ||
+        let revision=count(current,"revision")
+        outcome.reason="Coupon $kind at revision $revision did not return a new matching job."
+        if !yes(request,"ok") {
+            let error=if request.is_object() {text(request,"error")} else {"No valid reply."}
+            outcome.reason="Coupon $kind at revision $revision failed to start. $error"
+            return .Null
+        }
+        if id<=count(job(current),"id") || text(job(request),"kind")!=kind ||
             text(job(request),"input_sha256")!=input || text(request,"target")!=target {return .Null}
         current=wait_job(peer,target,id)
-        if text(job(current),"phase")!="completed" || text(current,"mode")!="preview" ||
+        outcome.reason="Coupon $kind job $id did not return matching status."
+        if !yes(current,"ok") {return .Null}
+        let phase=text(job(current),"phase")
+        if phase!="completed" {
+            outcome.reason="Coupon $kind job $id ended in $phase."
+            return .Null
+        }
+        outcome.reason="Coupon $kind job $id changed the input, history or expected 40 layers."
+        if text(current,"mode")!="preview" ||
             text(current,"input_sha256")!=input || count(current,"layers")!=40 ||
             count(current,"content_revision")!=count(start,"content_revision") ||
-            field(current,"dirty").as_bool()!=.Some(false) || field(current,"undo").as_u64()!=.Some(0) ||
+            field(current,"dirty").as_bool()!=field(start,"dirty").as_bool() ||
+            field(current,"undo").as_u64()!=field(start,"undo").as_u64() ||
             field(current,"redo").as_u64()!=field(start,"redo").as_u64() {return .Null}
-        if kind=="slice" && !unchecked(current) {return .Null}
+        if kind=="slice" && !unchecked(current) {
+            outcome.reason="Coupon slice job $id retained a prior check."
+            return .Null
+        }
     }
+    outcome.reason=move prior
     move current
 }
 
@@ -92,7 +113,7 @@ fn check_native_motion(app:str,dir:str,project:str,peer:NativePeer,initial:std.j
     outcome.reason="The first coupon check did not match the held CLI program or had unexpected history."
     let target=text(initial,"target")
     let input=text(initial,"input_sha256")
-    let base=coupon_replay(peer,initial)
+    let base=coupon_replay(peer,initial,mut outcome)
     let first=coupon_inspect(peer,base,held.value)
     if text(field(first,"review_delta"),"status")!="none" || count(base,"redo")!=0 {return}
     outcome.reason="The wipe hold selected an extrusion or opened the wrong layer."
@@ -131,7 +152,7 @@ fn check_native_motion(app:str,dir:str,project:str,peer:NativePeer,initial:std.j
     let history=field(edit(peer,undone,"inspect","1"),"review_delta")
     if text(history,"status")!="unchecked" || text(field(history,"before"),"program_sha256")!=text(applied,"program_sha256") {return}
     outcome.reason="The original held program and both findings did not return after slicing and checking again."
-    let fresh=coupon_replay(peer,undone)
+    let fresh=coupon_replay(peer,undone,mut outcome)
     let final_page=coupon_inspect(peer,fresh,held.value)
     if !coupon_delta(final_page,control.value,held.value,false) {return}
     outcome.motion=.Some(NativeMotion{initial_input_sha256:input,limited_input_sha256:updated,restored_input_sha256:text(fresh,"input_sha256"),

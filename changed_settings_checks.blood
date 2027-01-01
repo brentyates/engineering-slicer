@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+test "changed settings remember the opened plate across applied references, undo, save and a fresh open" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        assert !desktop_action(mut s,LiveAction{action:"process-reference",value:"applied",revision:1},true)?
+        assert !desktop_action(mut s,LiveAction{action:"process-changes",value:"show"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"process-changes",value:"maybe",revision:1},true)?
+        let original=live_summary(s)
+        let one=recipe_current(s.d.job,1)
+        one.walls=5
+        let two=recipe_current(s.d.job,2)
+        two.walls=6
+        s.recipes.entries=[one.clone(),two.clone()]
+        assert desktop_action(mut s,LiveAction{action:"motion-limit",value:"flow=on"},false)?
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"1"},false)?
+        let applied=live_summary(s)
+        assert applied.process_change_count==0 && applied.walls==5 && s.number_source=="Preset 1"
+        assert desktop_action(mut s,LiveAction{action:"process-reference",value:"opened",revision:s.revision},true)?
+        let opened=live_summary(s)
+        assert opened.show_changes && opened.process_change_count==2 && opened.input_sha256==applied.input_sha256
+        assert opened.undo==applied.undo && opened.content_revision==applied.content_revision
+        assert !desktop_action(mut s,LiveAction{action:"reset-setting",value:"walls",revision:applied.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"2"},false)?
+        assert global_change_count(s)==0 && s.number_source=="Preset 2"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert global_change_count(s)==1 && changed_numbers(s)[0].before=="6"
+        assert desktop_action(mut s,LiveAction{action:"process-reference",value:"opened"},false)?
+        assert changed_numbers(s)[0].before=="${original.walls}" && changed_choices(s)[0].key=="limit-flow"
+        let tmp=std.r#test.TempDir.with_prefix("baseline-scope")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"plate.3mf")
+        save_window_file(mut s,"save",path)?
+        assert !s.dirty && global_change_count(s)==2
+        assert desktop_action(mut s,LiveAction{action:"process-reference",value:"applied"},false)?
+        assert !s.dirty && changed_numbers(s)[0].before=="6"
+        load_file(mut s,path,false,false)?
+        assert s.number_source=="Opened plate" && s.applied_source.is_empty() && s.alternate_process.is_none()
+        assert s.d.job.limit_flow && s.d.job.walls==5 && global_change_count(s)==0
+        assert !desktop_action(mut s,LiveAction{action:"process-reference",value:"applied"},false)?
+    }
+}
+
+test "changed settings clicks at compact size switch references and reset a single motion choice" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        for value in ["flow=on","wipe=on"] {
+            assert desktop_action(mut s,LiveAction{action:"motion-limit",value:value.clone()},false)?
+        }
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"infill=0"},false)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        assert desktop_action(mut s,LiveAction{action:"x1c-preset",value:"supertack"},false)?
+        let before=live_summary(s)
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let panel=ui.Id.root().child("root").child("work").child("settings")
+        for i in 0..4 {
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let target=match i {
+                0=>panel.child("pages").child("-process-changes-show")
+                1=>panel.child("process-bases").child("process-reference-opened")
+                2=>panel.child("change-limit-wipes").child("-reset-setting-limit-wipes")
+                _=>panel.child("override-0").child("override-select-1")
+            }
+            let .Some(b)=scene.rect_of(target) else {assert false;return}
+            assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            let now=live_summary(s)
+            assert now.show_changes==(i<3)
+            if i<2 {
+                assert now.undo==before.undo && now.input_sha256==before.input_sha256
+                assert now.process_change_count==if i==0 {0u64} else {2u64}
+            } else {
+                assert now.undo==before.undo+1 && now.process_change_count==1 && s.d.job.limit_flow && !s.d.job.limit_wipes
+                assert instance_process(s.d,0).custom_infill && instance_process(s.d,0).infill_percent==0.0
+            }
+        }
+        assert s.page==2
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert live_summary(s).input_sha256==before.input_sha256 && global_change_count(s)==2
+    }
+}
+
+test "changed settings view and reset use the current live revision and keep the reviewed program until a real edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert desktop_action(mut s,LiveAction{action:"apply-motion-limits"},false)?
+        let prior=live_summary(s)
+        assert prior.checked_export_available && prior.process_change_count==2
+        let step=std.json.Value.parse(r#"{"action":"process-changes","value":"show"}"#)?
+        assert desktop_action(mut s,parse_live_step(step,s.revision)?,true)?
+        let visible=live_summary(s)
+        assert visible.checked_export_available && visible.program_sha256==prior.program_sha256 && visible.undo==prior.undo
+        assert !desktop_action(mut s,LiveAction{action:"reset-setting",value:"limit-flow",revision:prior.revision},true)?
+        let restore=std.json.Value.parse(r#"{"action":"reset-setting","value":"limit-flow"}"#)?
+        assert desktop_action(mut s,parse_live_step(restore,s.revision)?,true)?
+        let changed=live_summary(s)
+        assert !changed.checked_export_available && changed.program_sha256.is_empty() && changed.show_changes
+        assert changed.undo==prior.undo+1 && !s.d.job.limit_flow && s.d.job.limit_wipes
+        assert !desktop_action(mut s,LiveAction{action:"reset-setting",value:"limit-flow",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert live_summary(s).input_sha256==prior.input_sha256 && !live_summary(s).checked_export_available
+    }
+}

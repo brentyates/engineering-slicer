@@ -112,7 +112,9 @@ A processed request does not imply that project checks passed.
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
 | filament | No value. Show the sliced paths by filament in Preview. |
 | set | One numeric assignment in the displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. See process_fields in inspect. |
-| reset-setting | One changed numeric key such as walls. Restores that value from the captured reference and adds an undo step. |
+| process-changes | `show` or `hide` the Changed panel without editing the plate. |
+| process-reference | Choose `opened` or `applied` when both are available. Opens the comparison and changes the reset source. |
+| reset-setting | Restore one changed global key from the selected comparison. Adds one undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
@@ -262,11 +264,21 @@ Use `spool-color` on ordinary editable single-spool projects. Protected imports 
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` contains 19 numbers with ranges and six choices. Only numeric fields accept `set`. Use `process_reference` and `number_changes` for the current comparison. Opening a plate, applying a local preset or importing settings captures a new reference. Save and undo leave the reference in place. A reset needs a valid value and must pass the usual placement checks.
+Inspect the intended window. `process_fields` contains 19 numbers with ranges and seven choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
 
 For speeds use `first-speed`, `first-fill`, `inner-speed`, `speed-limit` (sparse infill), `solid-speed`, `top-speed` and `bridge-speed`. Values are mm/s. The live sparse infill ceiling is now 270 mm/s to match the X1C output limit. A number in range can still be ineligible for checked output.
 
 When status shows `number_pending`, wait for the person to apply or cancel the draft. Read the current revision again. The UI keeps unfinished text local. Actual changes invalidate earlier review results.
+
+## Review current settings and overrides
+
+Read `process_reference`, `number_changes`, `choice_changes`, `state.show_changes` and `state.process_change_count`. Use `{"action":"process-changes","value":"show"}` to put the comparison on screen. The count includes tracked global differences. Saving marks the current history step clean independently of this count.
+
+A nonempty `applied_reference` identifies the most recent preset or import snapshot taken after applying its settings. The snapshot includes the values that were carried over. Use `process-reference` with `opened` for the original plate or `applied` for that snapshot. Both navigation actions advance the live revision and leave undo history and approval unchanged. Read inspection again before resetting. Saving or undoing a change keeps both references. Opening another document clears them.
+
+To reset one global field, send `{"action":"reset-setting","value":"limit-wipes"}` with the current target and revision. Use a changed number key or one of `arcs`, `seam`, `clockwise`, `pattern`, `limit-flow`, `limit-wipes`, `supports`, `brim`. Check `can_reset` on the choice first. Clearance checks still run when applying the change. An accepted reset invalidates the current slice and check.
+
+Read `wall_overrides` and `infill_overrides` for total explicit overrides. Each entry in `objects` reports its effective `process.walls` and `process.infill_percent` with `custom_walls` and `custom_infill`. Use these flags even when the effective value equals Global. From Changed, selecting an object opens Objects. Use `object-process` with `walls=plate` to inherit wall loops while keeping an explicit infill, or `infill=plate` to inherit only infill.
 
 ## Compare process settings
 
