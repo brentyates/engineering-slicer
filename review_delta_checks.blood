@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+fn delta_fixture() -> ProjectCheck {
+    let digest="17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24"
+    let r=ProjectCheck{stage:"complete",passed:true,exact:true,replay_checked:true,cycle_checked:true,retractions_checked:true,
+        checked_export_available:true,program_sha256:digest.clone(),reopened_sha256:digest.clone(),
+        walls:PlateWalls{checked:true,planes:7},outline:OutlineCheck{checked:true,part_layers:8}}
+    r.review=review_queue(r)
+    move r
+}
+
+test "review delta separates historical values from unavailable comparisons" {
+    let r=delta_fixture()
+    assert review_delta(ReviewBaseline{},r).status=="none"
+    r.message="Private review note"
+    r.walls.attention=true
+    r.walls.longest_mm=22.5
+    r.review=review_queue(r)
+    let old=review_baseline(r)
+    r.review.findings.clear()
+    assert old.review.findings.len()==1 && old.review.findings[0].id=="walls"
+    assert !std.json.encode(old).contains("Private review note")
+    let pending=review_delta(old,ProjectCheck{})
+    assert pending.status=="unchecked" && !pending.comparable && !pending.export_changed && pending.removed.is_empty()
+    r.reopened_sha256="mismatch"
+    r.checked_export_available=false
+    r.review=review_queue(r)
+    let failed=review_delta(old,r)
+    assert failed.status=="incomparable" && !failed.comparable && failed.removed.is_empty() && failed.export_line.is_empty()
+    let bad=review_baseline(r)
+    assert !bad.exact && review_delta(bad,delta_fixture()).status=="incomparable"
+    r.reopened_sha256=r.program_sha256.clone()
+    r.passed=false
+    r.stage="passages"
+    r.review=review_queue(r)
+    assert review_delta(old,r).status=="incomparable"
+}
+
+test "review delta distinguishes changed measurements from lost coverage" {
+    let r=delta_fixture()
+    r.walls.attention=true
+    r.walls.longest_mm=7.8
+    r.support=SupportReview{checked:true,planes:3,pairs:2,miss_mm:22.0,layer:2}
+    r.review=review_queue(r)
+    let before=review_baseline(r)
+    r.walls.longest_mm=7.8001
+    r.review=review_queue(r)
+    let d=review_delta(before,r)
+    assert d.status=="compared" && d.comparable && !d.export_changed
+    assert d.changed.len()==1 && d.changed[0]=="walls" && d.retained.len()==1 && d.retained[0]=="support"
+    r.walls=PlateWalls{}
+    r.support=SupportReview{checked:true}
+    r.review=review_queue(r)
+    let absent=review_delta(before,r)
+    assert absent.unavailable.len()==2 && absent.removed.is_empty()
+    assert absent.added.len()==1 && absent.added[0]=="wall-check" && absent.summary.contains("Coverage")
+    r.walls=PlateWalls{checked:true,planes:7}
+    r.support=SupportReview{checked:true,planes:3,pairs:2}
+    r.review=review_queue(r)
+    let repeat=review_delta(before,r)
+    assert repeat.removed.len()==2 && repeat.unavailable.is_empty()
+}
+
+test "review delta compares replayed peaks and holds after limits and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let p="examples/coupon.stl"
+        let d=workspace_for(p,arguments(["studio",p.clone(),"--plate","supertack"])?)?
+        command(mut d,"slice")?
+        command(mut d,"check-project")?
+        let original=review_baseline(d.project_check)
+        assert original.status=="blocked" && original.flow_excess==2 && original.wipe_excess==747
+        command(mut d,"apply-motion-limits")?
+        let result=review_delta(original,d.project_check)
+        assert result.comparable && result.export_changed && result.export_line=="Export held → available"
+        assert result.removed.len()==2 && result.removed[0]=="flow" && result.removed[1]=="wipe"
+        assert result.flow_line.contains("14.181") && result.flow_line.contains("mm³/s")
+        assert result.wipe_line.contains("67.928") && result.wipe_line.contains("mm/s")
+        assert result.after_motion.flow_mm3_s>0.0 && result.after_motion.flow_mm3_s<=12.0 && result.after_flow_excess==0
+        assert result.after_motion.wipe_mm_s>0.0 && result.after_motion.wipe_mm_s<=30.0 && result.after_wipe_excess==0
+        let limited=review_baseline(d.project_check)
+        let missing=d.project_check.clone()
+        missing.motion=MotionReview{}
+        let lost=review_delta(original,missing)
+        assert lost.unavailable.len()==2 && lost.removed.is_empty()
+        assert lost.flow_line.contains("unavailable") && lost.wipe_line.contains("unavailable")
+        history(mut d,true)?
+        assert review_delta(limited,d.project_check).status=="unchecked"
+        command(mut d,"slice")?
+        command(mut d,"check-project")?
+        let undone=review_delta(limited,d.project_check)
+        assert undone.export_changed && !d.project_check.checked_export_available && undone.added.len()==2
+        assert undone.after_flow_excess==2 && undone.after_wipe_excess==747
+        assert d.project_check.program_sha256==original.program_sha256
+    }
+}

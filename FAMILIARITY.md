@@ -19,11 +19,11 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Objects | Selection, individual wall and infill overrides | Per-object setting coverage | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
-| Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds | Outer wall shows its profile target | Travel, gap, support and acceleration controls |
+| Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
-| Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and historical checks |
-| Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. | Focus reaches one representative location for grouped findings | Per-span navigation, historical checks and all experimental screens |
+| Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
+| Slicing Result | Review holds, unknowns and warnings below the estimate. Select Show to locate a finding. Follow the Process link or compare against the previous checked step. | One representative location per group and five Process links | Per-span navigation, comparisons across sessions and all experimental screens |
 | Upper right | Slice, check, cancel, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
 
 ## Compare by task
@@ -45,6 +45,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 230 adds [links to Process](review_settings.blood) from five findings. In the [compact scene](review_history_checks.blood) a flow hold opens Speed, one click applies both caps and a read-only panel shows earlier findings. Verify that a person can distinguish the two caps from sparse infill speed, understand when measurements are unavailable, and use Undo to return to the previous plate.
 
 Build 229 shows the supported ledge's wall and support findings together on the right. The [compact scene test](review_queue_checks.blood) clicks both at 1120 × 720. The [Mac runner](validation/everyday218/README.md#review-the-supported-ledge) confirms the same selections through live commands. Verify that a user can distinguish the red gap start, selected extrusion and checked export decision.
 

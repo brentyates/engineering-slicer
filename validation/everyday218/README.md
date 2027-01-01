@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 229 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 230 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v4`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v5`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,19 +39,35 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening two isolated native windows in sequence with the compiled slicer from Build 229 or later.
+On a logged-in Mac, opt in to opening three isolated native windows in sequence with the compiled slicer from Build 230 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list both scenarios as skipped.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all three scenarios as skipped. No native scenario writes a printer archive.
+
+### Review motion limits on a coupon
+
+The runner exports two editable copies of `examples/coupon.stl` with the CLI. One has flow and wipe limits off. The other has both limits on. It requires exact replay of both projects and compares the native program, ordered findings, measured peaks and export decision to those independent CLI checks.
+
+In the isolated window, check the unrestricted coupon. The wipe finding must open the audited layer without selecting an extrusion. The flow finding must select its extrusion. Following that finding to **Speed → Motion limits** must keep the selected move, both holds and the original input. **Limit speeds & recheck** must take one undo step and agree with the limited CLI result. The comparison must identify both findings as removed.
+
+Undo must return to a clean, unchecked plate with the original input digest. The previous check stays historical. Slice and check again. Both holds must return as added findings with the original program digest. Read `motion` on the `native coupon motion limits and undo` case for the measured before and after peaks, selected layer and move, revisions and digests. This exercise tests live document commands. It does not simulate clicking the buttons.
+
+To repeat it manually, start in the source root with a fresh output directory.
+
+```sh
+out=$(mktemp -d)
+build/engineering-slicer export examples/coupon.stl --machine x1c --orientation z --plate supertack --limit-flow false --limit-wipes false -o "$out/unbounded.3mf"
+build/engineering-slicer studio "$out/unbounded.3mf"
+```
 
 ### Review the supported ledge
 
 The runner opens the editable ledge from the archive audit and checks the program digest against that audit. The CLI and live inspection must report the same ordered findings. The wall warning must open layers 160 and 161 and select the first move of the longest isolated overhang wall span. The support warning must open the layer with the longest gap with its predecessor and select the audited extrusion on part 1. The runner checks each selected move against independent archive inspection and verifies its feature, approval, history, input and program identity and the single window revision used by each jump.
 
-Next it changes the wall count. This must remove approval, findings and focus. A request from the previous revision must fail. The runner slices the new input and tries to focus the old support finding again using the current revision. This must fail without changing the unchecked preview. See `review` on the `native ledge review queue` case. No printer archive is saved during either native scenario.
+Next it changes the wall count. This must remove approval, findings and focus. A request from the previous revision must fail. The runner slices the new input and tries to focus the old support finding again using the current revision. This must fail without changing the unchecked preview. See `review` on the `native ledge review queue` case.
 
 ### Interrupt the 24-copy rail
 

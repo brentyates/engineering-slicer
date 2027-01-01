@@ -37,7 +37,9 @@ fn native_request(peer:NativePeer,a:NativeAction) -> std.json.Value needs {std.s
     std.sys.Net.set_nonblocking(fd,true)?
     let buf=std.bytes.Bytes.new()
     let timer=std.time.Timer.start()
-    while timer.elapsed_ms()<2500 && buf.len()<196608 {
+    // Applying the two limits includes a synchronous slice and project check.
+    let budget=if a.action=="v2/apply-motion-limits" {30000u64} else {2500}
+    while timer.elapsed_ms()<budget && buf.len()<196608 {
         let n=std.sys.Net.recv_upto(fd,mut buf,4096) catch {
             std.sys.IoError{kind:.WouldBlock,..}=>{std.sys.Clock.sleep(std.time.millis(2));continue}
             _=>?
@@ -234,7 +236,7 @@ fn check_native(peer:NativePeer,preview:std.json.Value,mut outcome:Case) -> Opti
         input_sha256:move updated,program_sha256:move hash,walls,replay_zoom_ms:latency,preview:move navigation})
 }
 
-fn spawn_native(app:str,mut outcome:Case,project:str="") needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+fn spawn_native(app:str,mut outcome:Case,project:str="",motion:bool=false) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
     // Use a short socket path for Darwin's sockaddr_un. Never change the
     // runner's environment or connect to the normal user's live socket.
     let home=std.r#test.TempDir.new_in("/tmp","slicer-native")?
@@ -249,7 +251,13 @@ fn spawn_native(app:str,mut outcome:Case,project:str="") needs {std.sys.Process,
     let socket=std.path.join(cache,"engineering-slicer-$build.sock")
     let cmd=std.sys.command(std.path.resolve(app)?)
     let ledge= !project.is_empty()
-    cmd.args=if ledge {["studio",project.clone()]} else {
+    let coupon=std.path.join(home.path(),"unbounded.3mf")
+    if motion {
+        outcome.reason="Could not generate the unrestricted coupon."
+        if !ready(coupon_export(app,coupon,false)?) {return}
+        outcome.reason="Could not launch the isolated coupon window."
+    }
+    cmd.args=if motion {["studio",coupon.clone()]} else if ledge {["studio",project.clone()]} else {
         ["studio","examples/bolt-rail.obj","--machine","x1c","--orientation","z","--plate","supertack",
             "--limit-flow","true","--limit-wipes","true","--copies","24","--support"]
     }
@@ -263,7 +271,8 @@ fn spawn_native(app:str,mut outcome:Case,project:str="") needs {std.sys.Process,
     defer std.sys.IoChild.abort(move child)
     let peer=NativePeer{socket:move socket,pid:std.sys.IoChild.pid(child)}
 
-    outcome.reason=if ledge {"The isolated window did not open the editable ledge."}
+    outcome.reason=if motion {"The isolated window did not open the editable coupon."}
+        else if ledge {"The isolated window did not open the editable ledge."}
         else {"The isolated native window did not report the expected 24-part plate."}
     let clock=std.time.Timer.start()
     let initial=status(peer)
@@ -274,6 +283,11 @@ fn spawn_native(app:str,mut outcome:Case,project:str="") needs {std.sys.Process,
     let target=text(initial,"target")
     let original=text(initial,"input_sha256")
     if !yes(initial,"ok") || target.is_empty() || original.len()!=64 || text(initial,"mode")!="prepare" {return}
+    if motion {
+        if count(initial,"parts")!=1 || text(initial,"model")!="unbounded.3mf" || !unchecked(initial) {return}
+        check_native_motion(app,home.path(),coupon,peer,initial,mut outcome)?
+        return
+    }
     if ledge {
         if count(initial,"parts")!=1 || !yes(initial,"supports") || text(initial,"model")!="ledge.3mf" {return}
         check_native_review(app,project,peer,initial,mut outcome)?

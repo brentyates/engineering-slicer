@@ -1,0 +1,146 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeMotion {
+    initial_input_sha256:str,limited_input_sha256:str,restored_input_sha256:str
+    held_program_sha256:str,limited_program_sha256:str,restored_program_sha256:str
+    flow_layer:u64,flow_deposit:u64,wipe_layer:u64,setting:str
+    flow_line:str,wipe_line:str,export_line:str
+    checked_revision:u64,limited_revision:u64,undo_revision:u64,restored_revision:u64
+}
+
+fn coupon_export(app:str,path:str,limits:bool) -> Reply needs {std.sys.Process} fails {std.sys.IoError} {
+    let flag=if limits {"true"} else {"false"}
+    run(app,["export","examples/coupon.stl","--machine","x1c","--orientation","z","--plate","supertack",
+        "--limit-flow",flag.clone(),"--limit-wipes",flag.clone(),"-o",path.clone()])?
+}
+
+// Replay on the original plate and again after undo. Require new jobs even
+// when the content hash is back to its original value.
+fn coupon_replay(peer:NativePeer,start:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let current=start.clone()
+    let target=text(start,"target")
+    let input=text(start,"input_sha256")
+    for kind in ["slice","check"] {
+        let request=edit(peer,current,"$kind-start")
+        let id=count(job(request),"id")
+        if !yes(request,"ok") || id<=count(job(current),"id") || text(job(request),"kind")!=kind ||
+            text(job(request),"input_sha256")!=input || text(request,"target")!=target {return .Null}
+        current=wait_job(peer,target,id)
+        if text(job(current),"phase")!="completed" || text(current,"mode")!="preview" ||
+            text(current,"input_sha256")!=input || count(current,"layers")!=40 ||
+            count(current,"content_revision")!=count(start,"content_revision") ||
+            field(current,"dirty").as_bool()!=.Some(false) || field(current,"undo").as_u64()!=.Some(0) ||
+            field(current,"redo").as_u64()!=field(start,"redo").as_u64() {return .Null}
+        if kind=="slice" && !unchecked(current) {return .Null}
+    }
+    move current
+}
+
+fn coupon_inspect(peer:NativePeer,v:std.json.Value,cli:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let page=edit(peer,v,"inspect","1")
+    let state=field(page,"state")
+    let expected=field(cli,"review")
+    if !yes(page,"ok") || text(state,"target")!=text(v,"target") || count(state,"revision")!=count(v,"revision") ||
+        text(state,"input_sha256")!=text(v,"input_sha256") || !yes(state,"check_passed") ||
+        text(state,"program_sha256")!=text(cli,"program_sha256") ||
+        field(state,"checked_export_available").as_bool()!=field(cli,"checked_export_available").as_bool() ||
+        text(state,"review_status")!=text(expected,"status") || field(page,"review").encode()!=expected.encode() ||
+        !empty_file_receipt(peer,v) {return .Null}
+    move page
+}
+
+fn coupon_delta(page:std.json.Value,before:std.json.Value,after:std.json.Value,limited:bool) -> bool {
+    let delta=field(page,"review_delta")
+    let prior=field(delta,"before")
+    let flags=field(delta,if limited {"removed"} else {"added"})
+    let other=field(delta,if limited {"added"} else {"removed"})
+    text(delta,"status")=="compared" && yes(delta,"comparable") && yes(delta,"export_changed") &&
+        text(prior,"program_sha256")==text(before,"program_sha256") &&
+        field(prior,"review").encode()==field(before,"review").encode() &&
+        field(prior,"motion").encode()==field(before,"motion").encode() &&
+        field(delta,"after_motion").encode()==field(after,"motion").encode() &&
+        field(prior,"checked_export_available").as_bool()==field(before,"checked_export_available").as_bool() &&
+        text(delta,"flow_line").contains("→") && text(delta,"wipe_line").contains("→") &&
+        !text(delta,"export_line").is_empty() && other.is_array() && other.len()==0 &&
+        flags.encode()==r#"["flow","wipe"]"#
+}
+
+fn check_native_motion(app:str,dir:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The coupon must replay exactly with both flow and wipe holds before limiting speeds."
+    let held=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let program=text(held.value,"program_sha256")
+    let raw=field(held.value,"motion")
+    let flow=count(raw,"flow_layer")
+    let move_no=count(raw,"flow_deposit")
+    let wipe=count(raw,"wipe_layer")
+    if !ready(held) || !yes(held.value,"exact") || !yes(held.value,"replay_checked") || !yes(held.value,"passed") ||
+        program.len()!=64 || program!=text(held.value,"reopened_sha256") ||
+        field(held.value,"checked_export_available").as_bool()!=.Some(false) ||
+        count(field(held.value,"review"),"blocked")!=2 || count(held.value,"flow_excess")==0 || count(held.value,"wipe_excess")==0 ||
+        measure(raw,"flow_mm3_s")<=12.0 || measure(raw,"wipe_mm_s")<=30.0 || flow==0 || move_no==0 || wipe==0 {return}
+    outcome.reason="The independent limited coupon did not pass CLI replay within both limits."
+    let path=std.path.join(dir,"limited.3mf")
+    if !ready(coupon_export(app,path,true)?) {return}
+    let control=run(app,["check-project",path,"--plate","supertack"])?
+    let capped=field(control.value,"motion")
+    if !ready(control) || !exact(control.value) || text(control.value,"program_sha256")==program ||
+        text(field(control.value,"review"),"status")!="clear" || measure(capped,"flow_mm3_s")<=0.0 ||
+        measure(capped,"flow_mm3_s")>12.0 || measure(capped,"wipe_mm_s")<=0.0 || measure(capped,"wipe_mm_s")>30.0 {return}
+
+    outcome.reason="The first coupon check did not match the held CLI program or had unexpected history."
+    let target=text(initial,"target")
+    let input=text(initial,"input_sha256")
+    let base=coupon_replay(peer,initial)
+    let first=coupon_inspect(peer,base,held.value)
+    if text(field(first,"review_delta"),"status")!="none" || count(base,"redo")!=0 {return}
+    outcome.reason="The wipe hold selected an extrusion or opened the wrong layer."
+    let wiped=edit(peer,base,"review-focus","wipe")
+    if !yes(wiped,"ok") || text(wiped,"target")!=target || text(wiped,"review_focus")!="wipe" ||
+        count(wiped,"layer")!=wipe || field(wiped,"deposit").as_u64()!=.Some(0) {return}
+    outcome.reason="Opening the flow settings changed the checked extrusion, document or export decision."
+    let focused=edit(peer,wiped,"review-focus","flow")
+    if !yes(focused,"ok") || text(focused,"target")!=target || text(focused,"review_focus")!="flow" ||
+        count(focused,"layer")!=flow || count(focused,"deposit")!=move_no {return}
+    let settings=edit(peer,focused,"review-setting","flow")
+    let view=coupon_inspect(peer,settings,held.value)
+    let key=text(field(view,"state"),"review_setting")
+    if key!="motion-limits" || text(settings,"target")!=target || text(settings,"review_focus")!="flow" ||
+        count(settings,"layer")!=flow || count(settings,"deposit")!=move_no ||
+        count(settings,"revision")!=count(base,"revision")+3 || text(settings,"input_sha256")!=input ||
+        field(settings,"dirty").as_bool()!=.Some(false) || count(settings,"undo")!=0 {return}
+
+    outcome.reason="Applying both motion limits did not match the limited CLI program in one undo step."
+    let applied=edit(peer,settings,"apply-motion-limits")
+    let updated=text(applied,"input_sha256")
+    if !yes(applied,"ok") || text(applied,"target")!=target || updated.len()!=64 || updated==input ||
+        !yes(applied,"dirty") || count(applied,"undo")!=1 || count(applied,"redo")!=0 ||
+        text(applied,"review_focus")!="" || !yes(applied,"checked_export_available") {return}
+    let checked=coupon_inspect(peer,applied,control.value)
+    if !yes(checked,"ok") {return}
+    outcome.reason="The comparison did not show both holds removed and the measured CLI peaks."
+    if !coupon_delta(checked,held.value,control.value,true) {return}
+    let delta=field(checked,"review_delta")
+
+    outcome.reason="Undo did not restore the clean input and invalidate approval while keeping the prior result historical."
+    let undone=edit(peer,applied,"undo")
+    if !yes(undone,"ok") || text(undone,"target")!=target || !unchecked(undone) || text(undone,"mode")!="prepare" ||
+        count(undone,"undo")!=0 || count(undone,"redo")!=1 || field(undone,"dirty").as_bool()!=.Some(false) ||
+        text(undone,"input_sha256")!=input {return}
+    let history=field(edit(peer,undone,"inspect","1"),"review_delta")
+    if text(history,"status")!="unchecked" || text(field(history,"before"),"program_sha256")!=text(applied,"program_sha256") {return}
+    outcome.reason="The original held program and both findings did not return after slicing and checking again."
+    let fresh=coupon_replay(peer,undone)
+    let final_page=coupon_inspect(peer,fresh,held.value)
+    if !coupon_delta(final_page,control.value,held.value,false) {return}
+    outcome.motion=.Some(NativeMotion{initial_input_sha256:input,limited_input_sha256:updated,restored_input_sha256:text(fresh,"input_sha256"),
+        held_program_sha256:program,limited_program_sha256:text(applied,"program_sha256"),restored_program_sha256:text(fresh,"program_sha256"),
+        flow_layer:flow,flow_deposit:move_no,wipe_layer:wipe,setting:key,
+        flow_line:text(delta,"flow_line"),wipe_line:text(delta,"wipe_line"),export_line:text(delta,"export_line"),
+        checked_revision:count(base,"revision"),limited_revision:count(applied,"revision"),undo_revision:count(undone,"revision"),
+        restored_revision:count(fresh,"revision")})
+    outcome.program_sha256=text(fresh,"program_sha256")
+    outcome.status="passed"
+    outcome.reason=""
+}

@@ -28,6 +28,12 @@ Inspection, CLI `check-project` and headless MCP `check_project` return `review.
 
 To inspect a finding in the window, read the current target and revision. Choose an ID from the result with a positive layer. Send a live step such as `{"action":"review-focus","value":"support"}`. Inspect again for `state.review_focus`, the layer range and `deposit_detail`. Focusing resets path filters and shows the relevant material, including the previous layer for wall and support contact. A wipe is a retraction and has no positive extrusion number. The tip view marks a skipped section above the last deposited layer. The command only changes the view. A new edit, project or slice invalidates earlier findings. Always repeat inspection after a check.
 
+Use `{"action":"review-setting","value":"flow"}` to reveal the Speed controls. The IDs `wipe`, `support`, `walls` and `tip` also have Process destinations. Use IDs from current findings only. Read `state.review_setting` for the displayed setting key. A navigation step advances the live revision and preserves the checked input, selected move and undo history.
+
+On the standard X1C SuperTack setup in Prepare, use `{"action":"motion-limit","value":"flow=on"}` or `wipe=on` to enable an individual cap. Use `flow=off` or `wipe=off` to disable one. Requests for the current value are refused. Check `limit_flow` and `limit_wipes` in inspection first. In Preview, `apply-motion-limits` still enables both and rechecks when `can_apply_limits` is true.
+
+Inspection includes `review_delta`. A status of `none` means there is no earlier report for comparison. After an edit, `unchecked` means the last report in `before` is historical. A failed or incomplete check can yield `incomparable`. Only `compared` includes a comparison of group IDs, export eligibility and applicable peak readings. Read `unavailable` for groups lacking fresh evidence. Even a group in `removed` describes a change in reporting, without establishing physical quality. A new check on the same history step refreshes the current result. Opening another document clears the stored comparison. Use only the current `state.checked_export_available` for current eligibility, and leave the export to the person at the window.
+
 ## Check recovery status
 
 Read `recovery` on the live state. During `pending` or `invalid` the app accepts only status for that window. Its target still belongs to the startup plate. The recovery preview and its decisions stay in the native window. Read status again after a decision. Restoring creates a fresh document target and invalidates prior checks and export permissions.
@@ -77,6 +83,8 @@ A processed request does not imply that project checks passed.
 | slice-start | Queue a fresh slice and return its job ID immediately. |
 | slice-cancel | Request cooperative cancellation of the active slice. |
 | review-focus | Select an ID from the current review with a verified layer. Requires the latest revision. |
+| review-setting | Reveal the related Process settings for a current finding ID. |
+| motion-limit | In Prepare set one flow or wipe limit on or off. |
 | check-start | Queue replay of the current preview. |
 | check-cancel | Cancel the active check and keep the preview. |
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |

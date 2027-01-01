@@ -56,7 +56,15 @@ In **Preview → Slicing Result**, choose **Check project**. Look under the time
 
 A **HOLD** blocks checked export. **UNKNOWN** flags incomplete evidence. **WARN** calls for inspection even if offline export is available. For support, the displayed total is the length of sampled paths more than 0.40 mm from support on the preceding paired plane. Model material can also provide backing. These checks cannot predict whether an overhang will print well.
 
-Try the [supported ledge](validation/everyday218/README.md#review-the-supported-ledge). Selecting a finding leaves the plate, history and export decision unchanged. An edit clears the report. Slice and check again to refresh it. The CLI and [live agent controls](LIVE.md#inspect-a-project-check) expose the same findings.
+Try the [supported ledge](validation/everyday218/README.md#review-the-supported-ledge). Selecting a finding leaves the plate, history and export decision unchanged. An edit invalidates the active check. Slice and check again for a comparison with the last reviewed step. The CLI and [live agent controls](LIVE.md#inspect-a-project-check) expose the same findings.
+
+### Follow a warning to Process
+
+Choose **Show** on a flow or wipe hold, then **Speed · Motion limits**. The left sidebar opens at the relevant setting while the same path stays selected. For a support gap, isolated wall or missing tip, use the link to Support, Strength or Quality. Check for object overrides before changing global values. The links only navigate.
+
+On an ordinary single-spool X1C SuperTack plate, use **Prepare → Process → Speed** to change model flow limiting and wipe retraction limiting individually. The switches use the profile limits of 12 mm³/s and 30 mm/s. Alternatively, choose **Limit speeds & recheck** in Preview when offered. This applies both in one undo step. Check the new peaks, remaining holds and export decision under **Slicing Result**. Undo invalidates approval and restores the input. Slice and check again to repeat the measurements.
+
+Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 
 ## Protect your work
 

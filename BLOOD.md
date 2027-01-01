@@ -295,3 +295,22 @@ The first full run failed one archive test. A new field on the flow audit record
 In a fresh light Mac window, slice and check the supported ledge. Select **Isolated walls** and **Support gaps** in turn. The former points to layer 161, move 23. The latter points to layer 2, move 7 with the red cross at the gap start and the yellow marker at the move end. Both remain warnings. The [automated window case](validation/everyday218/review.blood) matched CLI review, changed the wall count, sliced again and verified that stale findings could no longer be selected.
 
 A second live test used the unconstrained coupon. The 14.181 mm³/s flow peak against a 12 mm³/s limit mapped to layer 38, move 3. The 67.928 mm/s wipe against a 30 mm/s limit opened layer 32 without selecting an extrusion. Applying motion limits and checking again cleared both holds and enabled checked export. Undo restored the input hash and removed the check. Slicing and checking again restored the same program and both holds. A wedge missing its last layer opened at layer 39 with checked export withheld. CLI and headless MCP returned the same review for the ledge, coupon, wedge and housing. The tests used local software only. No printing or physical support evaluation took place.
+
+## Build 230 process links and review history
+
+On the same Mac and pinned Blood 0.0.28 toolchain with four workers, the release build took 18.44 s during a concurrent uncached native test run with the local fixtures and X1C templates. All 1,043 tests passed in 49.44 s. Preflight retained 7,096 moves. All nine [public cases](validation/everyday218/README.md) passed with `--native`. The four archived outputs matched Build 229 byte for byte. For the 24-part project, the run measured slice cancellation at 75 ms, check cancellation at 134 ms and one zoom during replay at 12.57 ms. These are single observations under load.
+
+Open the unconstrained coupon in a fresh native window with SuperTack selected. Slice and check it. Select the flow hold on layer 38, move 3 and reveal Speed. The checked extrusion stays selected. Apply both limits and recheck. The [public runner](validation/everyday218/motion.blood) generates this coupon and a second, limited project independently. The native program, active findings and export eligibility matched CLI checks. Both switches changed in one undo step. Undo invalidated approval. A fresh slice and check restored both original holds and the exact program.
+
+For each row, use `export examples/coupon.stl --machine x1c --orientation z --plate supertack --limit-flow F --limit-wipes W -o candidate.3mf` with a fresh path and replace F and W with the listed Boolean values. Run `check-project candidate.3mf --plate supertack`. Compare the program digest and findings to inspection after changing the same settings on the open coupon. These values reflect requested motion in the program.
+
+| Flow | Wipe | Active holds | Program SHA-256 |
+|---|---|---|---|
+| false | false | Flow 14.181 mm³/s and wipe 67.928 mm/s | `17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24` |
+| true | false | Wipe only | `F6BE2C08FA49B06394C5D1992F35C5A20049A98AFB389FC4DAD95D0DA252168F` |
+| false | true | Flow only | `BAA159F3A4809530104449A131637396830034EB2EA080E762C8B2DE8AB3F1BC` |
+| true | true | None. Peaks were 11.999 mm³/s and 30 mm/s. | `103D9CFB00B8C8E700DEF57017929AB05F86589781BF78122A41E86CDB63D9B5` |
+
+A second test changed documents to the ledge. The previous report disappeared. Selecting the support finding on layer 2, move 7 revealed Support at the left. Disabling support left the original wall warning. The first comparison only reported that coverage changed. The revised panel explicitly says that no support paths remain to compare. The [regression test](review_history_checks.blood) requires that distinction and checks that undo and replay restore both warnings. Neither warning has been addressed by changing the toolpaths.
+
+Only two compact summaries live on the window. There is no persistent report archive. Comparison uses finding groups, which may refer to different individual spans on the next slice. [Compact scene tests](review_settings_checks.blood) synthesize UI input. The Mac window exercises used live document commands. Real trackpad use, physical quality and printer operation are unverified.
