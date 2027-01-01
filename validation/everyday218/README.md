@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 245 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 246 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v19`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus nine fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v20`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -22,12 +22,29 @@ The runner reports one JSON record with corpus version `everyday218/v19`. Per-ca
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
 | Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
 | Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. |
+| Tapered feet | Locate both missing first-layer contacts between two broad piers. Match their coordinates, vertex, width and area. Check two outer wall loops at layer 1 and four at layer 2. |
 
 The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the two Studio imports, linked group turn and nested elbow comparison.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Inspect two missing contacts
+
+The [tapered feet](feet.blood) and the two broad piers belong to one connected 32 × 8 × 4 mm part. On layer 1, the model has four positive contours. The two 6 mm piers get walls. Each narrow foot measures 0.20 × 8 mm at Z 0.10 mm. Neither gets a model bead. At Z 0.30 mm each foot is 0.60 mm wide and both get walls.
+
+```sh
+out=$(mktemp -d)
+app=build/engineering-slicer
+build/everyday-acceptance --feet-obj > "$out/feet.obj"
+"$app" export "$out/feet.obj" --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true -o "$out/feet.3mf"
+"$app" probe-walls "$out/feet.3mf" --layers 1,2 | jq '.layers[] | [.layer, .source_mm.loops, .combined_mm.loops]'
+"$app" check-project "$out/feet.3mf" --plate supertack | jq '.outline, .review.findings'
+```
+
+Expect `missing_planes` to remain zero because the two piers set the overall bounds. Look for two entries in `outline.islands` centered at X 123 and 133 mm, Y 128 mm. Each covers 1.60 mm² in the source cross section. The `islands` warning points to layer 1. A separate isolated wall warning points to layer 2. This example tests the diagnostic. It makes no claim about physical adhesion.
 
 ## Reproduce the Studio plate
 
@@ -95,13 +112,15 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening twelve isolated native windows in sequence with the compiled slicer from Build 245 or later.
+On a logged-in Mac, opt in to opening thirteen isolated native windows in sequence with the compiled slicer from Build 246 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all twelve scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all thirteen scenarios as skipped. No native scenario writes a printer archive.
+
+The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
 ### Replace linked meshes and branch from retained history
 
@@ -238,4 +257,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 22 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eight passing cases and twelve skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 24 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, nine passing cases and thirteen skipped windows. Neither failed plan should carry an archive digest.

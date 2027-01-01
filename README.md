@@ -118,7 +118,9 @@ To allow rearrangement, add `--refit true` to the whole-plate command and choose
 build/engineering-slicer probe-walls editable.3mf --part 2 --layers 1,2
 ```
 
-**Missing first-layer island** means an entire source contour lies beyond the bounds of all model beads for that object on layer one. Preview shows an upper bound on the island’s narrowest width. The distance to the missing edge can be much larger. The probe checks outer walls only. Use **Check project** for the full slice.
+In **Preview → Slicing Result**, choose **First layer** to see the plate from above. A red pin marks a source island with no planned model bead. Click **2 missing** on the [two-foot example](validation/everyday218/README.md#inspect-two-missing-contacts) and use the arrows to visit each foot. Toggle **L1** and **L2** to compare the paths at the same position. Red marks the layer one source on both layers. The card shows the part number, a source vertex, the outer loop area and an upper bound on its narrowest width. **First layer** returns to the overview and **Fit** leaves the inspection.
+
+A **Missing first-layer island** warning means a positive contour’s bounding box misses every individual model bead box on that object. A long diagonal or arc can hide a gap because its box covers empty space. A missing edge distance measures something different and can be much larger than the island. Use **Check project** for a full review. The wall probe above checks outer walls only. Adhesion remains unverified.
 
 The [public example](validation/everyday218/README.md) builds a two-plate fixture. Omit the output option for an inspection without saving.
 
