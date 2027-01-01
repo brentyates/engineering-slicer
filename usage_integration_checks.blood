@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+// Read the relative E words in the actual archived program independently
+// of the planner, its motion parser and the unrounded extrusion stats.
+@derive(Copy)
+struct UsageWords {
+    filament:f64=0.0,support:f64=0.0,interface_mm:f64=0.0,adhesion:f64=0.0,
+    deposits:u64=0,arcs:u64=0
+}
+
+fn usage_words(program:str,id:u64) -> UsageWords fails {std.Malformed} {
+    let result=UsageWords{}
+    let selected=false
+    let feature=""
+    let wiping=false
+    for row in program.lines() {
+        if row=="; MACHINE_END_GCODE_START" {break}
+        if row=="; CHANGE_LAYER" || row=="M625" {selected=false}
+        if row.starts_with("; OBJECT_ID: ") {selected=row=="; OBJECT_ID: $id"}
+        if row.starts_with("; FEATURE: ") {feature=row[11..].clone()}
+        if row=="; WIPE_START" {wiping=true}
+        if row=="; WIPE_END" {wiping=false}
+        if !selected || wiping || !row.contains(" E") || !row.contains(" X") || !row.contains(" Y") {continue}
+        let arc=row.starts_with("G2 ") || row.starts_with("G3 ")
+        if !arc && !row.starts_with("G1 ") {continue}
+        for word in row.split(" ") {
+            if word.starts_with(";") {break}
+            if !word.starts_with("E") {continue}
+            let mm=std.num.parse_f64(word[1..])?
+            if mm<=0.0 {continue}
+            result.deposits+=1
+            if arc {result.arcs+=1}
+            result.filament+=mm
+            if feature=="support" || feature=="Support interface" {result.support+=mm}
+            if feature=="Support interface" {result.interface_mm+=mm}
+            if feature=="Brim" || feature=="Skirt" {result.adhesion+=mm}
+        }
+    }
+    result
+}
+
+fn check_usage_words(d:Desk,program:str,parts:Vec<u64>) fails {std.Malformed} {
+    let report=d.stats.usage
+    assert report.available && report.objects.len()==parts.len()
+    let time=report.shared.seconds
+    let mass=report.shared.grams
+    let deposits=0u64
+    let grams_per_mm=std.f64.PI*0.875*0.875*0.00124
+    for i in 0..parts.len() {
+        let part=parts[i]
+        let row=report.objects[i]
+        assert row.part==part && row.seconds>row.travel_seconds && row.travel_seconds>0.0
+        assert row.label_id==d.plan.parts[part-1].label_id && row.machine_grams==0.0
+        let words=usage_words(program,row.label_id)?
+        assert words.deposits>0 && row.deposits==words.deposits
+        // Schedule volume is accumulated from float32 section products.
+        assert (words.filament-row.filament_mm).abs()<0.000001*words.filament
+        assert (words.filament*grams_per_mm-row.grams).abs()<0.00001
+        assert (words.support*grams_per_mm-row.support_grams).abs()<0.00001
+        assert (words.adhesion*grams_per_mm-row.adhesion_grams).abs()<0.00001
+        assert ((words.filament-words.support-words.adhesion)*grams_per_mm-row.model_grams).abs()<0.00001
+        time+=row.seconds
+        mass+=row.grams
+        deposits+=row.deposits
+    }
+    assert deposits==d.stats.strokes && report.total.deposits==deposits && report.shared.deposits==0
+    assert report.shared.seconds>0.0 && report.shared.machine_grams==report.shared.grams
+    assert report.total.machine_grams==report.shared.machine_grams
+    assert (time-d.stats.estimated_total_seconds).abs()<0.000001
+    assert (mass-d.stats.estimated_grams_pla).abs()<0.000001
+    assert (report.total.seconds-time).abs()<0.000001 && (report.total.grams-mass).abs()<0.000001
+    let by_feature=0.0f64
+    for f in d.stats.feature_seconds {by_feature+=f.grams}
+    assert (by_feature-mass).abs()<0.000001
+}
+
+test "object usage matches archived E words across support interfaces, arcs and unequal heights" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/ledge.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z",
+            "--add","examples/coupon.stl","--support","--support-interface-layers","2","--limit-flow","true","--limit-wipes","true"])?)?
+        let scripts=if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {x1c_scripts()?} else {replay_fixture()}
+        slice_plate(mut d)?
+        estimate_snapshot(mut d,scripts)
+        let program=std.text.from_utf8(checked_plate(preview_archive(d,scripts)?)?)?
+        assert d.plan.parts[0].layers>d.plan.parts[1].layers
+        let ledge=usage_words(program,d.plan.parts[0].label_id)?
+        let coupon=usage_words(program,d.plan.parts[1].label_id)?
+        assert ledge.interface_mm>0.0 && ledge.support>ledge.interface_mm && coupon.support==0.0
+        assert coupon.arcs>0
+        check_usage_words(d,program,[1,2])?
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {assert d.stats.usage.shared.grams>0.0}
+    }
+}
+
+test "object usage keeps original rows and separate brims after excluding the middle part" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let file="examples/bolt-rail.obj"
+        let d=workspace_for(file,arguments(["studio",file.clone(),"--plate","supertack","--orientation","z",
+            "--add","examples/thin-rib.obj","--add","examples/coupon.stl","--brim-type","outer_only",
+            "--brim-width","2","--limit-flow","true","--limit-wipes","true"])?)?
+        assert set_print_members(mut d,"off:2")?
+        slice_plate(mut d)?
+        let scripts=replay_fixture()
+        estimate_snapshot(mut d,scripts)
+        let program=std.text.from_utf8(checked_plate(preview_archive(d,scripts)?)?)?
+        assert d.plan.parts.len()==3 && d.plan.parts[1].layers==0
+        check_usage_words(d,program,[1,3])?
+        for row in d.stats.usage.objects {assert row.adhesion_grams>0.0 && row.support_grams==0.0}
+        history(mut d,true)?
+        assert !d.stats.usage.available && d.stats.usage.objects.is_empty()
+    }
+}

@@ -1,0 +1,105 @@
+namespace engineering_slicer
+
+// One non-overlapping partition of the final machine schedule. Ownership
+// follows the label in the spool, not the order of objects on the bed.
+// A zero part is shared or total. "deposits" counts object moves only,
+// excluding calibration just like the archive's deposited move count.
+@derive(Copy,std.Json)
+struct UsageRow {
+    part:u64=0,label_id:u64=0,deposits:u64=0
+    seconds:f64=0.0,travel_seconds:f64=0.0,filament_mm:f64=0.0,grams:f64=0.0
+    model_grams:f64=0.0,support_grams:f64=0.0,adhesion_grams:f64=0.0,machine_grams:f64=0.0
+}
+
+@derive(std.Json)
+struct PlateUsage {
+    available:bool=false,objects:Vec<UsageRow>=[],shared:UsageRow=UsageRow{},total:UsageRow=UsageRow{}
+    preparation_seconds:f64=0.0,finishing_seconds:f64=0.0,wait_seconds:f64=0.0
+}
+
+// Retain stable indices until the lookahead queue is completely drained.
+// Label identifiers need not be consecutive or emitted in part order.
+fn usage_label(mut t:Schedule,id:u64) -> u64 {
+    if id==0 || t.usage_invalid {t.usage_invalid=true;return 0}
+    for i in 0..t.usage.objects.len() {
+        if t.usage.objects[i].label_id==id {return i+1}
+    }
+    if t.usage.objects.len()>=512 {t.usage_invalid=true;return 0}
+    t.usage.objects.push(UsageRow{label_id:id})
+    t.usage.objects.len()
+}
+
+fn charge_move(mut row:UsageRow,seconds:f64,slot:u64) {
+    row.seconds+=seconds
+    if slot==TIME_TRAVEL {row.travel_seconds+=seconds}
+}
+
+fn charge_filament(mut row:UsageRow,volume:f64,role:str) {
+    let g=volume*0.00124
+    row.grams+=g
+    row.filament_mm+=volume/(std.f64.PI*0.875*0.875)
+    if row.label_id==0 {row.machine_grams+=g;return}
+    row.deposits+=1
+    if role=="support" || role=="Support interface" {row.support_grams+=g}
+    else if role=="Brim" || role=="Skirt" {row.adhesion_grams+=g}
+    else {row.model_grams+=g}
+}
+
+fn add_usage(mut total:UsageRow,row:UsageRow) {
+    total.seconds+=row.seconds
+    total.travel_seconds+=row.travel_seconds
+    total.filament_mm+=row.filament_mm
+    total.grams+=row.grams
+    total.model_grams+=row.model_grams
+    total.support_grams+=row.support_grams
+    total.adhesion_grams+=row.adhesion_grams
+    total.machine_grams+=row.machine_grams
+    total.deposits+=row.deposits
+}
+
+fn finish_usage(mut t:Schedule) {
+    if t.usage_invalid || t.usage.objects.is_empty() || t.clock.is_empty() {t.usage=PlateUsage{};return}
+    // Emitted labels increase in layout order. Sort once, outside the
+    // motion loop, including when a later part is printed first.
+    for i in 0..t.usage.objects.len() {
+        let k=i
+        let row=t.usage.objects[i]
+        while k>0 && row.label_id<t.usage.objects[k-1].label_id {
+            t.usage.objects[k]=t.usage.objects[k-1]
+            k-=1
+        }
+        t.usage.objects[k]=row
+    }
+    t.usage.preparation_seconds=t.clock[TIME_PREPARE].seconds
+    t.usage.finishing_seconds=t.clock[TIME_FINISH].seconds
+    t.usage.wait_seconds=t.clock[TIME_WAIT].seconds
+    let total=t.usage.shared
+    for i in 0..t.usage.objects.len() {
+        t.usage.objects[i].part=i+1
+        let row=t.usage.objects[i]
+        if row.deposits==0 || row.seconds<=0.0 {t.usage=PlateUsage{};return}
+        add_usage(mut total,row)
+    }
+    let amount=t.volume_mm3*0.00124
+    if (total.seconds-t.total).abs()>1e-6 || (total.grams-amount).abs()>1e-6 ||
+        (total.model_grams+total.adhesion_grams+total.support_grams+total.machine_grams-amount).abs()>1e-6 {
+        t.usage=PlateUsage{}
+        return
+    }
+    t.usage.total=total
+    t.usage.available=true
+}
+
+fn match_usage(mut u:PlateUsage,plan:Plan,deposits:u64) {
+    if !u.available {return}
+    if u.total.deposits!=deposits || u.objects.len()!=plan.parts.len() {u=PlateUsage{};return}
+    for i in 0..plan.parts.len() {
+        if plan.parts[i].label_id!=u.objects[i].label_id {u=PlateUsage{};return}
+    }
+}
+
+fn restore_usage(mut u:PlateUsage,ids:[u64]) {
+    if !u.available {return}
+    if u.objects.len()!=ids.len() {u=PlateUsage{};return}
+    for i in 0..ids.len() {u.objects[i].part=ids[i]}
+}

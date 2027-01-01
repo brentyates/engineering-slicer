@@ -28,7 +28,11 @@ After slicing, send `layer-view` with `range=5,10` and the latest target and rev
 
 The user can jump to a layer or interval with G, a height with Z or a move with M. Status reports `jump_mode` as `layer`, `z` or `move` while that field is open. Typed text is private to the window. Status and inspection remain available. Wait until `jump_mode` is empty, then read the current target, revision and selection before editing. The equivalent live commands are `layer`, `layer-view` with `range=110,290` or `z=43.1`, and `deposit`.
 
-Inspection includes `feature_seconds` for the entire estimated X1C program. Each row has a feature name and unrounded seconds. An empty array means no breakdown is available. Compare with `stats.feature_seconds` from the CLI estimate. These timings do not measure hardware performance.
+For **Time & PLA** check `usage.available` in live inspection. Read `usage.objects` by original one-based part number, plus `usage.shared` once. `usage.total` covers the full machine estimate regardless of visibility. `preparation_seconds`, `finishing_seconds` and `wait_seconds` describe shared work. Object times include travel inside the labeled interval. Deposits count object moves. Machine calibration contributes mass separately. [See the accounting rules](README.md#estimate-time-and-pla-by-object).
+
+With the current Preview target and revision, `{"action":"material-price","value":"27.50"}` reveals the panel and updates the price for this window. Read `material_cost` in a fresh inspection. Pass `clear` to remove it. This leaves undo, the project and checked program intact. In offline MCP use the numeric argument `price_per_kg` on `estimate` and read `stats.material_cost`. No price is assumed.
+
+Inspection includes `feature_seconds` for the entire estimated X1C program. Each row has a feature name, unrounded seconds and grams. An empty array means no breakdown is available. Compare with `stats.feature_seconds` from the CLI estimate. These timings do not measure hardware performance.
 
 The offline `viewer_copy` tool verifies a raw machine program against the saved archive. Inspect it as text only. Bambu Studio 02.08.02.61 quit while opening a verified test copy on macOS.
 

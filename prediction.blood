@@ -7,10 +7,12 @@ namespace engineering_slicer
 struct TravelVector { x:f32 = 0.0,y:f32 = 0.0,z:f32 = 0.0 }
 @derive(Copy)
 struct SpeedBlock {
+    owner:u64=0
     slot:u64, length:f32, accel:f32, cruise:f32, safe:f32
     entry:f32, junction:f32, full:bool, preparing:bool, feature:u64=TIME_OTHER, layer:u64=0
 }
 struct Schedule {
+    usage:PlateUsage=PlateUsage{},usage_invalid:bool=false
     progress:bool=true,capture:bool=false
     capture_layer:u64=0
     planes:Vec<MotionPlane>=[],event_counts:EventCounts=EventCounts{}
@@ -22,6 +24,7 @@ struct Schedule {
 }
 struct LayerDelay {layer:u64,seconds:f64}
 struct Planner {
+    owner:u64=0
     fans:FanProgram=FanProgram{}
     program_feed:f32=0.0,model_x:bool=false,model_y:bool=false
     layer:u64=0, layer_waits:Vec<LayerDelay>=[]
@@ -95,7 +98,11 @@ fn flush_moves(mut p:Planner,mut out:Schedule,keep:u64,delay:f32) {
             // Preserve every original f32 addition. A barrier may flush
             // blocks queued before a role or preparation phase changed.
             let wait=p.wait.to_f64()
-            out.clock[b.feature].seconds+=elapsed.to_f64()-wait
+            let seconds=elapsed.to_f64()-wait
+            if b.owner>0 {charge_move(mut out.usage.objects[b.owner-1],seconds,b.feature)}
+            else {charge_move(mut out.usage.shared,seconds,b.feature)}
+            out.usage.shared.seconds+=wait
+            out.clock[b.feature].seconds+=seconds
             if b.layer>0 {out.layer_seconds[b.layer-1]+=elapsed.to_f64()-wait}
             if wait>0.0 {
                 for w in p.layer_waits {out.layer_seconds[w.layer-1]+=w.seconds}
@@ -152,7 +159,18 @@ fn add_motion(mut p:Planner,mut out:Schedule,to:TravelVector,e:f64,arc:u64,i:f32
     // lines. Standalone primes, retractions and wipes do not contribute.
     if !p.wiping && de>0.0 && (planar>0.0 || arc!=0) {
         if p.fans.pending && p.layer>0 {sample_program_fans(mut p.fans,mut out.layer_fans[p.layer-1])}
-        out.volume_mm3 += ((std.f64.PI.to_f32()*(0.875f32*0.875f32))*de).to_f64()
+        let volume=((std.f64.PI.to_f32()*(0.875f32*0.875f32))*de).to_f64()
+        out.volume_mm3+=volume
+        if !out.clock.is_empty() {
+            let role=motion_slot(p,false,false)
+            out.clock[role].grams+=volume*0.00124
+            if p.owner>0 {
+                charge_filament(mut out.usage.objects[p.owner-1],volume,out.clock[role].feature)
+            } else {
+                if p.layer>0 && !p.two_slot {out.usage_invalid=true}
+                charge_filament(mut out.usage.shared,volume,"")
+            }
+        }
     }
     let extruder_only = length==0.0 && arc==0
     if extruder_only { length = de.abs() }
@@ -229,7 +247,7 @@ fn add_motion(mut p:Planner,mut out:Schedule,to:TravelVector,e:f64,arc:u64,i:f32
         if p.safe>junction*0.99 && safe>junction*0.99 { junction = safe }
     }
     let limit = attainable(safe,limit_accel,length)
-    p.blocks.push(SpeedBlock { slot:out.elapsed.len()-1,length,accel,cruise:speed,safe,
+    p.blocks.push(SpeedBlock { owner:if p.preparing || p.finishing {0} else {p.owner},slot:out.elapsed.len()-1,length,accel,cruise:speed,safe,
         entry:junction.min(limit),junction,full:speed<=limit,preparing:p.preparing,feature:motion_slot(p,travel,extruder_only),layer:p.layer })
     p.previous = exit_dir
     p.safe = safe
@@ -302,6 +320,7 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
         // without forcing a planner flush at a layer boundary. Layer zero
         // is reserved for the machine prologue and epilogue.
         if !out.clock.is_empty() && !p.finishing && std.bytes.eq(row,"; CHANGE_LAYER") {
+            p.owner=0
             out.layer_seconds.push(0.0)
             p.layer=out.layer_seconds.len()
             if !p.two_slot {
@@ -311,7 +330,11 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
                 p.fans.sampled=false
             }
         }
-        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {p.finishing=true;p.layer=0}
+        if std.bytes.eq(row,"; MACHINE_END_GCODE_START") {p.finishing=true;p.layer=0;p.owner=0}
+        if p.layer>0 && !p.two_slot && at_bytes(row,0,"; OBJECT_ID: ") {
+            let id=std.num.parse_u64(std.text.from_utf8_slice(row[13..]) ?? "") ?? 0
+            p.owner=usage_label(mut out,id)
+        }
         if row.len()>=11 && std.bytes.eq(row[..11],"; FEATURE: ") {
             if p.preparing && out.elapsed.len()>1 {p.preparing=false}
             if !out.clock.is_empty() {p.feature=feature_slot(out.clock,row[11..])}
@@ -385,6 +408,7 @@ fn schedule_line(mut p:Planner,mut out:Schedule,row:[u8],offset:u64) {
         flush_moves(mut p,mut out,0,0.0)
         let delay=if p.loaded {ams_change_seconds().to_f32()} else {ams_initial_seconds().to_f32()}
         out.total+=delay.to_f64()
+        out.usage.shared.seconds+=delay.to_f64()
         if !out.clock.is_empty() {
             let slot=if p.preparing {TIME_PREPARE} else {TIME_SWAP}
             out.clock[slot].seconds+=delay.to_f64()
@@ -422,13 +446,16 @@ fn predict_tools(src:[u8],two:bool,progress:bool=true,capture:bool=false,capture
         pos = end+1
     }
     flush_moves(mut p,mut out,0,0.0)
+    finish_usage(mut out)
     move out
 }
 
 fn apply_prediction(mut stats:Stats,t:Schedule) {
+    stats.material_cost=.None
+    stats.usage=t.usage.clone()
     stats.feature_seconds.clear()
     for row in t.clock {
-        if row.seconds>0.0 {stats.feature_seconds.push(row.clone())}
+        if row.seconds>0.0 || row.grams>0.0 {stats.feature_seconds.push(row.clone())}
     }
     stats.estimated_total_seconds = t.total
     stats.event_counts=t.event_counts

@@ -1,0 +1,115 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SavedMaterial {
+    label:u64, deposits:u64=0, filament_mm:f64=0.0, adhesion_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct UsageRun {
+    mcp_identical:bool=false, archive_material_verified:bool=false
+    total_seconds:f64, total_grams:f64, shared_seconds:f64, shared_grams:f64
+    part_seconds:Vec<f64>=[], part_grams:Vec<f64>=[], archive:Vec<SavedMaterial>=[]
+}
+
+// Sum relative E directly from the archive's model moves. Use the label
+// printed before each object, since the travel order varies between layers.
+fn saved_material(mut rows:Vec<SavedMaterial>,label:u64,e:f64,adhesion:bool) {
+    let i=0u64
+    while i<rows.len() && rows[i].label!=label {i+=1}
+    if i==rows.len() {rows.push(SavedMaterial{label})}
+    rows[i].deposits+=1
+    rows[i].filament_mm+=e
+    if adhesion {rows[i].adhesion_mm+=e}
+}
+
+fn usage_totals(stats:std.json.Value) -> bool {
+    let usage=field(stats,"usage")
+    let objects=field(usage,"objects")
+    let total=field(usage,"total")
+    let shared=field(usage,"shared")
+    if !yes(usage,"available") || objects.len()!=3 || measure(shared,"seconds")<=0.0 ||
+        measure(shared,"grams")<=0.0 || measure(total,"adhesion_grams")<=0.0 ||
+        measure(shared,"machine_grams")!=measure(shared,"grams") || count(total,"deposits")!=count(stats,"strokes") {return false}
+    let features=field(stats,"feature_seconds")
+    let feature_grams=0.0f64
+    for i in 0..features.len() {
+        let grams=measure(features.at(i) ?? .Null,"grams")
+        if grams<0.0 {return false}
+        feature_grams+=grams
+    }
+    if (feature_grams-measure(total,"grams")).abs()>1e-6 {return false}
+    let deposits=0u64
+    for i in 0..objects.len() {
+        let row=objects.at(i) ?? .Null
+        if count(row,"part")!=i+1 || measure(row,"seconds")<=measure(row,"travel_seconds") ||
+            measure(row,"travel_seconds")<=0.0 || measure(row,"model_grams")<=0.0 {return false}
+        deposits+=count(row,"deposits")
+    }
+    if deposits!=count(total,"deposits") || field(shared,"deposits").as_u64()!=.Some(0) {return false}
+    for key in ["grams","filament_mm","seconds","travel_seconds","adhesion_grams","support_grams","machine_grams","model_grams"] {
+        let sum=measure(shared,key)
+        if sum<0.0 {return false}
+        for i in 0..objects.len() {
+            let row=objects.at(i) ?? .Null
+            if measure(row,key)<0.0 {return false}
+            sum+=measure(row,key)
+        }
+        if (sum-measure(total,key)).abs()>1e-5 {return false}
+    }
+    (measure(total,"seconds")-measure(stats,"estimated_total_seconds")).abs()<=1e-5 &&
+        (measure(total,"grams")-measure(stats,"estimated_grams_pla")).abs()<=1e-6 &&
+        (measure(total,"filament_mm")-measure(stats,"estimated_filament_mm")).abs()<=1e-5
+}
+
+fn check_usage(app:str,dir:str,project:str,archive:str,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    outcome.reason="Object and shared estimates did not add up to the complete machine program."
+    let cli=run(app,["estimate",project.clone(),"--plate","supertack","--price-per-kg","27.50"])?
+    let stats=field(cli.value,"stats")
+    if !ready(cli) || !usage_totals(stats) {return}
+    let usage=field(stats,"usage")
+    let shared=field(usage,"shared")
+    let report=UsageRun{total_seconds:measure(stats,"estimated_total_seconds"),total_grams:measure(stats,"estimated_grams_pla"),
+        shared_seconds:measure(shared,"seconds"),shared_grams:measure(shared,"grams")}
+    outcome.reason="CLI and MCP must report identical object and shared estimates."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"estimate","arguments":{"model":"mixed.3mf","plate":"supertack","price_per_kg":27.50}}}"#
+    let remote=plate_tool(app,dir,request)?
+    let other=field(remote,"stats")
+    if !usage_totals(other) || usage.encode()!=field(other,"usage").encode() {return}
+    let quote=field(stats,"material_cost")
+    if quote.encode()!=field(other,"material_cost").encode() || field(quote,"objects").len()!=3 ||
+        (measure(quote,"total")-report.total_grams*0.0275).abs()>1e-6 {return}
+    report.mcp_identical=true
+    outcome.reason="Per-object deposits, material or adhesion differ from the tagged G-code in the checked archive."
+    let saved=saved_motion_events(archive) ?? MotionEventsRun{}
+    let parts=field(field(cli.value,"plan"),"parts")
+    let objects=field(usage,"objects")
+    if parts.len()!=3 || saved.material.len()!=3 || saved.program.deposits!=count(stats,"strokes") {return}
+    let grams_mm=std.f64.PI*0.875*0.875*0.00124
+    for i in 0..3u64 {
+        let id=count(parts.at(i) ?? .Null,"label_id")
+        let row=objects.at(i) ?? .Null
+        let found=false
+        for entry in saved.material {
+            if entry.label!=id {continue}
+            // Each of the three distinct sources in this fixture has a
+            // non-contiguous Studio label. Never substitute its row number.
+            if id!=15*(i+1) || count(row,"label_id")!=id || count(row,"deposits")!=entry.deposits ||
+                (measure(row,"filament_mm")-entry.filament_mm).abs()>0.001 ||
+                (measure(row,"grams")-entry.filament_mm*grams_mm).abs()>1e-5 ||
+                (measure(row,"adhesion_grams")-entry.adhesion_mm*grams_mm).abs()>1e-5 ||
+                (measure(row,"model_grams")-(entry.filament_mm-entry.adhesion_mm)*grams_mm).abs()>1e-5 ||
+                measure(row,"support_grams")!=0.0 {return}
+            report.part_seconds.push(measure(row,"seconds"))
+            report.part_grams.push(measure(row,"grams"))
+            report.archive.push(entry.clone())
+            found=true
+        }
+        if !found {return}
+    }
+    report.archive_material_verified=true
+    outcome.usage=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

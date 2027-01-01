@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 292 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 293 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -16,7 +16,7 @@ The runner reports one JSON record with corpus version `everyday218/v60`. Per-ca
 | X1C preflight | The app's own preflight succeeds with the installed templates. |
 | Rail | Compare four cut poses, check the 3.8 mm and 4.2 mm split and isolated-wall improvement, then save and independently read back the selected program. |
 | [Tapered wedge](thin_tips.blood) | The unmodified wedge stays held at 39 layers. The opt-in version must reach layer 40 with one verified line, match the MCP project and pass archive readback. Native Undo restores the hold. |
-| Mixed plate | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. The saved program passes exact replay and archive readback. |
+| [Mixed plate](usage.blood) | Fixed brim and skirts clear the X1C boundaries for the rail, post and coupon. Replay and read back the checked archive. Compare per-object time and material between CLI and MCP. |
 | Curved housing | Reopen the 3,584-triangle housing. Check 320 layers, fitted arcs within 0.012 mm, wall seams and absence of support. Match the estimated arc count to the checked program and archive. |
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
@@ -102,6 +102,12 @@ For the saved 500-layer archive, inspect layer 1 with event starts 1, 129, 257, 
 The [native cooling case](cooling_preview.blood) uses the same 400-layer mixed plate as the Preview case. Read `cases[55].cooling_preview`. All 400 part and auxiliary fan commands must agree across the CLI estimate, live inspection and saved X1C archive. Both commands start at zero and change to 255 and 178 on layer 2. On layer 100 all 21 moves slow down to 1,667 mm/min. Solo Infill leaves 13. Largest drop selects original move 9. Solo Support leaves no matching move, so the same request must fail without advancing the revision. Raising the minimum speed to 37.5 mm/s should put 355 layers below 8 s. Verify the minimum against the whole series. Undo, slice and check again. The original program digest must return.
 
 For a manual check on the [500-layer variant](#compare-preview-colors-and-layer-times), use **Speed → Cooling** to keep the 8 s target and change Min print speed from 20 to 37.5 mm/s. Recheck and select **Slowdown** on layer 100. Expect a 37.5 mm/s cap, 445 layers below target and a jump to layer 432. Reset, then try setting the time to 0. Expect no slowdown and 1.96 s on layer 100. Undo the trial. The isolated wall warning on layer 26 remains in all three checks.
+
+## Check time and PLA by object
+
+Read `cases[3].usage` for the three-object plate. The runner compares complete CLI and MCP `estimate` results under `stats.usage`. It adds shared machine time and PLA once, checks the totals against the full program and sums grams across features. The independent [archive reader](motion_events.blood) groups deposited filament by the G-code labels 15, 30 and 45. It compares the number of deposits and the grams for each object, including brim and skirt, against its estimate. This fixture has no support.
+
+With `--native`, `cases[54].preview_metrics.usage_identical` confirms that live inspection and the reopened archive’s `x1c_audit.usage` match the CLI for every usage field. The runner then sets the live price to 27.50 per kg, checks the full cost result against CLI and clears the price without disturbing the current project check. Read `cost_identical` and `priced_total`. Case 3 uses the same illustrative price in MCP. Time and mass are predictions for the complete plate.
 
 ## Compare Preview colors and layer times
 

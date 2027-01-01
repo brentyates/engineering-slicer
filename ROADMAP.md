@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 292
+## Evidence at Build 293
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Time & PLA](README.md#estimate-time-and-pla-by-object) attributes time and filament to individual objects and shared machine work. Compare the priced three-object plate in the app, CLI and MCP. | Measure actual X1C startup, purge and end cycles, verify elapsed time and spool mass and establish error ranges. |
 | [Detect thin tips](README.md#check-a-missing-tip-without-rotating-the-part) recovered the upright wedge and two strips on an unchanged two-part plate. A separate boundary retry cleared 29 wall holds. Both plates reopened and replayed. | Inspect skipped inner loops, unsupported wall spans and outline shortfalls. Multiple missing layers, holes within a tip and physical qualification remain open. |
 | [Studio project settings](README.md#review-studio-project-settings) compares 23 global fields. A selective import reproduced a manual five-wall edit byte for byte. The three local archives listed 1, 2 and 12 plates. | Object overrides, inherited values, painted regions and machine profiles remain outside this review. The two-plate example still has a narrow-tip hold on its second plate. |
 | [Speed targets and inspection](validation/everyday218/README.md#inspect-commanded-speeds) cover five new controls and ten selectable program peaks. On a ledge and thin rib, CLI, MCP and a running Mac window agreed. Undo restored the original program. | Verify physical timing and quality. Add acceleration, overhang targets and first-layer speed breakdown. Keep support and isolated wall warnings visible. |
@@ -165,7 +166,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **C10** Show paths by role, object, filament, speed, flow, width, height, cooling and time with numeric legends. Inspect exact extrusion, travel, seam and retraction events using mouse, sliders and keys. Reconcile counts to emitted G-code. [Build 282](README.md#inspect-travel-and-retraction) adds motion event navigation and paged archive inspection. [Build 281](README.md#inspect-cooling-and-minimum-layer-time) compares part and auxiliary fan levels with the archive. [Build 280](README.md#read-the-preview-colors) adds object, width, height and time views and matches per-layer estimates to the reopened X1C program.
 - [ ] **C11** Merge all findings into one queue with severity, source, part, feature, layer, move, measured value and limit. Jump from each finding to its geometry. Keep unknown, warning and blocked states distinct. Old results must remain visibly historical. [Build 276](README.md#inspect-a-project-check) locates support starts above the bed.
 - [ ] **C12** Compare a baseline and a proposed change at the same world location and Z. Show time, mass, support, purge, first differing path, opening and contact deltas. Refuse misleading overlays when placements differ.
-- [ ] **C13** Break estimates down by plate, part, feature, startup, purge and finish. Track estimation error against measured jobs and expose the assumptions used for cost.
+- [ ] **C13** Break estimates down by plate, part, feature, startup, purge and finish. Track estimation error against measured jobs and expose the assumptions used for cost. [Build 293](plate_usage.blood) reconciles labeled single-spool estimates. The calculator accepts a per-kg material price.
 - [ ] **C14** Open a sliced archive independently of its editable source. Inspect what was actually saved. Recover a reproducible review record with project, profile, warnings, G-code identity and verification result.
 
 ## D · Native shared control for people and agents

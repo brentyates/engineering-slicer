@@ -1,0 +1,54 @@
+namespace engineering_slicer
+
+test "object usage follows reordered labels across lookahead flushes, travel, waits and shared commands" {
+    let g=std.bytes.Bytes.new()
+    g.push_str("M83\nG91\nG1 F600\nG1 X10 E1\n; CHANGE_LAYER\n; OBJECT_ID: 44\n; FEATURE: Outer wall\n")
+    for _ in 0..300 {
+        g.push_str("; OBJECT_ID: 44\nG1 X1 E.1\n; OBJECT_ID: 15\nG1 X2 E.2\n")
+    }
+    g.push_str("; CHANGE_LAYER\nG4 P250\nG1 X5\n; OBJECT_ID: 15\nG1 X10\n; FEATURE: support\nG1 X5 E.2\n; MACHINE_END_GCODE_START\nG1 X5\nG1 X5\n")
+    let t=predict_x1c(g)
+    let r=t.usage
+    assert r.available && r.objects.len()==2 && r.total.deposits==601
+    assert r.objects[0].part==1 && r.objects[0].label_id==15 && r.objects[0].deposits==301
+    assert r.objects[1].part==2 && r.objects[1].label_id==44 && r.objects[1].deposits==300
+    assert (r.objects[1].seconds-30.0).abs()<0.02 && (r.objects[0].seconds-61.5).abs()<0.02
+    assert (r.objects[0].travel_seconds-1.0).abs()<0.02 && r.objects[1].travel_seconds==0.0
+    assert r.wait_seconds==0.25 && r.shared.seconds>2.71 && r.shared.machine_grams>0.0
+    assert r.objects[0].support_grams>0.0 && r.objects[1].support_grams==0.0
+    assert (r.total.seconds-t.total).abs()<1e-7 && (r.total.grams-t.volume_mm3*0.00124).abs()<1e-7
+    let unlabelled=predict_x1c("M83\nG1 F600\n; CHANGE_LAYER\n; FEATURE: Outer wall\nG1 X1 E.3\n; OBJECT_ID: 10\nG1 X2 E.2\n")
+    assert !unlabelled.usage.available && unlabelled.usage.objects.is_empty()
+
+}
+
+test "object usage calculator keeps window state separate from checked project, stale revision and Pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        slice_plate(mut s.d)?
+        estimate_snapshot(mut s.d,replay_fixture())
+        let wrong=s.d.stats.usage.clone()
+        assert wrong.available
+        match_usage(mut wrong,s.d.plan,0)
+        assert !wrong.available && wrong.objects.is_empty()
+        let identity=input_identity(s.d)
+        let prior=s.d.undo.len()
+        let serial=s.revision
+        let set=parse_live_step(std.json.Value.parse(r#"{"action":"material-price","value":"27.50"}"#)?,serial)?
+        s.connected=false
+        assert !desktop_action(mut s,set,true)?
+        s.connected=true
+        assert desktop_action(mut s,set,true)?
+        assert s.show_time && s.material_price=="27.50" && s.revision>serial && !desktop_action(mut s,set,true)?
+        let .Some(cost)=material_cost(s.d.stats.usage,price_value(s.material_price)) else {assert false;return}
+        assert (cost.total-s.d.stats.estimated_grams_pla*0.0275).abs()<1e-7
+        assert (cost.total-cost.objects[0].cost-cost.objects[1].cost-cost.shared).abs()<1e-7
+        assert inspect_live(s,1).contains("\"material_cost\":${std.json.encode(cost)}")
+        for bad in ["","-1","0","0.001","100001","inf","2.3.4","1e3","USD"] {
+            assert price_value(bad)==0.0
+        }
+        assert desktop_action(mut s,LiveAction{action:"material-price",value:"clear",revision:s.revision},true)?
+        assert s.material_price.is_empty() && material_cost(s.d.stats.usage,0.0).is_none()
+        assert s.d.undo.len()==prior && identity==input_identity(s.d) && s.d.preview
+    }
+}

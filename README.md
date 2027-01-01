@@ -551,7 +551,7 @@ In **Preview → Slicing Result → Color scheme**, choose **Width**, **Height**
 
 [Reproduce the three-object comparison](validation/everyday218/README.md#compare-preview-colors-and-layer-times) with a rail, post and coupon.
 
-In Preview, open **Slicing Result → Time by type** to see estimated time spent on preparation, travel, extrusion features and finishing. The estimate covers the entire plate, even when only some paths are visible. Time by type requires an X1C program estimate. Motion times and percentages are rounded for display.
+The time and mass at the top of Slicing Result cover the whole plate even when some paths are hidden.
 
 Use **[** and **]** to move the lower handle one layer. Scroll over the lower handle to move it or over the rest of the track to change the upper layer. Moving the lower handle retains the selected extrusion. Changing the upper layer clears it. The handles stop at each other and can be pulled apart again.
 
@@ -564,6 +564,21 @@ In Preview, choose **Review & Compare → Compare G-code** to compare a raw prog
 After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. If the G-code and wall reports refer to different programs, Slicing Result flags the difference and the old overlay switches off. You can show it again with **Overlay file walls**. [Try a small island on a shoulder](validation/island215/README.md).
 
 **Peak speed** and **Peak flow** mark the first matching maximum among visible object deposits on this layer. The legend shows planned rates after cooling. Acceleration, package adjustments and actual machine motion can differ.
+
+## Estimate time and PLA by object
+
+In **Preview → Slicing Result**, click **Time & PLA** or the line showing time and grams. Select a row to see its model and adhesion amounts. Objects keep their numbers from Prepare, including gaps for excluded objects. Support includes interface material. Skirts and brims count as adhesion. Each row includes its own motion and travel during the labeled object interval. **Shared** includes machine work, layer transitions outside those intervals, waits and measured calibration extrusion. Add it once to the object rows. The feature list below is another breakdown of the same estimate.
+
+**PLA price / kg** is optional. Enter a price in your own currency to see the plate and selected part costs. The plate includes shared material. The part cost excludes the shared amount. Clear the field to hide costs. The price lasts for this window and does not change a preset, the project or the G-code.
+
+```sh
+build/engineering-slicer estimate examples/bolt-rail.obj --add examples/coupon.stl \
+  --orientation z --plate supertack --limit-flow true --limit-wipes true --price-per-kg 27.50
+```
+
+Read `stats.usage` and `stats.material_cost`. Price is illustrative. The estimate uses positive deposited filament in the machine program, a 1.75 mm diameter and 1.24 g/cm³. It excludes standalone primes, unmeasured purge, power and labor. A support or adhesion amount is already in its object's total. These are predictions. Printing a single part separately changes the travel and shared costs. A time estimate on a held plate does not authorize export.
+
+Use `check-project` for the replay result, `check-workspace` for each plate or `inspect --x1c-audit true` for a sliced file. Look for `usage.available` under the project, plate or `x1c_audit`. A sliced file lists only printed objects. Match `label_id` to the editable project when excluded rows have left gaps. The breakdown requires labeled single-spool X1C motions. [Repeat the mixed-plate check](validation/everyday218/README.md).
 
 ## Use an agent
 
