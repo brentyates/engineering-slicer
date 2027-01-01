@@ -1,0 +1,230 @@
+namespace engineering_slicer
+
+test "seam painting uses the picked wall in light mode without support" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let scene=ui.Scene.open<WindowAction>(941,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        window_command(mut s,LiveAction{action:"process-pick",value:"seam"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let id=panel.child("local-seam").child("-seam-tool-prefer")
+        let .Some(b)=scene.rect_of(id) else {assert false;return}
+        assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="seam-tool"
+        let tool=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,tool)
+        assert document_draft(s) && s.faces.manual && s.faces.paint=="prefer" && s.d.undo.is_empty()
+        assert !desktop_action(mut s,LiveAction{action:"paint-seam",value:"clear",revision:s.revision},true)?
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let controls=workspace_root().child("work").child("face-settings")
+        let .Some(view)=scene.rect_of(controls.child("directions").child("-front-")) else {assert false;return}
+        scene.input(mut s,.Down{x:view.x+5.0,y:view.y+5.0})
+        scene.input(mut s,.Up{x:view.x+5.0,y:view.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="front"
+        let front=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,front)
+        let p=s.d.plan.parts[0]
+        let cam=projection(s.d.camera,s.d.job,s.d.plan,false)
+        let at=screen(cam,locate(V{x:12.0,y:0.0,z:32.0},p))
+        let index=at.y.round().to_u64()*1440+at.x.round().to_u64()
+        assert face_at(s.d,at.x,at.y).face==5
+        let before=view_canvas(s.d,false).pixels[index]
+        begin_pointer(mut s,at.x-720.0,at.y-540.0,true)
+        end_pointer(mut s,at.x-720.0,at.y-540.0,false)
+        assert s.events.len()==1
+        let hit=s.events[0].clone()
+        s.events.clear()
+        assert hit.action=="paint-seam" && hit.value=="prefer,5" && hit.revision==s.revision
+        window_command(mut s,hit)
+        assert s.d.undo.len()==1 && s.dirty && painting_support(s)
+        assert s.d.board.items[0].seam_paint==[PaintMark{face:5,block:false},PaintMark{face:6,block:false}]
+        let blue=view_canvas(s.d,false).pixels[index]
+        assert blue!=before && face_at(s.d,at.x,at.y).face==5
+        assert inspect_live(s,1).contains(r#""seam_preferred_faces":2"#)
+        assert !desktop_action(mut s,hit,false)?
+        window_command(mut s,LiveAction{action:"seam-tool",value:"avoid"})
+        begin_pointer(mut s,at.x-720.0,at.y-540.0,true)
+        end_pointer(mut s,at.x-720.0,at.y-540.0,false)
+        let avoid=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,avoid)
+        let orange=view_canvas(s.d,false).pixels[index]
+        assert orange!=before && orange!=blue && s.d.undo.len()==2
+        window_command(mut s,LiveAction{action:"undo"})
+        assert !document_draft(s) && view_canvas(s.d,false).pixels[index]==blue
+        window_command(mut s,LiveAction{action:"redo"})
+        assert view_canvas(s.d,false).pixels[index]==orange
+    }
+}
+
+test "seam painting steers 400 exterior starts and restores the unpainted program" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for mode in ["aligned","nearest","random","back"] {
+            let f="examples/Post.obj"
+            let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack","--seam-position",mode.clone()])?)?
+            slice_plate(mut d)?
+            let plain=d.spool.to_str()?
+            assert paint_seam(mut d,"prefer,5")? && !d.preview
+            slice_plate(mut d)?
+            assert d.layers.len()==400
+            for layer in d.layers {
+                let count=0u64
+                for edge in layer.objects[0].lines {
+                    if edge.kind==.Wall && edge.seam {
+                        assert edge.a.y<121.0 && edge.a.y>=120.0
+                        count+=1
+                    }
+                }
+                assert count==1
+            }
+            assert paint_seam(mut d,"avoid,7")?
+            slice_plate(mut d)?
+            for layer in d.layers {
+                for edge in layer.objects[0].lines {
+                    if edge.kind==.Wall && edge.seam {assert edge.a.x<121.0 && edge.a.y<121.0}
+                }
+            }
+            assert paint_seam(mut d,"erase,8")?
+            assert paint_seam(mut d,"clear")?
+            slice_plate(mut d)?
+            assert d.spool.to_str()?==plain
+        }
+    }
+}
+
+test "seam painting isolates linked copies and restores marks through versioned recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        let before=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let prior=input_identity(s.d)
+        assert paint_seam(mut s.d,"prefer,5")?
+        let marks=s.d.board.items[0].seam_paint.clone()
+        assert marks.len()==2 && !marks[0].block && s.d.board.items[1].seam_paint.is_empty()
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(bytes,.Some(save_plate(s.d)))?
+        let loaded=decode_board("paint.3mf",bytes)?
+        assert loaded.items[0].seam_paint==marks && loaded.assets.len()==1 && loaded.items[1].seam_paint.is_empty()
+        assert project_info(zip.Archive.from_bytes(bytes)?)?.version==8
+        history(mut s.d,true,1)?
+        assert input_identity(s.d)==prior && model_archive(s.d.board,s.d.plan,s.d.job)?==before
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==8
+        let restored=decode_checkpoint(encode_checkpoint(copy)?.view_of())?
+        history(mut restored,false,1)?
+        assert restored.board.items[0].seam_paint==marks
+        copy.header.version=7
+        let older:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert older.is_none()
+        copy.header.version=8
+        copy.header.redo[0].items[0].seam_paint[0].face=500
+        let bad:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert bad.is_none()
+    }
+}
+
+test "seam painting binds live changes to one unlocked part and refuses stale input" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        for bad in ["prefer","avoid,1,2","prefer,0","enforce,1","block,5","erase,-1","erase,04","clear,1","prefer,1,","manual"] {
+            let step=LiveAction{action:"paint-seam",value:bad.clone()}
+            let invalid:Option<LiveAction>=try parse_live_step(std.json.Value.parse(std.json.encode(step))?,s.revision)
+            assert invalid.is_none()
+        }
+        let paint=parse_live_step(std.json.Value.parse(r#"{"action":"paint-seam","value":"prefer,5"}"#)?,s.revision)?
+        let flat:Option<bool>=try paint_seam(mut s.d,"prefer,1")
+        assert flat.is_none() && s.d.undo.is_empty()
+        s.connected=false
+        assert !desktop_action(mut s,paint,true)?
+        s.connected=true
+        assert desktop_action(mut s,paint,true)? && !desktop_action(mut s,paint,true)?
+        assert inspect_live(s,1).contains(r#""seam_preferred_faces":2"#)
+        assert shell_result(mut s.d,"split-objects","1").contains("Clear seam painting")
+        let mesh=std.sys.Fs.read("examples/Post.obj")?
+        let replacement:Option<()>=try replace_model(mut s.d,Upload{name:"other.obj",bytes:move mesh},true)
+        assert replacement.is_none()
+    }
+}
+
+test "seam painting follows rotations mirrors translations and resize through the slice" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert paint_seam(mut s.d,"prefer,5")?
+        assert move_center(mut s.d,0,XY{x:80.0,y:80.0})?
+        assert pose_part(mut s.d,"rotate-part","z,20")?
+        assert mirror_result(mut s.d,"x,1").is_empty()
+        assert resize_result(mut s.d,"z=30").is_empty()
+        validate_editable_save(model_archive(s.d.board,s.d.plan,s.d.job)?,.Some(save_plate(s.d)))?
+        slice_plate(mut s.d)?
+        let p=s.d.plan.parts[0]
+        let m=s.d.board.assets[p.item.source]
+        let side=m.faces[4]
+        let a=locate(side.a,p)
+        let b=locate(side.b,p)
+        let c=locate(side.c,p)
+        let normal=row_unit(cross(sub(b,a),sub(c,a)))?
+        let starts=0u64
+        for layer in s.d.layers {
+            for edge in layer.objects[0].lines {
+                if edge.kind==.Wall && edge.seam {
+                    let gap=((edge.a.x-a.x)*normal.x+(edge.a.y-a.y)*normal.y).abs()
+                    assert gap<0.55
+                    starts+=1
+                }
+            }
+        }
+        assert starts==150
+    }
+}
+
+test "seam painting only affects the layers crossed by the patch and preserves support paint" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--support","--orientation","z","--plate","supertack",
+            "--support-paint","1:block,13","--seam-paint","1:avoid,15"])?)?
+        let item=d.board.items[0].clone()
+        assert item.support_paint.len()==2 && item.seam_paint.len()==2
+        let plan=d.plan.clone()
+        let tips=TipView{}
+        let all=sections_with_tips(d.board,d.job,mut plan,mut tips)?
+        assert all[0].len()==180
+        for i in 0..180u64 {assert all[0][i].seam_spans.is_empty()==(i<160)}
+        let bytes=model_archive(d.board,d.plan,d.job)?
+        let loaded=decode_board("mixed.3mf",bytes)?
+        assert loaded.items[0].seam_paint==item.seam_paint && loaded.items[0].support_paint==item.support_paint
+        assert paint_seam(mut d,"clear")? && d.board.items[0].support_paint==item.support_paint
+        assert project_version(d.board.items,d.job)==4
+    }
+}
+
+test "seam painting validates the complete CLI request before publishing any face edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let o=arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support"])?
+        let d=workspace_for(path,o)?
+        o.data.insert("support_paint","1:block,13")
+        for bad in ["",";1:clear","1:avoid,11;","1:clear;;1:clear","1:prefer,11;1:avoid,13","1:prefer,11;2:clear",
+                    "1:avoid,15;1:prefer,999","01:prefer,11","1:avoid,15:clear","1:erase,-2","1:prefer,3.5"] {
+            o.data.insert("seam_paint",bad.clone())
+            let rejected:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"studio")
+            assert rejected.is_none() && !has_face_paint(d.board.items[0])
+        }
+        o.data.insert("seam_paint","1:prefer,11")
+        d.board.items[0].edit_locked=true
+        let locked:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"studio")
+        assert locked.is_none() && !has_face_paint(d.board.items[0])
+        d.board.items[0].edit_locked=false
+        o.studio_compare=true
+        let baseline:Option<Plan>=try arrange_with_support_paint(mut d.board,d.job,o,"studio")
+        assert baseline.is_none() && !has_face_paint(d.board.items[0])
+    }
+}

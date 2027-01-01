@@ -1,0 +1,115 @@
+namespace engineering_slicer
+
+fn has_marked_faces(item:Piece) -> bool {!item.seam_paint.is_empty() || !item.support_paint.is_empty()}
+fn has_face_paint(item:Piece) -> bool {has_support_paint(item) || !item.seam_paint.is_empty()}
+
+fn valid_face_paint(item:Piece,mesh:Mesh) -> bool {
+    if item.seam_paint.len()>MAX_PAINT_FACES || !valid_support_paint(item,mesh) {return false}
+    let prev=0u64
+    for mark in item.seam_paint {
+        if mark.face<=prev || mark.face>mesh.faces.len() {return false}
+        prev=mark.face
+    }
+    true
+}
+
+fn valid_seam_command(value:str) -> bool {
+    if value=="clear" {return true}
+    if value.len()>24 || value.ends_with(",") {return false}
+    let pair=value.split(",")
+    if pair.len()!=2 || !among(["prefer","avoid","erase"],pair[0]) {return false}
+    let face=std.num.parse_u64(pair[1]) ?? 0
+    face>0 && face<=4000000 && pair[1]=="$face"
+}
+
+fn edit_seam_paint(mut item:Piece,mesh:Mesh,p:Placement,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if item.edit_locked || item.print_excluded || !valid_seam_command(value) {
+        reject("Use prefer, avoid or erase with a face number, or clear, on an unlocked printable object")?
+    }
+    if value=="clear" {
+        if item.seam_paint.is_empty() {return false}
+        item.seam_paint.clear()
+        return true
+    }
+    let fields=value.split(",")
+    let face=std.num.parse_u64(fields[1]) ?? 0
+    if face==0 || face>mesh.faces.len() {reject("Face is outside this object")?}
+    let t=mesh.faces[face-1]
+    let a=locate(t.a,p)
+    let b=locate(t.b,p)
+    let c=locate(t.c,p)
+    if fields[0]!="erase" && a.z.max(b.z).max(c.z)-a.z.min(b.z).min(c.z)<1e-7 {
+        reject("Choose a side wall for seam painting")?
+    }
+    let patch=paint_patch(mesh,face)?
+    replace_face_marks(mut item.seam_paint,patch,fields[0]=="erase",fields[0]=="avoid")?
+}
+
+fn paint_seam(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let i=d.active
+    if i>=d.board.items.len() || i>=d.plan.parts.len() || !ordinary_grid_job(d.job) || d.plan.tools.preview_only {return false}
+    let state=snapshot(d)
+    let src=state.items[i].source
+    if !edit_seam_paint(mut state.items[i],d.board.assets[src],d.plan.parts[i],value)? {return false}
+    apply_change(mut d,move state,"Seam painting · Object ${i+1} · $value",false,true)?
+    true
+}
+
+// Slice marked source triangles at exactly the model's section heights.
+// A transformed horizontal face has no wall span. Use the same half-open
+// interval as schedule so a shared vertex cannot mark an unrelated layer.
+@derive(Copy)
+struct SeamSpan {a:XY,b:XY,avoid:bool}
+
+fn seam_cross(a:V,b:V,z:f64) -> XY {
+    let t=(z-a.z)/(b.z-a.z)
+    XY{x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t}
+}
+
+fn seam_planes(mut sections:Vec<Section>,mesh:Mesh,p:Placement,idx:Index,mut total:u64) needs {std.sys.Stdio} fails {std.Malformed} {
+    for mark in p.item.seam_paint {
+        let f=mesh.faces[mark.face-1]
+        let a=locate(f.a,p)
+        let b=locate(f.b,p)
+        let c=locate(f.c,p)
+        if a.z>b.z {let tmp=a;a=b;b=tmp}
+        if b.z>c.z {let tmp=c;c=b;b=tmp}
+        if a.z>b.z {let tmp=a;a=b;b=tmp}
+        let k=first_midplane(idx.bins,a.z)
+        while k<sections.len() && idx.bins[k].z<c.z {
+            let z=idx.bins[k].z
+            let left=seam_cross(a,c,z)
+            let right=if z<b.z {seam_cross(a,b,z)} else {seam_cross(b,c,z)}
+            if dist(left,right)>1e-7 {
+                if total>=500000 || sections[k].seam_spans.len()>=512 {reject("Reduce seam painting to 512 face intersections per layer and 500,000 per plate")?}
+                sections[k].seam_spans.push(SeamSpan{a:left,b:right,avoid:mark.block})
+                total+=1
+            }
+            k+=1
+        }
+    }
+}
+
+// Prefer existing perimeter vertices. Never insert a short extrusion,
+// redirect a bore cut or move the start to another island. An avoidance
+// mark wins at a shared corner. Preserve the configured start on ties.
+fn painted_start(lines:[Stroke],base:u64,spans:[SeamSpan],reach:f64) -> u64 {
+    if spans.is_empty() || lines.is_empty() || lines[0].kind!=.Wall {return base}
+    let best=base
+    let highest=0u64
+    for k in 0..lines.len() {
+        let i=(base+k)%lines.len()
+        let point=lines[i].a
+        let score=1u64
+        for span in spans {
+            if point.x<span.a.x.min(span.b.x)-reach || point.x>span.a.x.max(span.b.x)+reach ||
+                point.y<span.a.y.min(span.b.y)-reach || point.y>span.a.y.max(span.b.y)+reach {continue}
+            if segment_distance_sq(point,span.a,span.b)>reach*reach {continue}
+            if span.avoid {score=0;break}
+            score=2
+        }
+        if score>highest {best=i;highest=score}
+        if highest==2 {break}
+    }
+    best
+}

@@ -1,0 +1,128 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct PaintedSeams {
+    baseline_sha256:str="",rear_starts:u64=0,front_starts:u64=0,mcp_identical:bool=false
+    native_undo_sha256:str="",preview_layer:u64=0,preview_move:u64=0
+}
+
+// Read actual XY before the first depositing move of each outside wall.
+// The packaged Post is centered at (128,126) in machine coordinates.
+// Track travel, Z lifts and re-primes without counting them as wall starts.
+fn post_starts(path:str,front:bool) -> u64 needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let plane=0u64
+    let starts=0u64
+    let pending=false
+    let p=SavedPosition{}
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {
+            if starts!=plane || pending {return 0}
+            plane+=1
+            continue
+        }
+        if plane==0 {continue}
+        if line.starts_with("; FEATURE: ") {
+            if pending {return 0}
+            pending=line=="; FEATURE: Outer wall"
+            continue
+        }
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let q=p
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {q.x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {q.y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if pending && e>0.0 && (p.x!=q.x || p.y!=q.y) {
+            let span=if plane==1 {7.6f64} else {7.79f64}
+            let sign=if front {-1.0f64} else {1.0f64}
+            if starts+1!=plane || (p.y-126.0-sign*span).abs()>0.002 || (p.x-128.0-sign*span).abs()>0.002 {return 0}
+            starts+=1
+            pending=false
+        }
+        p=q
+    }
+    if starts==plane && !pending {starts} else {0}
+}
+
+fn seam_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"seams")
+    std.sys.Fs.create_dir(dir)?
+    let input=std.path.join(dir,"Post.obj")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/Post.obj")?)?
+    let result=PaintedSeams{}
+    for name in ["base","front"] {
+        let path=std.path.join(dir,"post-$name.3mf")
+        let archive=std.path.join(dir,"post-$name.gcode.3mf")
+        let args=options("export",input)
+        if name=="front" {args.push("--seam-paint");args.push("1:prefer,5")}
+        args.push("-o")
+        args.push(path.clone())
+        outcome.reason="The $name Post could not be exported."
+        if !ready(run(app,move args)?) {return}
+        let c=Case{name:name.clone()}
+        checked(app,path,archive,mut c)?
+        if c.status!="passed" {outcome.reason=c.reason.clone();return}
+        let starts=post_starts(archive,name=="front")?
+        outcome.reason="The $name archive did not start all 400 outer walls at the expected corner."
+        if starts!=400 {return}
+        if name=="base" {
+            result.baseline_sha256=c.program_sha256.clone()
+            result.rear_starts=starts
+            continue
+        }
+        result.front_starts=starts
+        outcome.reason="The seam preference did not change the print program or MCP exported a different plate."
+        let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"seam_paint":"1:prefer,5","output":"front-mcp.3mf"}}}"#
+        if result.baseline_sha256==c.program_sha256 || !plate_tool(app,dir,request)?.is_object() ||
+            std.sys.Fs.read(path)?!=std.sys.Fs.read(std.path.join(dir,"front-mcp.3mf"))? {return}
+        result.mcp_identical=true
+        outcome.program_sha256=c.program_sha256.clone()
+        outcome.archive_sha256=c.archive_sha256.clone()
+        outcome.replay=c.replay.clone()
+    }
+    outcome.painted_seams=.Some(move result)
+    if native {spawn_native(app,mut outcome,std.path.join(dir,"post-base.3mf"),"seam-paint")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_seams(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.painted_seams.clone() else {return}
+    outcome.reason="The live preference did not replay the painted Post."
+    let changed=process_edit(peer,initial,"paint-seam","prefer,5",0)
+    if !yes(changed,"ok") {return}
+    let checked_plate=replay_layers(peer,changed,400,mut outcome)
+    if text(checked_plate,"program_sha256")!=outcome.program_sha256 {return}
+    let current=edit(peer,checked_plate,"layer","100")
+    outcome.reason="Preview did not locate the preferred outside start on layer 100."
+    for _ in 0..5u64 {
+        let next=edit(peer,current,"seam-next")
+        if !yes(next,"ok") {return}
+        current=move next
+        let page=edit(peer,current,"inspect","1")
+        let move_info=field(page,"deposit_detail")
+        if !yes(move_info,"seam") || count(field(page,"objects").at(0) ?? .Null,"seam_preferred_faces")!=2 {return}
+        if text(move_info,"feature")!="Outer wall" {continue}
+        let point=field(move_info,"from_mm")
+        if (measure(point,"x")-120.21).abs()>0.002 || (measure(point,"y")-120.21).abs()>0.002 {return}
+        result.preview_move=count(move_info,"number")
+        result.preview_layer=count(current,"layer")
+        break
+    }
+    if result.preview_move==0 || result.preview_layer!=100 {return}
+    outcome.reason="Undo did not recover the clean Post and its original seam starts."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || yes(undo,"dirty") || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,undo,400,mut outcome)
+    result.native_undo_sha256=text(restored,"program_sha256")
+    if result.native_undo_sha256!=result.baseline_sha256 {return}
+    outcome.painted_seams=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 313 coverage
+## Build 314 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -38,7 +38,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Right-click in Prepare | Object, group and plate menus on the canvas, object menu on a name, Control-click, arrow keys, Escape, drag to pan | Idle Prepare only | Compare the remaining actions and ordering with Studio |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, relink a file, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
-| Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
+| Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Freehand seam strokes |
+| [Quality → Seam → Seam painting](README.md#paint-a-seam-on-one-part) | Click Prefer, Avoid or Erase on the selected part. Orbit, Undo and inspect starts in Preview. | Connected flat sides, existing exterior wall vertices, single-spool X1C SuperTack | Freehand strokes, hole targeting and Studio brush import |
 | Strength → Infill | Choose Grid, Cubic, Zig-zag, Rectilinear or Gyroid by name. Search, compare, reset and save the pattern. | [Gyroid](validation/gyroid288/README.md) defaults to straight chords. Density may vary across small regions. | Explicit overlap and additional fill families |
 | Quality → Advanced | [Detect thin tips](README.md#check-a-missing-tip-without-rotating-the-part) below wall order. Search, Changed, Reset and Undo. | One final cut with supported convex strips. Show selects the first stroke and the layer below. | General variable width walls and physical tip evidence |
 | Quality → Precision | Fit arcs, Gyroid arcs and arc tolerance. Search for Gyroid arcs or choose Gyroid to reveal it. | [Preview](validation/gyroid289/README.md) shows the move savings and jumps to the largest fit error. | Confirm the interaction with a mouse on the Mac and inspect printed infill. |

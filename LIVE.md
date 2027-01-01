@@ -320,6 +320,7 @@ A processed request does not imply that project checks passed.
 | angle-limit | Show the limiting extrusion after applying a rotation and rechecking. Use a source ID from `angle_limits`. |
 | nearby-angles-start, wider-angles-start, check-angle-start, check-angles-start | Queue the corresponding action and return immediately. Use `compare-cancel` to cancel. |
 | apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
+| paint-seam | In Prepare, send `prefer,5`, `avoid,9`, `erase,5` or `clear` on one selected printable object. Face numbers are one-based. |
 | paint-support | In Prepare with support enabled, send `block,45`, `enforce,33` or `erase,46` using a one-based source face on the selected object. Use `manual`, `auto` or `clear` for that instance. |
 | list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
 | highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
@@ -518,6 +519,18 @@ Read `layer_fans` in live inspection, `stats.layer_fans` in the estimate or `x1c
 For a timed Preview, `layer_seconds[0]` is layer 1. Add the array to `non_layer_seconds` to recover `estimated_seconds`. The layer clock includes approach motion and waits within layer boundaries. The feature clock groups the same duration by activity. Do not add the two clocks together. The preparation category can include approach inside the first layer.
 
 Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_layer_seconds`. For a checked X1C archive use `inspect` with `x1c_audit` set to true. Compare `x1c_audit.program_sha256` with the current check before comparing its `layer_seconds`, `non_layer_seconds` and `estimated_total_seconds`. An empty array indicates unavailable timing.
+
+## Paint exterior seams
+
+Inspect the selected part and its source faces, then bind the target and revision. Use `paint-seam` through live CLI or `slicer_live`. A connected flat side can span several triangles. For example, with [Post.obj](examples/Post.obj) Z up, this click prefers source faces 5 and 6.
+
+```json
+{"action":"paint-seam","value":"prefer,5"}
+```
+
+Refresh the revision after each edit. Inspect the object's `seam_preferred_faces` and `seam_avoided_faces` totals. The first 64 marks appear in `seam_paint` in source order with `block` true for Avoid. Slice and check, choose a layer, then use `seam-next` and inspect `deposit_detail.from_mm` on the outer wall. Preview coordinates are in plate space. The saved X1C Post fixture has a −2 mm Y offset. Verify the saved moves in machine coordinates.
+
+For offline plan, slice, estimate, export, package and benchmark requests, use `seam_paint` with ordered object and source face numbers such as `1:prefer,5;2:avoid,5`. One request can include up to 256 commands in 8,192 bytes. The sequence is validated together with any support painting. Keep painted projects separate from Studio comparisons. The [brush guide](README.md#paint-a-seam-on-one-part) covers how conflicting marks and transforms work.
 
 ## Paint support
 

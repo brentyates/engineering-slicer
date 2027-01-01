@@ -540,6 +540,22 @@ Use **On build plate only** to avoid starting support on the model. Slice and ch
 
 Explicit spacing aligns the grid through the wider first layer, where the clear space may be smaller. Auto preserves the original layer-specific pitch. Compare the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) and [45° ramp](examples/SupportRamp.obj). On the ramp, compare thresholds of 30° and 60°. Inspect support paths and wall contact separately in Preview. Larger gaps can leave a roof unsupported. No setting guarantees physical removal or fit.
 
+### Paint a seam on one part
+
+Select one unlocked, printable part in **Prepare → Process → Global → Quality → Seam → Seam painting**. Drag to orbit. Click a side face to mark its whole connected flat surface. **Prefer** colors it cyan and **Avoid** colors it orange. Use **Erase** for one patch, **Clear seam painting** for the current copy, or **Undo** for the last click. Choose **Done** or press Escape to leave the brush. Slice the plate, turn on **Seam** under **Slicing Result**, and use Shift → to visit starts in print order.
+
+Try [Post.obj](examples/Post.obj) with Z up. Choose **Front** and paint that side with **Prefer**. On layer 100 the fifth deposit should start the outer wall on the front left. The [archive check](validation/everyday218/README.md#verify-painted-seam-starts) follows all 400 layers. To compare two linked copies with opposite preferences, open the editable project produced by
+
+```sh
+build/engineering-slicer export examples/Post.obj --machine x1c --plate supertack \
+  --orientation z --copies 2 --limit-flow true --limit-wipes true \
+  --seam-paint '1:prefer,5;2:avoid,5' -o posts.3mf
+```
+
+The setting influences existing vertices of outside walls on layers that intersect the marked face. Avoid takes priority at a shared corner. The global start wins ties and remains in force when no better vertex exists. Inner walls and holes keep their usual starts. The brush cannot force a start halfway along a straight edge. A face rotated flat has no wall to mark.
+
+Seam paint is per instance on standard single-spool 0.4 mm X1C PLA SuperTack plates. Marks follow the source triangles when moving, rotating, mirroring or resizing the part. Clear them before replacing, cutting or merging the marked geometry. Keep the editable project or workspace in Build 314 or later to retain the marks. These marks use Engineering Slicer metadata and do not import Studio brush strokes.
+
 ### Paint support on a part
 
 In **Prepare**, select one object, turn on **Process → Global → Support → Enable support** and click **Support painting**. The button also appears above the plate when there is room. Drag to look underneath the part. Use **Block** (red) on a bore ceiling, **Enforce** (green) on an overhang or **Erase** to remove a mark. A click fills the connected flat surface under the pointer. A curved surface can require several clicks. Use **Done** or Escape to leave painting, then slice and check the Support paths in Preview.

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 313 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 314 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v75`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-two fixture cases. With `--headless`, twenty-seven additional cases run for a total of 70.
+The runner reports one JSON record with corpus version `everyday218/v76`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-three fixture cases. With `--headless`, twenty-seven additional cases run for a total of 71.
 
 | Case | Pass condition |
 |---|---|
@@ -927,9 +927,15 @@ Read `cases[67].speed_review` for the two file exports, independent archive scan
 
 [Case 70](multiply.blood) packages a checked [elbow](../../examples/NestingElbow.obj) and opens its editable control in a private native session. Compare `plate-plan` over the socket and MCP. Twelve extra copies leave one unplaced in eleven free tabs. Refuse that edit and accept three extra copies at the original revision. Reject a replay against the old target. Check that only plates 2, 3 and 4 are marked, slice them and require the original program digest on each one. Leave plate 1 unchecked. Undo once and require the original clean target and input digest. Read `cases[69].multiplied` for the result.
 
+### Verify painted seam starts
+
+[Case 71](seam_paint.blood) exports [Post.obj](../../examples/Post.obj) Z up on SuperTack with and without `--seam-paint '1:prefer,5'`. Reopen, check, package and verify each archive. Read the G-code independently. Track XY through travel and re-primes, then find the start of the first depositing outside wall move on every layer. The machine-space center is (128, 126) mm. Expect the rear right on all 400 control layers and the front left on all 400 painted layers. The first layer has 7.60 mm half-width. Later layers have 7.79 mm half-width. Allow 0.002 mm for each coordinate.
+
+The MCP and CLI editable files must match byte for byte. With `--headless`, repeat the preference on the open control, compare its program digest, then visit the outside seam on layer 100. Verify the two connected triangles and the plate-space start (120.21, 120.21) mm. Undo, verify the original clean input and replay the original program. Read `cases[70].painted_seams`.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 70 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 71 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
