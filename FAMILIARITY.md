@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 242 coverage
+## Build 243 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 243 adds **Check all** beside **Keep current angle** in the left sidebar. Start with a missing-tip warning in **Slicing Result**. Choose **Wider angles**, then **Check all**. The sidebar shows the part, current row, progress and who started the work. Zoom while it runs and use **Cancel comparison** at the top right. Retry and look for **Apply** only on available rows. The original plate stays visible until you choose one. The [mixed-plate test](validation/everyday218/angles.blood) holds export for the short part at layer 39 even with toolpaths on all 400 plate layers.
 
 Build 242 keeps **Wider angles** beside **Try nearby angles** under the missing-tip warning on the right. Open the [wedge](validation/tip214/WEDGE.md), slice, check and choose **Show L39**. Choose **Wider angles** and check X 90° in the left sidebar. The original warning remains visible until you apply the trial. Compare the gaps against the nearby Y 0.25° option before deciding. Switching lists clears trial results. After Apply, slice and check again. Undo once restores the original input.
 

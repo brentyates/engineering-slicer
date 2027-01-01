@@ -1,0 +1,141 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeAngles {
+    input_sha256:str,held_program_sha256:str,tip_part:u64,tip_layer:u64,plate_layers:u64
+    screen_job:u64,screened:u64,cancelled_job:u64,cancelled_ms:u64,completed_job:u64,completed_ms:u64
+    rotations:Vec<str>,candidate_programs:Vec<str>,applied_rotation:str,applied_input_sha256:str
+    restored_input_sha256:str,restored_program_sha256:str
+}
+
+fn kept_tip(base:std.json.Value,v:std.json.Value) -> bool {
+    if !yes(v,"ok") || text(v,"mode")!="preview" || count(v,"layer")!=39 || count(v,"selected")!=1 ||
+        field(v,"check_passed").as_bool()!=.Some(false) || field(v,"checked_export_available").as_bool()!=.Some(false) ||
+        text(v,"review_status")!="blocked" {return false}
+    for key in ["target","input_sha256","content_revision","program_sha256","layers","layer_floor","deposit","review_count","review_focus",
+        "dirty","undo","redo","zoom","yaw","tilt","pan_x","pan_y"] {
+        if field(base,key).encode()!=field(v,key).encode() {return false}
+    }
+    true
+}
+
+fn begin_angles(peer:NativePeer,base:std.json.Value,kind:str,n:u64) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let reply=edit(peer,base,"$kind-start")
+    let j=job(reply)
+    if !busy_job(reply) || !kept_tip(base,reply) || count(j,"id")<=count(job(base),"id") ||
+        text(j,"kind")!=kind || count(j,"candidates")!=n || text(j,"target")!=text(base,"target") ||
+        text(j,"input_sha256")!=text(base,"input_sha256") || count(j,"content_revision")!=count(base,"content_revision") {return .Null}
+    move reply
+}
+
+fn angle_rows(peer:NativePeer,v:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let info=edit(peer,v,"inspect","1")
+    let r=field(info,"angle_review")
+    let tip=field(field(info,"tips"),"selected")
+    if !yes(info,"ok") || count(info,"revision")!=count(v,"revision") || !kept_tip(v,field(info,"state")) ||
+        !yes(r,"wide") || count(r,"part")!=1 || count(r,"tested")!=20 || count(tip,"skipped_layer")!=40 ||
+        count(tip,"part")!=1 || count(tip,"last_layer")!=39 {return .Null}
+    field(r,"candidates")
+}
+
+// The taller post fills every scheduled layer. Only a per-object check
+// finds the wedge's missing top and keeps the entire plate on hold.
+fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="A taller post masked the missing top of the wedge in the CLI check."
+    let cli=run(app,["check-project",editable.clone(),"--plate","supertack"])?
+    let hash=text(cli.value,"program_sha256")
+    if cli.code!=1 || text(cli.value,"stage")!="narrow_tip" || count(cli.value,"narrow_tip_sections")!=1 ||
+        count(cli.value,"tip_part")!=1 || count(cli.value,"tip_layer")!=39 || count(cli.value,"layers")!=400 ||
+        count(cli.value,"scheduled_layers")!=400 || hash.len()!=64 || field(cli.value,"checked_export_available").as_bool()!=.Some(false) {return}
+    outcome.reason="Checked packaging did not refuse the mixed plate before writing a file."
+    let archive=std.path.join(dir,"held.gcode.3mf")
+    let refused=run(app,["package-checked",editable.clone(),"--plate","supertack","--expect-sha256",hash.clone(),"-o",archive.clone()])?
+    if refused.code!=1 || text(refused.value,"stage")!="narrow_tip" || std.sys.Fs.exists(archive)? {return}
+
+    outcome.reason="The held preview did not focus the last printed layer of the wedge."
+    let selected=edit(peer,initial,"select","1")
+    if !yes(selected,"ok") || count(selected,"selected")!=1 {return}
+    let held=replay_layers(peer,selected,400,mut outcome)
+    if text(held,"program_sha256")!=hash || text(held,"review_status")!="blocked" {return}
+    let base=edit(peer,held,"review-focus","tip")
+    let target=text(base,"target")
+    if !kept_tip(base,base) || text(base,"review_focus")!="tip" || text(base,"program_sha256")!=hash ||
+        target!=text(initial,"target") || text(base,"input_sha256")!=text(initial,"input_sha256") {return}
+
+    outcome.reason="Wider angles did not return two unchecked candidates on the held preview."
+    let screen=begin_angles(peer,base,"wider-angles",20)
+    let first=count(job(screen),"id")
+    if first==0 {return}
+    let shown=wait_job(peer,target,first)
+    if !kept_tip(base,shown) || text(job(shown),"phase")!="completed" {return}
+    let rows=angle_rows(peer,shown)
+    if rows.len()!=2 {return}
+    for i in 0..rows.len() {
+        let r=rows.at(i) ?? .Null
+        if field(r,"attempted").as_bool()!=.Some(false) || yes(r,"available") || !text(r,"program_sha256").is_empty() {return}
+    }
+
+    outcome.reason="Cancelling Check all replaced the preview or published partial angle results."
+    let pending=begin_angles(peer,shown,"check-angles",2)
+    let second=count(job(pending),"id")
+    if second<=first {return}
+    let cancel=edit(peer,pending,"compare-cancel")
+    if !yes(cancel,"ok") || count(job(cancel),"id")!=second {return}
+    let stopped=wait_job(peer,target,second)
+    if text(job(stopped),"phase")!="cancelled" || !kept_tip(base,stopped) || angle_rows(peer,stopped).encode()!=rows.encode() {return}
+
+    outcome.reason="Retrying Check all did not finish both trials on the original preview."
+    let retry=begin_angles(peer,stopped,"check-angles",2)
+    let last=count(job(retry),"id")
+    if last<=second {return}
+    let done=wait_job(peer,target,last)
+    if !kept_tip(base,done) || text(job(done),"phase")!="completed" || count(job(done),"candidate")!=2 {return}
+    let results=angle_rows(peer,done)
+    if results.len()!=2 {return}
+    let controls=Vec.new<std.json.Value>()
+    let rotations=Vec.new<str>()
+    let programs=Vec.new<str>()
+    for i in 0..results.len() {
+        let row=results.at(i) ?? .Null
+        let turn=text(row,"rotation")
+        outcome.reason="The $turn trial did not match a separately rotated and checked project."
+        if turn!=(if i==0 {"x,90.0"} else {"x,-90.0"}) || !yes(row,"attempted") || !yes(row,"available") ||
+            count(row,"layers")!=80 || count(row,"omitted")!=0 || count(row,"unresolved_layers")!=0 {return}
+        let project=std.path.join(dir,"angle-$i.3mf")
+        let steps:Vec<RailStep>=[RailStep{action:"select",value:"1"},RailStep{action:"rotate-part",value:turn.clone()}]
+        if !ready(run(app,["export",editable.clone(),"--plate-actions",std.json.encode(steps),"-o",project.clone()])?) {return}
+        let check=run(app,["check-project",project,"--plate","supertack"])?
+        let program=text(row,"program_sha256")
+        if !ready(check) || !exact(check.value) || program!=text(check.value,"program_sha256") || program==hash {return}
+        programs.push(move program)
+        rotations.push(move turn)
+        controls.push(move check.value)
+    }
+    if programs[0]==programs[1] {return}
+
+    outcome.reason="Apply did not make one undoable edit or reproduce the first checked angle."
+    let applied=edit(peer,done,"apply-angle","1")
+    let updated=text(applied,"input_sha256")
+    if !yes(applied,"ok") || !unchecked(applied) || !yes(applied,"dirty") || count(applied,"undo")!=1 ||
+        text(applied,"mode")!="prepare" || text(applied,"target")!=target || updated.len()!=64 || updated==text(base,"input_sha256") {return}
+    let checked=replay_layers(peer,applied,400,mut outcome)
+    if !yes(inspect_cli_match(peer,checked,controls[0]),"ok") {return}
+    outcome.reason="Undo and a fresh check did not restore the original wedge hold."
+    let undo=edit(peer,checked,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || text(undo,"target")!=target || text(undo,"mode")!="prepare" ||
+        field(undo,"dirty").as_bool()!=.Some(false) || field(undo,"undo").as_u64()!=.Some(0) || count(undo,"redo")!=1 ||
+        text(undo,"input_sha256")!=text(base,"input_sha256") || count(undo,"content_revision")!=count(base,"content_revision") {return}
+    let restored=replay_layers(peer,undo,400,mut outcome)
+    let page=edit(peer,restored,"inspect","1")
+    if !yes(page,"ok") || text(restored,"program_sha256")!=hash || text(restored,"review_status")!="blocked" ||
+        field(restored,"checked_export_available").as_bool()!=.Some(false) || field(page,"review").encode()!=field(cli.value,"review").encode() {return}
+    outcome.program_sha256=programs[0].clone()
+    outcome.angles=.Some(NativeAngles{input_sha256:text(base,"input_sha256"),held_program_sha256:move hash,tip_part:count(base,"selected"),
+        tip_layer:count(base,"layer"),plate_layers:count(base,"layers"),screen_job:first,screened:count(job(shown),"candidates"),
+        cancelled_job:second,cancelled_ms:count(job(stopped),"elapsed_ms"),completed_job:last,completed_ms:count(job(done),"elapsed_ms"),
+        applied_rotation:rotations[0].clone(),applied_input_sha256:move updated,rotations:move rotations,candidate_programs:move programs,
+        restored_input_sha256:text(restored,"input_sha256"),restored_program_sha256:text(restored,"program_sha256")})
+    outcome.status="passed"
+    outcome.reason=""
+}

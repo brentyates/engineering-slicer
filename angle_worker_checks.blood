@@ -1,0 +1,178 @@
+namespace engineering_slicer
+
+test "background angles reject stale commands and discard late screens after selection, input, document or Pause changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        for raw in [r#"{"action":"check-angle-start"}"#,r#"{"action":"check-angle-start","value":"0"}"#,
+            r#"{"action":"check-angle-start","value":"9"}"#,r#"{"action":"check-angles-start","value":"2"}"#,
+            r#"{"action":"nearby-angles-start","value":"1"}"#] {
+            let bad:Option<LiveAction>=try parse_live_step(std.json.Value.parse(raw)?,1)
+            assert bad.is_none()
+        }
+        for reason in ["selection","input","document","pause","cancel"] {
+            let s=proposal_test_plate()?
+            let original=input_identity(s.d)
+            let target=live_target(s)
+            let step=parse_live_step(std.json.Value.parse(r#"{"action":"nearby-angles-start"}"#)?,s.revision)?
+            assert !desktop_action(mut s,LiveAction{action:"nearby-angles-start"},true)?
+            assert desktop_action(mut s,step,true)? && !desktop_action(mut s,step,true)?
+            let j=s.slice_job
+            assert j.phase=="queued" && j.kind=="nearby-angles" && j.candidates==36 && j.ai
+            assert j.target==target && j.input_sha256==original && j.content_revision==s.d.mark.number
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && s.slice_job.phase=="running"
+            if reason=="selection" {window_command(mut s,LiveAction{action:"select",value:"2"})}
+            if reason=="input" {window_command(mut s,LiveAction{action:"set",value:"walls=5"})}
+            if reason=="document" {opened_project(mut s)}
+            if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            if reason=="cancel" {
+                assert !(desktop_action(mut s,LiveAction{action:"slice-cancel",revision:s.revision},true) ?? true)
+                assert !(desktop_action(mut s,LiveAction{action:"compare-cancel",revision:step.revision},true) ?? true)
+                assert (desktop_action(mut s,LiveAction{action:"compare-cancel",revision:s.revision},true) ?? false)
+            }
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else {"superseded"})
+            assert s.d.angles.part==0 && s.d.angles.candidates.is_empty() && s.page!=5
+            assert (live_target(s)!=target)==(reason=="document")
+            if reason=="input" {
+                assert s.dirty && s.d.undo.len()==1 && s.d.job.walls==5
+            } else {
+                assert input_identity(s.d)==original && !s.dirty && s.d.undo.is_empty()
+                if reason=="selection" {assert s.d.active==1}
+                if reason=="pause" {assert !s.connected}
+            }
+        }
+    }
+}
+
+test "background angles preserve the inspected preview and publish every pending row together before one undoable edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert live_summary(s).checked_export_available
+        let before=model_archive(s.d.board,s.d.plan,s.d.job)?
+        let previous=s.d.project_check.program_sha256.clone()
+        let spool=s.d.spool.clone()
+        assert !desktop_action(mut s,LiveAction{action:"check-angles-start",revision:s.revision},true)?
+        let screen=parse_live_step(std.json.Value.parse(r#"{"action":"wider-angles-start"}"#)?,s.revision)?
+        assert desktop_action(mut s,screen,true)?
+        assert s.slice_job.kind=="wider-angles" && s.slice_job.candidates==20 && finish_test_trial(mut s)
+        let count=s.d.angles.candidates.len()
+        assert count>=2 && s.d.angles.wide
+        let one=parse_live_step(std.json.Value.parse(r#"{"action":"check-angle-start","value":"1"}"#)?,s.revision)?
+        assert desktop_action(mut s,one,true)?
+        assert s.slice_job.kind=="check-angle" && s.slice_job.value=="1" && s.slice_job.candidates==1
+        assert !s.d.angles.candidates[0].attempted && finish_test_trial(mut s)
+        let first=s.d.angles.candidates[0].clone()
+        assert first.available && first.attempted && !first.program_sha256.is_empty()
+        assert !desktop_action(mut s,LiveAction{action:"check-angle",value:"1",revision:s.revision},true)?
+        let initial=std.json.encode(s.d.angles)
+        for reason in ["cancel","pause","complete"] {
+            let all=parse_live_step(std.json.Value.parse(r#"{"action":"check-angles-start"}"#)?,s.revision)?
+            assert desktop_action(mut s,all,true)?
+            assert s.slice_job.kind=="check-angles" && s.slice_job.candidates==count-1 && s.slice_job.ai
+            assert !live_summary(s).checked_export_available && !desktop_action(mut s,all,true)?
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some() && s.slice_job.phase=="running"
+            assert !(desktop_action(mut s,LiveAction{action:"wider-angles",revision:s.revision},true) ?? true)
+            assert !(desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true) ?? true)
+            assert (desktop_action(mut s,LiveAction{action:"layer",value:"2"},false) ?? false)
+            assert (desktop_action(mut s,LiveAction{action:"zin"},false) ?? false)
+            let zoom=s.d.camera.zoom
+            if reason=="cancel" {assert (desktop_action(mut s,LiveAction{action:"compare-cancel"},false) ?? false)}
+            if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            let timer=std.time.Timer.start()
+            while worker.is_some() && timer.elapsed_ms()<30000 {
+                assert std.json.encode(s.d.angles)==initial
+                std.sys.Clock.sleep(std.time.millis(2))
+                worker=poll_slice(mut s,move worker)
+            }
+            close_slice(move worker)
+            assert !slice_active(s) && s.d.preview && s.d.camera.zoom==zoom && s.d.current==1
+            assert s.d.project_check.program_sha256==previous && std.bytes.eq(spool.view_of(),s.d.spool.view_of())
+            assert live_summary(s).checked_export_available && s.d.undo.is_empty() && !s.dirty
+            assert std.json.encode(s.d.angles.candidates[0])==std.json.encode(first)
+            if reason=="complete" {
+                assert s.slice_job.phase=="completed" && s.slice_job.candidate==count-1
+                assert s.d.angles.candidates.len()==count
+                for row in s.d.angles.candidates {assert row.attempted}
+            } else {
+                assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else {"superseded"})
+                assert std.json.encode(s.d.angles)==initial
+                if reason=="pause" {window_command(mut s,LiveAction{action:"pause"})}
+            }
+        }
+        assert !desktop_action(mut s,LiveAction{action:"check-angles",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-angle",value:"1",revision:s.revision},true)?
+        assert s.d.gauge_sha256==first.program_sha256 && s.dirty && s.d.undo.len()==1 && !s.d.preview
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==before && !s.dirty
+    }
+}
+
+test "background angles discard a fully computed batch if Cancel arrives before the completion poll" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert s.d.project_check.stage=="narrow_tip" && !s.d.project_check.checked_export_available
+        assert desktop_action(mut s,LiveAction{action:"tip",value:"1"},false)?
+        assert desktop_action(mut s,LiveAction{action:"wider-angles"},false)? && finish_test_trial(mut s)
+        let before=std.json.encode(s.d.angles)
+        let input=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"check-angles"},false)?
+        let id=s.slice_job.id
+        let .Some(worker)=poll_slice(mut s,.None) else {assert false;return}
+        let WorkerReply{result,digest,problem}=reap_slice(move worker)
+        let .Some(copy)=move result else {assert false;return}
+        assert copy.angles.candidates.len()==2 && copy.angles.candidates[0].available && copy.angles.candidates[1].available
+        assert std.json.encode(s.d.angles)==before
+        assert desktop_action(mut s,LiveAction{action:"compare-cancel"},false)?
+        complete_slice(mut s,id,.Some(move copy),digest,problem)
+        assert s.slice_job.phase=="cancelled" && std.json.encode(s.d.angles)==before
+        assert !desktop_action(mut s,LiveAction{action:"apply-angle",value:"1"},false)?
+        assert current_tip(s.d)==1 && input_identity(s.d)==input && !s.dirty && s.d.undo.is_empty()
+        assert s.d.project_check.stage=="narrow_tip" && !live_summary(s).checked_export_available
+    }
+}
+
+test "background angles report the original row separately from the remaining work" {
+    let screen=SliceJob{kind:"wider-angles",candidates:20}
+    angle_progress(mut screen,2017)
+    assert screen.candidate==17 && screen.stage.contains("17 of 20") && screen.stage.contains("Screening")
+    let check=SliceJob{kind:"check-angles",candidates:3}
+    angle_progress(mut check,25*ANGLE_STAGE_STRIDE+1040)
+    assert check.candidate==2 && check.row==5 && check.stage.contains("Row 5") && check.stage.contains("40%")
+    angle_progress(mut check,25*ANGLE_STAGE_STRIDE+8)
+    assert check.candidate==2 && check.row==5 && check.stage.contains("Replaying")
+    let stage=check.stage.clone()
+    angle_progress(mut check,SLICE_CANCELLED_AT)
+    assert check.candidate==2 && check.row==5 && check.stage==stage
+}
+
+test "background angles reject a stale check when a different rotation occupies the same row" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        s.d.angles=angle_choices(s.d.board,s.d.job,s.d.plan,1,true)
+        assert s.d.angles.candidates.len()==2
+        assert desktop_action(mut s,LiveAction{action:"check-angle",value:"1"},false)?
+        let late=angle_snapshot(s.d)
+        late.angles.candidates[0].attempted=true
+        late.angles.candidates[0].available=true
+        late.angles.candidates[0].program_sha256="stale"
+        let first=s.d.angles.candidates[0].clone()
+        s.d.angles.candidates[0]=s.d.angles.candidates[1].clone()
+        s.d.angles.candidates[1]=move first
+        let actual=std.json.encode(s.d.angles)
+        complete_slice(mut s,s.slice_job.id,.Some(move late))
+        assert s.slice_job.phase=="superseded" && std.json.encode(s.d.angles)==actual
+        assert !apply_angle(mut s.d,1)? && !s.dirty && s.d.undo.is_empty()
+    }
+}

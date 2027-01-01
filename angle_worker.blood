@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+fn angle_job(kind:str) -> bool {
+    kind=="nearby-angles" || kind=="wider-angles" || checking_angles(kind)
+}
+
+fn checking_angles(kind:str) -> bool {kind=="check-angle" || kind=="check-angles"}
+
+fn pending_angles(r:AngleChoices) -> u64 {
+    let n=0u64
+    for row in r.candidates {if !row.attempted {n+=1}}
+    n
+}
+
+fn angle_count(d:Desk,kind:str,value:str) -> u64 {
+    if !can_screen(d) || (kind!="check-angle" && !value.is_empty()) {return 0}
+    if kind=="nearby-angles" {return 36}
+    if kind=="wider-angles" {return 20}
+    if d.angles.part!=d.active+1 || d.angles.candidates.len()>8 {return 0}
+    if kind=="check-angles" {return pending_angles(d.angles)}
+    let n=std.num.parse_u64(value) ?? 0
+    if n==0 || n>d.angles.candidates.len() || d.angles.candidates[n-1].attempted {return 0}
+    1
+}
+
+fn angle_matches(s:Workbench) -> bool {
+    let j=s.slice_job
+    if !angle_job(j.kind) {return true}
+    j.part==s.d.active+1 && !multi(s) && angle_count(s.d,j.kind,j.value)==j.candidates
+}
+
+fn angle_snapshot(d:Desk) -> Desk {
+    let copy=slice_snapshot(d)
+    copy.plan=d.plan.clone()
+    copy.angles=d.angles.clone()
+    copy.model=d.model.clone()
+    move copy
+}
+
+// One writer publishes candidate number, original row and engine stage in
+// one atomic word. The row differs from the ordinal after prior checks.
+const ANGLE_STAGE_STRIDE:u64=10000
+fn angle_progress(mut j:SliceJob,n:u64) {
+    if n==SLICE_CANCELLED_AT || n==0 {return}
+    if !checking_angles(j.kind) {
+        if n<=2000 || n>2000+j.candidates {return}
+        j.candidate=n-2000
+        j.stage="${j.candidate} of ${j.candidates}   ·   Screening"
+        return
+    }
+    let key=n/ANGLE_STAGE_STRIDE
+    if key<11 || key%10==0 || key%10>8 || key/10>j.candidates {return}
+    j.candidate=key/10
+    j.row=key%10
+    j.stage="Row ${j.row}   ·   ${slice_stage(n%ANGLE_STAGE_STRIDE)}"
+}
+
+fn worker_angles(mut d:Desk,kind:str,value:str,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let expected=angle_count(d,kind,value)
+    if expected==0 || cancel.is_cancelled() {return false}
+    if !checking_angles(kind) {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+        defer close_slice_progress(move signal)
+        d.angles=angle_choices_control(d.board,d.job,d.plan,d.active+1,kind=="wider-angles",signal,cancel)
+        if cancel.is_cancelled() || d.angles.tested!=expected {return false}
+        let next=if d.angles.candidates.is_empty() {"No angle cleared both cuts."} else {"Check candidates to review motion and geometry."}
+        d.status="Screened $expected rotations. $next"
+        return true
+    }
+    let selected=std.num.parse_u64(value) ?? 0
+    let count=0u64
+    let available=0u64
+    for i in 0..d.angles.candidates.len() {
+        if cancel.is_cancelled() {return false}
+        if d.angles.candidates[i].attempted || (selected>0 && selected!=i+1) {continue}
+        count+=1
+        let key=(count*10+i+1)*ANGLE_STAGE_STRIDE
+        progress.with(|p| p.store(key,.Release))
+        let ok=check_angle_control(mut d,i+1,scripts,cancel,progress) ?? false
+        if !ok || cancel.is_cancelled() {return false}
+        if d.angles.candidates[i].available {available+=1}
+    }
+    if kind=="check-angles" {
+        d.status="Checked $count rotations   ·   $available available   ·   ${count-available} held"
+    }
+    count==expected
+}
+
+fn install_angles(mut s:Workbench,move result:Desk) {
+    let j=s.slice_job
+    let r=result.angles
+    if r.part!=j.part || (checking_angles(j.kind) &&
+        (r.wide!=s.d.angles.wide || r.candidates.len()!=s.d.angles.candidates.len() ||
+         pending_angles(r)+j.candidates!=pending_angles(s.d.angles))) ||
+        (!checking_angles(j.kind) && (r.tested!=j.candidates || r.wide!=(j.kind=="wider-angles"))) {
+        finish_slice(mut s,"superseded","")
+        return
+    }
+    let last=0u64
+    if checking_angles(j.kind) {
+        for i in 0..r.candidates.len() {
+            let old=s.d.angles.candidates[i]
+            let done=r.candidates[i]
+            let requested=j.kind=="check-angles" || (std.num.parse_u64(j.value) ?? 0)==i+1
+            if done.rotation!=old.rotation || done.attempted!=(old.attempted || requested) ||
+                ((old.attempted || !requested) && std.json.encode(done)!=std.json.encode(old)) {
+                finish_slice(mut s,"superseded","")
+                return
+            }
+            if !old.attempted && done.attempted {last=i+1}
+        }
+    }
+    s.slice_job.row=last
+    s.d.angles=move result.angles
+    s.page=5
+    s.show_changes=false
+    finish_slice(mut s,"completed",result.status)
+}

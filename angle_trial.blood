@@ -6,14 +6,20 @@ fn can_screen(d:Desk) -> bool {
 
 // Stage geometry separately from the live plate. Preserve the checked
 // program, selection, preview layers and history even on a failed slice.
-fn evaluate_angle(d:Desk,mut row:AngleRow) needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+fn evaluate_angle(d:Desk,mut row:AngleRow,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) needs {std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
     let trial=Desk{board:d.board.clone(),plan:d.plan.clone(),job:d.job.clone(),active:d.active,
         machine:d.machine.clone(),model:d.model.clone(),studio_config:d.studio_config.clone(),
         change_script:d.change_script.clone(),camera:Camera{},layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
     row.message="Check mesh and plate clearance"
     if !pose_part(mut trial,"rotate-part",row.rotation)? {return}
     row.message="Unable to slice this angle"
-    slice_for_review(mut trial)?
+    if !worker_slice_progress(mut trial,cancel,progress)? || cancel.is_cancelled() {return}
+    if scripts is .Some(profile) {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+        defer close_slice_progress(move signal)
+        post_slice_progress(signal,4)
+        estimate_snapshot(mut trial,profile)
+    }
     let gaps=trial.stats.wall_checks.unresolved
     row.unresolved_layers=gaps.len()
     row.rebuilt_layers=trial.stats.wall_checks.rebuilt.len()
@@ -25,7 +31,7 @@ fn evaluate_angle(d:Desk,mut row:AngleRow) needs {std.sys.Env,std.sys.Stdio,std.
     row.short_layer=trial.stats.outline.layer
     if row.omitted>0 {row.message="Skipped top sections remain";return}
     if trial.plan.parts[trial.active].layers!=row.layers {row.message="Layer count changed";return}
-    editor_check(mut trial,0.03)
+    if !worker_review(mut trial,scripts,cancel,progress) {return}
     let r=trial.project_check
     row.isolated_mm=r.walls.isolated_mm
     row.longest_mm=r.walls.longest_mm
@@ -39,13 +45,23 @@ fn evaluate_angle(d:Desk,mut row:AngleRow) needs {std.sys.Env,std.sys.Stdio,std.
 }
 
 fn check_angle(mut d:Desk,n:u64) -> bool needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
+    let cancel=std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let progress=std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move progress)
+    let scripts=preview_scripts(d)
+    check_angle_control(mut d,n,scripts,cancel,progress)?
+}
+
+fn check_angle_control(mut d:Desk,n:u64,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs {std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError} {
     if n==0 || n>d.angles.candidates.len() || d.angles.part!=d.active+1 || !can_screen(d) {return false}
     let row=d.angles.candidates[n-1].clone()
     if row.attempted {return false}
     row.attempted=true
     row.available=false
     row.program_sha256=""
-    evaluate_angle(d,mut row) catch {std.Malformed=>{},_=>?}
+    evaluate_angle(d,mut row,scripts,cancel,progress) catch {std.Malformed=>{},_=>?}
+    if cancel.is_cancelled() {return false}
     d.status=if row.available {"Angle $n   /   ${row.message}"} else {"Kept current plate   /   ${row.message}"}
     d.angles.candidates[n-1]=move row
     true
@@ -72,16 +88,23 @@ fn angle_controls(mut v:ui.View<WindowAction>) {
     }
 }
 
-fn angle_panel(d:Desk,mut v:ui.View<WindowAction>) {
-    let r=d.angles
+fn angle_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let r=s.d.angles
+    let busy=slice_active(s)
+    let j=s.slice_job
+    if busy && r.part==0 {return}
     let title=if r.wide {"WIDER ANGLES"} else {"NEARBY ANGLES"}
     heading(mut v,"angle-options","$title   /   PART ${r.part}")
     caption(mut v,"angle-count","${r.tested} rotations   ·   First and last cuts only",13.0,0x505d62)
-    caption(mut v,"angle-summary","Check slices a copy before you apply a rotation.",12.0)
-    v.row("angle-actions",ui.Box{align:.Center,gap:5.0}) {mut v =>
-        if r.wide {action_button(mut v,"nearby-angles","Try nearby angles")}
-        else {action_button(mut v,"wider-angles","Wider angles")}
-        action_button(mut v,"page","Keep current angle",false,"2","angles")
+    if !busy {
+        let pending=pending_angles(r)
+        if pending>0 {caption(mut v,"angle-summary","Test each remaining angle on a separate copy.",12.0)}
+        v.row("angle-actions",ui.Box{align:.Center,gap:5.0}) {mut v =>
+            if r.wide {action_button(mut v,"nearby-angles","Try nearby angles")}
+            else {action_button(mut v,"wider-angles","Wider angles")}
+            action_button(mut v,"page","Keep current angle",false,"2","angles")
+            if pending>0 {action_button(mut v,"check-angles","Check all",true)}
+        }
     }
     if r.candidates.is_empty() {caption(mut v,"none-fit","No angle cleared both cuts",13.0,0xffbe7a)}
     for i in 0..r.candidates.len() {
@@ -91,7 +114,14 @@ fn angle_panel(d:Desk,mut v:ui.View<WindowAction>) {
         v.row("angle-$i",ui.Box{gap:5.0,align:.Center}) {mut v =>
             caption(mut v,"angle-title-$i","$label   ${std.json.encode(row.degrees)}°",15.0,0xffffff)
             v.spacer("angle-gap-$i",.Fill,.Hug)
-            if row.available {action_button(mut v,"apply-angle","Apply",false,"${i+1}")}
+            if busy {
+                if row.attempted {
+                    if row.available {caption(mut v,"angle-checked-$i","Checked",12.0,0x116235)}
+                    else {caption(mut v,"angle-held-$i","Held",12.0,0xffbe7a)}
+                } else if j.phase=="running" && checking_angles(j.kind) && j.row==i+1 {
+                    caption(mut v,"angle-checking-$i","Checking…",12.0,0x116235)
+                }
+            } else if row.available {action_button(mut v,"apply-angle","Apply",false,"${i+1}")}
             else if !row.attempted {action_button(mut v,"check-angle","Check",false,"${i+1}")}
             else {caption(mut v,"angle-held-$i","Held",12.0,0xffbe7a)}
         }

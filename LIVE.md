@@ -172,7 +172,9 @@ A processed request does not imply that project checks passed.
 | apply-cut | Use the exact `cut_review.value` with the latest revision. Commits one undoable change. |
 | dismiss-cut | Leave the original geometry intact and clear the trial. |
 | nearby-angles, wider-angles | Screen the current part. Read `angle_review.wide` and `angle_review.candidates`. |
-| check-angle | Supply a one-based candidate number. A completed check can report `available=false`. Read the candidate's message. |
+| check-angle | Supply a one-based pending row number. A completed check can report `available=false`. Read the candidate's message. |
+| check-angles | Check all pending rows and publish the results together. |
+| nearby-angles-start, wider-angles-start, check-angle-start, check-angles-start | Queue the corresponding action and return immediately. Use `compare-cancel` to cancel. |
 | apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
 | list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
 | highlight-face | Supply a one-based mesh triangle number. Read `face_review.pick`, `size_mm` and `warning`. The plate stays unchanged. |
@@ -274,7 +276,9 @@ On a sliced plate, read `tips.planes` and `tips.parts`. Each part has a first ID
 
 On an ordinary single-spool X1C SuperTack plate, run `nearby-angles` for 36 small rotations or `wider-angles` for 20 larger rotations with the latest revision. Each uses the selected part, including objects made of several positive solids. Switching screens discards previous candidate checks. The screen ranks at most eight candidates by the smaller of their two end section areas, divided by 1 + 0.1 times the absolute angle in degrees. The screen ignores intermediate layers. It cannot establish adhesion, support access or final part tolerances.
 
-Run `check-angle` for a selected row. The window keeps the original plate intact while it slices and checks a copy. This is synchronous and can take several seconds. Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_layers`, `opening_attention` and `message` even when the result is available. `isolated_mm` is total isolated length and `longest_mm` is the longest span. Unresolved clearance holds the trial. Read `unresolved_layers` and `first_unresolved_layer` before choosing another row. Any omitted top section on the trial plate prevents application. Use `apply-angle` to take a checked choice. The next project check compares the program to the trial hash. Repeat the screen to refresh results after a change.
+Run `check-angle` for one pending row or `check-angles` for all pending rows. Each trial slices and checks a copy. The plain actions wait for the worker while the window stays interactive. Append `-start` to either screen or check action to return immediately. Follow `slice_job.id`, `part`, `stage`, `candidate` and `candidates`. During checks, `row` is the one-based position in the visible list. It can differ from the progress counter when a previous check finished. Cancelling before publication drops the whole new batch and preserves earlier checked rows. Read the current revision again before applying a result.
+
+Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_layers`, `opening_attention` and `message` even when the result is available. `isolated_mm` is total isolated length and `longest_mm` is the longest span. Unresolved clearance holds the trial. Read `unresolved_layers` and `first_unresolved_layer` before choosing another row. Any omitted top section on the trial plate prevents application. Use `apply-angle` to take a checked choice. The next project check compares the program to the trial hash. Repeat the screen to refresh results after a change.
 
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
 

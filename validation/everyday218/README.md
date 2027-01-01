@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 241 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 243 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v16`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v17`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus eight public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -78,13 +78,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening nine isolated native windows in sequence with the compiled slicer from Build 241 or later.
+On a logged-in Mac, opt in to opening ten isolated native windows in sequence with the compiled slicer from Build 243 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all nine scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all ten scenarios as skipped. No native scenario writes a printer archive.
 
 ### Replace linked meshes and branch from retained history
 
@@ -190,6 +190,12 @@ After that preview is installed, the runner orbits and cancels a background proj
 
 The reviewed preview must accept `layer-view` with `range=5,10` in one window revision. The runner selects move 2, steps back and forward, then inspects the inclusive range and the extrusion's part and feature. Moving only the lower boundary to layer 6 must keep the move selected. Moving the upper boundary to layer 11 must clear the marker. Each step must preserve the document target, content revision, undo and redo counts, unsaved state, checked job, input and program digests, and export approval. See `native.check.preview` for the inspected layer and move details and final revision.
 
+### Cancel and retry angle checks on a mixed plate
+
+The [native angle case](angles.blood) opens an upright tapered wedge beside the taller post. The post reaches layer 400. The wedge ends at layer 39 with a skipped top cut on layer 40. The CLI and native checks must still hold the entire plate and focus the wedge. The runner requires a refusal from checked packaging and verifies that it wrote no file.
+
+**Wider angles** screens 20 rotations for the wedge. The runner cancels **Check all**, verifies the candidate list is untouched and retries. Both 90° turns about X must reproduce their independent CLI programs. The original held preview stays on layer 39 throughout. Applying the positive turn requires one edit. Slice and check must reproduce the program from the trial. Undo and a fresh check must restore the original input, program and hold. See `angles` on **native mixed plate angle trials**.
+
 ### Revise one part of a mixed plate
 
 This separate walkthrough exercises the real Mac window. The [mixed revision test](../../mixed_revision_checks.blood) runs the same fixture with in-memory dialog responses and temporary files.
@@ -207,4 +213,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 18 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and nine skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 19 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, seven passing cases and ten skipped windows. Neither failed plan should carry an archive digest.
