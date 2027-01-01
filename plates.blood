@@ -1,0 +1,218 @@
+namespace engineering_slicer
+
+// Only the selected desk participates in normal editing. Switch by moving
+// ownership of a desk, including all its immutable inputs and checked output.
+struct ParkedPlate {
+    id:u64,d:Desk,saved:u64=0,reviews:ReviewMemory=ReviewMemory{}
+    base:Option<Job>=.None,alternate:Option<Job>=.None,source:str="Opened plate",applied:str=""
+    page:u64=0,tab:u64=0,review_id:str="",review_page:u64=0,openings:OpeningBrowser=OpeningBrowser{}
+}
+struct PlateRow {id:u64,name:str}
+struct PlateChange {op:str,id:u64,prior:u64=0,name:str=""}
+struct PlateBook {
+    rows:Vec<PlateRow>=[],parked:Vec<ParkedPlate>=[],changes:Vec<PlateChange>=[]
+    active:u64=0,serial:u64=0,visible:bool=false,renaming:bool=false,adding:bool=false
+    sources:Vec<str>=[],recovered:bool=false
+}
+
+fn plate_count(s:Workbench) -> u64 {std.num.max(1u64,s.plates.rows.len())}
+fn current_plate(s:Workbench) -> u64 {s.plates.active+1}
+fn plate_key(s:Workbench,n:u64) -> u64 {
+    if n==0 || n>plate_count(s) {return 0}
+    if s.plates.rows.is_empty() {1u64} else {s.plates.rows[n-1].id}
+}
+fn workspace_plate_label(s:Workbench,n:u64) -> str {
+    if n==0 || n>plate_count(s) {return ""}
+    if s.plates.rows.is_empty() {return "Plate 1"}
+    s.plates.rows[n-1].name.clone()
+}
+fn plate_checked(s:Workbench,n:u64) -> bool {
+    if n==current_plate(s) {return s.d.project_check.passed}
+    let id=plate_key(s,n)
+    for slot in s.plates.parked {if slot.id==id {return slot.d.project_check.passed}}
+    false
+}
+fn plate_changed(s:Workbench,n:u64) -> bool {
+    if plate_count(s)==1 {return n==1 && s.dirty}
+    let id=plate_key(s,n)
+    for change in s.plates.changes {if change.id==id {return true}}
+    if n==current_plate(s) {return s.saved_step!=s.d.mark.number}
+    for slot in s.plates.parked {if slot.id==id {return slot.d.mark.number!=slot.saved}}
+    false
+}
+fn workspace_dirty(s:Workbench) -> bool {
+    if s.saved_step!=s.d.mark.number || !s.plates.changes.is_empty() || s.plates.recovered {return true}
+    for slot in s.plates.parked {if slot.saved!=slot.d.mark.number {return true}}
+    false
+}
+
+fn plate_commands() -> Vec<str> {["plate-select","plate-copy","plate-order","plate-rename","plate-undo"]}
+
+fn clear_plate_tools(mut s:Workbench) {
+    s.group.clear()
+    s.search_text=""
+    s.reveal_key=""
+    s.show_changes=false
+    s.setup_panel=""
+    s.place_mode=false
+    s.hide_results=false
+    s.button=0
+    s.layer_wheel=LayerWheel{}
+    if !slice_active(s) {s.slice_job=SliceJob{id:s.slice_job.id}}
+    clear_reference_request(mut s)
+    s.member=0
+    s.plates.visible=true
+    s.plates.adding=false
+    s.plates.renaming=false
+    s.plates.serial+=1
+}
+
+fn activate_plate(mut s:Workbench,move next:ParkedPlate,index:u64) {
+    let id=plate_key(s,current_plate(s))
+    let previous=ParkedPlate{id,d:move s.d,saved:s.saved_step,reviews:move s.reviews,
+        base:move s.number_base,alternate:move s.alternate_process,source:move s.number_source,applied:move s.applied_source,
+        page:s.page,tab:s.process_tab,review_id:move s.review_id,review_page:s.review_page,openings:move s.openings}
+    s.d=move next.d
+    s.reviews=move next.reviews
+    s.number_base=move next.base
+    s.alternate_process=move next.alternate
+    s.number_source=move next.source
+    s.applied_source=move next.applied
+    s.saved_step=next.saved
+    s.page=next.page
+    s.process_tab=next.tab
+    s.review_id=move next.review_id
+    s.review_page=next.review_page
+    s.openings=move next.openings
+    s.plates.parked.push(move previous)
+    s.plates.active=index
+    if s.number_base.is_none() {capture_process(mut s,"Opened plate")}
+    clear_plate_tools(mut s)
+}
+
+fn switch_plate(mut s:Workbench,n:u64) -> bool {
+    if n==0 || n>plate_count(s) || n==current_plate(s) {return false}
+    let id=plate_key(s,n)
+    for i in 0..s.plates.parked.len() {
+        if s.plates.parked[i].id!=id {continue}
+        let next=s.plates.parked.remove(i) ?? {return false}
+        activate_plate(mut s,move next,n-1)
+        return true
+    }
+    false
+}
+
+fn reorder_plate(mut s:Workbench,from:u64,to:u64) {
+    let row=s.plates.rows.remove(from) ?? {return}
+    let order=Vec.new<PlateRow>()
+    for i in 0..s.plates.rows.len()+1 {
+        if i==to {order.push(row.clone())}
+        else {order.push(s.plates.rows[if i<to {i} else {i-1}].clone())}
+    }
+    if s.plates.active==from {s.plates.active=to}
+    else if from<s.plates.active && to>=s.plates.active {s.plates.active-=1}
+    else if to<=s.plates.active && from>s.plates.active {s.plates.active+=1}
+    s.plates.rows=move order
+}
+
+fn insert_plate(mut s:Workbench,move d:Desk) -> bool {
+    let n=plate_count(s)
+    if n>=PLATE_LIMIT || !d.choice.bytes.is_empty() || !can_store_plate(d) || !can_store_plate(s.d) {return false}
+    if n==1 {
+        if !s.project_path.is_empty() {s.plates.sources.push(s.project_path.clone())}
+        s.plates.rows.push(PlateRow{id:1,name:"Plate 1"})
+        if s.dirty && s.saved_step==s.d.mark.number {s.saved_step=std.u64.MAX}
+    }
+    let id=n+1
+    let row=PlateRow{id,name:"Plate $id"}
+    s.plates.changes.push(PlateChange{op:"add",id,prior:current_plate(s)})
+    s.plates.rows.push(move row)
+    let saved=d.mark.number
+    activate_plate(mut s,ParkedPlate{id,d:move d,saved},n)
+    s.dirty=true
+    true
+}
+
+fn can_store_plate(d:Desk) -> bool {
+    !d.detail.passed && !d.board.items.is_empty() && workspace_items(d.board.items) && recovery_supported(snapshot(d)) &&
+        !d.plan.tools.preview_only && d.job.machine=="x1c"
+}
+
+fn duplicate_plate(mut s:Workbench) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if plate_count(s)>=PLATE_LIMIT || !can_store_plate(s.d) {return false}
+    let d=slice_snapshot(s.d)
+    d.model=s.d.model.clone()
+    d.plan=s.d.plan.clone()
+    d.camera=Camera{whole:true,orbit:true}
+    d.studio_import=s.d.studio_import.clone()
+    compact_meshes(mut d)
+    insert_plate(mut s,move d)
+}
+
+fn can_undo_plate(s:Workbench) -> bool {
+    let changes=s.plates.changes
+    if changes.is_empty() {return false}
+    let last=changes[changes.len()-1]
+    if last.op!="add" {return true}
+    if plate_key(s,current_plate(s))==last.id {return s.d.serial==0 && s.d.mark.number==0}
+    for slot in s.plates.parked {if slot.id==last.id {return slot.d.serial==0 && slot.d.mark.number==0}}
+    false
+}
+
+fn undo_plate_change(mut s:Workbench) -> bool {
+    if !can_undo_plate(s) {return false}
+    let last=s.plates.changes[s.plates.changes.len()-1].clone()
+    let i=0u64
+    while i<s.plates.rows.len() && s.plates.rows[i].id!=last.id {i+=1}
+    if i==s.plates.rows.len() {return false}
+    if last.op=="add" {
+        if i==s.plates.active && !switch_plate(mut s,last.prior) {return false}
+        let k=0u64
+        while k<s.plates.parked.len() && s.plates.parked[k].id!=last.id {k+=1}
+        let _=s.plates.parked.remove(k) ?? {return false}
+        let _=s.plates.rows.remove(i) ?? {return false}
+        if s.plates.rows.len()==1 {s.plates.rows.clear();s.plates.sources.clear()}
+    } else if last.op=="rename" {s.plates.rows[i].name=last.name.clone()}
+    else {reorder_plate(mut s,i,last.prior)}
+    s.plates.changes.truncate(s.plates.changes.len()-1)
+    true
+}
+
+fn plate_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if (ai && a.revision==0) || slice_active(s) || document_draft(s) || s.layer_grab.active || jumping(s) || s.pending_group.is_some() {return false}
+    let op=a.action
+    let n=std.num.parse_u64(a.value) ?? 0
+    let i=s.plates.active
+    if op=="plate-select" {
+        if !switch_plate(mut s,n) {return false}
+    } else if op=="plate-copy" {
+        if !a.value.is_empty() || !duplicate_plate(mut s)? {return false}
+    } else if op=="plate-undo" {
+        if !a.value.is_empty() || !undo_plate_change(mut s) {return false}
+    } else {
+        if plate_count(s)<2 || s.plates.changes.len()>=256 {return false}
+        let id=plate_key(s,i+1)
+        if op=="plate-rename" {
+            if !valid_plate_name(a.value) || s.plates.rows[i].name==a.value {return false}
+            s.plates.changes.push(PlateChange{op:"rename",id,name:s.plates.rows[i].name.clone()})
+            s.plates.rows[i].name=a.value.clone()
+        } else if op=="plate-order" {
+            if n==0 || n>plate_count(s) || n==i+1 {return false}
+            s.plates.changes.push(PlateChange{op:"order",id,prior:i})
+            reorder_plate(mut s,i,n-1)
+        } else {return false}
+    }
+    s.plates.serial+=1
+    s.plates.visible=true
+    s.dirty=workspace_dirty(s)
+    let label=workspace_plate_label(s,current_plate(s))
+    s.notice=match op {
+        "plate-copy"=>"Duplicated plate   ·   $label"
+        "plate-order"=>"Moved $label to position $n"
+        "plate-rename"=>"Renamed plate   ·   $label"
+        "plate-undo"=>"Undid plate change   ·   $label"
+        _=>"Selected $label"
+    }
+    record(mut s,ai,s.notice.clone(),true)
+    true
+}

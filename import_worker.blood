@@ -5,7 +5,7 @@ struct ImportSource {
     paths:Vec<str>=[],part:u64=0,base:u64=0,member:u64=0
 }
 
-fn file_op(op:str) -> bool {among(["open","add","add-many","replace","replace-source"],op)}
+fn file_op(op:str) -> bool {among(["open","plate-add","add","add-many","replace","replace-source"],op)}
 fn import_start(op:str) -> str {
     if !op.ends_with("-start") {return ""}
     let kind=op[0..op.len()-6]
@@ -13,26 +13,28 @@ fn import_start(op:str) -> str {
 }
 fn studio_whole(op:str) -> bool {op=="studio-plate" || op=="studio-refit"}
 fn studio_selection(op:str) -> bool {op=="member" || op=="axes" || studio_whole(op)}
-fn opening_file(op:str) -> bool {op=="open" || op=="experiment" || studio_selection(op)}
+fn opening_file(op:str) -> bool {op=="open" || op=="plate-add" || op=="experiment" || studio_selection(op)}
 fn importing(s:Workbench) -> bool {slice_active(s) && s.slice_job.file_count>0}
 fn import_matches(s:Workbench) -> bool {
     let j=s.slice_job
     if j.file_count==0 {return true}
-    if opening_file(j.kind) {return !j.ai || !s.dirty}
+    if opening_file(j.kind) {return !j.ai || !s.dirty || j.kind=="plate-add"}
     if s.d.board.assets.len()!=s.import_source.base {return false}
     !among(["replace","replace-source"],j.kind) || (!multi(s) && s.d.active==s.import_source.part && can_replace_model(s.d))
 }
 
 fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {std.sys.Clock} {
     let member=studio_selection(op)
+    if op=="plate-add" && (plate_count(s)>=PLATE_LIMIT || !can_store_plate(s.d)) {return false}
     if (!file_op(op) && !opening_file(op)) || paths.is_empty() || paths.len()>64 {return false}
     if slice_active(s) || document_draft(s) || jumping(s) || s.pending_group.is_some() || !s.confirm.is_empty() {return false}
-    if member==s.d.choice.bytes.is_empty() || (ai && (!s.connected || !file_op(op) || (s.dirty && opening_file(op)))) {return false}
+    if member==s.d.choice.bytes.is_empty() || (ai && (!s.connected || !file_op(op) || (s.dirty && opening_file(op) && op!="plate-add"))) {return false}
     if op=="add" || op=="add-many" {
         if paths.len()+s.d.board.items.len()>64 {return false}
     } else if paths.len()!=1 {return false}
     if !opening_file(op) && op!="add" && op!="add-many" && (multi(s) || !can_replace_model(s.d)) {return false}
     for path in paths {if !member && !std.path.is_abs(path) {return false}}
+    if !member {s.plates.adding=op=="plate-add"}
     cache_input(mut s.d)
     s.slice_started=std.sys.Clock.now()
     s.import_source=ImportSource{paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
@@ -43,6 +45,12 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
     true
 }
 
+fn empty_import_desk(d:Desk) -> Desk {
+    let plan=Plan{selected:d.plan.selected,choices:[],skipped_degenerate:0,triangles:0,layers:0,first:0.0,step:0.0}
+    Desk{board:Board{assets:[],items:[]},job:d.job.clone(),plan:move plan,camera:Camera{},model:"",
+        machine:d.machine.clone(),layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+}
+
 fn import_snapshot(mut s:Workbench) -> Desk {
     let d=s.d
     if !opening_file(s.slice_job.kind) {
@@ -50,9 +58,7 @@ fn import_snapshot(mut s:Workbench) -> Desk {
         copy.plan=d.plan.clone()
         return move copy
     }
-    let plan=Plan{selected:d.plan.selected,choices:[],skipped_degenerate:0,triangles:0,layers:0,first:0.0,step:0.0}
-    let copy=Desk{board:Board{assets:[],items:[]},job:d.job.clone(),plan:move plan,camera:Camera{},model:"",
-        machine:d.machine.clone(),layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    let copy=empty_import_desk(d)
     copy.choice=move s.d.choice
     s.d.choice=StudioChoice{}
     move copy
@@ -124,6 +130,13 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
     let SliceRequest{d,kind,source,cancel,progress,..}=move req
     defer std.tasks.CancelSource.close(move cancel)
     defer std.sync.Shared.release_atomic(move progress)
+    if kind=="open" && is_plates_file(source.paths[0]) {
+        let (data,digest)=open_plates_file(source.paths[0]) catch {_=>{
+            return WorkerReply{problem:"Could not validate all workspace plates. Previous project kept."}
+        }}
+        if cancel.is_cancelled() {return WorkerReply{}}
+        return WorkerReply{workspace:.Some(move data),digest:move digest}
+    }
     let digest=read_import(mut d,source,kind,cancel,progress) catch {_=>{
         let n=progress.with(|p| p.load(.Acquire))
         let i=if n>0 && n<=source.paths.len()*4 {(n-1)/4} else {0u64}
@@ -151,6 +164,18 @@ fn install_import(mut s:Workbench,move result:Desk,digest:str) {
             s.d.choice=move result.choice
             s.d.choice.path=move source
             finish_slice(mut s,"completed","Choose a Studio plate or item.")
+            return
+        }
+        if op=="plate-add" || (studio_selection(op) && s.plates.adding) {
+            if !insert_plate(mut s,move result) {
+                finish_slice(mut s,"failed","Cannot add this plate. Use a supported X1C plate with one spool.")
+                return
+            }
+            s.plates.sources.push(source.clone())
+            s.slice_job.phase="completed"
+            s.slice_job.stage=""
+            s.notice="Added plate ${current_plate(s)}"
+            record(mut s,ai,s.notice.clone())
             return
         }
         s.d=move result

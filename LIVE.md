@@ -42,11 +42,13 @@ Read `recovery` on the live state. During `pending` or `invalid` the app accepts
 
 ## Bind a command to the intended plate
 
-Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and one editable plate per document.
+Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and up to 12 editable plates in a [workspace](README.md#work-with-several-plates).
+
+Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-copy`, `plate-select` or `plate-undo` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
 
 * `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
 * `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
-* `content_revision` is the document's undo step. `input_sha256` fingerprints active meshes, instance placements, process settings and effective slice overrides. It excludes the view and inactive undo assets. Undo may restore an earlier fingerprint. These fields do not authorize a command or identify a checked printer program.
+* `content_revision` is the active plate's undo step. `input_sha256` fingerprints active meshes, instance placements, process settings and effective slice overrides. It excludes the view and inactive undo assets. Undo may restore an earlier fingerprint. These fields do not authorize a command or identify a checked printer program.
 * Read-only `status` and `inspect` need no target. Supply both fields for consistent paging. `find` searches local commands without connecting. Read `can_*`, pending states and selection in inspection to check availability. Pause denies live access.
 
 Use `live ACTION VALUE REVISION TARGET` for every action that touches the window. Pass an empty value where needed. This example starts on an unedited sample coupon. Each following command depends on the previous reply.
@@ -131,7 +133,10 @@ A processed request does not imply that project checks passed.
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
-| open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
+| plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
+| plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
+| plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Ordinary undo and redo operate on the selected plate. |
+| open, add, plate-add | Local CLI only. Pass a file path. Open accepts .esplates and refuses to replace unsaved edits. Use plate-add for a separate model or 3MF tab. Studio multi-plate choice stays with the user. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
 | compare-file, compare-file-start | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |

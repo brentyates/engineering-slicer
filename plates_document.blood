@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct LivePlate {
+    number:u64,name:str,selected:bool,changed:bool,checked:bool,parts:u64,layers:u64
+    undo:u64,redo:u64,program_sha256:str
+}
+
+fn plate_row_info(s:Workbench,n:u64,d:Desk) -> LivePlate {
+    LivePlate{number:n,name:workspace_plate_label(s,n),selected:current_plate(s)==n,changed:plate_changed(s,n),
+        checked:d.project_check.passed,parts:d.board.items.len(),layers:d.layers.len(),undo:d.undo.len(),redo:d.redo.len(),
+        program_sha256:d.project_check.program_sha256.clone()}
+}
+
+fn live_plates(s:Workbench) -> Vec<LivePlate> {
+    let rows=Vec.new<LivePlate>()
+    for i in 1..=plate_count(s) {
+        if i==current_plate(s) {rows.push(plate_row_info(s,i,s.d));continue}
+        let id=plate_key(s,i)
+        for slot in s.plates.parked {
+            if slot.id==id {rows.push(plate_row_info(s,i,slot.d));break}
+        }
+    }
+    move rows
+}
+
+// A workspace save must retain every edit still available in the window.
+fn workspace_copy(d:Desk) -> Option<RecoveryCopy> {
+    if !can_store_plate(d) {return .None}
+    let .Some(copy)=recovery_copy(d) else {return .None}
+    let h=copy.header
+    if h.undo.len()!=d.undo.len() || h.redo.len()!=d.redo.len() || !workspace_stack(h.undo,h.redo) {return .None}
+    .Some(move copy)
+}
+
+fn copy_plate_at(s:Workbench,n:u64) -> Option<RecoveryCopy> {
+    if n==current_plate(s) {return workspace_copy(s.d)}
+    let id=plate_key(s,n)
+    for slot in s.plates.parked {if slot.id==id {return workspace_copy(slot.d)}}
+    .None
+}
+
+fn plates_copy(s:Workbench) -> Option<PlatesCopy> {
+    if plate_count(s)<2 {return .None}
+    let out=PlatesCopy{active:s.plates.active,names:[],copies:[]}
+    let used=0u64
+    for i in 1..=plate_count(s) {
+        let .Some(copy)=copy_plate_at(s,i) else {return .None}
+        used+=copy.used
+        if used>RECOVERY_PAYLOAD_LIMIT {return .None}
+        out.names.push(workspace_plate_label(s,i))
+        out.copies.push(move copy)
+    }
+    .Some(move out)
+}
+
+// The archive validator has rebuilt every plan before the document changes.
+fn install_plates(mut s:Workbench,move data:OpenPlates,recovered:bool) {
+    let book=PlateBook{active:data.active,visible:true,recovered}
+    let i=0u64
+    for d in move data.desks {
+        let id=i+1
+        book.rows.push(PlateRow{id,name:data.names[i].clone()})
+        let saved=if recovered {std.u64.MAX} else {d.mark.number}
+        if i==data.active {s.d=move d}
+        else {book.parked.push(ParkedPlate{id,d:move d,saved})}
+        i+=1
+    }
+    opened_project(mut s)
+    s.plates=move book
+    clear_plate_tools(mut s)
+    s.dirty=recovered
+    if recovered {s.project_name="Recovered workspace.esplates";s.saved_step=std.u64.MAX}
+    cache_input(mut s.d)
+    s.notice="Opened $i plates   ·   Slice to refresh previews"
+}
+
+fn is_plates_file(path:str) -> bool {std.text.lower(path).ends_with(".esplates")}
+
+fn open_plates_file(path:str) -> (OpenPlates,str) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,RECOVERY_PAYLOAD_LIMIT)?
+    let data=decode_plates(bytes.view_of())?
+    (move data,hex_digest(std.crypto.sha256(bytes)))
+}
+
+fn publish_plates(mut s:Workbench,move result:OpenPlates,path:str,digest:str) {
+    install_plates(mut s,move result,false)
+    s.project_path=path.clone()
+    s.project_name=leaf_name(path)
+    s.project_sha256=digest.clone()
+}
+
+fn save_plates_document(mut s:Workbench,path:str) needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let leaf=leaf_name(path)
+    if leaf!=window_save_name("workspace",leaf) {reject("Choose a workspace filename ending in .esplates")?}
+    let .Some(copy)=plates_copy(s) else {s.notice="Workspace exceeds storage limits or has an unsupported plate. Save individual copies.";return}
+    let data=encode_plates(copy)?
+    let expected=if !s.project_sha256.is_empty() && same_save_destination(s.project_path,path)? {s.project_sha256.clone()} else {""}
+    let saved=write_plates_save(path,data,expected)?
+    if saved is .Changed {s.notice="Workspace changed on disk. Save to another name.";return}
+    s.project_path=path.clone()
+    s.project_sha256=hex_digest(std.crypto.sha256(data))
+    s.project_name=leaf.clone()
+    if saved is .Durable {
+        s.plates.changes.clear()
+        s.plates.recovered=false
+        for p in mut s.plates.parked {p.saved=p.d.mark.number}
+        s.saved_step=s.d.mark.number
+        s.dirty=false
+        s.notice="Saved and verified all ${plate_count(s)} plates"
+    } else {
+        s.plates.recovered=true
+        s.dirty=true
+        s.notice="Workspace verified but folder sync failed. Save again before closing."
+    }
+    record(mut s,false,"Save workspace",true)
+}

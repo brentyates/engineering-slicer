@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 247
+## Evidence at Build 248
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Independent plates](validation/everyday218/plates.blood), [workspace save and reopen](plates_document_checks.blood) and [recovery](plates_recovery_checks.blood). Reopening and checking two variations reproduced both program digests. | Whole Studio project conversion, multi-slot workspaces and memory profiling at the twelve-plate limit. |
 | [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 history transitions, [local recovery](recovery_checks.blood), verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Recovery format migration and sustained responsiveness on large meshes |
 | [Background comparisons](LIVE.md#follow-a-comparison) for three layer grids, process changes and six orientations. A [24-part run](validation/everyday218/heights.blood) kept the selected layer, move, zoom, checked program and review through cancellation and retry. | Deep cancellation during support and pricing, end-to-end input latency. |
 | [Background reference comparisons](validation/everyday218/reference.blood) for G-code and wall contact. The Mac kept a selected deposition and zoom through cancellation and retry on an 899-layer plate. | Measure snapshot time and memory. Interrupt file reads and archive work sooner. Test multiple reference plates. |
@@ -98,7 +99,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 
 - [ ] **B1** Show an import report for STL, OBJ and 3MF with units, scale, transforms, object instances, plate membership, materials and unsupported attributes. Confirm destructive flattening. Reject invalid archives without touching the document.
 - [ ] **B2** Read a Studio project with several plates and linked instances. List what was preserved, converted or skipped for modifiers, painted regions, custom settings and unsupported meshes. No silent fallback to defaults. [Build 241](README.md#open-one-studio-plate) covers geometry for one selected single-material plate with explicit XY and Z-turn options during import. The chooser discloses the reset and Objects reports the initial conversion.
-- [ ] **B3** Save an editable, versioned multi-plate workspace. Add, duplicate, rename, reorder and move between plates. Changing plate B must preserve the geometry, settings and checked identity of A.
+- [x] **B3** Save an editable, versioned multi-plate workspace. Add, duplicate, rename, reorder and move between plates. Changing plate B must preserve the geometry, settings and checked identity of A. [Build 248](README.md#work-with-several-plates) covers the single-spool X1C scope.
 - [ ] **B4** Extend [temporary multiselect](group_turn_ui.blood) with named groups, lock, hide, exclude from print and independent copies. Make visibility and participation unambiguous in Preview. Align two selected parts around a locked third part in one undo step.
 - [ ] **B5** Complete numeric and direct manipulation with common pivots, snapping, mirror, drop to bed, independent dimensions with a scale warning, arbitrary rotations and measurement of distances, angles and openings.
 - [ ] **B6** Reload a changed CAD export or replace linked copies. Show a geometry difference, retain valid placements and overrides, and ask for review of any displaced feature references before slicing.

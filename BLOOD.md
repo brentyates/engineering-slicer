@@ -535,3 +535,15 @@ Run `check-project PROJECT.3mf --plate supertack` with four Blood workers, the p
 All 36 runs passed exact internal replay. These are whole-check measurements on one Mac. The assembly difference is within the observed variation. The 5.80 ms coupon increase merits tracking for repeated comparisons. The old and new builds use the same program version and machine profiles. Checks against Studio remain separate.
 
 An incremental release compile took 5.68 s. The uncached native suite took 85.61 s and passed all 1,181 tests with local fixtures. The v21 runner passed all 11 CLI and 13 native cases, including CLI, MCP and live contact comparisons. All 25 offline verifier tests and 31 temporary signed bundle checks passed. No physical test was run.
+
+## Build 248 independent plate workspaces
+
+[Plate switching](plates.blood) moves ownership of the selected desk, including the mesh pool, history, rendered layers and checked output. Only the active desk receives ordinary commands. Duplicating a plate copies active inputs and starts a fresh history. [Workspace v1](plates_archive.blood) uses one validated checkpoint per plate, an ordered name table, the current index and a checksum. Only a complete decode replaces the open document. The save path rejects partial histories. A switch keeps a preview in memory. Reopening rebuilds the plans and requires fresh checks.
+
+Run the [native test](validation/everyday218/README.md#switch-between-independently-checked-plates) with four Blood workers. The independent plate case took 0.61 s in one local run. It includes IPC, commands, two slices and checks and history validation. This timing does not measure frame latency.
+
+For a separate round trip open the [two-foot bridge](validation/everyday218/README.md#measure-planned-first-layer-contact), slice and check it. Duplicate the plate, name the copy Wider feet, set Elephant foot to zero, slice and check the copy. Move it left and click the original tab. Name it Original. Save from the Mac panel, close and launch `studio FILE.esplates`. In a 1440 × 900 pt window the saved file was 18,864 bytes. Plate 2 reopened selected. Plate 1 had one undo step. Both started without checks. Rechecking reproduced the complete input and program digests on both plates. The program digests began with `4485A3E5` for Original and `9B57050D` for Wider feet. Both still had contact warnings.
+
+A separate local three-part project added as plate 3 retained its checked 899-layer program through a round trip to plate 2. Undoing that addition returned to the clean two-plate workspace. The Mac run used live requests and synthesized clicks. Twelve large resident plates, memory pressure and human navigation still need measurement. No printer was connected.
+
+An incremental release build took 14.43 s. All 1,193 uncached native tests passed in 81.42 s with local fixtures. The v22 runner passed 11 CLI and 14 native cases, the offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. These runs shared the Mac, so timings include concurrent work.

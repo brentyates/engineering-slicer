@@ -1,0 +1,109 @@
+namespace engineering_slicer
+
+test "workspace recovery preserves both histories and coalesces edits, names and switches across plates" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("workspace-recovery")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let f="examples/step.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack"])?)?}
+        start_recovery(mut s,dir)
+        assert desktop_action(mut s,LiveAction{action:"plate-copy",revision:s.revision},false)?
+        assert plate_count(s)==2 && current_plate(s)==2 && s.dirty
+        let first=recovery_key(s)
+        let worker=poll_recovery(mut s,.None)
+        assert desktop_action(mut s,LiveAction{action:"plate-rename",value:"Équerres",revision:s.revision},false) ?? false
+        assert recovery_key(s)!=first
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4",revision:s.revision},false) ?? false
+        let id2=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"1",revision:s.revision},false) ?? false
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=32",revision:s.revision},false) ?? false
+        let id1=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},false) ?? false
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"2",revision:s.revision},false) ?? false
+        let timer=std.time.Timer.start()
+        while worker.is_some() && timer.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_recovery(mut s,move worker)
+        }
+        close_recovery(move worker)
+        assert recovery_status(s)=="protected"
+        let saved=read_recovery(dir)?
+        assert plates_header(saved)
+        let r=Workbench{d:workspace_for(f,arguments(["studio",f.clone()])?)?,project_path:"source",project_sha256:"old"}
+        start_recovery(mut r,dir)
+        assert recovery_prompt(r) && recovery_status(r)=="pending" && r.recovery.pending.is_none()
+        let .Some(w)=r.recovery.workspace else {assert false;return}
+        assert w.active==1 && w.desks.len()==2 && w.names[1]=="Équerres"
+        assert plate_count(r)==1 && !r.dirty && w.desks[0].redo.len()==1
+        recovery_command(mut r,"recover-inspect")
+        recovery_command(mut r,"recover-discard")
+        recovery_command(mut r,"recover-cancel")
+        recovery_command(mut r,"recover-restore")
+        assert r.dirty && r.project_path.is_empty() && r.project_sha256.is_empty() && !recovery_prompt(r)
+        assert recovery_status(r)=="protected" && plate_count(r)==2 && current_plate(r)==2
+        assert r.d.undo.len()==1 && !r.d.preview && !r.d.project_check.passed && input_identity(r.d)==id2
+        assert desktop_action(mut r,LiveAction{action:"plate-select",value:"1",revision:r.revision},false)?
+        assert recovery_status(r)=="saving" && r.d.redo.len()==1
+        assert desktop_action(mut r,LiveAction{action:"redo",revision:r.revision},false)?
+        assert input_identity(r.d)==id1 && r.dirty
+        assert desktop_action(mut r,LiveAction{action:"plate-select",value:"2",revision:r.revision},false)?
+        assert input_identity(r.d)==id2 && r.dirty
+        // Do not replace the previous copy with a single active plate.
+        r.d.studio_config="unrecoverable"
+        assert desktop_action(mut r,LiveAction{action:"plate-select",value:"1",revision:r.revision},false)?
+        assert recovery_copy(r.d).is_some()
+        close_recovery(poll_recovery(mut r,.None))
+        assert recovery_status(r)=="unsupported" && std.bytes.eq(read_recovery(dir)?,saved)
+        assert desktop_action(mut r,LiveAction{action:"plate-select",value:"2",revision:r.revision},false)?
+        r.d.studio_config=""
+        let again=poll_recovery(mut r,.None)
+        let written:Option<()>=try save_window_file(mut r,"save","$root/restored.esplates")
+        close_recovery(poll_recovery(mut r,move again))
+        assert written.is_some() && !r.dirty && read_recovery(dir)?.is_empty() && recovery_status(r)=="ready"
+        let (opened,_)=open_plates_file("$root/restored.esplates")?
+        assert opened.active==1 && input_identity(opened.desks[0])==id1 && input_identity(opened.desks[1])==id2
+    }
+}
+
+test "workspace recovery preview remains read only through deferral and corrupt copies stay protected" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("workspace-deferred")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        let f="examples/step.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let bytes=encode_plates(PlatesCopy{active:1,names:["Left","Right"],copies:[copy.clone(),move copy]})?
+        write_recovery(dir,bytes)?
+        start_recovery(mut s,dir)
+        assert s.recovery.workspace.is_some() && recovery_prompt(s)
+        let scene=ui.Scene.open<WindowAction>(855,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let panel=ui.Id.root().child("recover").child("recover-actions")
+        recovery_command(mut s,"recover-inspect")
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        assert scene.rect_of(panel.child("active")).is_some()
+        assert scene.rect_of(panel.child("plate-1")).is_some()
+        let .Some(button)=scene.rect_of(panel.child("restore-group").child("-recover-restore-")) else {assert false;return}
+        assert button.w>75.0 && button.y+button.h<720.0
+        recovery_command(mut s,"recover-later")
+        assert s.recovery.workspace.is_none() && !recovery_prompt(s)
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4",revision:s.revision},false)?
+        close_recovery(poll_recovery(mut s,.None))
+        assert recovery_status(s)=="deferred" && std.bytes.eq(read_recovery(dir)?,bytes)
+        let before=input_identity(s.d)
+        bytes.truncate(bytes.len()-1)
+        write_recovery(dir,bytes)?
+        start_recovery(mut s,dir)
+        assert recovery_status(s)=="invalid" && s.recovery.workspace.is_none()
+        recovery_command(mut s,"recover-restore")
+        assert recovery_prompt(s) && input_identity(s.d)==before && std.bytes.eq(read_recovery(dir)?,bytes)
+        recovery_command(mut s,"recover-discard")
+        recovery_command(mut s,"recover-delete")
+        assert !recovery_prompt(s) && read_recovery(dir)?.is_empty()
+    }
+}

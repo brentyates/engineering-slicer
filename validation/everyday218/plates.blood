@@ -1,0 +1,100 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativePlates {
+    original_input_sha256:str,original_program_sha256:str,original_undo:u64
+    copy_input_sha256:str,copy_program_sha256:str,copy_undo:u64
+    copy_redo_after_undo:u64,stale_target_rejected:bool,final_revision:u64
+}
+
+// Compare a parked row with the last live state of that plate. Both plates
+// have unsaved edits in this case, even after the copy's settings are undone.
+fn plate_row(v:std.json.Value,n:u64,name:str,base:std.json.Value) -> bool {
+    let rows=field(v,"plates")
+    let row=rows.at(n-1) ?? .Null
+    if !rows.is_array() || rows.len()!=2 || count(row,"number")!=n || text(row,"name")!=name ||
+        field(row,"selected").as_bool()!=.Some(count(v,"plate_number")==n) || !yes(row,"changed") ||
+        field(row,"checked").as_bool()!=field(base,"check_passed").as_bool() ||
+        field(row,"program_sha256").as_str()!=field(base,"program_sha256").as_str() {return false}
+    for key in ["parts","layers","undo","redo"] {
+        if field(row,key).as_u64()!=field(base,key).as_u64() {return false}
+    }
+    true
+}
+
+fn plate_step(prev:std.json.Value,v:std.json.Value,n:u64) -> bool {
+    yes(v,"ok") && yes(v,"dirty") && count(v,"revision")==count(prev,"revision")+1 &&
+        count(v,"plate_number")==n && text(v,"document_id")==text(prev,"document_id") &&
+        !text(v,"target").is_empty() && text(v,"target")==text(v,"plate_id")
+}
+
+fn retained_plate(prev:std.json.Value,v:std.json.Value,n:u64,a:std.json.Value,b:std.json.Value) -> bool {
+    let base=if n==1 {b.clone()} else {a.clone()}
+    plate_step(prev,v,n) && plate_row(v,1,"Équerre",b) && plate_row(v,2,"Plate 1",a) &&
+        same_checked_plate(base,v,count(prev,"revision")+1,count(base,"layer"),count(base,"deposit"))
+}
+
+fn check_native_plates(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    // Exercise a nonempty history on the original without changing the
+    // fixture used by the independent CLI check.
+    outcome.reason="The original plate did not retain two edits with the original bridge input."
+    let walls=count(initial,"walls")
+    let raised=process_edit(peer,initial,"set","walls=${walls+1}",1)
+    let reset=process_edit(peer,raised,"reset-setting","walls",0)
+    if !yes(reset,"ok") || count(reset,"undo")!=2 || text(reset,"input_sha256")!=text(initial,"input_sha256") {return}
+    outcome.reason="Plate 1 did not reproduce the checked two-foot program."
+    let a=replay_layers(peer,reset,20,mut outcome)
+    if !yes(a,"check_passed") || !yes(a,"checked_export_available") || count(a,"plate_number")!=1 ||
+        field(a,"plates").len()!=1 || text(a,"program_sha256")!=outcome.program_sha256 {return}
+
+    outcome.reason="Duplicate plate did not separate targets, approval or history."
+    let copy=edit(peer,a,"plate-copy")
+    if !plate_step(a,copy,2) || text(copy,"target")==text(a,"target") || text(copy,"mode")!="prepare" ||
+        !unchecked(copy) || text(copy,"input_sha256")!=text(a,"input_sha256") ||
+        field(copy,"layers").as_u64()!=.Some(0) || field(copy,"undo").as_u64()!=.Some(0) ||
+        field(copy,"redo").as_u64()!=.Some(0) || !plate_row(copy,1,"Plate 1",a) || !plate_row(copy,2,"Plate 2",copy) {return}
+    // Use the current revision so a stale revision cannot mask a target bug.
+    outcome.reason="The original target was allowed to change the active copy."
+    let stale=native_request(peer,NativeAction{action:"v2/plate-rename",value:"Wrong plate",
+        target:text(a,"target"),revision:count(copy,"revision")}) ?? .Null
+    if field(stale,"ok").as_bool()!=.Some(false) || !text(stale,"error").contains("window or document changed") {return}
+    let current=status(peer)
+    if !yes(current,"ok") || count(current,"revision")!=count(copy,"revision") || text(current,"target")!=text(copy,"target") ||
+        field(current,"plates").encode()!=field(copy,"plates").encode() {return}
+
+    outcome.reason="The copy did not retain its identity and independent history after the rename and compensation edit."
+    let named=edit(peer,current,"plate-rename","Équerre")
+    if !plate_step(current,named,2) || text(named,"target")!=text(copy,"target") || !plate_row(named,2,"Équerre",copy) {return}
+    let changed=process_edit(peer,named,"set","foot=0",1)
+    if !yes(changed,"ok") || count(changed,"undo")!=1 || !plate_row(changed,1,"Plate 1",a) {return}
+    outcome.reason="Checking the edited copy did not produce a separate approved program."
+    let b=replay_layers(peer,changed,20,mut outcome)
+    if !yes(b,"check_passed") || !yes(b,"checked_export_available") || text(b,"program_sha256").len()!=64 ||
+        text(b,"program_sha256")==text(a,"program_sha256") || text(b,"input_sha256")==text(a,"input_sha256") ||
+        !plate_row(b,1,"Plate 1",a) || !plate_row(b,2,"Équerre",b) || !empty_file_receipt(peer,b) {return}
+
+    outcome.reason="Moving the checked copy changed its target or a plate summary."
+    let moved=edit(peer,b,"plate-order","1")
+    if !retained_plate(b,moved,1,a,b) {return}
+    outcome.reason="Selecting the original at position 2 lost its check, input or undo history."
+    let original=edit(peer,moved,"plate-select","2")
+    if !retained_plate(moved,original,2,a,b) || !empty_file_receipt(peer,original) {return}
+    outcome.reason="Returning to the copy did not restore its independent checked preview."
+    let back=edit(peer,original,"plate-select","1")
+    if !retained_plate(original,back,1,a,b) {return}
+    outcome.reason="Undo on the copy did not restore its original input and leave the first check intact."
+    let undone=edit(peer,back,"undo")
+    if !plate_step(back,undone,1) || text(undone,"target")!=text(b,"target") || !unchecked(undone) ||
+        text(undone,"input_sha256")!=text(a,"input_sha256") || field(undone,"undo").as_u64()!=.Some(0) ||
+        count(undone,"redo")!=1 || !plate_row(undone,2,"Plate 1",a) {return}
+    let restored=edit(peer,undone,"plate-select","2")
+    if !retained_plate(undone,restored,2,a,undone) {return}
+    outcome.plates=.Some(NativePlates{original_input_sha256:text(restored,"input_sha256"),
+        original_program_sha256:text(restored,"program_sha256"),original_undo:count(restored,"undo"),
+        copy_input_sha256:text(back,"input_sha256"),copy_program_sha256:text(back,"program_sha256"),
+        copy_undo:count(back,"undo"),copy_redo_after_undo:count(undone,"redo"),
+        stale_target_rejected:true,final_revision:count(restored,"revision")})
+    outcome.status="passed"
+    outcome.reason=""
+}

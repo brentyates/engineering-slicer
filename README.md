@@ -92,7 +92,17 @@ Use **History** to review both human and AI edits and restore an earlier step. M
 
 The native workspace opens in light mode. On supported plates the footer changes from **Saving recovery…** to **Recovery saved** after committed edits. An interruption before that can lose the latest changes. The next launch offers a plate preview and **Inspect history**. Choose **Restore copy** (⌘R) to open an unsaved copy with undo and redo, then save to a new file, slice and check again. **Keep for later** pauses new recovery writes until relaunch. **Discard…** requires confirmation. These decisions belong to the person at the window.
 
-One private file under `~/Library/Application Support/Engineering Slicer/Recovery` holds the plate and up to 48 nearby changes, with shared meshes stored once. The mesh budget is 128 MiB and the metadata limit is 8 MiB. Older history can be shortened. In-progress fields, camera changes and review results are excluded. Scripted jobs, experimental profiles and oversized plates can lack recovery. Save manually if the footer reports a problem. The file clears on a verified, synced project save, a return to the saved step or an explicit discard.
+One private file under `~/Library/Application Support/Engineering Slicer/Recovery` holds a single plate or the workspace and up to 48 nearby changes per plate, with shared meshes stored once per plate. Each plate has a 128 MiB mesh budget and an 8 MiB metadata limit. Single-plate recovery can shorten older history. In-progress fields, camera changes and review results are excluded. Scripted jobs, experimental profiles and oversized plates can lack recovery. Save manually if the footer reports a problem. The file clears on a verified, synced project save, a return to the saved step or an explicit discard.
+
+## Work with several plates
+
+Open a model, then choose **Plates** in the top bar. **Duplicate plate** starts an independent copy with the same parts and settings and a fresh history. **+ Add plate…** opens a model or project in a new tab. For a Studio file, choose a plate or item each time. Use **+ Add** in Prepare to put more parts on the current plate.
+
+Click a tab to return to its camera, layer, settings and undo history. A star marks changes and a check mark means the offline check passed. Review any warnings on that plate. Choose **Rename**, **Move left** or **Move right** to organize the tabs. **Undo plate change** reverses the latest unsaved list change. You can undo adding a plate only while its edit history is untouched.
+
+**Save project** writes one editable 3MF for a single plate or an Engineering Slicer `.esplates` workspace for 2–12 plates. **Save plate as 3MF…** makes a separate editable copy and leaves workspace changes unsaved. Export applies to the active checked plate. Reopen a workspace with **Open** or `engineering-slicer studio FILE.esplates`. It restores the active tab, order, names, parts, settings and per-plate edit histories. Slice and check again after opening.
+
+Version 1 supports ordinary single-spool X1C 0.4 mm plates in slot 1. The file is limited to 160 MiB total, with the recovery limits per plate. Workspace saves and recovery require every retained edit to fit. Imported custom scripts, protected Studio settings, experimental jobs and multi-slot history can prevent saving. In that case keep the window open and save individual 3MF copies. Studio cannot open the workspace format.
 
 ## Open one Studio plate
 

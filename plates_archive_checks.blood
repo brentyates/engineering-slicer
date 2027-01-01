@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+fn plate_pair_fixture() -> PlatesCopy needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let f="examples/bolt-rail.obj"
+    let d=workspace_for(f,arguments(["studio",f.clone(),"--copies","2","--orientation","z","--plate","supertack"])?)?
+    d.model="private-subdirectory/bolt-rail.obj"
+    d.job.output="private-subdirectory/print.gcode"
+    d.spool.push_str("private-program")
+    let .Some(a)=recovery_copy(d) else {fail std.Malformed{at:0}}
+    d.active=1
+    if !set_object_process(mut d,"walls=4,infill=32.5")? {fail std.Malformed{at:0}}
+    let .Some(b)=recovery_copy(d) else {fail std.Malformed{at:0}}
+    PlatesCopy{active:1,names:["Left rail","Équerre 三"],copies:[move a,move b]}
+}
+
+test "plates archive round trip preserves order, selection, process and independent plate history" {
+    provide {std.sys.Host} {
+        let pair=plate_pair_fixture()?
+        let bytes=encode_plates(pair)?
+        assert plates_header(bytes) && bytes==encode_plates(pair)?
+        assert std.bytes.find(bytes,0,bytes.len(),"private-")==bytes.len()
+        let restored=decode_plates(bytes)?
+        assert restored.names==pair.names && restored.active==1 && restored.desks.len()==2
+        let first=input_identity(restored.desks[0])
+        assert restored.desks[0].undo.is_empty() && restored.desks[1].undo.len()==1
+        assert restored.desks[1].active==1 && restored.desks[1].board.items[1].walls==4
+        for d in restored.desks {
+            assert d.model=="bolt-rail.obj" && d.board.assets.len()==1 && d.board.items.len()==2
+            assert d.job.mesh.is_empty() && d.job.output.is_empty() && d.spool.is_empty()
+            assert !d.preview && d.layers.is_empty() && !d.project_check.passed
+        }
+        assert first!=input_identity(restored.desks[1])
+        history(mut restored.desks[1],true)?
+        assert first==input_identity(restored.desks[1]) && restored.desks[0].redo.is_empty()
+        let .Some(back)=recovery_copy(restored.desks[1]) else {assert false;return}
+        pair.copies[1]=move back
+        pair.active=0
+        let reopened=decode_plates(encode_plates(pair)?)?
+        assert reopened.active==0 && reopened.desks[1].redo.len()==1
+        history(mut reopened.desks[1],false)?
+        assert reopened.desks[1].board.items[1].walls==4
+    }
+}
+
+test "plates archive bounds labels, payload sizes and both stack directions" {
+    provide {std.sys.Host} {
+        let full=""
+        for _ in 0..32 {full.push("é")}
+        assert valid_plate_name(full) && !valid_plate_name("$full!")
+        for name in [""," ",". ","..","a/b","a\\b","a\nb","a\tb"," plate","x ","　右"] {
+            assert !valid_plate_name(name)
+        }
+        let pair=plate_pair_fixture()?
+        for issue in ["count","name","active","size","path","item","script","source","slot","machine","history"] {
+            let p=pair.clone()
+            match issue {
+                "count"=>p.names.push("extra")
+                "name"=>p.names[1]=""
+                "active"=>p.active=2
+                "size"=>p.copies[0].used=RECOVERY_MESH_LIMIT+1
+                "path"=>p.copies[0].header.current.job.mesh="/existing"
+                "item"=>p.copies[1].header.current.items[0].name="path/model"
+                "source"=>p.copies[1].header.current.items[0].source_label="path/model"
+                "slot"=>p.copies[1].header.current.items[0].filament=2
+                "machine"=>p.copies[1].header.undo[0].job.machine="other"
+                "script"=>p.copies[1].header.current.change_script="M105"
+                _=>p.copies[1].header.undo[0].job.output="private.gcode"
+            }
+            let rejected:Option<Vec<u8>>=try encode_plates(p)
+            assert rejected.is_none()
+        }
+        let copy=pair.copies[0].clone()
+        for _ in 2..PLATE_LIMIT {
+            pair.copies.push(copy.clone())
+            pair.names.push(full.clone())
+        }
+        assert decode_plates(encode_plates(pair)?)?.desks.len()==PLATE_LIMIT
+        pair.copies.push(move copy)
+        pair.names.push("extra")
+        let over:Option<Vec<u8>>=try encode_plates(pair)
+        assert over.is_none()
+    }
+}
+
+// Exercise the parser beyond the checksum, including a damaged inactive
+// checkpoint, an unknown version, invalid UTF-8 and trailing data.
+fn seal_plate_fixture(mut bytes:Vec<u8>) {
+    bytes.truncate(bytes.len()-32)
+    let digest=std.crypto.sha256(bytes)
+    for byte in digest {bytes.push(byte)}
+}
+
+test "plates archive rejects malformed headers, records and checkpoints even with a fresh checksum" {
+    provide {std.sys.Host} {
+        let bytes=encode_plates(plate_pair_fixture()?)?
+        for end in [0u64,7,8,19,30,52,bytes.len()-1] {
+            let short:Option<OpenPlates>=try decode_plates(bytes.view_of()[..end])
+            assert short.is_none()
+        }
+        for issue in ["magic","version","count","extra","active","size","name","utf8","checkpoint","tail","digest"] {
+            let bad=bytes.clone()
+            match issue {
+                "magic"=>bad[0]=0
+                "version"=>bad[8]=2
+                "count"=>bad[12]=1
+                "extra"=>bad[12]=13
+                "active"=>bad[16]=2
+                "size"=>bad[27]=255
+                "name"=>bad[20]=65
+                "utf8"=>bad[28]=255
+                "checkpoint"=>bad[28+std.bytes.load_u32_le(bytes,20).to_u64()+3]=255
+                "tail"=>bad.push(0)
+                _=>bad[28]=65
+            }
+            if issue!="digest" {seal_plate_fixture(mut bad)}
+            let rejected:Option<OpenPlates>=try decode_plates(bad)
+            assert rejected.is_none()
+        }
+    }
+}
+
+test "plates archive verifies every staged plate and refuses a replaced destination" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("workspace-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"Two rails 三.esplates")
+        let pair=plate_pair_fixture()?
+        let bytes=encode_plates(pair)?
+        assert write_plates_save(file,bytes)? is .Durable
+        let digest=hex_digest(std.crypto.sha256(bytes))
+        pair.copies[0].header.current.items[0].source=100
+        let rejected:Option<EditableSave>=try write_plates_save(file,encode_plates(pair)?,digest)
+        assert rejected.is_none() && std.sys.Fs.read(file)?==bytes && std.sys.Fs.list(tmp.path())?.len()==1
+        pair.copies[0].header.current.items[0].source=0
+        pair.names[1]="New name"
+        let updated=encode_plates(pair)?
+        assert write_plates_save(file,updated,digest)? is .Durable
+        assert write_plates_save(file,bytes,digest)? is .Changed
+        assert std.sys.Fs.read(file)?==updated
+        assert decode_plates(std.sys.Fs.read(file)?)?.names==pair.names
+    }
+}
+
+test "plates archive rejects symlink destinations and preserves every plate on disk exhaustion" {
+    provide {std.sys.Host} {
+        let pair=plate_pair_fixture()?
+        let original=encode_plates(pair)?
+        pair.active=0
+        let next=encode_plates(pair)?
+        let tmp=std.r#test.TempDir.with_prefix("workspace-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target=std.path.join(tmp.path(),"original.esplates")
+        let path=std.path.join(tmp.path(),"alias.esplates")
+        std.sys.Fs.write_atomic(target,original)?
+        std.sys.Fs.symlink(target,path)?
+        let refused:Option<EditableSave>=try write_plates_save(path,next)
+        assert refused.is_none() && std.sys.Fs.read(target)?==original && std.sys.Fs.read(path)?==original
+        provide {std.sim.SimDisk(),std.sys.SimFs} {
+            let file="/project.esplates"
+            assert write_plates_save(file,original)? is .Durable
+            std.sim.Disk.faults(std.sim.SimFsFaults{eio_at:0,space:original.len()+8})
+            let saved:Option<EditableSave>=try write_plates_save(file,next)
+            assert saved.is_none() && std.sys.Fs.read(file)?==original && std.sys.Fs.list("/")?.len()==1
+            std.sim.Disk.crash(0)
+            assert std.sys.Fs.read(file)?==original
+        }
+    }
+}

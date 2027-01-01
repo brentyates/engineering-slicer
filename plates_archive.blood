@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+// ESPLATES v1. All integers are little-endian u32. The checksum covers
+// the header and every ordered pair of UTF-8 name and checkpoint. It
+// detects damage, so we still validate every mesh, setting and revision.
+const PLATE_LIMIT:u64=12
+struct PlatesCopy {active:u64,names:Vec<str>,copies:Vec<RecoveryCopy>}
+struct OpenPlates {active:u64,names:Vec<str>,desks:Vec<Desk>}
+
+fn valid_plate_name(name:str) -> bool {
+    name.len()<=64 && valid_object_name(name)
+}
+
+fn plates_header(raw:[u8]) -> bool {
+    raw.len()>=8 && std.bytes.eq(raw[..8],"ESPLATES")
+}
+
+fn workspace_items(items:Vec<Piece>) -> bool {
+    for p in items {
+        if p.filament!=1 || (!p.source_label.is_empty() && !valid_object_name(p.source_label)) ||
+           p.name.contains("/") || p.name.contains("\\") {return false}
+    }
+    true
+}
+
+fn workspace_revision(r:Revision) -> bool {
+    r.job.machine=="x1c" && recovery_supported(r) && r.job.mesh.is_empty() && r.job.output.is_empty() && workspace_items(r.items)
+}
+
+fn workspace_stack(undo:Vec<Revision>,redo:Vec<Revision>) -> bool {
+    for r in undo {if !workspace_revision(r) {return false}}
+    for r in redo {if !workspace_revision(r) {return false}}
+    true
+}
+
+fn encode_plates(p:PlatesCopy) -> Vec<u8> fails {std.Malformed,std.json.Bad} {
+    let count=p.names.len()
+    if count<2 || count>PLATE_LIMIT || p.active>=count || p.copies.len()!=count {fail std.Malformed{at:0}}
+    // Bound the retained geometry before encoding any plate. Account for
+    // variable-length metadata exactly as each checkpoint is appended.
+    let minimum=52u64
+    for i in 0..count {
+        let name=p.names[i]
+        let copy=p.copies[i]
+        let h=copy.header
+        if !valid_plate_name(name) || h.name!=leaf_name(h.name) || h.name.contains("\\") ||
+           !workspace_revision(h.current) || !workspace_stack(h.undo,h.redo) ||
+           copy.used>RECOVERY_MESH_LIMIT || copy.assets.len()>512 || copy.assets.len()!=h.asset_count {
+            fail std.Malformed{at:i}
+        }
+        minimum+=12+name.len()
+        for mesh in copy.assets {
+            minimum+=4+recovery_mesh_size(mesh.faces.len(),mesh.fine.len(),mesh.skipped,mesh.shell_ends.len(),0)?
+            if minimum>RECOVERY_PAYLOAD_LIMIT {fail std.Malformed{at:i}}
+        }
+    }
+    let raw=std.bytes.Bytes.with_capacity(minimum)
+    raw.push_str("ESPLATES")
+    raw.push_u32_le(1u32)
+    raw.push_u32_le(count.to_u32())
+    raw.push_u32_le(p.active.to_u32())
+    for i in 0..count {
+        let name=p.names[i]
+        let data=encode_checkpoint(p.copies[i])?
+        if raw.len()+8+name.len()+data.len()+32>RECOVERY_PAYLOAD_LIMIT {fail std.Malformed{at:i}}
+        raw.push_u32_le(name.len().to_u32())
+        raw.push_u32_le(data.len().to_u32())
+        raw.push_str(name)
+        raw.push_bytes(data)
+    }
+    let digest=std.crypto.sha256(raw.view_of())
+    raw.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+fn decode_plates(raw:[u8]) -> OpenPlates needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if raw.len()<52 || raw.len()>RECOVERY_PAYLOAD_LIMIT || !plates_header(raw) ||
+       std.bytes.load_u32_le(raw,8)!=1 {fail std.Malformed{at:0}}
+    let count=std.bytes.load_u32_le(raw,12).to_u64()
+    let active=std.bytes.load_u32_le(raw,16).to_u64()
+    if count<2 || count>PLATE_LIMIT || active>=count {fail std.Malformed{at:12}}
+    let end=raw.len()-32
+    if !std.bytes.eq(raw[end..],std.crypto.sha256(raw[..end])) {fail std.Malformed{at:end}}
+    let result=OpenPlates{active,names:[],desks:[]}
+    let pos=20u64
+    for _ in 0..count {
+        if pos+8>end {fail std.Malformed{at:pos}}
+        let n=std.bytes.load_u32_le(raw,pos).to_u64()
+        let size=std.bytes.load_u32_le(raw,pos+4).to_u64()
+        pos+=8
+        if n==0 || n>64 || size==0 || n+size>end-pos {fail std.Malformed{at:pos}}
+        let name=std.text.from_utf8_slice(raw[pos..pos+n])?
+        if !valid_plate_name(name) {fail std.Malformed{at:pos}}
+        pos+=n
+        let d=decode_checkpoint(raw[pos..pos+size])?
+        if d.job.machine!="x1c" || d.plan.tools.preview_only || d.model.contains("\\") || !workspace_items(d.board.items) || !workspace_stack(d.undo,d.redo) {
+            fail std.Malformed{at:pos}
+        }
+        result.names.push(move name)
+        result.desks.push(move d)
+        pos+=size
+    }
+    if pos!=end {fail std.Malformed{at:pos}}
+    move result
+}
+
+fn write_plates_save(path:str,bytes:Vec<u8>,expected:str="") -> EditableSave needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    if bytes.len()>RECOVERY_PAYLOAD_LIMIT || !plates_header(bytes) {fail std.Malformed{at:0}}
+    publish_verified_save(path,bytes,expected,.None,false,true)?
+}

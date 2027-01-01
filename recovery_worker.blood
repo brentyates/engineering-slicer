@@ -2,10 +2,11 @@ namespace engineering_slicer
 
 struct RecoveryUI {
     dir:str="",phase:str="off",attempt:str="",has_file:bool=false
-    pending:Option<Desk>=.None,inspect:bool=false
+    pending:Option<Desk>=.None,workspace:Option<OpenPlates>=.None,inspect:bool=false
 }
 
-struct RecoveryRequest {dir:str,copy:RecoveryCopy}
+enum RecoverySnapshot { Single(RecoveryCopy), Workspace(PlatesCopy) }
+struct RecoveryRequest {dir:str,copy:RecoverySnapshot}
 struct RecoveryWorker {thread:std.sys.Thread<bool>}
 
 fn recovery_prompt(s:Workbench) -> bool {s.confirm=="recover" || s.confirm=="discard-recovery"}
@@ -20,13 +21,20 @@ fn start_recovery(mut s:Workbench,dir:str) needs {std.sys.Fs,std.sys.Stdio} {
         s.confirm=""
         return
     }
-    let d=decode_checkpoint(bytes) catch {_=>{return}}
-    s.recovery.pending=.Some(move d)
+    if plates_header(bytes) {
+        let plates=decode_plates(bytes) catch {_=>{return}}
+        s.recovery.workspace=.Some(move plates)
+    } else {
+        let d=decode_checkpoint(bytes) catch {_=>{return}}
+        s.recovery.pending=.Some(move d)
+    }
     s.recovery.phase="pending"
 }
 
 fn recovery_key(s:Workbench) -> str {
-    "${s.document_number}-${s.d.mark.number}-${s.d.serial}"
+    // Switching, naming and reordering can leave the active edit mark
+    // unchanged. Never coalesce a structural change with a prior snapshot.
+    "${s.document_number}-${s.plates.serial}-${current_plate(s)}-${s.d.mark.number}-${s.d.serial}"
 }
 
 fn recovery_status(s:Workbench) -> str {
@@ -54,34 +62,61 @@ fn recovery_command(mut s:Workbench,op:str) needs {std.sys.Fs} {
     if op=="recover-inspect" {s.recovery.inspect= !s.recovery.inspect;return}
     if op=="recover-later" {
         s.recovery.pending=.None
+        s.recovery.workspace=.None
         s.recovery.phase="deferred"
         s.confirm=""
         s.notice="Kept the recovery copy for next launch"
         s.revision+=1
         return
     }
-    if op!="recover-restore" || s.recovery.pending.is_none() {return}
-    let pending=move s.recovery.pending
-    s.recovery.pending=.None
-    if move pending is .Some(d) {
+    if op!="recover-restore" {return}
+    let workspace=move s.recovery.workspace
+    s.recovery.workspace=.None
+    if move workspace is .Some(plates) {
+        install_plates(mut s,move plates,true)
+    } else {
+        let pending=move s.recovery.pending
+        s.recovery.pending=.None
+        let .Some(d)=move pending else {return}
         s.d=move d
         opened_project(mut s)
         s.saved_step=std.u64.MAX
         s.project_name="Recovered plate.3mf"
         s.dirty=true
-        s.confirm=""
-        s.page=4
-        record(mut s,false,"Restored recovery copy")
-        s.notice="Restored copy. Save and check again before export."
-        s.recovery.phase="protected"
-        s.recovery.attempt=recovery_key(s)
     }
+    s.confirm=""
+    s.page=4
+    record(mut s,false,"Restored recovery copy")
+    s.notice="Restored copy. Save and check again before export."
+    s.recovery.phase="protected"
+    s.recovery.attempt=recovery_key(s)
+}
+
+// A workspace can only be protected as a whole. If any plate is
+// unsupported, leave the last good snapshot in place.
+fn recovery_snapshot(s:Workbench) -> Option<RecoverySnapshot> {
+    if plate_count(s)>1 {
+        let .Some(p)=plates_copy(s) else {return .None}
+        return .Some(.Workspace(move p))
+    }
+    let .Some(d)=recovery_copy(s.d) else {return .None}
+    .Some(.Single(move d))
 }
 
 // Validate the full payload on the worker before replacing a useful file.
 fn write_checkpoint(move req:RecoveryRequest) -> bool needs {std.sys.Fs,std.sys.Stdio} {
-    let raw=encode_checkpoint(req.copy) catch {_=>{return false}}
-    let _=decode_checkpoint(raw) catch {_=>{return false}}
+    let raw=match req.copy {
+        .Single(copy)=>{
+            let bytes=encode_checkpoint(copy) catch {_=>{return false}}
+            let _=decode_checkpoint(bytes) catch {_=>{return false}}
+            move bytes
+        }
+        .Workspace(copy)=>{
+            let bytes=encode_plates(copy) catch {_=>{return false}}
+            let _=decode_plates(bytes) catch {_=>{return false}}
+            move bytes
+        }
+    }
     write_recovery(req.dir,raw) catch {_=>{return false}}
     true
 }
@@ -110,7 +145,7 @@ fn poll_recovery(mut s:Workbench,move pending:Option<RecoveryWorker>) -> Option<
     let key=recovery_key(s)
     if key==s.recovery.attempt {return .None}
     s.recovery.attempt=move key
-    if recovery_copy(s.d) is .Some(copy) {
+    if recovery_snapshot(s) is .Some(copy) {
         let req=RecoveryRequest{dir:s.recovery.dir.clone(),copy:move copy}
         let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Recover plate")},{move arg => write_checkpoint(move arg)})
         match move started {
