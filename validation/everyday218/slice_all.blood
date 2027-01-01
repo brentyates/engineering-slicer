@@ -1,0 +1,161 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NativeSliceAll {
+    original_programs:Vec<str>,edited_program_sha256:str,blocked_program_sha256:str
+    job_ids:Vec<u64>,reused:Vec<u64>,reviews:Vec<str>,export_available:Vec<bool>
+    estimated_seconds:Vec<f64>,grams:Vec<f64>,final_revision:u64
+}
+
+fn slice_row(v:std.json.Value,n:u64) -> std.json.Value {field(v,"plates").at(n-1) ?? .Null}
+
+fn slice_all_add(peer:NativePeer,v:std.json.Value,path:str,n:u64) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let start=edit(peer,v,"plate-add",path)
+    if !busy_job(start) || text(job(start),"kind")!="plate-add" || text(job(start),"target")!=text(v,"target") {return .Null}
+    let added=wait_job(peer,text(v,"target"),count(job(start),"id"),true)
+    if !plate_step(start,added,n) || text(job(added),"phase")!="completed" || !unchecked(added) ||
+        count(added,"parts")!=1 || text(added,"input_sha256").len()!=64 {return .Null}
+    move added
+}
+
+// A single request may span several worker completions. No intermediate
+// reply may replace an older receipt or expose a partially sliced workspace.
+fn slice_workspace(peer:NativePeer,base:std.json.Value,reused:u64,mut outcome:Case) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let n=field(base,"plates").len()
+    let rev=count(base,"revision")
+    let current=edit(peer,base,"slice-all-start")
+    let id=count(job(current),"id")
+    outcome.reason="Slice all did not queue a fresh job for $n plates at revision $rev."
+    if !busy_job(current) || id<=count(job(base),"id") {return .Null}
+    let timer=std.time.Timer.start()
+    while timer.elapsed_ms()<30000 {
+        let j=job(current)
+        outcome.reason="Slice all job $id changed its document, input, undo depth or plate count."
+        if !yes(current,"ok") || text(j,"kind")!="slice-all" || count(j,"id")!=id ||
+            count(j,"plate_count")!=n || field(current,"plates").len()!=n ||
+            text(j,"target")!=text(base,"target") || text(j,"input_sha256")!=text(base,"input_sha256") {return .Null}
+        for key in ["target","document_id","input_sha256","plate_number","content_revision","dirty","undo","redo"] {
+            if field(current,key).encode()!=field(base,key).encode() {return .Null}
+        }
+        if !busy_job(current) {
+            let phase=text(j,"phase")
+            outcome.reason="Slice all job $id ended in $phase. Expected one commit and $reused reused plates."
+            if phase!="completed" || count(current,"revision")!=rev+2 || text(current,"mode")!="preview" ||
+                field(j,"reused").as_u64()!=.Some(reused) {return .Null}
+            return move current
+        }
+        outcome.reason="Slice all job $id reported invalid progress or published partial results."
+        if count(current,"revision")!=rev+1 || yes(current,"checked_export_available") ||
+            count(j,"plate_index")==0 || count(j,"plate_index")>n || text(j,"stage").is_empty() {return .Null}
+        for i in 1..=n {
+            let a=slice_row(base,i)
+            let b=slice_row(current,i)
+            for key in ["number","selected","parts","changed","layers","undo","redo","checked","program_sha256"] {
+                if field(a,key).encode()!=field(b,key).encode() {return .Null}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+        current=status(peer)
+    }
+    outcome.reason="Slice all job $id timed out."
+    .Null
+}
+
+fn matches_plate(v:std.json.Value,n:u64,cli:std.json.Value) -> bool {
+    let row=slice_row(v,n)
+    let review=field(cli,"review")
+    count(row,"number")==n && field(row,"selected").as_bool()==.Some(count(v,"plate_number")==n) &&
+        count(row,"parts")==if n==1 {3u64} else {1u64} &&
+        field(row,"checked").as_bool()==field(cli,"passed").as_bool() &&
+        field(row,"export_available").as_bool()==field(cli,"checked_export_available").as_bool() &&
+        count(row,"layers")==count(cli,"layers") && text(row,"program_sha256")==text(cli,"program_sha256") &&
+        text(row,"review")==text(review,"status") && field(row,"findings").as_u64()==.Some(field(review,"findings").len()) &&
+        measure(row,"estimated_seconds")>0.0 && measure(row,"grams")>0.0
+}
+
+fn selected_checked(peer:NativePeer,v:std.json.Value,n:u64,cli:std.json.Value) -> bool
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    if !matches_plate(v,n,cli) || count(v,"plate_number")!=n || text(v,"mode")!="preview" ||
+        text(v,"program_sha256")!=text(cli,"program_sha256") || count(v,"layers")!=count(cli,"layers") ||
+        field(v,"check_passed").as_bool()!=field(cli,"passed").as_bool() ||
+        field(v,"checked_export_available").as_bool()!=field(cli,"checked_export_available").as_bool() {return false}
+    let info=edit(peer,v,"inspect","1")
+    let state=field(info,"state")
+    let row=slice_row(v,n)
+    yes(info,"ok") && count(state,"revision")==count(v,"revision") && text(state,"target")==text(v,"target") &&
+        field(info,"review").encode()==field(cli,"review").encode() && empty_file_receipt(peer,v) &&
+        (measure(row,"estimated_seconds")-measure(info,"estimated_seconds")).abs()<1e-6 &&
+        (measure(row,"grams")-measure(info,"pla_grams")).abs()<1e-6
+}
+
+fn check_native_slice_all(app:str,project:str,destination:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.parent(destination) ?? ""
+    let revised=std.path.join(dir,"changed-foot.3mf")
+    let wedge=std.path.join(dir,"wedge.3mf")
+    outcome.reason="The CLI controls for Slice all did not reproduce the expected clear, warning and blocked reports."
+    let a=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let b=run(app,["check-project",destination.clone(),"--plate","supertack"])?
+    let save=run(app,["export",destination.clone(),"--foot-compensation","0","-o",revised.clone()])?
+    if !ready(save) {return}
+    let changed=run(app,["check-project",revised,"--plate","supertack"])?
+    let hold=run(app,["check-project",wedge.clone(),"--plate","supertack"])?
+    if !ready(a) || !exact(a.value) || text(field(a.value,"review"),"status")!="clear" ||
+        !ready(b) || !exact(b.value) || text(b.value,"program_sha256")!=outcome.program_sha256 ||
+        !ready(changed) || !exact(changed.value) || text(changed.value,"program_sha256")==outcome.program_sha256 ||
+        text(field(changed.value,"review"),"status")!="warning" || hold.code!=1 || text(hold.value,"stage")!="narrow_tip" ||
+        text(hold.value,"program_sha256").len()!=64 || text(field(hold.value,"review"),"status")!="blocked" {return}
+
+    outcome.reason="Could not add the two-foot project to the linked-post workspace."
+    let two=slice_all_add(peer,initial,destination,2)
+    if !yes(two,"ok") {return}
+    let first=slice_workspace(peer,two,0,mut outcome)
+    if !yes(first,"ok") {return}
+    outcome.reason="The initial two checked rows or active warning did not match the CLI."
+    if !matches_plate(first,1,a.value) || !selected_checked(peer,first,2,b.value) {return}
+
+    outcome.reason="Editing the second plate did not isolate invalidation to that plate."
+    let edited=process_edit(peer,first,"set","foot=0",1)
+    if !yes(edited,"ok") || !matches_plate(edited,1,a.value) || yes(slice_row(edited,2),"checked") ||
+        !text(slice_row(edited,2),"program_sha256").is_empty() || count(slice_row(edited,2),"layers")!=0 {return}
+    outcome.reason="The parked post assembly lost its original checked preview."
+    let posts=edit(peer,edited,"plate-select","1")
+    if !plate_step(edited,posts,1) || text(posts,"target")!=text(initial,"target") || !selected_checked(peer,posts,1,a.value) {return}
+    let second=slice_workspace(peer,posts,1,mut outcome)
+    if !yes(second,"ok") {return}
+    outcome.reason="The revised two-foot project or the reused post assembly differs from the CLI."
+    if !selected_checked(peer,second,1,a.value) || !matches_plate(second,2,changed.value) {return}
+    let selected=edit(peer,second,"plate-select","2")
+    if !plate_step(second,selected,2) || text(selected,"target")!=text(edited,"target") || count(selected,"undo")!=1 ||
+        text(selected,"input_sha256")!=text(edited,"input_sha256") || !selected_checked(peer,selected,2,changed.value) {return}
+
+    outcome.reason="Could not add the narrow-tip wedge as a third plate."
+    let three=slice_all_add(peer,selected,wedge,3)
+    if !yes(three,"ok") {return}
+    let final=slice_workspace(peer,three,2,mut outcome)
+    if !yes(final,"ok") {return}
+    outcome.reason="A narrow-tip hold changed the other plates or lost its own export block."
+    if !matches_plate(final,1,a.value) || !matches_plate(final,2,changed.value) ||
+        !selected_checked(peer,final,3,hold.value) || yes(final,"checked_export_available") {return}
+    let times=Vec.new<f64>()
+    let grams=Vec.new<f64>()
+    let reviews=Vec.new<str>()
+    let available=Vec.new<bool>()
+    for i in 1..=3u64 {
+        let row=slice_row(final,i)
+        times.push(measure(row,"estimated_seconds"))
+        grams.push(measure(row,"grams"))
+        reviews.push(text(row,"review"))
+        available.push(yes(row,"export_available"))
+    }
+    outcome.slice_all=.Some(NativeSliceAll{
+        original_programs:[text(a.value,"program_sha256"),text(b.value,"program_sha256")],
+        edited_program_sha256:text(changed.value,"program_sha256"),blocked_program_sha256:text(hold.value,"program_sha256"),
+        job_ids:[count(job(first),"id"),count(job(second),"id"),count(job(final),"id")],
+        reused:[count(job(first),"reused"),count(job(second),"reused"),count(job(final),"reused")],
+        reviews:move reviews,export_available:move available,estimated_seconds:move times,grams:move grams,final_revision:count(final,"revision")})
+    outcome.status="passed"
+    outcome.reason=""
+}

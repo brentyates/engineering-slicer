@@ -557,3 +557,23 @@ Blood's ownership rules allow a single publish step with no fallible layout work
 Run the [linked post transfer](validation/everyday218/README.md#move-linked-posts-between-plates) in the release runner with four Blood workers. Two Mac runs took 1.00 s and 0.96 s for this case including live calls, slicing and program checks. An additional 1440 × 900 pt Mac session used live MCP to select both posts and synthesized clicks to move them. An AI settings request during destination selection failed. The Mac Save panel wrote a 21,380-byte workspace. A fresh process restored the 1 + 3 arrangement. Undo produced 3 + 1 and Redo restored both saved steps. Both programs matched the runner digests, beginning with `B733C2FE` and `87FC0BA8`. The original bridge fixture still has first-layer warnings. Opening a Build 248 workspace and copying the centered part onto its counterpart moved only the incoming copy, from Y 128 to 118 mm. An attempted live batch with a settings edit after the switch failed before copying anything.
 
 The final incremental release build took 3.15 s and all 1,202 uncached native tests passed in 48.77 s with the local fixtures. The v23 runner passed 11 CLI and 15 native cases. The offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. The test runs overlapped on the same Mac. These measurements do not establish an interactive latency bound or physical print quality.
+
+## Build 250 slicing a whole workspace
+
+[One queue](slice_all.blood) captures a stable key, edit step, input digest and slot per plate. The Mac reuses current successful exact previews. A single worker slices and replays one remaining plate at a time, freeing its mesh snapshot before the next step. The window retains staged previews until all inputs still match. [Tests](slice_all_checks.blood) cover cancellation after an intermediate result, worker failure, a stale inactive input, reorder, close, open, edits, Pause, retained checks and replacement of just one tab. [Headless checks](workspace_check.blood) use the same engine and retain only reports between iterations. This difference matters for peak memory.
+
+Use the pinned Blood compiler in release mode, four workers and the local X1C profiles. Run the [public acceptance case](validation/everyday218/README.md#slice-all-plates-and-reuse-checked-previews) to reproduce zero, one and two reused previews. The case took 0.73 s in the final run, including separate CLI controls. [Two surface checks](workspace_check_checks.blood) also compared SuperTack and textured PEI results with the respective independent 3MF checks.
+
+The larger test used a private four-plate file with 20, 30, 97 and 899 layers. The first two came from moving the linked posts. The third had a missing tip and the fourth had three findings. A cancellation while generating the fourth plate retained the previous results. Retrying gave the original 899-layer program digest. Selecting the blocked tab withheld export there. The read-only CLI and MCP reports agreed, including the three passed checks, one failed check, six findings and estimates totaling 29,327.44 seconds and 183.50 g. Those estimates include the held plate. The file digest stayed unchanged.
+
+For each timing pair, start on the checked workspace, run `live slice-all`, reopen the file, then run `live slice-all` again using each fresh revision and target. Read the final job's `elapsed_ms`, compare every tab against the initial report and repeat. Opening and client round trips are excluded. The blocked tab is checked every time.
+
+| Run | Reuse three successful checks | Regenerate all four |
+|---|---:|---:|
+| 1 | 239 ms | 1,706 ms |
+| 2 | 240 ms | 1,679 ms |
+| 3 | 240 ms | 1,706 ms |
+
+The window process had 486,096 KiB resident after these runs. This is a single sample. Peak memory with old and staged previews, 12 large plates and frame latency during snapshot creation remain unmeasured. The private workload is excluded from the repository.
+
+The final incremental build took 4.59 s. The uncached native run passed all 1,211 tests in 80.78 s with local fixtures and concurrent window use. The v24 runner passed 11 CLI and 16 native cases. The offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. These results cover offline behavior.

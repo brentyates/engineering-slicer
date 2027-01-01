@@ -98,6 +98,14 @@ Build 219 adds `desktop_build` and `slice_job` to live status. For interactive u
 
 Build 220 uses the same job slot for project checks. After slicing, use `check-start` and follow `slice_job.kind` (`check` or `slice`), ID and target. Use `check-cancel` to stop a check. A completed check can still hold export. Read `check_passed`, `checked_export_available`, `review_warning` and `program_sha256` together. Export stays unavailable during the job. Cancelling a recheck retains the prior report for an unchanged preview. Prepare clears the report and supersedes an in-flight check.
 
+### Follow a workspace slice
+
+Use `slice-all-start` with a fresh revision and target on a supported multi-plate document. Poll the same job ID and target. The window remains on the selected plate. Read `slice_job.plate_index`, `plate_count`, `value` (tab name), `plate_input_sha256`, `stage` and `elapsed_ms`. The ordinary `input_sha256` remains the selected plate's input. `reused` counts verified previews reused across all tabs. Their layer selections and previous receipts stay intact. A queued job with every plate reused can finish on the next frame. Use `slice-cancel` to stop the entire run. Pause supersedes an AI run.
+
+Use `slice-all` for the same operation with a client-side wait. Prefer polling for long runs. The job advances the revision once at start and once at completion unless the user interacts. Cancellation, a stale input or a failed worker drops staged results. `completed` means the results are available. A blocked replay can still be among them. Inspect `plates` by position, including `checked`, `review`, `findings`, `export_available`, `program_sha256`, `estimated_seconds` and `grams`. Zero estimates mean unavailable. Use `plate-select`, read its new target and inspect the actual findings. Export eligibility in the table describes the last published checks. Export requires an idle job and the native window.
+
+For a separate read-only replay of a saved file under the headless MCP root use `check_workspace` with `{"model":"Project.esplates"}`. Each plate uses its saved settings. The returned `workspace_sha256` identifies the file. Preserve `structuredContent` even on `isError` to report each plate's outcome. See the [workspace guide](README.md#slice-and-review-a-workspace).
+
 ### Follow a comparison
 
 Use `compare-heights-start`, `compare-process-start` or `compare-axes-start` to return immediately. Only the process command needs a value, for example `walls=4,infill=30`. Read the current window and revision first. Verify the returned job ID, target, input and kind (`compare-heights`, `compare-process` or `compare-axes`). Poll status and compare these fields on each reply.
@@ -133,6 +141,7 @@ A processed request does not imply that project checks passed.
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | import-cancel | Stop a [background file import](#follow-an-import) and keep the current plate. |
+| slice-all, slice-all-start | Slice and replay every supported plate, reusing unchanged successful checks. Follow one job ID. Cancel with `slice-cancel`. |
 | plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |

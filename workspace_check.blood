@@ -1,0 +1,73 @@
+namespace engineering_slicer
+
+// Keep compact review evidence for each tab. Never retain generated
+// toolpaths across iterations or write a package to the model directory.
+@derive(std.Json)
+struct WorkspacePlateCheck {
+    number:u64,name:str,selected:bool,build_plate:str,parts:u64,layers:u64
+    checked:bool,exact:bool,review:str,findings:u64,issues:Vec<ReviewFinding>
+    export_available:bool,program_sha256:str,estimated_seconds:f64,grams:f64
+    stage:str,message:str
+}
+
+@derive(std.Json)
+struct WorkspaceCheck {
+    passed:bool=false,workspace_sha256:str,plate_number:u64,plates:Vec<WorkspacePlateCheck>=[]
+    checked:u64=0,failed:u64=0,needs_review:u64=0,findings:u64=0
+    estimated_seconds:f64=0.0,grams:f64=0.0,estimates_complete:bool=true,all_export_available:bool=true
+    note:str="Passed requires exact offline replay and a passing check on every plate. Review findings and export eligibility separately. Estimates sum available results for one run of each plate."
+}
+
+fn workspace_check_row(d:Desk,n:u64,name:str,selected:bool,sliced:bool) -> WorkspacePlateCheck {
+    let p=batch_row(d,n,name,selected,false)
+    let check=d.project_check
+    let exact=sliced && exact_review(check)
+    let ok=exact && p.checked
+    WorkspacePlateCheck{number:n,name:p.name.clone(),selected,build_plate:d.job.build_plate.clone(),
+        parts:p.parts,layers:if sliced {p.layers} else {0u64},checked:ok,exact,
+        review:if sliced {p.review.clone()} else {"blocked"},findings:p.findings,issues:check.review.findings.clone(),
+        export_available:ok && p.export_available,program_sha256:if sliced {p.program_sha256.clone()} else {""},
+        estimated_seconds:if sliced {p.estimated_seconds} else {0.0},grams:if sliced {p.grams} else {0.0},
+        stage:if sliced {check.stage.clone()} else {"slice"},
+        message:if sliced {check.message.clone()} else {"Slice failed. Review the plate in Prepare."}}
+}
+
+fn append_workspace_check(mut r:WorkspaceCheck,move p:WorkspacePlateCheck) {
+    if p.checked {r.checked+=1} else {r.failed+=1}
+    if p.review!="clear" || !p.checked || !p.export_available {r.needs_review+=1}
+    if !p.export_available {r.all_export_available=false}
+    r.findings+=p.findings
+    if p.estimated_seconds>0.0 && p.grams>0.0 {
+        r.estimated_seconds+=p.estimated_seconds
+        r.grams+=p.grams
+    } else {r.estimates_complete=false}
+    r.plates.push(move p)
+}
+
+fn workspace_command(o:Options,root:str) -> WorkspaceCheck needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let name=opt(o,"model","")
+    if o.data.len()!=1 || !is_plates_file(name) {reject_input("Supply only a saved .esplates workspace. Settings come from its plates.")?}
+    let path=scoped(root,name)?
+    // scoped resolves the final component for MCP. Refuse a leaf symlink
+    // there too, just as the bounded no-follow reader does for CLI paths.
+    if !root.is_empty() {
+        let info=std.sys.Fs.lstat(std.path.join(root,name))?
+        if !(info.kind is .File) {reject_input("Choose a regular workspace file.")?}
+    }
+    let (data,digest)=open_plates_file(path)?
+    let scripts=x1c_scripts()?
+    let report=WorkspaceCheck{workspace_sha256:move digest,plate_number:data.active+1}
+    let cancel=std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let i=0u64
+    for d in move data.desks {
+        let progress=std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move progress)
+        let sliced=slice_and_review(mut d,scripts,cancel,progress)
+        let row=workspace_check_row(d,i+1,data.names[i],i==data.active,sliced)
+        append_workspace_check(mut report,move row)
+        i+=1
+    }
+    report.passed=report.failed==0 && report.checked==data.names.len()
+    move report
+}

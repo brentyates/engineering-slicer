@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 249 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 250 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v23`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v24`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus ten fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -118,13 +118,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening fifteen isolated native windows in sequence with the compiled slicer from Build 249 or later.
+On a logged-in Mac, opt in to opening sixteen isolated native windows in sequence with the compiled slicer from Build 250 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all fifteen scenarios as skipped. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs list all sixteen scenarios as skipped. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -145,6 +145,14 @@ The [native linked part transfer and paired undo](transfers.blood) case opens th
 The runner moves both posts to plate 2. It compares their links, centers, dimensions, orientations and individual overrides with the originals. The bridge on plate 1 and existing model on plate 2 must keep their positions. It checks the 30-layer combined plate and the 20-layer bridge. Undo on plate 2 must return both plates to their starting geometry and clear both checks. Redo must restore both edited inputs. Undo on plate 1 must also restore the pair.
 
 Copying those same posts to plate 2 must reproduce the moved destination while leaving three parts on plate 1. After undoing the copy, both plates must match their original checked CLI programs. Read `transfers` on case 25 (zero-based) for the four program digests and the move, copy and history checks.
+
+### Slice all plates and reuse checked previews
+
+The [native Slice all case](slice_all.blood) opens the [linked posts and bridge](#turn-two-linked-posts-together) as plate 1 and adds the [two-foot project](#inspect-two-missing-contacts) as plate 2. The first `slice-all-start` should check both, leave plate 2 selected in Preview and show the same digests and reviews as separate CLI checks. Each request must keep one job ID and expose no partial results during polling. The start and the final commit each advance the window revision once.
+
+Change Elephant foot to zero on plate 2 and switch back to plate 1. The second run should reuse the first preview and replace only the second. The revised digest must match a separate CLI export using `--foot-compensation 0` followed by `check-project`. Add the narrow-tip wedge as plate 3. The third run should reuse both existing previews and hold the wedge for review.
+
+Read `slice_all` on case 26 (zero-based). Expect reuse counts of 0, 1 and 2 and final reviews of clear, warning and blocked in tab order. Only plates 1 and 2 should be eligible for export. The case compares each tab's time and PLA estimates with live inspection. It requires empty file receipts throughout.
 
 ### Replace linked meshes and branch from retained history
 
@@ -281,4 +289,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 26 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, nine passing cases and fifteen skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 27 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, nine passing cases and sixteen skipped windows. Neither failed plan should carry an archive digest.

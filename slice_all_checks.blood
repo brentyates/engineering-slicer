@@ -1,0 +1,101 @@
+namespace engineering_slicer
+
+test "slice all stages each preview until the last plate and drops stale results" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for reason in ["cancel","pause","failure","edit","other","close","reopen","reorder"] {
+            let s=proposal_test_plate()?
+            assert !queue_all_plates(mut s,true)
+            assert duplicate_plate(mut s)?
+            s.d.camera.zoom=1.4
+            s.d.project_check.message="Original receipt"
+            s.plates.parked[0].d.project_check.message="Other receipt"
+            assert queue_all_plates(mut s,true) && !queue_all_plates(mut s,true)
+            let id=s.slice_job.id
+            let first=batch_snapshot(s)
+            slice_for_review(mut first)?
+            s.slice_job.phase="running"
+            complete_slice(mut s,id,.Some(move first))
+            assert s.slice_job.plate_index==2 && s.slice_job.phase=="queued" && s.slice_job.id==id
+            assert s.plate_run.pending.len()==1 && s.plates.parked[0].d.layers.is_empty()
+            assert s.d.layers.is_empty() && !s.d.preview && s.d.camera.zoom==1.4
+            let last=batch_snapshot(s)
+            slice_for_review(mut last)?
+            s.slice_job.phase="running"
+            if reason=="cancel" {
+                assert !desktop_action(mut s,LiveAction{action:"check-cancel"},false)?
+                assert desktop_action(mut s,LiveAction{action:"slice-cancel"},false)?
+            }
+            if reason=="pause" {s.connected=false}
+            if reason=="edit" {assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?}
+            if reason=="other" {s.plates.parked[0].d.input_sha256=""}
+            if reason=="close" {s.d.quit=true}
+            if reason=="reopen" {opened_project(mut s)}
+            if reason=="reorder" {reorder_plate(mut s,1,0)}
+            if reason=="failure" {complete_slice(mut s,id,.None)}
+            else {complete_slice(mut s,id,.Some(move last))}
+            assert s.plate_run.pending.is_empty() && !s.d.preview && s.d.layers.is_empty()
+            let phase=if reason=="cancel" {"cancelled"} else if reason=="failure" {"failed"} else {"superseded"}
+            assert s.slice_job.phase==phase
+            if reason!="edit" {assert s.d.project_check.message=="Original receipt"}
+            else {assert s.d.job.walls==4 && s.dirty && s.d.undo.len()==1}
+            if reason!="reopen" {assert s.plates.parked[0].d.project_check.message=="Other receipt"}
+        }
+    }
+}
+
+test "slice all cancellation and worker allocation refusal do not disturb a workspace" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Denied} {
+        let s=proposal_test_plate()?
+        assert duplicate_plate(mut s)?
+        let target=live_target(s)
+        let input=input_identity(s.d)
+        assert !desktop_action(mut s,LiveAction{action:"slice-all-start"},true)?
+        s.connected=false
+        assert !queue_all_plates(mut s,true)
+        assert queue_all_plates(mut s,false)
+        assert cancel_slice(mut s,false)
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="cancelled"
+        assert queue_all_plates(mut s,false)
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="failed"
+        assert input_identity(s.d)==input && live_target(s)==target && plate_count(s)==2
+        assert s.plate_run.tickets.is_empty() && s.dirty && s.d.layers.is_empty()
+    }
+}
+
+test "slice all reuses completed checks and refreshes one parked plate without disturbing the selected preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let s=proposal_test_plate()?
+        if preview_scripts(s.d).is_none() {return}
+        assert duplicate_plate(mut s)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        let target=live_target(s)
+        let original=input_identity(s.d)
+        let rev=s.revision
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"slice-all-start"}"#)?,rev)?
+        assert desktop_action(mut s,step,true)?
+        assert s.slice_job.plate_index==1 && s.slice_job.plate_count==2 && s.slice_job.reused==0
+        assert !desktop_action(mut s,LiveAction{action:"plate-select",value:"1"},false)?
+        s.d.camera.zoom=1.45
+        assert finish_test_trial(mut s)
+        let plates=live_plates(s)
+        assert plates.len()==2 && plates[0].checked && plates[1].checked && s.plates.results
+        assert !plates[0].selected && plates[1].selected && s.d.preview && s.plates.parked[0].d.preview
+        assert plates[0].estimated_seconds>0.0 && plates[1].grams>0.0 && plates[0].program_sha256!=plates[1].program_sha256
+        assert s.revision==rev+2 && target==live_target(s) && input_identity(s.d)==original && s.d.camera.zoom==1.45
+        assert s.dirty && s.d.undo.len()==1 && s.plates.parked[0].d.undo.is_empty()
+        assert s.reviews.latest.exact && s.plates.parked[0].reviews.latest.exact
+        s.d.current=2
+        s.d.project_check.saved=true
+        assert queue_all_plates(mut s,false) && s.slice_job.reused==2 && finish_test_trial(mut s)
+        assert s.d.current==2 && s.d.project_check.saved
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"1"},false)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=30"},false)?
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"2"},false)?
+        assert queue_all_plates(mut s,false) && s.slice_job.reused==1 && s.slice_job.plate_index==1
+        assert finish_test_trial(mut s)
+        assert s.d.current==2 && s.d.project_check.saved && plates[1].program_sha256==s.d.project_check.program_sha256
+        assert s.plates.parked[0].d.project_check.passed && plates[0].program_sha256!=s.plates.parked[0].d.project_check.program_sha256
+        assert s.plates.parked[0].reviews.step==1 && s.plates.parked[0].reviews.comparison.before.exact
+    }
+}

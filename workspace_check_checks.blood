@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+test "workspace check replays both saved surfaces and agrees with standalone checks and MCP" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if (x1c_folder() ?? "").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("workspace-report")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let file="$root/Project.esplates"
+        let model="examples/coupon.stl"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--machine","x1c","--plate","supertack","--orientation","z","--limit-flow","true","--limit-wipes","true"])?)?
+        let workspace=PlatesCopy{active:1,names:["Cool","Textured"],copies:[]}
+        let controls=Vec.new<str>()
+        for bed in ["supertack","textured-pei"] {
+            if bed=="textured-pei" {assert set_build_plate(mut d,bed)?}
+            let .Some(copy)=workspace_copy(d) else {assert false;return}
+            workspace.copies.push(move copy)
+            let plate="$root/$bed.3mf"
+            std.sys.Fs.write_atomic(plate,model_archive(d.board,d.plan,d.job)?)?
+            let control=project_command(arguments(["check-project",plate.clone(),"--plate",bed.clone()])?,"")?
+            assert control.passed && exact_review(control)
+            controls.push(control.program_sha256.clone())
+        }
+        assert controls[0]!=controls[1]
+        let bytes=encode_plates(workspace)?
+        std.sys.Fs.write_atomic(file,bytes)?
+        let check=workspace_command(arguments(["check-workspace",file.clone()])?,"")?
+        assert check.passed && check.checked==2 && check.failed==0 && check.plate_number==2 && check.plates.len()==2
+        assert check.workspace_sha256==hex_digest(std.crypto.sha256(bytes))
+        assert check.plates[0].name=="Cool" && !check.plates[0].selected && check.plates[0].build_plate=="supertack"
+        assert check.plates[1].name=="Textured" && check.plates[1].selected && check.plates[1].build_plate=="textured-pei"
+        assert check.plates[0].program_sha256==controls[0] && check.plates[1].program_sha256==controls[1]
+        assert check.estimates_complete && check.grams>0.0 && check.estimated_seconds>0.0
+        assert check.grams==check.plates[0].grams+check.plates[1].grams
+        assert check.estimated_seconds==check.plates[0].estimated_seconds+check.plates[1].estimated_seconds
+        assert check.findings==check.plates[0].issues.len()+check.plates[1].issues.len()
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Project.esplates"}}}"#
+        let reply=rpc(req,root)
+        assert reply.contains(r#""isError":false"#) && reply.contains(std.json.encode(check))
+        assert !reply.contains(root) && !reply.contains(model)
+        assert std.sys.Fs.read(file)?==bytes && std.sys.Fs.list(root)?.len()==3
+    }
+}
+
+test "workspace check rejects extra options, out of scope names, wrong types and a damaged archive" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("workspace-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let file="$root/Project.esplates"
+        let bytes=encode_plates(plate_pair_fixture()?)?
+        std.sys.Fs.write_atomic(file,bytes)?
+        let listed=rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,root)
+        assert listed.contains(r#""name":"check_workspace""#)
+        for text in [r#"{}"#,r#"{"model":null}"#,r#"{"model":"Project.esplates","output":"out.3mf"}"#,
+            r#"{"model":"Project.esplates","plate":"supertack"}"#,r#"{"model":"../Project.esplates"}"#,r#"{"model":"Project.3mf"}"#] {
+            let result=call_tool("check_workspace",std.json.Value.parse(text)?,root)
+            assert result.contains(r#""isError":true"#) && !result.contains(root)
+        }
+        let absolute:Option<WorkspaceCheck>=try workspace_command(arguments(["check-workspace",file.clone()])?,root)
+        assert absolute.is_none()
+        let modified:Option<WorkspaceCheck>=try workspace_command(arguments(["check-workspace",file.clone(),"--walls","4"])?,"")
+        assert modified.is_none()
+        assert std.sys.Fs.list(root)?.len()==1
+        bytes[56]=bytes[56]^1
+        std.sys.Fs.write_atomic(file,bytes)?
+        let invalid:Option<WorkspaceCheck>=try workspace_command(arguments(["check-workspace",file.clone()])?,"")
+        assert invalid.is_none()
+    }
+}
+
+test "workspace check separates a warning from a failed replay and omits incomplete estimates" {
+    provide {std.sys.Host} {
+        let s=proposal_test_plate()?
+        let program="0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        s.d.project_check=ProjectCheck{passed:true,stage:"done",review:ReviewQueue{status:"warning"},replay_checked:true,
+            exact:true,program_sha256:program.clone(),reopened_sha256:program.clone(),checked_export_available:true}
+        s.d.stats.estimated_total_seconds=60.0
+        s.d.stats.estimated_grams_pla=2.0
+        let r=WorkspaceCheck{workspace_sha256:"",plate_number:1}
+        append_workspace_check(mut r,workspace_check_row(s.d,1,"One",true,true))
+        assert r.checked==1 && r.needs_review==1 && r.failed==0 && r.all_export_available && r.estimates_complete
+        s.d.project_check=ProjectCheck{}
+        append_workspace_check(mut r,workspace_check_row(s.d,2,"Two",false,false))
+        assert r.checked==1 && r.failed==1 && r.needs_review==2 && !r.estimates_complete && !r.all_export_available
+        assert r.grams==2.0 && r.estimated_seconds==60.0 && r.plates[1].review=="blocked"
+    }
+}
