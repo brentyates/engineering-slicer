@@ -603,3 +603,25 @@ done
 Both original centers returned with independent mesh sources. The window operation runs synchronously. These process measurements leave frame latency and large-mesh cancellation open.
 
 The [local release build](https://github.com/brentyates/engineering-slicer/commit/58ff74b2347592138c691e5fdac644e1209547e5) took 6.08 seconds incrementally. The final uncached native run passed all 1,220 tests in 55.67 seconds with local fixtures. The v25 acceptance runner passed 11 CLI and 17 native cases. The independent offline checker passed 25 tests and the temporary signed bundle passed 31 kit checks. The checkout executable reproduced both checked programs from the editable files. These checks made no printer connection.
+
+## Build 252 Studio workspace conversion
+
+The [worker](studio_all.blood) reads the reviewed archive once and borrows the decoded assembly to build each plate. It stages independent desks in configuration order. Only a complete result with the expected target and content revision can replace the open document. The [window tests](studio_all_checks.blood) cover cancellation, late failure, source replacement after review, retry, UTF-8 labels, independent undo and save. The [CLI and MCP tests](studio_all_command_checks.blood) also cover stale digests and invalid destinations.
+
+To reproduce, run the [v26 acceptance suite](validation/everyday218/README.md#import-both-studio-plates) with four Blood workers and the X1C profiles. Open the same Studio fixture in a running window, click **Open all plates**, save with the Mac panel, then click **Slice all**. Compare the workspace SHA-256 and the two program digests with case 28. Run the same steps with **Arrange all** on the overlapping fixture. Compare each tab against `studio-parts --whole-plate true` with the same source plate, digest and refit option followed by `check-project`.
+
+The normal fixture yielded identical editable bytes through the window, CLI and MCP. Both 30-layer programs matched independent controls. On the overlapping fixture the original input and live target survived a failed import. Arrange all moved one post. The native runner took 849 ms for case 28 including conversion, rejection cases, independent replays and the window. The native chooser itself was exercised separately.
+
+A private run used six existing archives. Three converted without arrangement, two required explicit arrangement and one was rejected for an unsupported assignment on the seventh plate. There were 14 tabs across the five workspaces. Two variants of one design had identical check results. Every one of the 13 generated programs matched its single-plate control, including layer counts and findings. Two of those programs had a missing-tip hold. One more tab failed to slice at layer 92 in both paths. The other eleven checks reported warnings. These source files and their machine output stay local.
+
+On the three-plate, 417,098-triangle assembly, the first attempt failed on the last plate. The previous two checked previews remained available. Rearrangement moved one object. The Mac panel saved exactly the same 30,045,081 bytes as the CLI. Reopening and checking all three reproduced their programs. Timings below are single observations from the window worker, including polling, with four Blood workers.
+
+| Operation | ms |
+|---|---:|
+| Convert the reviewed archive with arrangement | 127 |
+| Open the saved workspace | 79 |
+| Slice and check the initial 6, 8 and 1 objects | 2,846 |
+| Apply four walls and 25% infill to object 2 on tab 2, then time Slice all with two reused previews | 679 |
+| Slice all after Undo, again with two reused previews | 659 |
+
+The final native suite passed 1,227 tests in 90.90 seconds during concurrent integration work. All 29 acceptance cases, 25 offline checker tests and 31 local kit checks passed. The macOS process logged a window movement warning after each native save panel. File verification and subsequent window operations succeeded. Larger memory-pressure runs, persistence of conversion receipts and physical prints remain untested.

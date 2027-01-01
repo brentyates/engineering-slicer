@@ -1,0 +1,137 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct StudioWorkspaceRun {
+    source_plates:Vec<u64>,workspace_sha256:str,program_sha256:Vec<str>
+    stale_rejected:bool,overlap_rejected:bool,refit_moved:u64,mcp_identical:bool,native_replay:bool=false
+}
+
+struct StudioRunEvidence { workspace_sha256:str, programs:Vec<str>, moved:u64 }
+
+fn single_post(row:std.json.Value) -> bool {
+    let size=field(row,"size_mm")
+    text(row,"name")=="Spacer post" && measure(row,"center_x_mm")==128.0 && measure(row,"center_y_mm")==128.0 &&
+        measure(size,"x")==20.0 && measure(size,"y")==12.0 && measure(size,"z")==6.0
+}
+
+// Plate membership comes from metadata. Its order (2 then 5) deliberately
+// differs from the first occurrence of each object in the root build.
+fn convert_studio_workspace(app:str,dir:str,refit:bool,mut outcome:Case) -> Option<StudioRunEvidence>
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"Studio plates.3mf")
+    let output=std.path.join(dir,"Together.esplates")
+    let bytes=std.sys.Fs.read(input)?
+    outcome.reason="Studio did not list two eligible source plates."
+    let listing=run(app,["studio-parts",input.clone()])?
+    let digest=text(listing.value,"source_sha256")
+    if !ready(listing) || digest.len()!=64 || count(listing.value,"plates")!=2 ||
+        field(listing.value,"all_plates_block").as_str()!=.Some("") {return .None}
+
+    let args:Vec<str>=["studio-parts",input.clone(),"--all-plates","true","--source-sha256",digest.clone(),"-o",output.clone()]
+    if refit {
+        outcome.reason="Overlapping Studio plates were imported without refitting or a partial workspace appeared."
+        let strict=run(app,args.clone())?
+        if strict.code==0 || strict.code>=254 || std.sys.Fs.exists(output)? {return .None}
+        args.push("--refit")
+        args.push("true")
+    } else {
+        outcome.reason="Studio workspace import accepted a stale digest or left a partial file."
+        let wrong=args.clone()
+        wrong[5]="0000000000000000000000000000000000000000000000000000000000000000"
+        let stale=run(app,move wrong)?
+        if stale.code==0 || stale.code>=254 || std.sys.Fs.exists(output)? {return .None}
+    }
+    outcome.reason="Studio workspace import did not return two saved plates with the original source digest."
+    let cli=run(app,move args)?
+    let reports=field(cli.value,"plate_imports")
+    let saved=text(cli.value,"saved_sha256")
+    if !ready(cli) || !yes(cli.value,"saved") || saved.len()!=64 || text(cli.value,"source_sha256")!=digest ||
+        reports.len()!=2 || count(cli.value,"triangles")!=48 {return .None}
+    let first=reports.at(0) ?? .Null
+    let second=reports.at(1) ?? .Null
+    let post=field(second,"placements").at(0) ?? .Null
+    outcome.reason="Studio workspace import lost plate order, units, pose, membership or links."
+    if count(first,"source_plate")!=2 || count(first,"instances")!=3 || count(first,"sources")!=2 ||
+        count(second,"source_plate")!=5 || count(second,"instances")!=1 || count(second,"sources")!=1 ||
+        field(second,"placements").len()!=1 || !single_post(post) || count(post,"object_id")!=7 ||
+        field(post,"instance_id").as_u64()!=.Some(0) || count(second,"moved")!=0 || count(second,"turned")!=0 {return .None}
+    for plate in [first.clone(),second.clone()] {
+        if text(plate,"source_sha256")!=digest || count(plate,"source_slot")!=1 || measure(plate,"unit_mm")!=10.0 {return .None}
+    }
+    let project=std.path.join(dir,"plate.3mf")
+    let plan=run(app,["plan",project.clone()])?
+    if !ready(plan) || !studio_placement(plan.value,first,refit) {return .None}
+
+    outcome.reason="MCP import did not reproduce the CLI workspace bytes and placement reports."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"Studio plates.3mf","all_plates":true,"source_sha256":HASH,"output":"Remote.esplates"}}}"#.replace("HASH",std.json.encode(digest))
+    if refit {request=request.replace(r#""all_plates":true"#,r#""all_plates":true,"refit":true"#)}
+    let remote=plate_tool(app,dir,request)?
+    if !yes(remote,"saved") || text(remote,"saved_sha256")!=saved || field(remote,"plate_imports").encode()!=reports.encode() ||
+        std.sys.Fs.read(output)?!=std.sys.Fs.read(std.path.join(dir,"Remote.esplates"))? || std.sys.Fs.read(input)?!=bytes {return .None}
+
+    // Compare the workspace with two separately imported editable 3MFs.
+    // The earlier linked-plate case already created the plate 2 control.
+    outcome.reason="Could not independently extract or verify both Studio plates."
+    let control=std.path.join(dir,"Post.3mf")
+    let single=run(app,["studio-parts",input,"--source-plate","5","--whole-plate","true","--source-sha256",digest,"-o",control.clone()])?
+    if !ready(single) || field(field(single.value,"plate_import"),"placements").encode()!=field(second,"placements").encode() {return .None}
+    let a=run(app,["check-project",project,"--plate","supertack"])?
+    let b=run(app,["check-project",control,"--plate","supertack"])?
+    if !ready(a) || !ready(b) || !exact(a.value) || !exact(b.value) || count(a.value,"layers")!=30 || count(b.value,"layers")!=30 {return .None}
+    outcome.reason="Reopened Studio workspace checks differed from independent per-plate programs or reviews."
+    let check=run(app,["check-workspace",output])?
+    let w=check.value
+    if !ready(check) || !yes(w,"passed") || count(w,"checked")!=2 || count(w,"plate_number")!=1 ||
+        field(w,"plates").len()!=2 || text(w,"workspace_sha256")!=saved || !matches_plate(w,1,a.value) || !matches_plate(w,2,b.value) ||
+        text(slice_row(w,1),"name")!="Plate 2" || text(slice_row(w,2),"name")!="Plate 5" ||
+        !yes(slice_row(w,1),"exact") || !yes(slice_row(w,2),"exact") {return .None}
+    outcome.reason="MCP could not reproduce the checked CLI workspace report."
+    let replay=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Remote.esplates"}}}"#)?
+    if replay.encode()!=w.encode() {return .None}
+    .Some(StudioRunEvidence{workspace_sha256:saved,programs:[text(a.value,"program_sha256"),text(b.value,"program_sha256")],moved:count(first,"moved")})
+}
+
+fn studio_workspace_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"saved")
+    let .Some(normal)=convert_studio_workspace(app,dir,false,mut outcome)? else {return}
+    let .Some(arranged)=convert_studio_workspace(app,std.path.join(root,"refit"),true,mut outcome)? else {return}
+    let project=std.path.join(dir,"Together.esplates")
+    outcome.reason="Refitting the overlapping posts changed the single post on the other plate."
+    if arranged.moved==0 || arranged.programs[1]!=normal.programs[1] {return}
+    outcome.studio_workspace=.Some(StudioWorkspaceRun{source_plates:[2,5],workspace_sha256:normal.workspace_sha256.clone(),
+        program_sha256:normal.programs.clone(),stale_rejected:true,overlap_rejected:true,refit_moved:arranged.moved,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,project,"studio-workspace")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_studio_workspace(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Net,std.sys.Unix,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.studio_workspace.clone() else {return}
+    let dir=std.path.parent(project) ?? ""
+    outcome.reason="Native Studio workspace lost plate names, order or linked post geometry."
+    if !unchecked(initial) || count(initial,"plate_number")!=1 || field(initial,"plates").len()!=2 ||
+        field(initial,"dirty").as_bool()!=.Some(false) || text(slice_row(initial,1),"name")!="Plate 2" ||
+        text(slice_row(initial,2),"name")!="Plate 5" || count(initial,"parts")!=3 || count(slice_row(initial,2),"parts")!=1 ||
+        !shell_geometry(field(edit(peer,initial,"inspect","1"),"objects"),true,false,true) {return}
+    let a=run(app,["check-project",std.path.join(dir,"plate.3mf"),"--plate","supertack"])?
+    let b=run(app,["check-project",std.path.join(dir,"Post.3mf"),"--plate","supertack"])?
+    if !ready(a) || !ready(b) || text(a.value,"program_sha256")!=report.program_sha256[0] ||
+        text(b.value,"program_sha256")!=report.program_sha256[1] {return}
+    let both=slice_workspace(peer,initial,0,mut outcome)
+    if !yes(both,"ok") {return}
+    outcome.reason="Slice all in the imported workspace diverged from the checked Studio plates."
+    if !selected_checked(peer,both,1,a.value) || !matches_plate(both,2,b.value) {return}
+    let next=edit(peer,both,"plate-select","2")
+    outcome.reason="Selecting the second tab lost the independent post, target identity or checked preview."
+    if !yes(next,"ok") || text(next,"target")==text(both,"target") || text(next,"document_id")!=text(both,"document_id") ||
+        field(next,"dirty").as_bool()!=.Some(false) || !selected_checked(peer,next,2,b.value) || !matches_plate(next,1,a.value) {return}
+    let rows=field(edit(peer,next,"inspect","1"),"objects")
+    let post=rows.at(0) ?? .Null
+    if rows.len()!=1 || !single_post(post) || count(post,"source_instances")!=1 {return}
+    report.native_replay=true
+    outcome.studio_workspace=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

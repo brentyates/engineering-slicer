@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+fn studio_all_op(op:str) -> bool {op=="studio-all" || op=="studio-all-refit"}
+
+// Plate numbers are identifiers. In particular a file with plates 2 and 5
+// must not invent empty beds or route the fifth plate to a fifth tab.
+fn studio_plate_ids(index:StudioIndex) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    let last=0u64
+    for row in index.items {
+        if row.source_plate!=last {
+            last=row.source_plate
+            ids.push(last)
+        }
+    }
+    move ids
+}
+
+fn studio_all_block(index:StudioIndex) -> str {
+    if index.plates<2 || index.plates>PLATE_LIMIT {return "Open all needs 2–12 Studio plates."}
+    let ids=studio_plate_ids(index)
+    if ids.len()!=index.plates {return "An empty plate cannot be converted. Choose one plate."}
+    let seen=Set.new<u64>()
+    for id in ids {
+        if id==0 || !seen.insert(id) {return "Check Studio plate numbers."}
+        let problem=studio_plate_block(index,id)
+        if !problem.is_empty() {return "Plate $id · $problem"}
+    }
+    ""
+}
+
+fn studio_all(archive:zip.Archive,index:StudioIndex,refit:bool=false) -> OpenPlates needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    studio_all_control(archive,index,refit,signal)?
+}
+
+fn studio_all_control(archive:zip.Archive,index:StudioIndex,refit:bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> OpenPlates needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    check_worker_cancel(signal)?
+    let issue=studio_all_block(index)
+    if !issue.is_empty() {reject_input(issue)?}
+    let model=assembly_mode_control(archive,true,signal)?
+    let out=OpenPlates{active:0,names:[],desks:[]}
+    let used=0u64
+    for id in studio_plate_ids(index) {
+        check_worker_cancel(signal)?
+        post_slice_progress(signal,out.desks.len()+1)
+        let d=studio_plate_model(model,index,id,signal,refit) catch {_=>{
+            check_worker_cancel(signal)?
+            reject_input("Studio plate $id could not be converted. Check geometry and spacing.")?
+            fail std.Malformed{at:id}
+        }}
+        check_worker_cancel(signal)?
+        if !inspect_print_area(d.plan,d.job,false).inside {reject_input("Studio plate $id exceeds print margins. Try arranging all plates.")?}
+        // Apply the same per-source accounting as recovery while staging.
+        // Reject oversized files before accumulating further plates.
+        let .Some(copy)=workspace_copy(d) else {reject_input("Plate $id exceeds workspace limits.")?;fail std.Malformed{at:id}}
+        used+=copy.used+std.json.encode(copy.header).len()+64
+        if used>RECOVERY_PAYLOAD_LIMIT {reject_input("Studio plates exceed workspace storage. Choose one plate.")?}
+        let name=d.studio_import.plate_name
+        let label="Plate $id · $name"
+        out.names.push(if !name.is_empty() && valid_plate_name(label) {label.clone()} else {"Plate $id"})
+        out.desks.push(move d)
+    }
+    check_worker_cancel(signal)?
+    move out
+}
+
+fn studio_workspace_bytes(data:OpenPlates) -> Vec<u8> fails {std.Malformed,std.json.Bad} {
+    let out=PlatesCopy{active:data.active,names:data.names.clone(),copies:[]}
+    for d in data.desks {
+        let .Some(copy)=workspace_copy(d) else {fail std.Malformed{at:out.copies.len()}}
+        out.copies.push(move copy)
+    }
+    encode_plates(out)?
+}
+
+fn convert_studio_choice(choice:StudioChoice,refit:bool,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> OpenPlates needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    check_worker_cancel(signal)?
+    let archive=zip.Archive.from_bytes(choice.bytes)?
+    studio_all_control(archive,choice.index,refit,signal)?
+}
+
+fn complete_studio_all(mut s:Workbench,id:u64,move workspace:Option<OpenPlates>,move original:Option<Desk>,problem:str) {
+    if id!=s.slice_job.id || !slice_active(s) {return}
+    if !slice_matches(s) {finish_slice(mut s,"superseded","");return}
+    let cancelled=s.slice_job.phase=="cancelling"
+    if cancelled || workspace.is_none() {
+        if move original is .Some(d) {s.d.choice=move d.choice}
+        if cancelled {finish_slice(mut s,"cancelled","Cancelled. Choose a Studio plate or keep your project.")}
+        else {finish_slice(mut s,"failed",problem)}
+        return
+    }
+    if move workspace is .Some(data) {
+        let source=s.import_source.paths[0].clone()
+        let count=data.desks.len()
+        let moved=0u64
+        let turned=0u64
+        for d in data.desks {moved+=d.studio_import.moved;turned+=d.studio_import.turned}
+        // A conversion is a new unsaved workspace, never a writable binding
+        // to the Studio archive. Each tab starts with its own clean history.
+        install_plates(mut s,move data,false)
+        s.studio_source=source.clone()
+        s.project_name=std.path.with_extension(leaf_name(source),"esplates") ?? "Workspace.esplates"
+        s.saved_step=std.u64.MAX
+        s.dirty=true
+        s.page=2
+        for p in mut s.plates.parked {p.saved=std.u64.MAX;p.page=2}
+        s.slice_job.phase="completed"
+        s.slice_job.plate_index=count
+        s.slice_job.stage=""
+        s.notice="Imported $count plates   ·   Geometry only   ·   Save workspace"
+        if s.slice_job.kind=="studio-all-refit" {s.notice="Imported $count plates   ·   $moved moved   ·   $turned turned   ·   Check layouts"}
+        record(mut s,false,s.notice.clone())
+    }
+}

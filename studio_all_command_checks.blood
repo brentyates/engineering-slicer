@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+test "studio parts all plates reports the ordered conversion and saves identical CLI and MCP workspaces" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-all-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let raw=studio_layout_fixture()?
+        let src="$root/Assembly.3mf"
+        std.sys.Fs.write_atomic(src,raw)?
+        let listing=parts_command(arguments(["studio-parts",src.clone()])?,"")?
+        assert listing.plates==2 && listing.all_plates_block.is_empty() && listing.plate_imports.is_empty()
+        let digest=listing.source_sha256
+        let opt=arguments(["studio-parts",src.clone(),"--all-plates","true","--source-sha256",digest.clone()])?
+        let review=parts_command(opt,"")?
+        assert !review.saved && review.selected && review.plate_imports.len()==2 && review.triangles==20
+        assert review.plate_imports[0].source_plate==4 && review.plate_imports[0].sources==3
+        assert review.plate_imports[1].source_plate==9 && review.plate_imports[1].instances==1
+        assert review.plate_imports[1].source_sha256==digest && !review.plate_imports[1].refit
+        assert std.sys.Fs.list(root)?.len()==1
+        let file="$root/Étude 5.esplates"
+        opt.data.insert("output",file.clone())
+        let saved=parts_command(opt,"")?
+        assert saved.saved && saved.saved_sha256.len()==64
+        let (opened,checksum)=open_plates_file(file)?
+        assert checksum==saved.saved_sha256 && opened.desks.len()==2 && opened.active==0
+        assert opened.names[0]=="Plate 4" && opened.names[1]=="Plate 9" && check_studio_layout(opened.desks[0])
+        let req=r#"{"model":"Assembly.3mf","all_plates":true,"source_sha256":"DIGEST","output":"agent.esplates"}"#.replace("DIGEST",digest)
+        let result=call_tool("studio_parts",std.json.Value.parse(req)?,root)
+        assert result.contains(r#""isError":false"#) && result.contains(std.json.encode(saved)) && !result.contains(root)
+        assert std.sys.Fs.read(file)?==std.sys.Fs.read("$root/agent.esplates")?
+        assert std.sys.Fs.read(src)?==raw && std.sys.Fs.list(root)?.len()==3
+        let refused:Option<StudioIndex>=try parts_command(opt,"")
+        assert refused.is_none() && std.sys.Fs.read(file)?==std.sys.Fs.read("$root/agent.esplates")?
+    }
+}
+
+test "studio parts all plates requires a pinned source and explicit refit with no partial output" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-all-flags")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let path="$root/source.3mf"
+        let file="$root/trial.esplates"
+        let opt=arguments(["studio-parts","source.3mf","--all-plates","true","-o","trial.esplates"])?
+        let raw=studio_layout_fixture("collision")?
+        std.sys.Fs.write_atomic(path,raw)?
+        let digest=hex_digest(std.crypto.sha256(raw))
+        opt.data.insert("source_sha256",digest.clone())
+        let blocked:Option<StudioIndex>=try parts_command(opt,root)
+        assert blocked.is_none() && !std.sys.Fs.exists(file)?
+        opt.data.insert("refit","true")
+        let good=parts_command(opt,root)?
+        let (opened,checksum)=open_plates_file(file)?
+        assert good.saved && checksum==good.saved_sha256 && refit_fixture_matches(opened.desks[0],good.plate_imports[0],false)
+        assert good.plate_imports[1].refit && good.plate_imports[1].moved==0
+        opt.data.insert("output","other.esplates")
+        let _=opt.data.remove("source_sha256")
+        let missing:Option<StudioIndex>=try parts_command(opt,root)
+        assert missing.is_none()
+        opt.data.insert("source_sha256","stale")
+        let stale:Option<StudioIndex>=try parts_command(opt,root)
+        assert stale.is_none()
+        opt.data.insert("source_sha256",digest.clone())
+        for key in ["whole_plate","source_plate","item","pose"] {
+            opt.data.insert(key.clone(),if key=="pose" {"saved"} else if key=="whole_plate" {"false"} else {"4"})
+            let mixed:Option<StudioIndex>=try parts_command(opt,root)
+            assert mixed.is_none()
+            let _=opt.data.remove(key)
+        }
+        for issue in ["single","mixed","modifier","paint","missing","lifted","disabled"] {
+            let bytes=studio_layout_fixture(issue)?
+            std.sys.Fs.write_atomic(path,bytes)?
+            let listing=parts_command(arguments(["studio-parts","source.3mf"])?,root)?
+            if issue=="single" || issue=="mixed" || issue=="modifier" {assert !listing.all_plates_block.is_empty()}
+            opt.data.insert("source_sha256",listing.source_sha256.clone())
+            let refused:Option<StudioIndex>=try parts_command(opt,root)
+            assert refused.is_none() && !std.sys.Fs.exists("$root/other.esplates")? && std.sys.Fs.read(path)?==bytes
+        }
+        assert std.sys.Fs.list(root)?.len()==2
+    }
+}
+
+test "studio parts all plates limits workspace destinations to safe new files in the MCP root" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-all-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let other=std.r#test.TempDir.with_prefix("studio-all-outside")?
+        defer std.r#test.TempDir.close_quiet(move other)
+        let root=std.path.resolve(tmp.path())?
+        let outside=std.path.resolve(other.path())?
+        let raw=studio_layout_fixture()?
+        std.sys.Fs.write_atomic("$root/project.3mf",raw)?
+        std.sys.Fs.symlink(outside,"$root/alias")?
+        std.sys.Fs.symlink("$root/never.esplates","$root/link.esplates")?
+        let digest=hex_digest(std.crypto.sha256(raw))
+        let opt=arguments(["studio-parts","project.3mf","--all-plates","true","--source-sha256",digest.clone()])?
+        for name in ["","no","wrong.3mf",".esplates","alias/out.esplates","link.esplates","$outside/result.esplates",
+            "double.esplates.esplates","bad\\path.esplates","line\nbreak.esplates","../escaped.esplates"," spaces.esplates"] {
+            opt.data.insert("output",name.clone())
+            let rejected:Option<StudioIndex>=try parts_command(opt,root)
+            assert rejected.is_none()
+        }
+        for arg in [r#""all_plates":"true""#,r#""all_plates":1"#,r#""all_plates":true,"refit":"true""#] {
+            let payload=r#"{"model":"project.3mf","source_sha256":"DIGEST","output":"bad.esplates",FLAG}"#.replace("DIGEST",digest).replace("FLAG",arg)
+            let result=call_tool("studio_parts",std.json.Value.parse(payload)?,root)
+            assert result.contains(r#""isError":true"#) && !result.contains(root)
+        }
+        assert std.sys.Fs.list(root)?.len()==3 && std.sys.Fs.list(outside)?.is_empty()
+    }
+}

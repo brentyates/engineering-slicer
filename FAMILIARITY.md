@@ -4,14 +4,15 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 251 coverage
+## Build 252 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate with optional arrangement or individual item, one material for whole plates, bounded recovery history | Recent files |
-| Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, one Studio selection per import, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
+| Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Recent files |
+| Open → Studio project | Open all plates, Arrange all, per-plate conversion report and retry without replacing the current project | Imports geometry, remaps each slot to PLA 1 and starts with fresh settings | Studio profile conversion, painted regions and modifiers |
+| Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
 | Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
@@ -134,3 +135,9 @@ Build 250 used the light 1440 × 900 pt Mac window. A synthesized click ran both
 Build 251 opened the linked posts in a 1440 × 900 pt Mac window in light mode. With both posts selected, a click on **Merge objects** left one 72 × 20 × 6 mm object and the bridge. After checking the plate, a click on **Split to objects** in Prepare selected both posts again. Two live undo actions restored the clean document. Both buttons also received input at 1120 × 720 and 1660 × 900 in the headless UI test.
 
 For a human comparison, start from the same three items in Studio. Compare where you look for Split and Merge, how the selection changes, and how easily you can identify the independent objects after reopening. The app still lacks a volume tree and a separate Split to parts command.
+
+## Open a Studio project
+
+Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio-plates). Check the project-wide buttons above the choices for one plate and one item. Open all plates, save and run Slice all. Check that tab 1 says Plate 2 and tab 2 says Plate 5. Repeat with the overlapping file. The previous document must stay visible after a failed import. Choose Arrange all and inspect the movement count on each tab.
+
+Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.

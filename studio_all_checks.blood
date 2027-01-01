@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+test "studio workspace opens every numbered plate from the reviewed bytes with independent editable tabs" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-tabs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source=std.path.join(tmp.path(),"Équerre 42.3mf")
+        let dest=std.path.join(tmp.path(),"New tabs.esplates")
+        let raw=studio_layout_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        let expected=studio_workspace_bytes(studio_all(archive,index)?)?
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        std.sys.Fs.write_atomic(source,raw)?
+        assert queue_import(mut s,[source.clone()],"open",true) && finish_test_trial(mut s)
+        let .Some(info)=pending_studio(s) else {assert false;return}
+        assert info.plates==2 && info.all_plates_block.is_empty()
+        assert !queue_import(mut s,[source.clone()],"studio-all",true)
+        let other=studio_layout_fixture("collision")?
+        std.sys.Fs.write_atomic(source,other)?
+        window_command(mut s,LiveAction{action:"next-plate"})
+        window_command(mut s,LiveAction{action:"studio-all"})
+        assert s.slice_job.kind=="studio-all" && s.slice_job.plate_count==2 && live_target(s)==target
+        assert finish_test_trial(mut s) && live_target(s)!=target && plate_count(s)==2
+        assert s.dirty && workspace_dirty(s) && plate_changed(s,1) && plate_changed(s,2)
+        assert s.d.choice.bytes.is_empty() && s.project_path.is_empty() && s.studio_source==source
+        assert project_filename(s)=="Équerre 42.esplates" && s.page==2 && s.plates.visible
+        assert current_plate(s)==1 && workspace_plate_label(s,1)=="Plate 4" && workspace_plate_label(s,2)=="Plate 9"
+        assert check_studio_layout(s.d) && s.d.studio_import.source_sha256==index.source_sha256
+        assert !s.d.project_check.passed && !s.d.preview && s.d.undo.is_empty()
+        let first=input_identity(s.d)
+        save_window_file(mut s,"save",dest)?
+        assert !s.dirty && std.sys.Fs.read(dest)?==expected && std.sys.Fs.read(source)?==other
+        assert move_fixture(mut s,"plate-select","2")?
+        assert !s.dirty && s.d.studio_import.source_plate==9 && s.d.board.items.len()==1 && s.page==2
+        let second=input_identity(s.d)
+        assert move_fixture(mut s,"object-process","walls=4")? && s.dirty
+        assert move_fixture(mut s,"plate-select","1")? && input_identity(s.d)==first
+        assert !plate_changed(s,1) && plate_changed(s,2) && s.dirty
+        assert move_fixture(mut s,"plate-select","2")? && move_fixture(mut s,"undo")? && !s.dirty
+        assert input_identity(s.d)==second
+        load_file(mut s,dest,false,false)?
+        assert plate_count(s)==2 && current_plate(s)==1 && check_studio_layout(s.d) && input_identity(s.d)==first
+        assert move_fixture(mut s,"plate-select","2")? && input_identity(s.d)==second
+    }
+}
+
+test "studio workspace cancellation and failed placement retain the chooser and previous workspace" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let source=std.path.join(tmp.path(),"Needs arrangement.3mf")
+        let raw=studio_layout_fixture("collision")?
+        std.sys.Fs.write_atomic(source,raw)?
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"plate-rename","Preserve me")?
+        let target=live_target(s)
+        let before=input_identity(s.d)
+        assert queue_import(mut s,[source.clone()],"open",false) && finish_test_trial(mut s)
+        window_command(mut s,LiveAction{action:"studio-all"})
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="failed" && s.notice.contains("Plate 4")
+        assert s.d.choice.bytes==raw && input_identity(s.d)==before && live_target(s)==target
+        window_command(mut s,LiveAction{action:"studio-all-refit"})
+        let worker=poll_slice(mut s,.None)
+        assert cancel_slice(mut s,false)
+        drain_test_import(mut s,move worker)
+        assert s.slice_job.phase=="cancelled" && s.d.choice.bytes==raw
+        assert s.dirty && workspace_plate_label(s,2)=="Preserve me" && live_target(s)==target && input_identity(s.d)==before
+        window_command(mut s,LiveAction{action:"studio-all-refit"})
+        assert finish_test_trial(mut s) && live_target(s)!=target && s.dirty
+        assert s.d.studio_import.refit && s.d.studio_import.moved>0 && plate_count(s)==2
+        assert move_fixture(mut s,"plate-select","2")? && s.d.studio_import.refit && s.d.studio_import.moved==0
+    }
+}
+
+test "studio workspace refuses blocked or incomplete archives without silently dropping beds" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for issue in ["modifier","missing","paint","seam","mixed","disabled","lifted","single"] {
+            let raw=studio_layout_fixture(issue)?
+            let archive=zip.Archive.from_bytes(raw)?
+            let index=studio_index(archive,raw)?
+            let result:Option<OpenPlates>=try studio_all(archive,index,true)
+            assert result.is_none()
+        }
+        let raw=studio_layout_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        index.plates+=1
+        assert studio_all_block(index).contains("empty")
+        index.plates=13
+        assert studio_all_block(index).contains("12")
+    }
+}
+
+test "studio workspace keeps useful plate labels and original order when labels follow members" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let archive=zip.Archive.from_bytes(studio_layout_fixture()?)?
+        let config=std.text.from_utf8(archive.bytes("Metadata/model_settings.config",zip.Options.default())?)?
+        let named=config.replace("</model_instance></plate>",r#"</model_instance><metadata key="plater_name" value="Roues arrière"/></plate>"#)
+        let a=zip.Archive.new()
+        a.put("3D/3dmodel.model",archive.bytes("3D/3dmodel.model",zip.Options.default())?,.Deflated)?
+        a.put("Metadata/model_settings.config",named,.Deflated)?
+        let raw=a.to_bytes()
+        let src=zip.Archive.from_bytes(raw)?
+        let index=studio_index(src,raw)?
+        let data=studio_all(src,index)?
+        assert data.names[0]=="Plate 4 · Roues arrière" && data.names[1]=="Plate 9 · Roues arrière"
+        assert data.desks[1].studio_import.plate_name=="Roues arrière"
+        let reopened=decode_plates(studio_workspace_bytes(data)?)?
+        assert reopened.names==data.names
+    }
+}

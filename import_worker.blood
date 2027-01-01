@@ -12,7 +12,7 @@ fn import_start(op:str) -> str {
     if file_op(kind) {kind.clone()} else {""}
 }
 fn studio_whole(op:str) -> bool {op=="studio-plate" || op=="studio-refit"}
-fn studio_selection(op:str) -> bool {op=="member" || op=="axes" || studio_whole(op)}
+fn studio_selection(op:str) -> bool {op=="member" || op=="axes" || studio_whole(op) || studio_all_op(op)}
 fn opening_file(op:str) -> bool {op=="open" || op=="plate-add" || op=="experiment" || studio_selection(op)}
 fn importing(s:Workbench) -> bool {slice_active(s) && s.slice_job.file_count>0}
 fn import_matches(s:Workbench) -> bool {
@@ -25,6 +25,7 @@ fn import_matches(s:Workbench) -> bool {
 
 fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {std.sys.Clock} {
     let member=studio_selection(op)
+    if studio_all_op(op) && (s.plates.adding || !studio_all_block(s.d.choice.index).is_empty()) {return false}
     if op=="plate-add" && (plate_count(s)>=PLATE_LIMIT || !can_store_plate(s.d)) {return false}
     if (!file_op(op) && !opening_file(op)) || paths.is_empty() || paths.len()>64 {return false}
     if slice_active(s) || document_draft(s) || jumping(s) || s.pending_group.is_some() || !s.confirm.is_empty() {return false}
@@ -40,6 +41,7 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
     s.import_source=ImportSource{paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
     s.slice_job=SliceJob{id:s.slice_job.id+1,kind:op.clone(),value:leaf_name(paths[0]),phase:"queued",stage:"Preparing",
         target:live_target(s),input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,file_index:1,file_count:paths.len()}
+    if studio_all_op(op) {s.slice_job.plate_count=s.d.choice.index.plates}
     s.notice="Loading ${s.slice_job.value}"
     s.revision+=1
     true
@@ -66,6 +68,13 @@ fn import_snapshot(mut s:Workbench) -> Desk {
 
 fn import_progress(mut s:Workbench,n:u64) {
     if n==0 || n==SLICE_CANCELLED_AT {return}
+    if studio_all_op(s.slice_job.kind) {
+        if n<=s.slice_job.plate_count {
+            s.slice_job.plate_index=n
+            s.slice_job.stage="Plate $n / ${s.slice_job.plate_count}"
+        }
+        return
+    }
     let index=(n-1)/4
     if index>=s.import_source.paths.len() {return}
     s.slice_job.file_index=index+1
@@ -130,6 +139,21 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
     let SliceRequest{d,kind,source,cancel,progress,..}=move req
     defer std.tasks.CancelSource.close(move cancel)
     defer std.sync.Shared.release_atomic(move progress)
+    if studio_all_op(kind) {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+        defer close_slice_progress(move signal)
+        let refit=kind=="studio-all-refit"
+        let data=convert_studio_choice(d.choice,refit,signal) catch {_=>{
+            let n=progress.with(|p| p.load(.Acquire))
+            let ids=studio_plate_ids(d.choice.index)
+            let where=if n>0 && n<=ids.len() {"Plate ${ids[n-1]}"} else {"Studio project"}
+            let hint=if refit {"Check geometry and workspace size or choose one plate."} else {"Check geometry and spacing or try Arrange all."}
+            return WorkerReply{result:.Some(move d),problem:"$where could not be imported. $hint"}
+        }}
+        // Return the original chooser as well. Cancel can win even after
+        // the worker has finished and before the window takes the result.
+        return WorkerReply{workspace:.Some(move data),result:.Some(move d)}
+    }
     if kind=="open" && is_plates_file(source.paths[0]) {
         let (data,digest)=open_plates_file(source.paths[0]) catch {_=>{
             return WorkerReply{problem:"Could not validate all workspace plates. Previous project kept."}

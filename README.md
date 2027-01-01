@@ -134,6 +134,18 @@ The app keeps the selected parts together. It tries their original XY centers, t
 
 Workspaces with shared moves use version 2 and need Build 249 or later. The app still reads version 1 and uses it for workspaces with independent histories.
 
+## Open all Studio plates
+
+In the running Mac app choose **Open** and select a multi-plate Studio 3MF. Use **Open all plates** to create a new unsaved workspace. Each source plate gets a tab in file order. Its label retains the Studio number and a short valid name when available. **Save project** writes an editable `.esplates` file. **Slice all** checks the result one plate at a time.
+
+Choose **Open all plates** to keep relative positions. Each layout is centered as a group. If clearance or print margins prevent that, **Arrange all** lets the importer move objects in XY or turn them about Z. Review the moved and turned counts under **Objects** for every tab. Cancel or a failed conversion keeps the previous document. You can also open just one plate or item.
+
+* Use 2–12 nonempty plates, up to 64 objects per plate and one filament slot per plate. Each plate uses the same X1C 0.4 mm, Generic PLA slot 1 and Cool Plate SuperTack defaults. Studio settings, colors and existing G-code are skipped.
+* Copies of a root object with matching linear transforms share geometry on their plate. Tabs are independent. Painted faces, modifiers, mixed slots within a plate, invalid geometry or an oversized workspace can prevent conversion.
+* A successful import still needs review. The initial conversion report is available in that session. The saved workspace keeps the resulting geometry, labels, settings and edits. Keep the Studio file for the source data.
+
+See the [reproducible two-plate example](validation/everyday218/README.md#import-both-studio-plates) for CLI and MCP comparisons.
+
 ## Open one Studio plate
 
 Use **Open** in the running app. For a Studio archive with multiple plates, choose **Previous plate** or **Next plate**, then **Open whole plate**. The chooser also handles ordinary one-slot projects with several listed items in slot 1. To isolate a component, use the item row and choose **Saved pose** or **Model axes**. Cancel keeps the existing document.
