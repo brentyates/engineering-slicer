@@ -1,0 +1,112 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SkinRepairRun {
+    finding:str, layers:Vec<u64>, original_mm2:Vec<f64>, recovered_mm2:Vec<f64>
+    max_residual_mm2:f64, section_mm:f64, opening_mm:f64, mcp_identical:bool
+    native_focus_layer:Option<u64>=.None, native_opening_layer:Option<u64>=.None
+}
+
+fn skin_repair_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let input=std.path.join(dir,"SlopedShelf.obj")
+    let project=std.path.join(dir,"shelf.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/SlopedShelf.obj")?)?
+    outcome.reason="The sloped shelf requires the ordinary X1C 0.20 mm Classic process."
+    let args=options("export",input)
+    args.push("-o")
+    args.push(project.clone())
+    let exported=run(app,move args)?
+    let settings=field(exported.value,"settings")
+    if !ready(exported) || text(settings,"machine")!="x1c" || text(settings,"build_plate")!="supertack" ||
+        measure(settings,"nozzle_mm")!=0.4 || measure(settings,"layer")!=0.2 ||
+        !yes(settings,"classic_walls") || field(settings,"experimental").as_bool()!=.Some(false) ||
+        !yes(settings,"stock_pla") || !yes(settings,"limit_flow") || !yes(settings,"limit_wipes") {return}
+    outcome.reason="The MCP shelf project differed from the CLI bytes."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"SlopedShelf.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"output":"shelf-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"shelf-mcp.3mf"))? {return}
+
+    outcome.reason="The shelf did not replay with a clear 3.994 mm opening through all five shaft layers."
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let bores=field(cli.value,"bores")
+    let zones=field(bores,"zones")
+    let bore=zones.at(0) ?? .Null
+    if !ready(cli) || !exact(cli.value) || count(cli.value,"layers")!=15 ||
+        !yes(bores,"checked") || field(bores,"partial").as_bool()!=.Some(false) ||
+        field(bores,"attention").as_bool()!=.Some(false) || zones.len()!=1 ||
+        !yes(bore,"measured") || count(bore,"part")!=1 || count(bore,"first")!=1 || count(bore,"last")!=5 ||
+        count(bore,"wall_layers")!=5 || measure(bore,"section_mm")!=3.994 || measure(bore,"opening_mm")!=3.994 ||
+        measure(bore,"model_opening_mm")!=3.994 || text(bore,"role")!="Outer wall" {return}
+
+    outcome.reason="Expected two recovered skin areas on layers 4 and 5, each accounting for the complete parent."
+    let repairs=field(cli.value,"skin_repairs")
+    if !repairs.is_array() || repairs.len()!=2 {return}
+    let expected=[200.1736515f64,178.9145215f64]
+    let result=SkinRepairRun{finding:"skin-1-4",layers:[],original_mm2:[],recovered_mm2:[],
+        max_residual_mm2:0.0,section_mm:measure(bore,"section_mm"),opening_mm:measure(bore,"opening_mm"),mcp_identical:false}
+    for i in 0..repairs.len() {
+        let row=repairs.at(i) ?? .Null
+        let parent=measure(row,"parent_mm2")
+        let removed=measure(row,"removed_mm2")
+        let original=measure(row,"original_mm2")
+        let recovered=measure(row,"recovered_mm2")
+        let residual=(parent-removed-recovered).abs()
+        if count(row,"part")!=1 || count(row,"layer")!=i+4 ||
+            field(row,"bridge_split").as_bool()!=.Some(false) || field(row,"failed").as_bool()!=.Some(false) ||
+            parent<=0.0 || removed<=0.0 || (original+24.083052).abs()>0.00001 ||
+            (recovered-expected[i]).abs()>0.00001 || residual>0.00001 || measure(row,"residual_mm2").abs()>0.00001 {return}
+        result.layers.push(i+4)
+        result.original_mm2.push(original)
+        result.recovered_mm2.push(recovered)
+        result.max_residual_mm2=result.max_residual_mm2.max(residual)
+    }
+    outcome.reason="Review must show the largest repair and retain the independent isolated wall warning."
+    let review=field(cli.value,"review")
+    let findings=field(review,"findings")
+    let finding=warning(findings,result.finding)
+    if text(review,"status")!="warning" || count(finding,"layer")!=4 || count(finding,"part")!=1 ||
+        count(finding,"count")!=2 || (measure(finding,"measured")-224.2567035).abs()>0.00001 ||
+        count(warning(findings,"walls"),"layer")!=6 {return}
+    outcome.reason="The MCP shelf check differed from CLI replay, bore, repair record or review."
+    let check=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"shelf-mcp.3mf","plate":"supertack"}}}"#)?
+    if !exact(check) || text(check,"program_sha256")!=text(cli.value,"program_sha256") ||
+        field(check,"skin_repairs").encode()!=repairs.encode() || field(check,"bores").encode()!=bores.encode() ||
+        field(check,"review").encode()!=review.encode() {return}
+    result.mcp_identical=true
+    checked(app,project,std.path.join(dir,"shelf.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The archived shelf program differed from the initial check."
+    if outcome.program_sha256!=text(cli.value,"program_sha256") {return}
+    outcome.skin_repair=.Some(move result)
+    if native {spawn_native(app,mut outcome,project,"skin-repair")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_skin_repair(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.skin_repair.clone() else {return}
+    outcome.reason="The native shelf check did not match the CLI program, openings and review."
+    let base=replay_layers(peer,initial,15,mut outcome)
+    if text(base,"program_sha256")!=outcome.program_sha256 || !yes(base,"checked_export_available") {return}
+    let cli=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) {return}
+    let page=inspect_cli_match(peer,base,cli.value)
+    let zones=field(field(cli.value,"bores"),"zones")
+    if !yes(page,"ok") || field(page,"openings").encode()!=zones.encode() {return}
+    outcome.reason="Focusing the rebuilt skin did not isolate layer 4 and retain the checked program."
+    let focused=edit(peer,base,"review-focus",report.finding)
+    if !same_review(base,focused,count(base,"revision")+1,4,0) || !yes(focused,"layer_single") ||
+        text(focused,"review_focus")!=report.finding || text(focused,"review_status")!="warning" {return}
+    report.native_focus_layer=.Some(count(focused,"layer"))
+    outcome.reason="Opening inspection lost the checked shelf or did not select its tightest layer."
+    let opening=edit(peer,focused,"bore","1")
+    let layer=count(zones.at(0) ?? .Null,"tight_layer")
+    if !same_review(base,opening,count(focused,"revision")+1,layer,0) || count(opening,"focus_bore")!=1 {return}
+    report.native_opening_layer=.Some(count(opening,"layer"))
+    outcome.skin_repair=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}
