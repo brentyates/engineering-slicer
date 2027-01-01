@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 259 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 260 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v33`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifteen fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v34`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifteen fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -203,13 +203,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening twenty-five isolated native windows in sequence with the compiled slicer from Build 259 or later.
+On a logged-in Mac, opt in to opening twenty-six isolated native windows in sequence with the compiled slicer from Build 260 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the nineteen window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow) and [measurement](#measure-two-placed-posts) cases without opening windows. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow) and [measurement](#measure-two-placed-posts) cases without opening windows. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -252,6 +252,12 @@ CLI and MCP must save byte-identical editable files at each step. Both reopen an
 The [replacement case](replacement.blood) selects the second of two linked rails. It submits `preview-replace-source` with an absolute path to a generated solid block. The new block measures 54 × 18 × 8 mm, exactly like the rail, but closes all three stepped holes. The comparison must report two affected copies. Each rail has 2,176 unmatched triangles and the new block has 12. These are triangle counts for one mesh, independent of the number of copies.
 
 The runner rejects a stale proposal first. Once the preview is ready it attempts to apply, cancel and replace directly through the live socket. All three actions must fail, leaving both original rails, the input digest, clean state, history and pending proposal intact. The window closes without a decision. Read `cases[34].replacement` for the comparison and rejected actions.
+
+### Reload a source after an external edit
+
+The [native reload case](reload.blood) opens a temporary OBJ by absolute path with two linked copies. A reload of the identical file must finish without a proposal or a new history step. The runner then overwrites that same file, increasing the block height from 8 to 9 mm while preserving the 54 × 18 mm footprint and triangle count. Reload must offer one review for both copies. The two triangles on the bottom match. The other ten triangles on each side differ.
+
+The runner checks that stale revisions and attempts to pass a file path are refused. Neither status nor inspection may disclose the temporary source directory. Live Apply and Cancel must fail and both original objects must remain 8 mm high until a person accepts the proposal. Read `cases[35].reload` for the revisions and comparison.
 
 ### Replace linked meshes and branch from retained history
 
@@ -413,4 +419,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 35 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, fourteen passing cases and nineteen skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 36 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, fourteen passing cases and twenty skipped windows. Neither failed plan should carry an archive digest.

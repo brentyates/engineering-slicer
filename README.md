@@ -92,6 +92,14 @@ For an isolated wall, use **Show** and inspect where the gap starts. On ordinary
 
 Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 
+## Reload from disk
+
+After exporting an updated STL or OBJ to the same file, go to **Prepare → Process → Objects**. Select the part and click **Reload from disk** (⌘R). Use **Reload all** to update every linked copy on this plate together. An identical file leaves history and cached layers alone. A changed file opens [the comparison](#review-a-replacement-mesh). You can apply it in one undo step or cancel. Reloading just one instance makes it independent of the other copies on Apply.
+
+For round parts, select a diameter change in **Horizontal rims** to mark it in both views. The numbers are fitted mesh diameters. An exterior lip also counts as a rim. A stepped hole may have several rims at different heights. A shifted center can appear as a removal and an addition. Check fit separately.
+
+Reload remembers the actual file you opened, added or chose for a replacement in this session. The link follows each original mesh through renaming, duplication and undo. Opening a saved project, restoring a recovery copy or creating new geometry through a cut or mirror leaves the mesh unlinked. Use **Review mesh…** to choose the source again. Filenames in a project cannot trigger reads from your disk.
+
 ## Review a replacement mesh
 
 In **Prepare → Process → Objects**, select one part. Choose **Review mesh…** for that instance or **Review all…** for every linked copy on this plate. Pick the revised STL or OBJ. **Replace mesh…** and **All copies…** still apply directly.

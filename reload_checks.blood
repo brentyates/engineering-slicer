@@ -1,0 +1,175 @@
+namespace engineering_slicer
+
+fn test_reload_request(s:Workbench,linked:bool=false) -> LiveAction {
+    LiveAction{action:if linked {"reload-source-start"} else {"reload-start"},revision:s.revision,target:live_target(s)}
+}
+
+test "reload unchanged raw STL preserves a clean plate, cached layers and redo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let path=std.path.resolve("examples/coupon.stl")?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[path.clone()],"open",true) && finish_test_trial(mut s)
+        let info=live_summary(s).reload
+        assert info.available && info.file=="coupon.stl" && info.copies==1
+        assert s.d.board.assets[0].disk.path==path
+        assert s.d.board.assets[0].disk.sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(path)?))
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Redo me"},false)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        let before=live_summary(s)
+        let request=test_reload_request(s)
+        assert desktop_action(mut s,request,true)? && finish_test_trial(mut s)
+        let after=live_summary(s)
+        assert !after.replacement.pending && after.slice_job.phase=="completed" && s.notice=="Source unchanged"
+        assert after.target==before.target && after.input_sha256==before.input_sha256 && after.content_revision==before.content_revision
+        assert !s.dirty && after.undo==0 && after.redo==1 && after.layers==before.layers && after.layers>0
+        assert s.d.board.assets.len()==1 && !inspect_live(s,1).contains(path)
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && s.d.board.items[0].name=="Redo me"
+    }
+}
+
+test "reload after multi-add follows the original directory even when basenames and contents match" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("reload-twin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first=std.path.resolve("examples/bolt-rail.obj")?
+        let second=std.path.join(tmp.path(),"bolt-rail.obj")
+        std.sys.Fs.write_atomic(second,std.sys.Fs.read(first)?)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[first.clone(),second.clone()],"add-many",false) && finish_test_trial(mut s)
+        let items=s.d.board.items
+        assert items.len()==4 && items[2].source!=items[3].source
+        assert s.d.board.assets[items[2].source].disk.path==first
+        assert s.d.board.assets[items[3].source].disk.path==second
+        std.sys.Fs.write_atomic(second,std.sys.Fs.read("examples/step.obj")?)?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"3"},false)?
+        let one=test_reload_request(s)
+        assert desktop_action(mut s,one,true)? && finish_test_trial(mut s)
+        assert s.notice=="Source unchanged" && !s.replacement.pending
+        assert desktop_action(mut s,LiveAction{action:"select",value:"4"},false)?
+        assert live_summary(s).reload.copies==1
+        let before=input_identity(s.d)
+        let two=test_reload_request(s)
+        assert desktop_action(mut s,two,true)? && finish_test_trial(mut s)
+        assert s.replacement.pending && s.replacement.reload && s.replacement.diff.copies==1
+        assert s.replacement.part==4 && input_identity(s.d)==before && !inspect_live(s,1).contains(second)
+        assert desktop_action(mut s,LiveAction{action:"cancel-replacement"},false)?
+        assert input_identity(s.d)==before && s.d.undo.len()==1
+    }
+}
+
+test "reload linked replacement uses reviewed bytes and single reload detaches only one copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("reload-linked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"updated.obj")
+        let old=std.sys.Fs.read("examples/bolt-rail.obj")?
+        let next=std.sys.Fs.read("examples/step.obj")?
+        std.sys.Fs.write_atomic(path,old)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[path.clone()],"replace-source",false) && finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"rename-object",value:"Jig"},false)?
+        assert desktop_action(mut s,LiveAction{action:"object-process",value:"walls=4,infill=32.5"},false)?
+        let info=live_summary(s).reload
+        assert info.available && info.file=="updated.obj" && info.copies==2
+        let before=input_identity(s.d)
+        let undo=s.d.undo.len()
+        std.sys.Fs.write_atomic(path,next)?
+        let linked=test_reload_request(s,true)
+        assert desktop_action(mut s,linked,true)? && finish_test_trial(mut s)
+        assert s.replacement.pending && s.replacement.reload && s.replacement.diff.copies==2
+        assert input_identity(s.d)==before && s.d.undo.len()==undo
+        // The exporter overwrites the path again while the proposal is visible.
+        std.sys.Fs.write_atomic(path,old)?
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        let current=input_identity(s.d)
+        assert current!=before && s.d.undo.len()==undo+1 && live_summary(s).reload.copies==2
+        let source=s.d.board.items[0].source
+        assert source==s.d.board.items[1].source && s.d.board.assets[source].disk.path==path
+        assert s.d.board.assets[source].disk.sha256==hex_digest(std.crypto.sha256(next))
+        assert s.d.board.items[0].name=="Jig" && s.d.board.items[0].walls==4
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==before && s.d.board.assets[s.d.board.items[0].source].disk.sha256==hex_digest(std.crypto.sha256(old))
+        let same=test_reload_request(s,true)
+        assert desktop_action(mut s,same,true)? && finish_test_trial(mut s)
+        assert s.notice=="Source unchanged" && s.d.redo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==current
+        let single=test_reload_request(s)
+        assert desktop_action(mut s,single,true)? && finish_test_trial(mut s)
+        assert s.replacement.pending && s.replacement.diff.copies==1 && input_identity(s.d)==current
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert s.d.board.items[0].source!=source && s.d.board.items[1].source==source
+        assert live_summary(s).reload.copies==1 && s.d.board.assets[source].disk.sha256==hex_digest(std.crypto.sha256(next))
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==current
+        assert live_summary(s).reload.copies==2
+    }
+}
+
+test "reload refuses stale or redirected requests and preserves the plate on missing files, invalid data and Pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("reload-invalid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"part.obj")
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+        let before=input_identity(s.d)
+        let stale=test_reload_request(s)
+        stale.revision+=1
+        assert !desktop_action(mut s,stale,true)?
+        let redirected=test_reload_request(s)
+        redirected.value=std.path.resolve("examples/step.obj")?
+        assert !desktop_action(mut s,redirected,true)?
+        assert !slice_active(s)
+        std.sys.Fs.remove(path)?
+        for broken in [false,true] {
+            if broken {std.sys.Fs.write_atomic(path,"bad geometry")?}
+            let request=test_reload_request(s)
+            assert desktop_action(mut s,request,true)? && !finish_test_trial(mut s)
+            assert s.slice_job.phase=="failed" && !s.replacement.pending && input_identity(s.d)==before
+            assert !s.dirty && s.d.undo.is_empty() && !inspect_live(s,1).contains(path)
+        }
+        std.sys.Fs.write_atomic(path,std.sys.Fs.read("examples/step.obj")?)?
+        let retry=test_reload_request(s)
+        assert desktop_action(mut s,retry,true)?
+        let worker=poll_slice(mut s,.None)
+        assert worker.is_some() && s.slice_job.phase=="running"
+        window_command(mut s,LiveAction{action:"pause"})
+        drain_test_import(mut s,move worker)
+        assert !s.connected && s.slice_job.phase=="superseded" && !s.replacement.pending
+        assert !s.dirty && input_identity(s.d)==before && s.d.undo.is_empty()
+    }
+}
+
+test "reload keyboard command and linked control are available on an ordinary native plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            s.page=2
+            let shell=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(840,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            let settings=ui.Id.root().child("root").child("work").child("settings")
+            let row=settings.child("reload-mesh")
+            let .Some(single)=scene.rect_of(row.child("-reload-")) else {assert false;return}
+            let .Some(both)=scene.rect_of(row.child("-reload-source-")) else {assert false;return}
+            assert single.x+single.w<both.x && both.x+both.w<=366.0 && both.y+both.h<680.0
+            scene.input(mut s,.Key{key:.Char{ch:'r'},mods:ui.Mods{cmd:true}})
+            assert s.events.len()==1 && s.events[0].action=="reload"
+            s.events.clear()
+            scene.input(mut s,.Down{x:both.x+6.0,y:both.y+6.0})
+            scene.input(mut s,.Up{x:both.x+6.0,y:both.y+6.0})
+            assert s.events.len()==1 && s.events[0].action=="reload-source"
+            s.events.clear()
+            s.d.board.assets[0].disk=MeshDisk{}
+            scene.invalidate()
+            let _=scene.step(s,mut shell,ui.OutlineText{})
+            assert scene.rect_of(row.child("-reload-source-")).is_none()
+            scene.input(mut s,.Key{key:.Char{ch:'r'},mods:ui.Mods{cmd:true}})
+            assert s.events.is_empty()
+        }
+    }
+}

@@ -1,0 +1,81 @@
+namespace engineering_slicer
+
+// Source keys include the plane height. Keep the two normal directions
+// separate so a coincident cap cannot erase the other cap's boundary.
+@derive(Copy,Eq,Hash)
+struct ReplacementRimEdge {a:Key,b:Key,up:bool}
+@derive(Copy,Eq,Hash)
+struct ReplacementRimNode {key:Key,up:bool}
+
+fn retain_replacement_rim(mut rims:Vec<RimFit>,fit:RimFit) -> bool {
+    // Fitting the same vertices in opposite directions can change the
+    // last few bits. Keep concentric steps at different heights or radii.
+    for prior in rims {
+        if length(sub(prior.center,fit.center))<1e-8 && (prior.radius-fit.radius).abs()<1e-8 {return true}
+    }
+    if rims.len()>=256 {return false}
+    rims.push(fit)
+    true
+}
+
+// Called on the import worker. Visit the horizontal faces once across
+// all levels. Cancel internal diagonals on the original binary32 grid,
+// then fit the complete remaining loops in the actual plate frame.
+// Outer cylinders are eligible too. A rim alone does not prove a hole.
+fn replacement_rims(mesh:Mesh,part:Placement,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Option<Vec<RimFit>> fails {std.Malformed} {
+    check_worker_cancel(signal)?
+    if mesh.faces.len()>4000000 {return .None}
+    let edges=Map.new<ReplacementRimEdge,V>()
+    for i in 0..mesh.faces.len() {
+        if i%512==0 {check_worker_cancel(signal)?}
+        let f=mesh.faces[i]
+        // Quarter turns in the bed and uniform scale preserve horizontality.
+        let u=rotate(f.a,part.axis)
+        let v=rotate(f.b,part.axis)
+        let w=rotate(f.c,part.axis)
+        if u.z!=v.z || u.z!=w.z {continue}
+        let turn=lid_turn(u,v,w)
+        if turn==0.0 {continue}
+        let a=source_key(f.c)
+        for point in [f.a,f.b,f.c] {
+            let b=source_key(point)
+            let edge=ReplacementRimEdge{a,b,up:turn>0.0}
+            if a==b || edges.len()>=196608 || edges.contains(edge) {return .None}
+            edges.insert(edge,point)
+            a=b
+        }
+    }
+    let links=Map.new<ReplacementRimNode,V>()
+    let k=0u64
+    for edge in edges.keys_view() {
+        if k%512==0 {check_worker_cancel(signal)?}
+        k+=1
+        if edges.contains(ReplacementRimEdge{a:edge.b,b:edge.a,up:edge.up}) {continue}
+        let node=ReplacementRimNode{key:edge.a,up:edge.up}
+        if links.contains(node) || links.len()>=65536 {return .None}
+        let point=edges.get(edge) ?? {return .None}
+        links.insert(node,point)
+    }
+    let rims=Vec.new<RimFit>()
+    let seen=Set.new<ReplacementRimNode>()
+    for start in links.keys_view() {
+        if k%512==0 {check_worker_cancel(signal)?}
+        k+=1
+        if seen.contains(start) {continue}
+        let node=start
+        let ring=Vec.new<V>()
+        loop {
+            if ring.len()%512==0 {check_worker_cancel(signal)?}
+            if ring.len()>=4096 || !seen.insert(node) {return .None}
+            let point=links.get(node) ?? {return .None}
+            ring.push(locate(point,part))
+            node.key=source_key(point)
+            if node==start {break}
+        }
+        if fit_measure_rim(ring,V{x:0.0,y:0.0,z:1.0}) is .Some(fit) {
+            if !retain_replacement_rim(mut rims,fit) {return .None}
+        }
+    }
+    check_worker_cancel(signal)?
+    .Some(move rims)
+}

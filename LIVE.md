@@ -78,6 +78,14 @@ build/engineering-slicer live open-start "examples/bolt-rail.obj" "$revision" "$
 build/engineering-slicer live status
 ```
 
+To revisit a known file, inspect `state.reload` on the selected object. `available` means a session link exists. It does not check that the file still exists. The other fields give the basename and linked instance count. In Prepare, send `reload` for just the selected instance or `reload-source` for all linked copies on this plate. The local CLI and live MCP accept these commands without a path. Use them as the last step of a batch. For example, after reading the current target and revision, run the following command.
+
+```sh
+build/engineering-slicer live reload-source "" "$revision" "$target"
+```
+
+Both commands also support `-start` and `import-cancel`. An identical source returns `Source unchanged` without an edit. A changed source stages `replacement.pending` with `replacement.reload` set. Check `replacement.rims` for horizontal circle counts, up to 12 rows of center coordinates and before/after diameters in mm. A zero diameter denotes an absent rim. `compared=false` means the fit comparison was unavailable. A nonzero `replacement.focus` identifies the one-based row selected by the user. Keep waiting until the user resolves the comparison.
+
 For a user decision, select the instance first and refresh both identifiers. Run `live preview-replace-source revised.obj "$revision" "$target"` to propose replacing all linked copies on the active plate. Use `preview-replace` for one copy. The local CLI and native picker handle paths. MCP can inspect the proposal.
 
 When the job completes, check `replacement.pending`. While true, read `replacement.file` (basename), `part`, `ai`, `candidate` (After is visible) and `diff`. The dimensions in `before` and `after` are millimetres. `copies` counts affected instances. For `compared=true`, `removed`, `added` and `matched` count triangles on the active instance and `from_below` records the starting camera choice. Live inspection still describes the original plate. Wait for the human decision and inspect again. All live edits are blocked during review. Pause dismisses a pending AI replacement.
@@ -157,6 +165,7 @@ A processed request does not imply that project checks passed.
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Both require multiple plates. |
 | plate-undo | Undo the most recent unsaved plate list change if `can_undo_plate`. Check `undo_with_plate` and `redo_with_plate` before undo or redo. |
 | open, add, plate-add | Local CLI only. Pass a file path. Open accepts .esplates and refuses to replace unsaved edits. Use plate-add for a separate model or 3MF tab. Studio multi-plate choice stays with the user. |
+| reload, reload-source | Review a bound STL or OBJ from this session. No value or path. Select one instance first. Append -start to queue without waiting. |
 | preview-replace, preview-replace-source | Local CLI only. Stage the single or linked mesh revision for review in the window. The import finishing does not apply the edit. |
 | replace, replace-source | Local CLI only. In Prepare, supply an STL or OBJ path and the current revision. Replace one instance or every instance of the same source. Check `objects[].source_instances`. |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |

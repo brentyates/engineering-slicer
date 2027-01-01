@@ -5,7 +5,7 @@ struct ImportSource {
     paths:Vec<str>=[],part:u64=0,base:u64=0,member:u64=0
 }
 
-fn review_mesh(op:str) -> bool {op=="preview-replace" || op=="preview-replace-source"}
+fn review_mesh(op:str) -> bool {op=="preview-replace" || op=="preview-replace-source" || reload_op(op)}
 fn replacing_mesh(op:str) -> bool {op=="replace" || op=="replace-source" || review_mesh(op)}
 fn file_op(op:str) -> bool {replacing_mesh(op) || among(["open","plate-add","add","add-many"],op)}
 fn import_start(op:str) -> str {
@@ -22,6 +22,7 @@ fn import_matches(s:Workbench) -> bool {
     if j.file_count==0 {return true}
     if opening_file(j.kind) {return !j.ai || !s.dirty || j.kind=="plate-add"}
     if s.d.board.assets.len()!=s.import_source.base {return false}
+    if reload_op(j.kind) && !reload_path_matches(s.d,s.import_source.paths) {return false}
     !replacing_mesh(j.kind) || (!multi(s) && s.d.active==s.import_source.part && can_replace_model(s.d))
 }
 
@@ -37,6 +38,7 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
     } else if paths.len()!=1 {return false}
     if !opening_file(op) && op!="add" && op!="add-many" && (multi(s) || !can_replace_model(s.d)) {return false}
     if review_mesh(op) && cut_preview_visible(s.d) {return false}
+    if reload_op(op) && !reload_path_matches(s.d,paths) {return false}
     for path in paths {if !member && !std.path.is_abs(path) {return false}}
     if !member {s.plates.adding=op=="plate-add"}
     cache_input(mut s.d)
@@ -118,6 +120,15 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
         let name=std.path.file_name(path) ?? ""
         let bytes=std.sys.Fs.read(path)?
         import_step(progress,cancel,i*4+2)?
+        let disk=disk_source(path,bytes)
+        if reload_op(op) {
+            if !reload_path_matches(d,source.paths) {fail std.Malformed{at:i}}
+            if disk.sha256==d.board.assets[d.board.items[d.active].source].disk.sha256 {
+                // Do not decode, retain a duplicate mesh or consume an undo
+                // step on an identical CAD save.
+                return disk.sha256.clone()
+            }
+        }
         if opening_file(op) {
             if std.text.lower(name).ends_with(".3mf") {digest=hex_digest(std.crypto.sha256(bytes))}
             load_document_control(mut d,Upload{name:move name,bytes:move bytes},false,false,op=="experiment",signal)?
@@ -127,11 +138,13 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
             if review_mesh(op) {
                 import_step(progress,cancel,3)?
                 let (diff,removed,added)=compare_replacement_part(old,d,signal)?
-                d.replacement_faces=ReplacementFaces{diff,removed:move removed,added:move added}
+                let rims=compare_rims(old,d,signal)?
+                d.replacement_faces=ReplacementFaces{diff,rims:move rims,removed:move removed,added:move added}
             }
         } else {
             stage_model_control(mut d,mut state,Upload{name:move name,bytes:move bytes},signal)?
         }
+        if !disk.path.is_empty() {d.board.assets[d.board.assets.len()-1].disk=move disk}
     }
     let end=source.paths.len()*4
     if op=="add" || op=="add-many" {
@@ -179,6 +192,7 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
             return WorkerReply{result:.Some(move d),problem:hint.clone()}
         }
         let file=ellipsis(leaf_name(source.paths[i]),28)
+        if reload_op(kind) {return WorkerReply{problem:"Cannot reload $file. Check the file and fit, or use Review mesh…"}}
         return WorkerReply{problem:"Could not load $file. Previous plate kept."}
     }}
     if cancel.is_cancelled() {return WorkerReply{}}
@@ -191,6 +205,12 @@ fn install_import(mut s:Workbench,move result:Desk,digest:str) {
     let source=s.import_source.paths[0].clone()
     let end=s.slice_job.file_count*4
     import_progress(mut s,end)
+    if reload_op(op) && !digest.is_empty() {
+        if digest==s.d.board.assets[s.d.board.items[s.d.active].source].disk.sha256 {
+            finish_slice(mut s,"completed","Source unchanged")
+        } else {finish_slice(mut s,"superseded","Source changed during reload")}
+        return
+    }
     s.member=0
     if opening_file(op) {
         if !result.choice.bytes.is_empty() {

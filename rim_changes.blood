@@ -1,0 +1,139 @@
+namespace engineering_slicer
+
+// Compare the selected instance's fitted horizontal boundaries. Two
+// concentric edges can share a center on a step, so remove exact matches
+// before matching a diameter change. Never infer a moved feature's ID.
+@derive(Copy,std.Json)
+struct RimChange {center_mm:V,before_mm:f64=0.0,after_mm:f64=0.0}
+
+@derive(std.Json)
+struct RimChanges {
+    compared:bool=false,before:u64=0,after:u64=0,matched:u64=0,
+    resized:u64=0,removed:u64=0,added:u64=0,rows:Vec<RimChange>=[]
+}
+
+fn same_rim_center(a:RimFit,b:RimFit) -> bool {length(sub(a.center,b.center))<=0.002}
+
+fn ordered_rims(mut rims:Vec<RimFit>) {
+    for i in 1..rims.len() {
+        let r=rims[i]
+        let j=i
+        while j>0 {
+            let prev=rims[j-1]
+            let a=prev.center
+            let b=r.center
+            if micron(a.z)<micron(b.z) || (micron(a.z)==micron(b.z) &&
+                (micron(a.x)<micron(b.x) || (micron(a.x)==micron(b.x) &&
+                 (micron(a.y)<micron(b.y) || (micron(a.y)==micron(b.y) && prev.radius<=r.radius))))) {break}
+            rims[j]=prev
+            j-=1
+        }
+        rims[j]=r
+    }
+}
+
+fn match_rims(move old:Vec<RimFit>,move next:Vec<RimFit>) -> RimChanges {
+    if old.len()>256 || next.len()>256 {return RimChanges{}}
+    ordered_rims(mut old)
+    ordered_rims(mut next)
+    let used=Vec.filled<bool>(next.len(),false)
+    let taken=Vec.filled<bool>(old.len(),false)
+    let out=RimChanges{compared:true,before:old.len(),after:next.len()}
+    for i in 0..old.len() {
+        for j in 0..next.len() {
+            if used[j] || !same_rim_center(old[i],next[j]) ||
+               (old[i].radius-next[j].radius).abs()>0.001 {continue}
+            used[j]=true
+            taken[i]=true
+            out.matched+=1
+            break
+        }
+    }
+    for i in 0..old.len() {
+        if taken[i] {continue}
+        let r=old[i]
+        let index=0u64
+        let forward=0u64
+        for j in 0..next.len() {
+            if !used[j] && same_rim_center(r,next[j]) {index=j;forward+=1}
+        }
+        if forward!=1 {continue}
+        let reverse=0u64
+        for k in 0..old.len() {
+            if !taken[k] && same_rim_center(old[k],next[index]) {reverse+=1}
+        }
+        if reverse!=1 {continue}
+        used[index]=true
+        taken[i]=true
+        out.resized+=1
+        if out.rows.len()<12 {
+            out.rows.push(RimChange{center_mm:r.center,before_mm:2.0*r.radius,after_mm:2.0*next[index].radius})
+        }
+    }
+    for i in 0..old.len() {
+        if taken[i] {continue}
+        out.removed+=1
+        if out.rows.len()<12 {out.rows.push(RimChange{center_mm:old[i].center,before_mm:2.0*old[i].radius})}
+    }
+    for j in 0..next.len() {
+        if used[j] {continue}
+        out.added+=1
+        if out.rows.len()<12 {out.rows.push(RimChange{center_mm:next[j].center,after_mm:2.0*next[j].radius})}
+    }
+    move out
+}
+
+fn compare_rims(old:Placement,d:Desk,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> RimChanges fails {std.Malformed} {
+    let next=d.plan.parts[d.active]
+    let .Some(first)=replacement_rims(d.board.assets[old.item.source],old,signal)? else {return RimChanges{}}
+    let .Some(second)=replacement_rims(d.board.assets[next.item.source],next,signal)? else {return RimChanges{}}
+    check_worker_cancel(signal)?
+    match_rims(move first,move second)
+}
+
+fn rim_change_label(row:RimChange) -> str {
+    if row.before_mm==0.0 {return "Added   Ø ${mm3dp(row.after_mm)} mm"}
+    if row.after_mm==0.0 {return "Removed   Ø ${mm3dp(row.before_mm)} mm"}
+    "Ø ${mm3dp(row.before_mm)} → ${mm3dp(row.after_mm)} mm"
+}
+
+fn rim_changes_panel(r:ReplacementInfo,mut v:ui.View<WindowAction>) {
+    let fits=r.rims
+    if fits.compared && fits.before==0 && fits.after==0 {return}
+    separator(mut v,"rim-rule")
+    sidebar_heading(mut v,"rim-title","Horizontal rims   ·   object #${r.part}")
+    if !fits.compared {
+        caption(mut v,"skip-rims","Rim comparison unavailable for this mesh.",12.0,0x874406)
+        return
+    }
+    let total=fits.added+fits.removed+fits.resized
+    caption(mut v,"rim-totals","${fits.resized} resized   ·   ${fits.removed} removed   ·   ${fits.added} added",12.0,0x465953)
+    if total==0 {return}
+    for i in 0..fits.rows.len() {
+        let row=fits.rows[i]
+        let c=row.center_mm
+        v.col("rim-$i",ui.Box{gap:3.0}) {mut v =>
+            action_button(mut v,"replacement-rim",rim_change_label(row),r.focus==i+1,"${i+1}")
+            caption(mut v,"location","X ${mm3dp(c.x)}    Y ${mm3dp(c.y)}    Z ${mm3dp(c.z)} mm",12.0,0x465953)
+        }
+    }
+    if total>fits.rows.len() {caption(mut v,"more-rims","Showing 12 of $total rim changes.",12.0,0x874406)}
+    caption(mut v,"rim-note","Select a fitted rim to locate it on the mesh.",12.0,0x505d62)
+}
+
+fn rim_change_marker(mut c:Canvas,cam:Viewport,r:ReplacementInfo) {
+    if r.focus==0 || r.focus>r.rims.rows.len() {return}
+    let row=r.rims.rows[r.focus-1]
+    let radius=0.5*(if r.candidate {row.after_mm} else {row.before_mm})
+    if radius<=0.0 {return}
+    let unit=c.width.to_f64()/1440.0
+    let ring=Vec.new<XY>()
+    for j in 0..=96u64 {
+        let (s,co)=std.f64.sin_cos(j.to_f64()*std.f64.TAU/96.0)
+        let at=row.center_mm
+        let v=screen(cam,V{x:at.x+radius*co,y:at.y+radius*s,z:at.z})
+        ring.push(XY{x:v.x,y:v.y})
+    }
+    for j in 1..ring.len() {stroke(mut c,ring[j-1],ring[j],7.0*unit,0xffffff)}
+    for j in 1..ring.len() {stroke(mut c,ring[j-1],ring[j],4.0*unit,0x163b98)}
+}
