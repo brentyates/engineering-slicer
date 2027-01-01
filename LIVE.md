@@ -202,6 +202,7 @@ A processed request does not imply that project checks passed.
 | nearby-angles, wider-angles | Screen the current part. Read `angle_review.wide` and `angle_review.candidates`. |
 | check-angle | Supply a one-based pending row number. A completed check can report `available=false`. Read the candidate's message. |
 | check-angles | Check all pending rows and publish the results together. |
+| angle-limit | Show the limiting extrusion after applying a rotation and rechecking. Use a source ID from `angle_limits`. |
 | nearby-angles-start, wider-angles-start, check-angle-start, check-angles-start | Queue the corresponding action and return immediately. Use `compare-cancel` to cancel. |
 | apply-angle | Supply a checked number. One undo restores the previous mesh. Re-slice and check the program. |
 | list-faces | In Prepare, show supporting planes for the selected part. Read `face_review.choices` and keep the current revision. |
@@ -320,11 +321,17 @@ On an ordinary single-spool X1C SuperTack plate, run `nearby-angles` for 36 smal
 
 Run `check-angle` for one pending row or `check-angles` for all pending rows. Each trial slices and checks a copy. The plain actions wait for the worker while the window stays interactive. Append `-start` to either screen or check action to return immediately. Follow `slice_job.id`, `part`, `stage`, `candidate` and `candidates`. `row` is the one-based index in `angle_review.candidates`. Once all checks finish, the sidebar lists available choices first. The printed numbers and command arguments keep their original indices. It can differ from the progress counter when a previous check finished. Cancelling before publication drops the whole new batch and preserves earlier checked rows. Read the current revision again before applying a result.
 
+To compare a hole, check the original plate, select its one-based `bore` ID and run the angle screen. Verify `angle_review.opening_id`. Each checked candidate can return `openings` with the original IDs and the limiting paths. The values `current_mm` and `trial_mm` include removable material. Compare `current_model_mm` and `model_only_mm` to exclude it. The trial uses conservative bead envelopes along the rotated axis. An empty list means the comparison is unavailable. An available rotation can still narrow an opening.
+
+After `apply-angle`, slice and check again. On an exact match to the trial program, inspect `angle_limits` and send `{"action":"angle-limit","value":"6"}` for source ID 6. This selects a layer and deposit in Preview. IDs here belong to the original orientation. The new vertical opening list is independent. The links last through this edit in the current session. Undo, a further geometry or process edit, or reopening the project requires a new comparison.
+
 Compare `angle_review.current_contact` with the chosen candidate's `contact`. Both refer to the same one-based part. The current value needs a sliced plate. The trial value needs a completed slice and can exist on a held row. A null value means no complete measurement. Check `available` independently. The desktop shows sampled first-layer footprints on a common scale. Live inspection returns measurements only. For positive `source_mm2`, the percentage covered is 100 × (1 − `missing_mm2` / `source_mm2`). The model area includes `excess_mm2` outside that first cut. Patches count connected areas of model extrusion.
 
 Inspect `missing_planes`, `short_mm`, `short_layer`, `skipped_loops`, `rebuilt_layers`, `opening_attention` and `message` even when the result is available. `isolated_mm` is total isolated length and `longest_mm` is the longest span. Unresolved clearance holds the trial. Read `unresolved_layers` and `first_unresolved_layer` before choosing another row. Any omitted top section on the trial plate prevents application. Use `apply-angle` to take a checked choice. The next project check compares the program to the trial hash. Repeat the screen to refresh results after a change.
 
 Headless `plan` uses `--angle-choices 1` or MCP `angle_choices: 1` for part 1 after earlier edits. Add `--wider-angles true` or MCP `wider_angles: true` for wider rotations. Include `--measure-paths true` or MCP `measure_paths: true` to obtain current contact. The geometric screen leaves candidate contacts null. Use the returned rotation in a `rotate-part` plate action, export an editable copy and run `check-project` on it. [Reproduce the wedge trial](validation/tip214/WEDGE.md).
+
+Headless `compare_opening` accepts a relative editable `model`, an integer `opening`, a `rotation` such as `x,90` and optional `expect_sha256` from the original `check_project` program. It uses the saved settings, reevaluates a single X or Y rotation up to 90° and writes no files. Read `measured`, `trial.openings`, `trial.available`, `trial.message` and `trial.program_sha256`. Use the [CLI example](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) to compare the same trial.
 
 ## Choose a contact face
 

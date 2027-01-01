@@ -1,0 +1,155 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct StepLimit {
+    source_id:u64,kind:str,section_mm:f64,current_mm:f64,current_model_mm:f64
+    trial_mm:f64,model_only_mm:f64,tight_layer:u64,tight_deposit:u64,role:str
+}
+
+@derive(std.Json)
+struct SteppedAngleRun {
+    opening_id:u64,axis:u64,rotation:str,original_program_sha256:str,trial_program_sha256:str
+    limits:Vec<StepLimit>,restored_program_sha256:str
+}
+
+// The source's three axes have identical diameters. Select the last
+// shaft and track its companion recess, rather than matching by size.
+fn stepped_trial(peer:NativePeer,base:std.json.Value,kind:str,value:str) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let started=edit(peer,base,"$kind-start",value)
+    let id=count(job(started),"id")
+    if !busy_job(started) || id<=count(job(base),"id") || text(job(started),"kind")!=kind ||
+        text(job(started),"input_sha256")!=text(base,"input_sha256") || text(started,"target")!=text(base,"target") {return .Null}
+    let done=wait_job(peer,text(base,"target"),id)
+    if text(job(done),"phase")!="completed" || count(done,"focus_bore")!=6 ||
+        !same_checked_plate(base,done,count(done,"revision"),count(base,"layer"),0) {return .Null}
+    let page=edit(peer,done,"inspect","1")
+    let r=field(page,"angle_review")
+    if !yes(page,"ok") || !same_review(done,field(page,"state"),count(done,"revision"),count(base,"layer"),0) ||
+        !yes(r,"wide") || count(r,"tested")!=20 || count(r,"part")!=1 || count(r,"opening_id")!=6 {return .Null}
+    move page
+}
+
+fn step_limits(rows:std.json.Value,zones:std.json.Value) -> Vec<StepLimit> {
+    let result=Vec.new<StepLimit>()
+    if !rows.is_array() || rows.len()!=2 || zones.len()!=6 {return []}
+    for i in 0..2u64 {
+        let row=rows.at(i) ?? .Null
+        let id=count(row,"source_id")
+        if (id!=3 && id!=6) || (i==1 && result[0].source_id==id) {return []}
+        let z=zones.at(id-1) ?? .Null
+        let recess=id==3
+        let section=measure(row,"section_mm")
+        let current=measure(row,"current_mm")
+        let model=measure(row,"current_model_mm")
+        let trial=measure(row,"trial_mm")
+        let after=measure(row,"model_only_mm")
+        let kind=text(row,"kind")
+        let layer=count(row,"tight_layer")
+        let deposit=count(row,"tight_deposit")
+        let role=text(row,"role")
+        if !yes(z,"measured") || count(z,"part")!=1 || count(z,"axis")!=3 ||
+            count(z,"first")!=(if recess {1} else {21}) || count(z,"last")!=(if recess {20} else {40}) ||
+            kind!=(if recess {"recess"} else {"shaft"}) || section!=(if recess {8.388} else {4.393}) ||
+            section!=measure(z,"section_mm") || current!=measure(z,"opening_mm") || model!=measure(z,"model_opening_mm") ||
+            !(trial>0.0 && trial<=after && after<=section) || layer<20 || layer>71 || deposit==0 || role.is_empty() {return []}
+        result.push(StepLimit{source_id:id,kind:move kind,section_mm:section,current_mm:current,current_model_mm:model,
+            trial_mm:trial,model_only_mm:after,tight_layer:layer,tight_deposit:deposit,role:move role})
+    }
+    move result
+}
+
+// X stays at 110 mm after the quarter turn. The shaft occupies the
+// lower half of the new Y span and the recess the upper half.
+fn step_marker(peer:NativePeer,base:std.json.Value,limit:StepLimit) -> std.json.Value
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let shown=edit(peer,base,"angle-limit","${limit.source_id}")
+    if !same_review(base,shown,count(base,"revision")+1,limit.tight_layer,limit.tight_deposit) ||
+        !yes(shown,"layer_single") || count(shown,"layer_floor")!=limit.tight_layer {return .Null}
+    let page=edit(peer,shown,"inspect","1")
+    let detail=field(page,"deposit_detail")
+    let a=field(detail,"from_mm")
+    let b=field(detail,"to_mm")
+    let x=measure(a,"x")
+    let u=measure(b,"x")
+    let y=measure(a,"y")
+    let v=measure(b,"y")
+    let center=if limit.kind=="shaft" {126.0f64} else {130.0f64}
+    if !yes(page,"ok") || count(detail,"number")!=limit.tight_deposit || count(detail,"part")!=1 ||
+        text(detail,"feature")!=limit.role || x.min(u)>115.0 || x.max(u)<105.0 ||
+        y.min(v)>center+2.5 || y.max(v)<center-2.5 {return .Null}
+    move shown
+}
+
+fn check_stepped_angle(app:str,dir:str,editable:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The original rail did not reproduce the six checked CLI opening regions."
+    let cli=run(app,["check-project",editable.clone(),"--plate","supertack"])?
+    let zones=field(field(cli.value,"bores"),"zones")
+    if !ready(cli) || !exact(cli.value) || zones.len()!=6 {return}
+    let base=replay_40_layers(peer,initial,mut outcome)
+    let original=inspect_cli_match(peer,base,cli.value)
+    if !yes(original,"ok") || field(original,"openings").encode()!=zones.encode() {return}
+    outcome.reason="The wider angle screen lost opening 6 or reported premature gauge results."
+    let focused=edit(peer,base,"bore","6")
+    let shaft=zones.at(5) ?? .Null
+    if !same_review(base,focused,count(base,"revision")+1,count(shaft,"tight_layer"),0) || count(focused,"focus_bore")!=6 {return}
+    let screened=stepped_trial(peer,focused,"wider-angles","")
+    let rows=field(field(screened,"angle_review"),"candidates")
+    let first=rows.at(0) ?? .Null
+    if text(first,"rotation")!="x,90.0" || yes(first,"attempted") || field(first,"openings").encode()!="[]" {return}
+
+    outcome.reason="Checking X 90° changed the original preview or lost its selected opening."
+    let checked=stepped_trial(peer,field(screened,"state"),"check-angle","1")
+    let row=field(field(checked,"angle_review"),"candidates").at(0) ?? .Null
+    if !yes(row,"attempted") || !yes(row,"available") || text(row,"rotation")!="x,90.0" ||
+        count(row,"layers")!=90 || field(checked,"openings").encode()!=zones.encode() {return}
+    outcome.reason="The trial did not track shaft 6 and recess 3 with separate source and clearance measurements."
+    let limits=step_limits(field(row,"openings"),zones)
+    if limits.len()!=2 {return}
+    outcome.reason="CLI, headless MCP and live inspection disagreed on the original opening or rotation."
+    let sha=text(base,"program_sha256")
+    let independent=run(app,["compare-opening",editable.clone(),"--opening","6","--rotation","x,90","--expect-sha256",sha.clone()])?
+    let rpc=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"compare_opening","arguments":{"model":"stepped.3mf","opening":6,"rotation":"x,90","expect_sha256":"SHA"}}}"#
+    let remote=plate_tool(app,dir,rpc.replace("SHA",sha))?
+    if !ready(independent) || !yes(independent.value,"measured") || text(independent.value,"source_program_sha256")!=sha ||
+        remote.encode()!=independent.value.encode() || field(field(remote,"trial"),"openings").encode()!=field(row,"openings").encode() ||
+        text(field(remote,"trial"),"program_sha256")!=text(row,"program_sha256") {return}
+    outcome.reason="The trial program did not match an independently turned CLI rail."
+    let output=std.path.join(dir,"side.3mf")
+    let actions=r#"[{"action":"rotate-part","value":"x,90.0"}]"#
+    if !ready(run(app,["export",editable.clone(),"--plate-actions",actions,"-o",output.clone()])?) {return}
+    let control=run(app,["check-project",output,"--plate","supertack"])?
+    let program=text(row,"program_sha256")
+    if !ready(control) || !exact(control.value) || program!=text(control.value,"program_sha256") ||
+        program==text(base,"program_sha256") || field(field(control.value,"bores"),"zones").encode()!="[]" {return}
+
+    outcome.reason="Apply did not produce one edit and the same 90-layer program as the trial."
+    let applied=edit(peer,field(checked,"state"),"apply-angle","1")
+    if !yes(applied,"ok") || !unchecked(applied) || count(applied,"undo")!=1 || !yes(applied,"dirty") ||
+        text(applied,"input_sha256")==text(base,"input_sha256") {return}
+    let active=replay_layers(peer,applied,90,mut outcome)
+    let applied_page=inspect_cli_match(peer,active,control.value)
+    if !yes(applied_page,"ok") || field(applied_page,"angle_limits").encode()!=field(row,"openings").encode() {return}
+    outcome.reason="An opening from a different axis unexpectedly selected a trial limit."
+    if field(edit(peer,active,"angle-limit","1"),"ok").as_bool()!=.Some(false) {return}
+    for limit in limits {
+        outcome.reason="The applied ${limit.kind} limit did not identify a matching extrusion on axis 3."
+        active=step_marker(peer,active,limit)
+        if !yes(active,"ok") {return}
+    }
+    outcome.reason="Undo and replay did not restore the original rail with six measured regions."
+    let undo=edit(peer,active,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || count(undo,"undo")!=0 || count(undo,"redo")!=1 ||
+        field(undo,"dirty").as_bool()!=.Some(false) || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_40_layers(peer,undo,mut outcome)
+    let page=inspect_cli_match(peer,restored,cli.value)
+    if !yes(page,"ok") || field(page,"openings").encode()!=zones.encode() ||
+        field(page,"angle_limits").encode()!="[]" || field(edit(peer,restored,"angle-limit","6"),"ok").as_bool()!=.Some(false) {return}
+    outcome.program_sha256=program.clone()
+    outcome.stepped_angle=.Some(SteppedAngleRun{opening_id:6,axis:3,rotation:text(row,"rotation"),
+        original_program_sha256:text(base,"program_sha256"),trial_program_sha256:move program,
+        limits:move limits,restored_program_sha256:text(restored,"program_sha256")})
+    outcome.status="passed"
+    outcome.reason=""
+}

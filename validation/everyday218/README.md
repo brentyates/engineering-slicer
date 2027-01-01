@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 254 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 255 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v28`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twelve fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v29`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twelve fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -150,13 +150,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening nineteen isolated native windows in sequence with the compiled slicer from Build 254 or later.
+On a logged-in Mac, opt in to opening twenty isolated native windows in sequence with the compiled slicer from Build 255 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the seventeen window-only cases and run the [Studio workspace](#import-both-studio-plates) and [angled relief](#inspect-the-restored-outer-wall) cases without opening windows. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the eighteen window-only cases and run the [Studio workspace](#import-both-studio-plates) and [angled relief](#inspect-the-restored-outer-wall) cases without opening windows. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -314,6 +314,29 @@ The [native angle case](angles.blood) opens an upright tapered wedge beside the 
 
 Compare `angles.current_contact` with `angles.candidate_contacts` in rotation order. At Z 0.10 mm the upright wedge has a 379.20 mm² rectangular section. Both turns produce a 96.00 mm² triangle. The 256.00 mm² post is measured separately. The runner checks the wedge's planned model area, missing and excess areas, patch count, smallest patch and sampling pitch against each independent CLI check. Screening and cancellation must leave the candidate measurements empty. Applying a turn and undoing must clear the trials and reproduce the respective first-layer measurements after slicing. These estimates describe planned model beads. They do not predict adhesion.
 
+### Track a stepped opening through a rotation
+
+The [stepped angle case](stepped_angle.blood) opens one [bolt rail](../../examples/bolt-rail.obj) with its recesses down. Slice and check, open **Openings**, then select shaft #6 on axis 3. That shaft and recess #3 occupy adjacent ranges on the same axis. All three holes have matching diameters, so this case also checks the position of the limiting moves.
+
+Choose **Wider angles**, then **Check** on X 90°. The current 40-layer preview and its program must stay unchanged. Compare the reported shaft and recess against the independent CLI source check. **Apply** takes one undo step. Check the new 90-layer project against a separately rotated CLI copy. The original six vertical sections have rotated out of the vertical opening browser.
+
+For a read-only comparison, choose a source ID from a recent check. The optional digest rejects a changed source program.
+
+```sh
+app=build/engineering-slicer
+dir=$(mktemp -d)
+"$app" export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true -o "$dir/rail.3mf"
+"$app" check-project "$dir/rail.3mf" --plate supertack > "$dir/check.json"
+"$app" compare-opening "$dir/rail.3mf" --opening 6 --rotation x,90 \
+  --expect-sha256 "$(jq -r .program_sha256 "$dir/check.json")" > "$dir/trial.json"
+jq '[.measured,.part,.trial.available,.trial.openings]' "$dir/trial.json"
+```
+
+The runner compares both live readings and the trial program digest with CLI and headless MCP. Expect the shaft at L35 move 13, the recess at L25 move 26. An unavailable estimate leaves `trial.openings` empty. A comparison can produce measurements for a held rotation. Read the hold reason separately.
+
+Read `stepped_angle.limits` on **native stepped opening after rotation**. The runner sends `angle-limit` for both original IDs, verifies the layer, deposit number, role and location on the applied model, and rejects an ID from a different axis. Undo and replay must restore the original program and all six regions, and invalidate the trial links. These nominal path measurements leave physical fit unverified.
+
 ### Revise one part of a mixed plate
 
 This separate walkthrough exercises the real Mac window. The [mixed revision test](../../mixed_revision_checks.blood) runs the same fixture with in-memory dialog responses and temporary files.
@@ -331,4 +354,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 30 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eleven passing cases and seventeen skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 31 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eleven passing cases and eighteen skipped windows. Neither failed plan should carry an archive digest.

@@ -1,0 +1,184 @@
+namespace engineering_slicer
+
+// Bind the selected region to the checked source before creating the
+// worker's lightweight snapshot. A different part can reuse an axis ID.
+struct AngleSource {
+    id:u64, kind:str, center:XY, zone:BoreZone
+}
+
+struct AngleTarget {
+    selected:u64=0, part:u64=0, rows:Vec<AngleSource>=[]
+}
+
+fn angle_target(d:Desk) -> AngleTarget {
+    let n=d.camera.bore
+    let r=d.project_check.bores
+    if !can_visit_opening(d,n) || r.partial || r.zones[n-1].part!=d.active+1 {return AngleTarget{}}
+    let z=r.zones[n-1]
+    let c=d.bore_centers[n-1]
+    let group=AngleTarget{selected:n,part:z.part}
+    let other=0u64
+    for i in 0..r.zones.len() {
+        let q=r.zones[i]
+        if i+1==n || q.part!=z.part || q.axis!=z.axis {continue}
+        if other!=0 {other=0;break}
+        other=i+1
+    }
+    // Only give a stepped pair names when the two measured runs meet
+    // at one shoulder and have clearly distinct diameters.
+    if other>0 && can_visit_opening(d,other) {
+        let q=r.zones[other-1]
+        if (q.first==z.last+1 || z.first==q.last+1) && (q.section_mm-z.section_mm).abs()>0.10 &&
+           dist(c,d.bore_centers[other-1])<0.001 {
+            let small=if q.section_mm<z.section_mm {other} else {n}
+            let large=if small==n {other} else {n}
+            for id in [small,large] {
+                group.rows.push(AngleSource{id,kind:if id==small {"shaft"} else {"recess"},
+                    center:d.bore_centers[id-1],zone:r.zones[id-1].clone()})
+            }
+            return move group
+        }
+    }
+    group.rows.push(AngleSource{id:n,kind:"opening",center:c,zone:z.clone()})
+    move group
+}
+
+@derive(std.Json)
+struct AngleOpening {
+    source_id:u64,kind:str,section_mm:f64,current_mm:f64,current_model_mm:f64
+    trial_mm:f64,model_only_mm:f64,tight_layer:u64,tight_deposit:u64,role:str
+}
+
+struct AngleProbe {
+    axis:AngleAxis, gap:f64=1e9, model_gap:f64=1e9
+    layer:u64=0, deposit:u64=0, role:str=""
+    endpoint:XY=XY{x:0.0,y:0.0}
+}
+
+struct AngleTrace {
+    probes:Vec<AngleProbe>=[], invalid:bool=false, remaining:u64=8000000
+}
+
+fn angle_trace(d:Desk,trial:Desk,row:AngleRow) -> AngleTrace {
+    let target=d.angle_target
+    if target.selected==0 || target.part!=d.active+1 || target.selected!=d.angles.opening_id ||
+       target.rows.is_empty() || target.rows.len()>2 {return AngleTrace{}}
+    let .Some(map)=angle_mapping(d,trial,row) else {return AngleTrace{}}
+    let trace=AngleTrace{}
+    for source in target.rows {
+        let z=source.zone
+        let .Some(axis)=mapped_angle_axis(map,source.center,z.first,z.last) else {return AngleTrace{}}
+        trace.probes.push(AngleProbe{axis})
+    }
+    move trace
+}
+
+fn angle_chord(mut trace:AngleTrace,a:XY,b:XY,z:f64,half:f64,radius:f64,layer:u64,ordinal:u64,model:bool,role:str) {
+    for p in mut trace.probes {
+        let gap=angle_bead_gap(p.axis.start,p.axis.end,a,b,z,half,radius)
+        if model {p.model_gap=p.model_gap.min(gap)}
+        if gap<p.gap {
+            p.gap=gap
+            p.layer=layer
+            p.deposit=ordinal
+            p.role=role.clone()
+        }
+    }
+}
+
+// The program reader uses machine Y. Mapped axes stay in plate space.
+// Inflate each arc chord by an upper bound on its sagitta and the
+// difference in the formatted start and end radii. Never skip a bad move.
+fn angle_deposit(mut trace:AngleTrace,layer:u64,ordinal:u64,p:XY,q:XY,op:u8,w:MotionWords,width:f64,h:f64,top:f64,model:bool,role:str) {
+    if trace.invalid {return}
+    if !(width>0.0 && width<=1.0 && top>0.0 && top<=250.005 && h>0.0 && h<=1.0 &&
+         top+0.005>=h && layer>0 && ordinal>0 && !role.is_empty()) || trace.remaining==0 {
+        trace.invalid=true
+        return
+    }
+    let a=XY{x:p.x,y:p.y+2.0}
+    let b=XY{x:q.x,y:q.y+2.0}
+    let z=top-0.5*h
+    if op==49 {
+        trace.remaining-=1
+        angle_chord(mut trace,a,b,z,0.5*h,0.5*width,layer,ordinal,model,role)
+        angle_endpoint(mut trace,b,layer,ordinal)
+        return
+    }
+    if op!=50 && op!=51 {trace.invalid=true;return}
+    let offset=XY{x:arc_component(w.i.to_f64()),y:arc_component(w.j.to_f64())}
+    let center=XY{x:a.x+offset.x,y:a.y+offset.y}
+    let radius=dist(a,center)
+    let error=(dist(b,center)-radius).abs()
+    if !(radius>0.0 && radius<=100000.0 && error<0.1) {trace.invalid=true;return}
+    let sweep=directed_sweep(a,b,offset,op==50)
+    let count=(sweep.abs()*(radius/0.008).sqrt()).ceil().max(1.0).to_u64()
+    if count>trace.remaining || count>16384 {trace.invalid=true;return}
+    trace.remaining-=count
+    let bend=Bend{offset,sweep,radius,error_mm:error,segments:count}
+    let start=a
+    for j in 1..=count {
+        let end=if j==count {b} else {arc_point(a,bend,j.to_f64()/count.to_f64())}
+        angle_chord(mut trace,start,end,z,0.5*h,0.5*width+0.001+error,layer,ordinal,model,role)
+        start=end
+    }
+    angle_endpoint(mut trace,b,layer,ordinal)
+}
+
+fn angle_endpoint(mut trace:AngleTrace,b:XY,layer:u64,ordinal:u64) {
+    for p in mut trace.probes {
+        if p.layer==layer && p.deposit==ordinal {p.endpoint=b}
+    }
+}
+
+// Check each G-code ordinal against the staged preview before making it
+// addressable. The trial is private and is discarded after this check.
+fn angle_witnesses(mut trial:Desk,trace:AngleTrace) -> bool {
+    for p in trace.probes {
+        if p.layer==0 || p.layer>trial.layers.len() {return false}
+        trial.current=p.layer-1
+        if !seek_deposit(mut trial,p.deposit) {return false}
+        let .Some(info)=deposit_info(trial) else {return false}
+        if dist(info.to_mm,p.endpoint)>0.002 {return false}
+    }
+    true
+}
+
+fn angle_readings(target:AngleTarget,trace:AngleTrace,checked:ProjectCheck) -> Vec<AngleOpening> {
+    let out=Vec.new<AngleOpening>()
+    if trace.invalid || !exact_review(checked) || target.rows.len()!=trace.probes.len() {return []}
+    for i in 0..trace.probes.len() {
+        let p=trace.probes[i]
+        let source=target.rows[i]
+        let z=source.zone
+        if p.layer==0 || p.deposit==0 || p.layer>checked.layers || p.model_gap>z.section_mm*0.5+1.0 || p.gap>p.model_gap {return []}
+        out.push(AngleOpening{source_id:source.id,kind:source.kind.clone(),section_mm:z.section_mm,current_mm:z.opening_mm,
+            current_model_mm:z.model_opening_mm,trial_mm:lower_mm(2.0*p.gap).min(z.section_mm),
+            model_only_mm:lower_mm(2.0*p.model_gap).min(z.section_mm),tight_layer:p.layer,tight_deposit:p.deposit,role:p.role.clone()})
+    }
+    move out
+}
+
+fn angle_kind(kind:str) -> str {
+    if kind=="shaft" {"Shaft"} else if kind=="recess" {"Recess"} else {"Opening"}
+}
+
+fn angle_opening_panel(mut v:ui.View<WindowAction>,row:AngleRow,i:u64) {
+    if row.openings.is_empty() {
+        caption(mut v,"no-opening-$i","Opening estimate unavailable",12.0,0x94500c)
+        return
+    }
+    let bg=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0xf1f6f4,1.0)),radius:5.0})
+    v.col("opening-$i",ui.Box{style:bg,pad:ui.Insets.all(8.0),gap:5.0}) {mut v =>
+        footprint_line(mut v,"labels","Clear Ø · mm","Current","Trial",0x314348)
+        for z in row.openings {
+            let ink=if z.trial_mm+0.05<z.current_mm {0x94500cu32} else {0x116958u32}
+            footprint_line(mut v,"limit-${z.source_id}","${angle_kind(z.kind)} #${z.source_id}",mm3dp(z.current_mm),mm3dp(z.trial_mm),ink)
+            caption(mut v,"move-${z.source_id}","L${z.tight_layer}   ·   Move ${z.tight_deposit}   ·   ${ellipsis(z.role,22)}",11.5,0x475763)
+            if z.model_only_mm>z.trial_mm {
+                caption(mut v,"model-${z.source_id}","Model only   Ø${mm3dp(z.model_only_mm)} mm",11.5,0x475763)
+            }
+        }
+        caption(mut v,"note","Conservative trial estimate   ·   Fit untested",11.5,0x475763)
+    }
+}

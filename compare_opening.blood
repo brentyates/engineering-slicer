@@ -1,0 +1,53 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct OpeningComparison {
+    source_program_sha256:str, part:u64, opening_id:u64
+    current_contact:Option<AngleContact>, trial:AngleRow
+    measured:bool
+    note:str="Original vertical section IDs. Trial diameter is a conservative estimate from nominal paths between the original cut centers. Support and brim can reduce clearance. Verify trial.available separately. Fit untested."
+}
+
+// Use one immutable copy of the file for both geometry and saved settings.
+// Keep this a read-only comparison, including when the rotation is held.
+fn compare_opening_command(o:Options,root:str="") -> OpeningComparison
+    needs {std.sys.Env,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.tasks.Tasks}
+    fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    for k in o.data.keys_view() {
+        if !among(["model","opening","rotation","expect_sha256"],k) {reject_input("Use only the saved project, opening, rotation and optional expected source digest.")?}
+    }
+    let n=integer(o,"opening",0,1,OPENING_LIMIT)?
+    let (axis,degrees)=rotation_input(opt(o,"rotation",""))?
+    if n==0 || axis=="z" || degrees.abs()>90.0 {reject_input("Choose a measured opening and an X or Y turn up to 90 degrees.")?}
+    let path=scoped(root,opt(o,"model",""))?
+    if !std.text.lower(path).ends_with(".3mf") {reject_input("Choose a saved editable 3MF project.")?}
+    let raw=std.sys.Fs.read(path)?
+    let job=saved_job(raw,false)?
+    let board=checked_board("plate.3mf",raw,false)?
+    for mesh in board.assets {validate(mesh)?}
+    let plan=arrange(board.assets,board.items,job)?
+    if !angle_eligible(board,job,plan,1) {reject_input("Choose an ordinary fixed-height single-spool SuperTack plate.")?}
+    let d=Desk{board:move board,plan:move plan,job:move job,camera:Camera{},model:"plate.3mf",machine:"x1c",
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+    slice_for_review(mut d)?
+    editor_check(mut d,0.03)
+    if !can_visit_opening(d,n) || d.project_check.bores.partial {reject_input("Check the project and choose a measured opening from the complete list.")?}
+    let digest=d.project_check.program_sha256.clone()
+    if o.data.contains("expect_sha256") && std.text.lower(opt(o,"expect_sha256",""))!=std.text.lower(digest) {
+        reject_input("Source program changed. Review the opening IDs again.")?
+    }
+    d.active=d.project_check.bores.zones[n-1].part-1
+    focus_bore(mut d,n)
+    d.angle_target=angle_target(d)
+    let mesh=d.board.assets[d.plan.parts[d.active].item.source]
+    let .Some(row)=angle_screen(mesh,d.job,d.plan,d.active,axis,degrees) else {
+        reject_input("Rotation failed the bed, neighboring object or end cut checks.")?
+        fail std.Malformed{at:0}
+    }
+    d.angles=AngleChoices{part:d.active+1,opening_id:n,tested:1,candidates:[move row]}
+    if !check_angle(mut d,1)? {fail std.Malformed{at:0}}
+    let trial=d.angles.candidates[0].clone()
+    let measured= !trial.openings.is_empty()
+    OpeningComparison{source_program_sha256:move digest,part:d.active+1,opening_id:n,measured,
+        current_contact:angle_contact(d.stats.outline,d.active+1),trial:move trial}
+}

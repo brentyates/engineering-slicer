@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 254 coverage
+## Build 255 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -60,6 +60,10 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 Build 245 adds group turns to **Rotate** above the bed and **R** in Prepare. Select the [linked posts](validation/everyday218/README.md#turn-two-linked-posts-together) in order 2, 1. Choose **Plate center** and +90°. The bridge blocks the turn. Choose **Selection center** and check the two proposed centers. Drag the blue ring to another quarter turn and back. Return should apply exactly one edit. Undo should restore both posts. The same panel opens when an agent proposes a group turn. [Compact and wide window checks](group_turn_ui_checks.blood)
 
 Build 244 keeps file comparisons under **Review & Compare** in the right sidebar. Open a checked single-spool preview. Compare its sliced 3MF, then choose **Compare wall contact** with the same reference. Zoom and cancel from the top right. Retry and choose **Overlay file walls**. Purple indicates the reference, with **Hide** beside its key. Repeat the G-code comparison using another program. Confirm the overlay disappears and **Different references** appears above the review findings. [Native regression](validation/everyday218/reference.blood)
+
+Build 255 tracks the opening selected in the right-hand **Openings** browser. Check a trial on the left before leaving the original Preview. The [rail walkthrough](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) compares the same shaft and recess. After Apply, slice and check, then choose either entry under **Rotated opening** above the regular opening list. The original IDs still work when the hole is horizontal.
+
+In a 1440 × 900 pt Mac window, a synthesized click on **Apply** turned the rail 90° around X. A live command selected shaft #6 at L35 move 13. A click on recess #3 selected L25 move 26. On an eight-object plate both links selected moves on the fifth object. Undo and replay restored all 16 vertical regions. Test a larger list, a shallow recess and a support-filled bore with a human operator.
 
 Build 254 adds a first-layer comparison to **Check all**. Select a part with a skipped top cut, run **Wider angles**, then **Check all**. Compare the two footprints in the left panel while Preview stays on the skipped tip. Apply a checked choice, slice, open **Coverage** and check that the model area, coverage and patch count match the trial. Undo should restore the original part. Slice again to confirm the original hold.
 

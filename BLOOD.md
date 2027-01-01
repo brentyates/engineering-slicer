@@ -663,3 +663,22 @@ Two private two-part variants gave the same results. The original stopped at lay
 The applied candidate matched both CLI programs and all measured contact fields. It still reported a 46.262 mm isolated span on layer 21 and four skipped loops starting on layer 36. Undo restored the original program and hold. First-layer coverage does not establish physical adhesion, opening dimensions or print readiness.
 
 With four workers and local profiles the uncached native suite passed 1,237 tests in 91.58 seconds during concurrent checks. All 30 cases of [everyday218/v28](validation/everyday218/README.md), 25 verifier tests and 31 local kit checks passed. No printer was contacted.
+
+## Build 255 follow an opening through rotation
+
+The [native trial](angle_trial.blood), CLI `compare-opening` and MCP `compare_opening` share a read-only measurement. Choose an opening from the current exact check. [Selection](angle_opening.blood) keeps its part, axis and original layer range. The two-step interpretation requires exactly two measured runs on that axis, adjacent layer ranges, centers less than 0.001 mm apart and section diameters differing by more than 0.10 mm. Ambiguous runs keep only the chosen region. A partial source review produces no estimate.
+
+[Mapping](angle_axis.blood) uses the instance transform and the rotated mesh's actual bounds. It checks transformed triangles before moving the two endpoints into the trial frame. The comparison covers the interval from the first to last source cut center. A [geometry test](angle_axis_checks.blood) follows all six sections of a scaled and inverted rail with a plate turn. An asymmetric wedge checks recentering.
+
+During trial replay, the program reader forwards positive XY deposition with declared width and layer height. Each centerline sweeps a horizontal disk through that height. The [clearance calculation](angle_sweep.blood) clips the centerline to the axial interval expanded by the bead's reach, then bounds the radial distance using a separating direction. Arc chords include up to 0.001 mm of sagitta allowance plus the difference in endpoint radii. Invalid moves or exhausted subdivision budgets suppress the estimate. The reported diameter is capped by the source section. Model-only results exclude removable paths. A second check matches the limiting deposit's endpoint to the staged Preview within 0.002 mm. Applied links require the checked program to match the trial digest.
+
+| [Three-hole rail](validation/everyday218/README.md#track-a-stepped-opening-through-a-rotation) | Original Ø | X 90° estimate | Limiting outer wall |
+|---|---:|---:|---|
+| Shaft #6 | 4.393 mm | 4.196 mm | Layer 35, move 13 |
+| Recess #3 | 8.388 mm | 8.190 mm | Layer 25, move 26 |
+
+The new plate had no measured vertical openings. Both original links led to the third axis. CLI, headless MCP and live inspection matched. All eight smaller returned angles also matched independent CLI runs. At X 0.5° the recess estimate dropped to 4.388 mm on layer 21. A bead touching the end plane can bring the narrower shoulder into the bound. This result calls for inspection. It cannot establish the diameter at the mouth or predict printed fit.
+
+On a private eight-part plate, selecting recess #10 on part 5 also tracked shaft #9. The four CLI and headless MCP comparisons agreed. X 90° gave 3.997 and 7.788 mm. After applying that trial in the Mac window, layer 63 move 454 and layer 73 move 381 both belonged to part 5. Undo restored the original program and all 16 opening regions. The plate still carried an isolated wall warning.
+
+With four workers and local profiles the uncached Blood suite passed 1,246 tests in 93.76 seconds during concurrent checks. All 31 [everyday218/v29](validation/everyday218/README.md) cases, 25 verifier tests and 31 local kit checks passed. No physical qualification was performed.
