@@ -40,7 +40,7 @@ Under **Prepare → Process → Global**, search for a setting such as “perime
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
-To distinguish copies, go to **Prepare → Process → Objects**, select one name and choose **Rename**. Press Return to apply or Escape to cancel. Each copy keeps its own name when you reopen the editable project here. Other readers may show the first name for a shared mesh. **Replace mesh** uses the replacement filename for the affected copies. [Try the two-rail plate](validation/everyday218/README.md#edit-and-reopen-two-rails).
+To distinguish copies, go to **Prepare → Process → Objects**, select one name and choose **Rename**. Press Return to apply or Escape to cancel. Each copy keeps its own name when you reopen the editable project here. Other readers may show the first name for a shared mesh. **Replace mesh** keeps deliberate names and updates the source shown beneath them. Choose **Use source name** to follow the mesh filename again. Old projects have no rename marker, so labels ending in `.stl`, `.obj` or `.3mf` follow the new filename unless you rename the copy first. [Try the two-rail plate](validation/everyday218/README.md#edit-and-reopen-two-rails).
 
 Object overrides appear separately below the global changes. Select an object to see which values it inherits. An explicit value stays independent even when it matches Global. Choose **Use Global** beside either wall loops or infill to restore inheritance for that field. [Follow the coupon example](validation/everyday218/README.md#compare-process-settings-and-reset-one-at-a-time).
 
@@ -69,6 +69,10 @@ Try the [supported ledge](validation/everyday218/README.md#review-the-supported-
 Choose **Show** on a flow or wipe hold, then **Speed · Motion limits**. The left sidebar opens at the relevant setting while the same path stays selected. For a support gap, isolated wall or missing tip, use the link to Support, Strength or Quality. Check for object overrides before changing global values. The links only navigate.
 
 On an ordinary single-spool X1C SuperTack plate, use **Prepare → Process → Speed** to change model flow limiting and wipe retraction limiting individually. The switches use the profile limits of 12 mm³/s and 30 mm/s. Alternatively, choose **Limit speeds & recheck** in Preview when offered. This applies both in one undo step. Check the new peaks, remaining holds and export decision under **Slicing Result**. Undo invalidates approval and restores the input. Slice and check again to repeat the measurements.
+
+For an isolated wall, use **Show** and inspect where the gap starts. On ordinary SuperTack plates, **Flip part** turns the selected part over and returns to Prepare. If all copies of the same mesh share one up axis, **Flip all copies** turns those copies over together. Both actions are also in **Prepare → Objects**. Each is one undo step. Check the new bed contact and slice again. Turning a part over can introduce other problems.
+
+**Slicing Result** shows the change in estimated time and PLA weight when both checks have complete program estimates. Positive numbers mean more time or material. [Try the mixed revision](validation/everyday218/README.md#revise-one-part-of-a-mixed-plate).
 
 Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 

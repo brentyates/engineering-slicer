@@ -116,6 +116,8 @@ A processed request does not imply that project checks passed.
 | process-reference | Choose `opened` or `applied` when both are available. Opens the comparison and changes the reset source. |
 | reset-setting | Restore one changed global key from the selected comparison. Adds one undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
+| flip-object, flip-linked | From Prepare or the focused `walls` finding in Preview, turn over the selected instance or all linked copies with the same up axis. No value. Use the current revision and target. A linked flip requires at least two copies and rejects mixed up axes. One undo restores all affected copies. Slice and check again. |
+| reset-object-name | Restore the selected instance's source label when `objects[].source_label` is nonempty. No value. Requires Prepare and the current revision and target. |
 | rename-object | Set one selected copy's name in Prepare. Send the current revision and target. Use 1–96 UTF-8 bytes on one line without path separators, control characters or surrounding spaces. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
@@ -186,7 +188,7 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, rename-object, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, rename-object, reset-object-name, flip-object, flip-linked, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
@@ -278,6 +280,10 @@ Read `process_reference`, `number_changes`, `choice_changes`, `state.show_change
 A nonempty `applied_reference` identifies the most recent preset or import snapshot taken after applying its settings. The snapshot includes the values that were carried over. Use `process-reference` with `opened` for the original plate or `applied` for that snapshot. Both navigation actions advance the live revision and leave undo history and approval unchanged. Read inspection again before resetting. Saving or undoing a change keeps both references. Opening another document clears them.
 
 To reset one global field, send `{"action":"reset-setting","value":"limit-wipes"}` with the current target and revision. Use a changed number key or one of `arcs`, `seam`, `clockwise`, `pattern`, `limit-flow`, `limit-wipes`, `supports`, `brim`. Check `can_reset` on the choice first. Clearance checks still run when applying the change. An accepted reset invalidates the current slice and check.
+
+Inspect `objects[].custom_name`, `source_label`, `keep_name_on_replace`, `source_instances` and `up` before revising a mesh. A source label is display text and must never be resolved as a file path. Legacy unmarked names follow file replacement only when they end with a model extension. Explicitly renamed copies keep their labels even if the names look like files. A source label longer than 96 UTF-8 bytes or unsuitable for a name is omitted.
+
+With two comparable checks, `review_delta.estimate_change` reports signed `seconds` and `pla_grams` relative to the previous checked step. A null change means the comparison lacks complete estimates or verified replay. A motion-only estimate is insufficient.
 
 While `state.name_pending` is true the user is renaming an object. The draft stays private. Wait for Apply or Cancel, then inspect the current document again. A rename is one undo step and invalidates the previous slice. Read `objects[].name` to verify the result and keep using the one-based object number for selection. Names can repeat.
 

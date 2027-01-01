@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 232 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 233 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v7`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
+The runner reports one JSON record with corpus version `everyday218/v8`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus five public fixtures.
 
 | Case | Pass condition |
 |---|---|
@@ -39,7 +39,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening five isolated native windows in sequence with the compiled slicer from Build 232 or later.
+On a logged-in Mac, opt in to opening five isolated native windows in sequence with the compiled slicer from Build 233 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -55,6 +55,10 @@ An independent CLI import receives the same steps via `--plate-actions`. The nat
 
 After returning to step zero, the original input digest, clean state and absence of approval are required before the runner can open the CLI control in the same window. The old target must fail even at the new revision. The reopened document starts with empty history, a new process reference and the same slice input digest as the live edits. A fresh slice and check must reproduce the names, centers, overrides, skirt settings, program, findings and selected extrusion. See `rails` on the `native two-rail edits and reopen` case. This exercises live edits and opening a CLI-generated file. Saving the edited window through the Mac save panel remains a separate manual check.
 
+With the wall warning focused after reopening, the runner sends `flip-linked` once. In Prepare, both copies must now have `-z` up and the same names, centers, overrides and skirt settings. Check and export approval must be cleared. A fresh native slice and check must match a separate CLI project made with two explicit transforms. Require a clear review, all 39 adjacent planes checked, zero isolated wall length and the removal of the walls finding in the comparison. One Undo must restore both original orientations, the exact input digest and clean state. The flipped check remains historical.
+
+Read `rails.flip` for the replayed program digest, wall lengths, estimated time and PLA changes, and the input digest after Undo. Here the 8.4 mm recesses initially face down. At layer 21 the first inner wall under the narrower passage has no direct backing. Facing the recesses up removes that step over empty space. Inspect the new first layer and compare costs before choosing a pose. This offline result cannot establish printed fit or finish.
+
 To reproduce the start and control files from the source root, use a fresh directory.
 
 ```sh
@@ -63,6 +67,9 @@ steps='[{"action":"select","value":"1"},{"action":"place","value":"86.25,92.75"}
 build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 2 -o "$out/rails-start.3mf"
 build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 2 --plate-actions "$steps" -o "$out/rails.3mf"
 build/engineering-slicer check-project "$out/rails.3mf" --plate supertack
+flip='[{"action":"select","value":"2"},{"action":"transform","value":"up=-z"},{"action":"select","value":"1"},{"action":"transform","value":"up=-z"}]'
+build/engineering-slicer export "$out/rails.3mf" --plate-actions "$flip" -o "$out/turned.3mf"
+build/engineering-slicer check-project "$out/turned.3mf" --plate supertack
 build/engineering-slicer studio "$out/rails-start.3mf"
 ```
 
@@ -103,3 +110,22 @@ The runner launches a 24-copy rail plate. It orbits during the first slice and c
 After that preview is installed, the runner orbits and cancels a background project check. It starts a second check, returns to Prepare, and changes the wall count. The cancelled and superseded checks must leave no approval or file receipt. The runner then slices the new input and waits for a fresh project check to grant checked-export approval and report its program digest. During the motion replay stage it measures the time for a live zoom request and verifies the new zoom survives completion. The runner independently creates the edited 24-part project with the CLI and requires matching program digests, exact replay and the same export decision.
 
 The reviewed preview must accept `layer-view` with `range=5,10` in one window revision. The runner selects move 2, steps back and forward, then inspects the inclusive range and the extrusion's part and feature. Moving only the lower boundary to layer 6 must keep the move selected. Moving the upper boundary to layer 11 must clear the marker. Each step must preserve the document target, content revision, undo and redo counts, unsaved state, checked job, input and program digests, and export approval. See `native.check.preview` for the inspected layer and move details and final revision.
+
+### Revise one part of a mixed plate
+
+This separate walkthrough exercises the real Mac window. The [mixed revision test](../../mixed_revision_checks.blood) runs the same fixture with in-memory dialog responses and temporary files.
+
+```sh
+out=$(mktemp -d)
+steps='[{"action":"select","value":"1"},{"action":"rename-object","value":"Datum block"},{"action":"place","value":"70.25,68.75"},{"action":"object-process","value":"walls=3,infill=25"},{"action":"select","value":"2"},{"action":"rename-object","value":"Rear rail"},{"action":"place","value":"170.25,74.75"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"select","value":"3"},{"action":"rename-object","value":"Upright"},{"action":"place","value":"120.5,178.25"},{"action":"object-process","value":"infill=10"}]'
+build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 2 --add examples/Post.obj --plate-actions "$steps" -o "$out/mixed-start.3mf"
+build/engineering-slicer studio "$out/mixed-start.3mf"
+```
+
+1. Under **Process → Objects**, select **Datum block** and choose **Replace mesh**. Pick `examples/coupon.stl`. Only the first instance should change geometry. Its name should stay the same. Verify its source, three walls, 25% infill and XY center at 70.25, 68.75 mm. **Rear rail** should retain four walls and 32.5% infill. **Upright** should inherit wall count and retain 10% infill.
+2. Save a new editable project. Slice, check and select **Show** for the isolated wall. Reopen and repeat. Expect 400 layers, 22,071 moves and the inner wall on part 2 at layer 21, move 93. The first-layer walls of the rail and post should be unchanged by the replacement.
+3. Choose **Flip part #2** on the finding. This returns to Prepare and clears the previous check. Slice and check again. Expect 22,587 moves, no offline flags, about 55 s extra and 0.07 g more PLA. Verify the estimates and first layer. Undo restores the old input but requires checking it again. Save the flipped version separately to replay the new program. Hardware behavior remains untested.
+
+### Check failure reporting
+
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 11 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, four passing cases and five skipped windows. Neither failed plan should carry an archive digest.
