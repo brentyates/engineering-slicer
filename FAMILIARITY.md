@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 253 coverage
+## Build 254 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -60,6 +60,10 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 Build 245 adds group turns to **Rotate** above the bed and **R** in Prepare. Select the [linked posts](validation/everyday218/README.md#turn-two-linked-posts-together) in order 2, 1. Choose **Plate center** and +90°. The bridge blocks the turn. Choose **Selection center** and check the two proposed centers. Drag the blue ring to another quarter turn and back. Return should apply exactly one edit. Undo should restore both posts. The same panel opens when an agent proposes a group turn. [Compact and wide window checks](group_turn_ui_checks.blood)
 
 Build 244 keeps file comparisons under **Review & Compare** in the right sidebar. Open a checked single-spool preview. Compare its sliced 3MF, then choose **Compare wall contact** with the same reference. Zoom and cancel from the top right. Retry and choose **Overlay file walls**. Purple indicates the reference, with **Hide** beside its key. Repeat the G-code comparison using another program. Confirm the overlay disappears and **Different references** appears above the review findings. [Native regression](validation/everyday218/reference.blood)
+
+Build 254 adds a first-layer comparison to **Check all**. Select a part with a skipped top cut, run **Wider angles**, then **Check all**. Compare the two footprints in the left panel while Preview stays on the skipped tip. Apply a checked choice, slice, open **Coverage** and check that the model area, coverage and patch count match the trial. Undo should restore the original part. Slice again to confirm the original hold.
+
+In a 1440 × 900 pt light-mode Mac window, live controls focused part 2 on the second tab and checked four candidates. The first available result retained its original number 3. A synthesized click on **Apply** selected X 90°. **Slice all** reused the checked first plate, and **Coverage** confirmed one patch and 38.62 mm² on part 2. A live Undo and repeat restored the hold. [Compact and wide checks](angle_footprint_checks.blood) also exercise the image bounds and button target. Human comparison with Bambu Studio remains open.
 
 Build 243 adds **Check all** beside **Keep current angle** in the left sidebar. Start with a missing-tip warning in **Slicing Result**. Choose **Wider angles**, then **Check all**. The sidebar shows the part, current row, progress and who started the work. Zoom while it runs and use **Cancel comparison** at the top right. Retry and look for **Apply** only on available rows. The original plate stays visible until you choose one. The [mixed-plate test](validation/everyday218/angles.blood) holds export for the short part at layer 39 even with toolpaths on all 400 plate layers.
 

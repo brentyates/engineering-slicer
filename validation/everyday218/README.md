@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 253 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 254 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v27`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twelve fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v28`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twelve fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -150,7 +150,7 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening nineteen isolated native windows in sequence with the compiled slicer from Build 253 or later.
+On a logged-in Mac, opt in to opening nineteen isolated native windows in sequence with the compiled slicer from Build 254 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
@@ -311,6 +311,8 @@ The reviewed preview must accept `layer-view` with `range=5,10` in one window re
 The [native angle case](angles.blood) opens an upright tapered wedge beside the taller post. The post reaches layer 400. The wedge ends at layer 39 with a skipped top cut on layer 40. The CLI and native checks must still hold the entire plate and focus the wedge. The runner requires a refusal from checked packaging and verifies that it wrote no file.
 
 **Wider angles** screens 20 rotations for the wedge. The runner cancels **Check all**, verifies the candidate list is untouched and retries. Both 90° turns about X must reproduce their independent CLI programs. The original held preview stays on layer 39 throughout. Applying the positive turn requires one edit. Slice and check must reproduce the program from the trial. Undo and a fresh check must restore the original input, program and hold. See `angles` on **native mixed plate angle trials**.
+
+Compare `angles.current_contact` with `angles.candidate_contacts` in rotation order. At Z 0.10 mm the upright wedge has a 379.20 mm² rectangular section. Both turns produce a 96.00 mm² triangle. The 256.00 mm² post is measured separately. The runner checks the wedge's planned model area, missing and excess areas, patch count, smallest patch and sampling pitch against each independent CLI check. Screening and cancellation must leave the candidate measurements empty. Applying a turn and undoing must clear the trials and reproduce the respective first-layer measurements after slicing. These estimates describe planned model beads. They do not predict adhesion.
 
 ### Revise one part of a mixed plate
 

@@ -1,10 +1,46 @@
 namespace everyday_acceptance
 
 @derive(std.Json)
+struct TrialContact {
+    part:u64,pitch_mm:f64,source_mm2:f64,model_mm2:f64,missing_mm2:f64,excess_mm2:f64,patches:u64,smallest_mm2:f64
+}
+
+fn trial_contact(v:std.json.Value) -> TrialContact {
+    TrialContact{part:count(v,"part"),pitch_mm:measure(v,"pitch_mm"),source_mm2:measure(v,"source_mm2"),
+        model_mm2:measure(v,"model_mm2"),missing_mm2:measure(v,"missing_mm2"),excess_mm2:measure(v,"excess_mm2"),
+        patches:count(v,"patches"),smallest_mm2:measure(v,"smallest_mm2")}
+}
+
+// The upright Z=0.1 cut spans 23.7 × 16 mm. Both X turns place
+// a 24 × 8 mm triangle on the bed. Exclude the 16 × 16 mm post.
+fn wedge_contact(v:std.json.Value,turned:bool) -> Option<TrialContact> {
+    let rows=field(field(v,"outline"),"contacts")
+    if rows.len()!=2 {return .None}
+    let first=rows.at(0) ?? .Null
+    let post=rows.at(1) ?? .Null
+    let c=trial_contact(first)
+    let area=if turned {96.0f64} else {379.2}
+    if !yes(first,"complete") || !yes(post,"complete") || count(post,"part")!=2 ||
+        (measure(post,"source_mm2")-256.0).abs()>1e-6 || c.part!=1 || c.pitch_mm!=0.04 ||
+        (c.source_mm2-area).abs()>1e-6 || c.patches!=1 || c.model_mm2<=0.0 ||
+        (c.smallest_mm2-c.model_mm2).abs()>1e-6 || c.missing_mm2<=0.0 || c.excess_mm2<0.0 ||
+        (c.source_mm2-c.missing_mm2+c.excess_mm2-c.model_mm2).abs()>1e-6 {return .None}
+    .Some(move c)
+}
+
+fn fresh_contact(page:std.json.Value,expected:TrialContact,turned:bool) -> bool {
+    let review=field(page,"angle_review")
+    let .Some(current)=wedge_contact(page,turned) else {return false}
+    std.json.encode(current)==std.json.encode(expected) && field(review,"part").as_u64()==.Some(0) &&
+        field(review,"candidates").encode()=="[]" && field(review,"current_contact").is_null()
+}
+
+@derive(std.Json)
 struct NativeAngles {
     input_sha256:str,held_program_sha256:str,tip_part:u64,tip_layer:u64,plate_layers:u64
     screen_job:u64,screened:u64,cancelled_job:u64,cancelled_ms:u64,completed_job:u64,completed_ms:u64
     rotations:Vec<str>,candidate_programs:Vec<str>,applied_rotation:str,applied_input_sha256:str
+    current_contact:TrialContact,candidate_contacts:Vec<TrialContact>
     restored_input_sha256:str,restored_program_sha256:str
 }
 
@@ -28,13 +64,16 @@ fn begin_angles(peer:NativePeer,base:std.json.Value,kind:str,n:u64) -> std.json.
     move reply
 }
 
-fn angle_rows(peer:NativePeer,v:std.json.Value) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+fn angle_rows(peer:NativePeer,v:std.json.Value,baseline:TrialContact) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
     let info=edit(peer,v,"inspect","1")
     let r=field(info,"angle_review")
     let tip=field(field(info,"tips"),"selected")
     if !yes(info,"ok") || count(info,"revision")!=count(v,"revision") || !kept_tip(v,field(info,"state")) ||
         !yes(r,"wide") || count(r,"part")!=1 || count(r,"tested")!=20 || count(tip,"skipped_layer")!=40 ||
         count(tip,"part")!=1 || count(tip,"last_layer")!=39 {return .Null}
+    let .Some(current)=wedge_contact(info,false) else {return .Null}
+    if std.json.encode(current)!=std.json.encode(baseline) ||
+        std.json.encode(trial_contact(field(r,"current_contact")))!=std.json.encode(baseline) {return .Null}
     field(r,"candidates")
 }
 
@@ -48,6 +87,8 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
     if cli.code!=1 || text(cli.value,"stage")!="narrow_tip" || count(cli.value,"narrow_tip_sections")!=1 ||
         count(cli.value,"tip_part")!=1 || count(cli.value,"tip_layer")!=39 || count(cli.value,"layers")!=400 ||
         count(cli.value,"scheduled_layers")!=400 || hash.len()!=64 || field(cli.value,"checked_export_available").as_bool()!=.Some(false) {return}
+    outcome.reason="The held plate did not separate the wedge and post contact measurements."
+    let .Some(baseline)=wedge_contact(cli.value,false) else {return}
     outcome.reason="Checked packaging did not refuse the mixed plate before writing a file."
     let archive=std.path.join(dir,"held.gcode.3mf")
     let refused=run(app,["package-checked",editable.clone(),"--plate","supertack","--expect-sha256",hash.clone(),"-o",archive.clone()])?
@@ -69,11 +110,14 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
     if first==0 {return}
     let shown=wait_job(peer,target,first)
     if !kept_tip(base,shown) || text(job(shown),"phase")!="completed" {return}
-    let rows=angle_rows(peer,shown)
+    outcome.reason="Screening did not keep the held wedge contact or published contact before checking the candidates."
+    let rows=angle_rows(peer,shown,baseline)
     if rows.len()!=2 {return}
     for i in 0..rows.len() {
         let r=rows.at(i) ?? .Null
-        if field(r,"attempted").as_bool()!=.Some(false) || yes(r,"available") || !text(r,"program_sha256").is_empty() {return}
+        let candidate=r.get("contact") ?? {return}
+        if field(r,"attempted").as_bool()!=.Some(false) || yes(r,"available") || !text(r,"program_sha256").is_empty() ||
+            !candidate.is_null() {return}
     }
 
     outcome.reason="Cancelling Check all replaced the preview or published partial angle results."
@@ -83,7 +127,7 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
     let cancel=edit(peer,pending,"compare-cancel")
     if !yes(cancel,"ok") || count(job(cancel),"id")!=second {return}
     let stopped=wait_job(peer,target,second)
-    if text(job(stopped),"phase")!="cancelled" || !kept_tip(base,stopped) || angle_rows(peer,stopped).encode()!=rows.encode() {return}
+    if text(job(stopped),"phase")!="cancelled" || !kept_tip(base,stopped) || angle_rows(peer,stopped,baseline).encode()!=rows.encode() {return}
 
     outcome.reason="Retrying Check all did not finish both trials on the original preview."
     let retry=begin_angles(peer,stopped,"check-angles",2)
@@ -91,8 +135,9 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
     if last<=second {return}
     let done=wait_job(peer,target,last)
     if !kept_tip(base,done) || text(job(done),"phase")!="completed" || count(job(done),"candidate")!=2 {return}
-    let results=angle_rows(peer,done)
+    let results=angle_rows(peer,done,baseline)
     if results.len()!=2 {return}
+    let contacts=Vec.new<TrialContact>()
     let controls=Vec.new<std.json.Value>()
     let rotations=Vec.new<str>()
     let programs=Vec.new<str>()
@@ -108,6 +153,10 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
         let check=run(app,["check-project",project,"--plate","supertack"])?
         let program=text(row,"program_sha256")
         if !ready(check) || !exact(check.value) || program!=text(check.value,"program_sha256") || program==hash {return}
+        outcome.reason="The $turn trial contact did not match the wedge in the separately checked project."
+        let .Some(contact)=wedge_contact(check.value,true) else {return}
+        if std.json.encode(trial_contact(field(row,"contact")))!=std.json.encode(contact) {return}
+        contacts.push(move contact)
         programs.push(move program)
         rotations.push(move turn)
         controls.push(move check.value)
@@ -120,7 +169,8 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
     if !yes(applied,"ok") || !unchecked(applied) || !yes(applied,"dirty") || count(applied,"undo")!=1 ||
         text(applied,"mode")!="prepare" || text(applied,"target")!=target || updated.len()!=64 || updated==text(base,"input_sha256") {return}
     let checked=replay_layers(peer,applied,400,mut outcome)
-    if !yes(inspect_cli_match(peer,checked,controls[0]),"ok") {return}
+    let active=inspect_cli_match(peer,checked,controls[0])
+    if !yes(active,"ok") || !fresh_contact(active,contacts[0],true) {return}
     outcome.reason="Undo and a fresh check did not restore the original wedge hold."
     let undo=edit(peer,checked,"undo")
     if !yes(undo,"ok") || !unchecked(undo) || text(undo,"target")!=target || text(undo,"mode")!="prepare" ||
@@ -128,13 +178,14 @@ fn check_native_angles(app:str,dir:str,editable:str,peer:NativePeer,initial:std.
         text(undo,"input_sha256")!=text(base,"input_sha256") || count(undo,"content_revision")!=count(base,"content_revision") {return}
     let restored=replay_layers(peer,undo,400,mut outcome)
     let page=edit(peer,restored,"inspect","1")
-    if !yes(page,"ok") || text(restored,"program_sha256")!=hash || text(restored,"review_status")!="blocked" ||
+    if !yes(page,"ok") || !fresh_contact(page,baseline,false) || text(restored,"program_sha256")!=hash || text(restored,"review_status")!="blocked" ||
         field(restored,"checked_export_available").as_bool()!=.Some(false) || field(page,"review").encode()!=field(cli.value,"review").encode() {return}
     outcome.program_sha256=programs[0].clone()
     outcome.angles=.Some(NativeAngles{input_sha256:text(base,"input_sha256"),held_program_sha256:move hash,tip_part:count(base,"selected"),
         tip_layer:count(base,"layer"),plate_layers:count(base,"layers"),screen_job:first,screened:count(job(shown),"candidates"),
         cancelled_job:second,cancelled_ms:count(job(stopped),"elapsed_ms"),completed_job:last,completed_ms:count(job(done),"elapsed_ms"),
         applied_rotation:rotations[0].clone(),applied_input_sha256:move updated,rotations:move rotations,candidate_programs:move programs,
+        current_contact:move baseline,candidate_contacts:move contacts,
         restored_input_sha256:text(restored,"input_sha256"),restored_program_sha256:text(restored,"program_sha256")})
     outcome.status="passed"
     outcome.reason=""

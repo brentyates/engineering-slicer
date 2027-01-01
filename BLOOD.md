@@ -641,3 +641,25 @@ On the [five private workspaces from Build 252](#build-252-studio-workspace-conv
 Single observations of `check-project` for that plate with `BLOOD_THREADS` set to 1, 4 and 8 took 4.456, 2.026 and 1.665 seconds during other validation work. All three digests matched. These observations establish repeatability only. For a controlled comparison, use the same saved plate and profile, repeat each width on an idle host and record the median and range.
 
 The uncached Blood native suite passed 1,232 tests in 48.27 seconds. All 30 cases of [everyday218/v27](validation/everyday218/README.md), 25 verifier tests and 31 local kit checks passed. No printer was contacted.
+
+## Build 254 bed contact before rotation
+
+The [angle worker](angle_worker.blood) captures the selected part's measured first layer from the current plate. Each trial reuses its own sliced paths. The quick geometric screen still checks only the two end cuts. A [thumbnail](angle_map.blood) uses model strokes, arcs and difference bands in the same XY frame as Coverage. Each rotation gets the same physical scale around the placement center. Incomplete maps and clipped bounds suppress the image. Measurements can remain available when a map exceeds the retention budget.
+
+Trial images use at most 8 × 320 × 200 × 4 bytes per set (1.95 MiB). A check snapshot copies previously checked rows and images. The [window](angle_footprint.blood) reuses up to nine host image slots. This is a buffer count. Total process memory, temporary copies and upload latency remain unmeasured. The Blood compiler rejected moving a pixel buffer into the read-only image API. Passing it by view avoided an extra explicit clone on upload.
+
+The [mixed wedge acceptance case](validation/everyday218/angles.blood) compares all eight fields of the selected part with independent CLI checks, including cancellation, retry, Apply and Undo. The current 365.85 mm² became 87.45 mm² at either 90° rotation around X. The adjacent 400-layer post stayed out of that calculation. A [second-part test](angle_contact_checks.blood) also reproduces every trial pixel after applying and slicing.
+
+Two private two-part variants gave the same results. The original stopped at layer 97 with a missing tip. The selected part had two narrow patches. Of four wider candidates, only X 90° passed the offline checks. The other three had unresolved wall clearance on 21, 2 and 3 layers.
+
+| Selected part | Current | X 90° |
+|---|---:|---:|
+| First cut sampled area (mm²) | 8.27 | 45.02 |
+| Planned model contact (mm²) | 7.98 | 38.62 |
+| Uncovered area (mm²) | 0.29 | 6.40 |
+| Source coverage | 96.52% | 85.78% |
+| Connected patches | 2 | 1 |
+
+The applied candidate matched both CLI programs and all measured contact fields. It still reported a 46.262 mm isolated span on layer 21 and four skipped loops starting on layer 36. Undo restored the original program and hold. First-layer coverage does not establish physical adhesion, opening dimensions or print readiness.
+
+With four workers and local profiles the uncached native suite passed 1,237 tests in 91.58 seconds during concurrent checks. All 30 cases of [everyday218/v28](validation/everyday218/README.md), 25 verifier tests and 31 local kit checks passed. No printer was contacted.
