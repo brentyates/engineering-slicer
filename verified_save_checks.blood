@@ -1,0 +1,141 @@
+namespace engineering_slicer
+
+test "editable save validates before replacing and only marks a published edit saved" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("editable-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=tmp.path()
+        let path=std.path.join(root,"editable.3mf")
+        let model="examples/step.obj"
+        let s=Workbench{d:workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert cut_part(mut s.d,"both-upper,6")?
+        s.dirty=true
+        save_window_file(mut s,"save",path)?
+        assert s.saved_step==s.d.mark.number && !s.dirty && s.project_name=="editable.3mf"
+        let original=std.sys.Fs.read(path)?
+        let bad:Option<EditableSave>=try write_editable_save(path,[0u8,1,2,3])
+        assert bad.is_none() && std.sys.Fs.read(path)?==original && std.sys.Fs.list(root)?.len()==1
+
+        assert transform_part(mut s.d,"x=92,y=110")?
+        s.dirty=true
+        let mark=s.saved_step
+        let dir=std.path.join(root,"blocked.3mf")
+        std.sys.Fs.create_dir(dir)?
+        let blocked:Option<()>=try save_window_file(mut s,"save",dir)
+        assert blocked.is_none() && s.dirty && s.saved_step==mark && std.sys.Fs.read(path)?==original
+
+        save_window_file(mut s,"save",path)?
+        let saved=std.sys.Fs.read(path)?
+        assert saved!=original && s.saved_step==s.d.mark.number && !s.dirty
+        assert s.project_path==path && s.project_sha256==hex_digest(std.crypto.sha256(saved))
+        let digest=s.project_sha256.clone()
+        assert transform_part(mut s.d,"x=96,y=112")?
+        s.dirty=true
+        std.sys.Fs.write_atomic(path,original)?
+        save_window_file(mut s,"save",path)?
+        assert s.dirty && s.project_sha256==digest && s.notice.contains("Save As") && std.sys.Fs.read(path)?==original
+        let other=std.path.join(root,"elsewhere.3mf")
+        save_window_file(mut s,"save",other)?
+        assert !s.dirty && s.project_path==other && std.sys.Fs.read(path)?==original
+        load_document(mut s.d,Upload{name:"editable.3mf",bytes:move saved},false,false,false)?
+        assert s.d.plan.parts.len()==2 && s.d.plan.parts[0].center_x==92.0 && s.d.plan.parts[0].center_y==110.0
+        assert s.d.plan.parts[1].axis==1
+    }
+}
+
+test "editable save on a full disk leaves the verified destination intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/step.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?
+        let original=model_archive(d.board,d.plan,d.job)?
+        assert cut_part(mut d,"both-upper,6")?
+        let next=model_archive(d.board,d.plan,d.job)?
+        provide {std.sim.SimDisk(),std.sys.SimFs} {
+            let path="/editable.3mf"
+            assert write_editable_save(path,original)? is .Durable
+            std.sim.Disk.faults(std.sim.SimFsFaults{eio_at:0,space:original.len()+8})
+            let saved:Option<EditableSave>=try write_editable_save(path,next)
+            assert saved.is_none() && std.sys.Fs.read(path)?==original && std.sys.Fs.list("/")?.len()==1
+            std.sim.Disk.crash(0)
+            assert std.sys.Fs.read(path)?==original
+        }
+    }
+}
+
+test "editable save survives an interrupted replacement with a complete archive" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/step.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?
+        let original=model_archive(d.board,d.plan,d.job)?
+        assert cut_part(mut d,"both-upper,6")?
+        let next=model_archive(d.board,d.plan,d.job)?
+        provide {std.sim.SimDisk(),std.sys.SimFs} {
+            let path="/editable.3mf"
+            assert write_editable_save(path,original)? is .Durable
+            let _=std.sim.Disk.run(.Cut{at:0,before:false})?
+            assert write_editable_save(path,next)? is .Durable
+            let .Cut{edges,hit:_}=std.sim.Disk.run(.CutState)? else {fail std.Malformed{at:0}}
+            assert edges>=3
+            for edge in 1..=edges {
+                for before in [true,false] {
+                    let _=std.sim.Disk.run(.Reset)?
+                    assert write_editable_save(path,original)? is .Durable
+                    let _=std.sim.Disk.run(.Cut{at:edge,before})?
+                    let _:Option<EditableSave>=try write_editable_save(path,next)
+                    let .Cut{edges:_,hit}=std.sim.Disk.run(.CutState)? else {fail std.Malformed{at:0}}
+                    assert hit
+                    let _=std.sim.Disk.run(.CutCrash{seed:edge})?
+                    let disk=std.sys.Fs.read(path)?
+                    assert disk==original || disk==next
+                }
+            }
+        }
+    }
+}
+
+test "opened editable projects retain a private receipt until replaced or saved elsewhere" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("open-receipt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project=std.path.join(tmp.path(),"working.3mf")
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+        std.sys.Fs.write_atomic(project,original)?
+        load_file(mut s,project,false,false)?
+        let digest=hex_digest(std.crypto.sha256(original))
+        assert s.project_path==project && s.project_sha256==digest
+        let info=inspect_live(s,1)
+        assert !info.contains(tmp.path()) && !info.contains(digest)
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        let edit=s.d.mark.number
+        std.sys.Fs.remove(project)?
+        save_window_file(mut s,"save",project)?
+        assert !std.sys.Fs.exists(project)? && s.dirty && s.d.mark.number==edit && s.notice.contains("Save As")
+        let recovered=std.path.join(tmp.path(),"recovered.3mf")
+        save_window_file(mut s,"save",recovered)?
+        assert !s.dirty && s.project_path==recovered
+        load_file(mut s,f,false,false)?
+        assert s.project_path.is_empty() && s.project_sha256.is_empty()
+    }
+}
+
+test "editable save with a non-writable directory keeps the dirty revision" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("save-denied")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(tmp.path(),"read-only")
+        std.sys.Fs.create_dir_mode(dir,320u32)?
+        let model="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"increase",value:"walls"},false)?
+        let saved:Option<()>=try save_window_file(mut s,"save",std.path.join(dir,"test.3mf"))
+        // Privileged hosts can bypass ordinary POSIX write permission.
+        if saved.is_some() {
+            assert !s.dirty && std.sys.Fs.exists(std.path.join(dir,"test.3mf"))?
+        } else {
+            assert s.dirty && s.saved_step==0 && s.project_path.is_empty() && std.sys.Fs.list(dir)?.is_empty()
+            std.sys.Stdio.eprintln("Permission denial preserved the unsaved edit.")
+        }
+    }
+}

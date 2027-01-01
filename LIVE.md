@@ -10,15 +10,32 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find orientation
 ```
 
-Use the revision in each reply for the next edit. For example, on a fresh coupon at revision 1, the following sequence changes the walls and shows layer 21. Stop if a command fails or the revision differs.
+## Bind a command to the intended plate
+
+Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window and one editable plate per document.
+
+* `target` is the opaque address of the open plate. Copy it exactly. `session_id` changes on launch, `document_id` changes on open and `plate_id` identifies the current plate. Reopening the same file creates a different target.
+* `revision` changes on interactions including camera gestures and selection. Use the latest reply for the next step. Stop and inspect on any conflict. Never automatically retarget a queued edit.
+* `content_revision` is the document's undo step. `input_sha256` fingerprints active meshes, instance placements, process settings and effective slice overrides. It excludes the view and inactive undo assets. Undo may restore an earlier fingerprint. These fields do not authorize a command or identify a checked printer program.
+* Read-only `status` and `inspect` need no target. Supply both fields for consistent paging. `find` searches local commands without connecting. Read `can_*`, pending states and selection in inspection to check availability. Pause denies live access.
+
+Use `live ACTION VALUE REVISION TARGET` for every action that touches the window. Pass an empty value where needed. This example starts on an unedited sample coupon. Each following command depends on the previous reply.
 
 ```sh
-build/engineering-slicer live set walls=3 1
-build/engineering-slicer live slice '' 2
-build/engineering-slicer live layer 21 3
+set -e
+app=build/engineering-slicer
+state=$("$app" live status)
+target=$(printf '%s' "$state" | jq -er 'select(.protocol==2 and .model=="coupon.stl" and .revision==1 and (.dirty|not)) | .target')
+state=$("$app" live set walls=3 1 "$target")
+revision=$(printf '%s' "$state" | jq -er .revision)
+state=$("$app" live slice '' "$revision" "$target")
+revision=$(printf '%s' "$state" | jq -er .revision)
+"$app" live layer 21 "$revision" "$target"
 ```
 
-The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for every agent edit. Placement and object process changes require it, including through the CLI. On a conflict, read status again and reconsider the change. Check the actual returned values. A processed request does not imply that project checks passed.
+For a restart check, copy the target at revision 1, close the clean window, then reopen the same file. An edit with the old target and revision 1 must fail. Read status and confirm the new session is still clean at revision 1. Repeat after opening the same file in that window, using its new revision with the prior target. Confirm both attempts leave the timeline unchanged.
+
+A processed request does not imply that project checks passed.
 
 | Action | Value or behavior |
 |---|---|
@@ -184,13 +201,13 @@ Use `live-mcp` for the visible document. The stdio adapter provides four tools.
 
 * `slicer_find_commands` searches by words, for example `{"query":"orientation"}`. The empty query returns all actions accepted by `slicer_live`.
 * `slicer_inspect` accepts `{}` or a page and revision. Each page contains up to 32 entries each for objects, openings, outline locations and wall comparison warnings. Check `more` before continuing and keep the revision fixed between pages. Opening IDs are one-based positions across all pages.
-* `slicer_batch` runs 1–12 steps on the visible document. Each step checks the preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
-* `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3}` using the actual returned revision. The adapter requires a revision for every change. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
+* `slicer_batch` runs 1–12 steps on the visible document. Each step checks the original target and preceding revision, so a manual edit stops the sequence. Earlier successful steps remain. Read `completed`, `failed_step` and fresh status after a failure. Check results are evidence for review. A completed check can have warnings or withhold export.
+* `slicer_live` runs a single action. Call it with `{"action":"status"}`, then for example `{"action":"layer","value":"21","revision":3,"target":"0123456789abcdef0123456789abcdef.1.1"}` using the actual returned revision and target. It has no file, print or quit command. Use the existing `mcp --root /absolute/models` for independent headless analysis.
 
-For a fresh sample at revision 1, this batch displays the checked slice and compares all six axes.
+For a fresh sample at revision 1, substitute the target returned by status. This batch checks the slice and compares all six axes.
 
 ```json
-{"revision":1,"steps":[{"action":"slice"},{"action":"check-project"},{"action":"compare-axes"}]}
+{"revision":1,"target":"0123456789abcdef0123456789abcdef.1.1","steps":[{"action":"slice"},{"action":"check-project"},{"action":"compare-axes"}]}
 ```
 
 Read `slicer_inspect` again before selecting an axis. Check each candidate's warning and the suggested axis. No suggestion means that no orientation cleared the review. A successful replay can still flag unsupported wall paths. Check `review_warning`, `walls`, `openings` and `export_note`. All opening sizes describe computed paths. They do not establish physical fit.

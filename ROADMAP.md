@@ -50,19 +50,19 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Document identity and immutable job inputs (A1, D1) | A restarted window at the same revision rejects an old client's edit. Orbit never changes the geometry fingerprint. |
-| 2 | Background slicing and cancellation (A2–A3) | Orbit and cancel a complex slice. Change the wall count while another slice runs. The old result cannot replace the new view. |
-| 3 | Recovery and verified saves (A4–A5) | Kill an isolated test session after replace and split. Recover both edits, keep the last saved file byte-identical and undo the last edit. |
-| 4 | Public end-to-end fixtures and timings (E1, K1, L1) | One Blood-driven run records a passing rail, a held wedge, a mixed plate and an interrupted job with explicit reasons for every skipped check. |
+| 1 | Native slice worker (A2) | Move the expensive slice off the window thread. Orbit and zoom remain responsive. Install a successful result only for the correct target and slice inputs. |
+| 2 | Cancellation, shutdown and supersession (A3) | Cancel one job, edit the plate during the next and close during a third. No obsolete preview, lost user edit or leaked worker. |
+| 3 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
+| 4 | Interruption and public coverage (E1, K1, L1) | Replace the explicit interruption skip in the [public runner](validation/everyday218/README.md) with measured cancellation, stale-reply and successful retry evidence. |
 
-Integrate document identity first. Test native interaction and headless replay against the same inputs before taking on the next batch. Follow with the import report, a unified review queue and the first complete Gate 1 run. These priorities should change if a data-loss or incorrect-output defect appears.
+Build 218 established the [live document binding](LIVE.md#bind-a-command-to-the-intended-plate), verified staged saves and the first public runner. Integrate the slice worker before expanding to check, compare and import. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
 
 ## A · A Mac app that can own real work
 
-- [ ] **A1** Give each session, document, plate and content revision a stable identity. Separate camera/selection changes from changes that invalidate a slice. Demonstrate both cases.
+- [x] **A1** Give each session, document, plate and content revision a stable identity. Separate camera/selection changes from changes that invalidate a slice. Demonstrate both cases. [Build 218 evidence](BLOOD.md#build-218-document-identity-and-save-integrity)
 - [ ] **A2** Run slicing, comparison, checking and large imports on snapshots. Show the stage, elapsed time, progress where measurable and the inputs in use. Keep orbit, zoom and Pause available.
 - [ ] **A3** Cancel at safe boundaries. Discard stale completions, partial files and orphaned work. Run repeated cancel, retry, supersede, close and reopen sequences without losing the last usable result.
-- [ ] **A4** Save atomically with archive readback, overwrite confirmation, Save As and external-change detection. Simulate a full disk, denied write, interrupted replacement and corrupted file.
+- [ ] **A4** Save atomically with archive readback, overwrite confirmation, Save As and external-change detection. Simulate a full disk, denied write, interrupted replacement and corrupted file. [Build 218 file tests](verified_save_checks.blood) passed. Manual save panel verification remains.
 - [ ] **A5** Recover unsaved revisions after a crash. Offer restore, inspect or discard. Keep recovery local, bounded and separate from the saved file. Test linked assets, undo and recovery version migration.
 - [ ] **A6** Support Finder open, drag and drop, recent projects, missing references and an empty plate. Open documents with spaces and non-ASCII names from a fresh account.
 - [ ] **A7** Make the main operations discoverable with Mac menus, shortcuts, focus order, accessible names, readable units and errors beside fields. Test compact and Retina windows, keyboard-only use and high contrast.
@@ -101,7 +101,7 @@ Integrate document identity first. Test native interaction and headless replay a
 
 ## D · Native shared control for people and agents
 
-- [ ] **D1** Discover active sessions and capabilities. Require the intended session, document and fresh revision for edits. Reject replay to another window even when numeric revisions match.
+- [x] **D1** Discover active sessions and capabilities. Require the intended session, document and fresh revision for edits. Reject replay to another window even when numeric revisions match. [Build 218 single-window scope](BLOOD.md#build-218-document-identity-and-save-integrity)
 - [ ] **D2** Use one typed command model for native actions, CLI and MCP. Report available operations, parameter domains, units, reasons for disabled actions, result types and version. Test examples against the actual parser.
 - [ ] **D3** Ground references in persistent IDs for components, instances, faces, openings, plate regions and deposits. Support selecting by click or by agent. Flag ambiguous or obsolete IDs after replacement.
 - [ ] **D4** Let the agent propose a named set of edits with a preview, geometry and setting differences, warnings and cost. The user can inspect, revise, accept or decline while keeping the original intact.

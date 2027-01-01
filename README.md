@@ -38,7 +38,7 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 
 ## Protect your work
 
-Use **History** to review both human and AI edits and restore an earlier step. Moving back leaves later steps available for redo until the next edit. The app retains up to 48 transitions in memory. **⌘Z** undoes and **⇧⌘Z** redoes. Use **⌘O** to open and **⌘S** to choose a project destination. A normal window close or Quit prompts to save, discard or cancel when the plate has unsaved edits. Only a verified project save marks a new clean step. Exporting a printer file leaves the project state alone. Save before force quitting or switching builds.
+Use **History** to review both human and AI edits and restore an earlier step. Moving back leaves later steps available for redo until the next edit. The app retains up to 48 transitions in memory. **⌘Z** undoes and **⇧⌘Z** redoes. Use **⌘O** to open and **⌘S** to choose a project destination. A normal window close or Quit prompts to save, discard or cancel when the plate has unsaved edits. The app reopens a staged editable archive before replacing the destination. If the project changed externally, pick another name in the save dialog. Only a verified project save marks a new clean step. Exporting a printer file leaves the project state alone. Save before force quitting or switching builds.
 
 ## Prepare several parts
 
@@ -84,10 +84,11 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find object-process
 ```
 
-Connect a stdio client to `build/engineering-slicer live-mcp` for the current window. **Pause** stops live control. For an independent headless session use `build/engineering-slicer mcp --root "$PWD/examples"`. Read [live control and MCP](LIVE.md) before editing a document. Only give file access to trusted clients. A client may send tool results to its own model provider.
+Live protocol 2 requires the current window’s `target` and `revision` for every change. A restarted window or reopened project has a new target. Upgrade the live client and app together. Connect a stdio client to `build/engineering-slicer live-mcp` for the current window. **Pause** stops live control. For an independent headless session use `build/engineering-slicer mcp --root "$PWD/examples"`. Read [live control and MCP](LIVE.md) before editing a document. Only give file access to trusted clients. A client may send tool results to its own model provider.
 
 ## Evidence and limitations
 
+* [Everyday acceptance checks](validation/everyday218/README.md) exercise a split rail, a held wedge and a mixed plate using public fixtures. [Live identity](LIVE.md#bind-a-command-to-the-intended-plate) covers restart and reopen behavior.
 * [Two identical rails with different settings](validation/process207/README.md) illustrates shared document edits, undo, estimated material and program replay.
 * [Fixed placement and Bambu Studio](validation/plate206/README.md) reports independent comparisons. Both slicers can flag or produce geometry that deserves further inspection. This project has no general byte-parity claim.
 * [Blood evaluation](BLOOD.md) describes testing and timings. [Algorithm references](UPSTREAM.md) trace the Studio source used in the work.
