@@ -25,6 +25,11 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | status | Read the current state without changing the revision |
 | inspect | Optional page number starting at 1. Shows object dimensions, estimated material and time, review findings, openings and any orientation comparison. |
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
+| history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |
+| auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Skirts or brims can require larger gaps. |
+| adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
+| fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
+| peak-move | In Preview, choose `speed` or `flow`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
 | compare-axes | Estimate six orientations for one eligible X1C part while keeping the current slice and review. |
 | apply-axis | Supply z, -z, x, -x, y or -y after comparing. Applies the estimate, slices and rechecks. If axes_apply_limits is true, the comparison includes flow and wipe limits. |
 | open, add | Local CLI only. Pass a file path. Open refuses to replace unsaved edits. Studio multi-plate choice stays with the user. |
@@ -78,12 +83,30 @@ After a manual export or verification, `slicer_inspect` and `live inspect` show 
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, transform, place, object-process, grid, clone-near, layout, shift-inside and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
 build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" --measure-paths true
 ```
+
+## Arrange and check a mixed plate
+
+Use a new temporary directory for the editable project. This exercise needs the local X1C profiles.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+steps='[{"action":"fit-adhesion","value":"brim=none,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off"},{"action":"select","value":"2"},{"action":"object-process","value":"walls=4,infill=30"}]'
+"$app" export examples/bolt-rail.obj --machine x1c --orientation z --add examples/coupon.stl --add examples/Post.obj --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" -o "$out/mixed.3mf"
+"$app" check-project "$out/mixed.3mf" --plate supertack
+```
+
+For headless MCP `plan`, use the same model, `add` array and `plate_actions`. Set `compare_process` to `walls=3` to inspect the original program in `comparison_process.baseline`. For the native window, open the editable project, then slice, check, choose layer 1 and press **Peak flow**. The marker and filtered extrema cover the entire selected layer independent of the scrubber. Travel moves and tower paths are excluded.
+
+Adhesion dimensions use mm. Brim choices are `none`, `auto` and `outer`. Outer requires a convex contact outline, supports off and a width of at least 1 mm. The maximum width is 30 mm. Gap is 0–3 mm. Skirts accept 0–10 loops at a distance of 0–20 mm. Initial speed is 5–50 mm/s and initial fill is 5–105 mm/s. The standard support switch takes `on` or `off`.
+
+The live `timeline` lists retained plate steps, the current number and the last clean step. Creating an edit from an older step drops the redo branch. The latest window `revision` is still required after a jump. History is local to the open document. A saved 3MF stores the current plate. The live interface cannot confirm closing, save files or discard the document.
 
 ## Compare process settings
 

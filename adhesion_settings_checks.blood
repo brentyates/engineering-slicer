@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+test "adhesion accepts only bounded everyday settings and compatible brim choices" {
+    for value in ["","brim=anchor","brim=auto,brim=none","skirts=1,","gap=0.2,gap=0.1","width=-1",
+        "width=31","gap=3.1","gap=NaN","skirts=11","skirts=1.5","distance=-1","distance=21",
+        "first-speed=4","first-speed=51","first-fill=106","first-fill=0","support-speed=100",
+        "supports=true","brim=outer,supports=on","brim=outer,width=0.5","output=file","flow=20"] {
+        assert !valid_adhesion(value)
+    }
+    for value in ["brim=auto","brim=outer,width=1","brim=none,supports=on","skirts=0,distance=0",
+        "first-speed=5,first-fill=105","width=30,gap=3,skirts=10,distance=20"] {
+        assert valid_adhesion(value)
+    }
+}
+
+test "one adhesion edit keeps local settings and absolute placements across a change in row spacing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let edits=r#"[{"part":1,"rotate":0,"scale":1,"x":-41.75,"y":-22.25},{"part":2,"rotate":0,"scale":1,"x":30.25,"y":5.75}]"#
+        let local=r#"[{"part":2,"walls":4,"density":0.325}]"#
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","2","--orientation","z","--plate","supertack",
+            "--edits",edits,"--overrides",local,"--limit-flow","true","--limit-wipes","true"])?)?
+        let prior=std.json.encode(d.job)
+        let centers=d.plan.parts.clone()
+        assert set_adhesion(mut d,"brim=none,skirts=2,distance=4,first-speed=30,first-fill=45,supports=on")?
+        assert d.undo.len()==1 && d.job.support && d.job.limit_flow && d.job.limit_wipes
+        assert d.job.brim_type=="no_brim" && d.job.skirts==2 && d.job.skirt_distance==4.0
+        assert !set_adhesion(mut d,"brim=outer")? && !set_adhesion(mut d,"supports=on")?
+        assert d.board.items[1].walls==4 && d.board.items[1].density==0.325
+        for k in 0..centers.len() {
+            assert (centers[k].center_x-d.plan.parts[k].center_x).abs()<0.000001
+            assert (centers[k].center_y-d.plan.parts[k].center_y).abs()<0.000001
+        }
+        let o=arguments(["plan",path.clone()])?
+        project_settings(mut o,d.job)?
+        let restored=to_job(o,"plan","balanced")?
+        assert std.json.encode(adhesion_settings(restored))==std.json.encode(adhesion_settings(d.job))
+        history(mut d,true)?
+        assert d.undo.is_empty() && std.json.encode(d.job)==prior
+        d.job.experimental=true
+        assert !set_adhesion(mut d,"skirts=2")? && d.undo.is_empty()
+    }
+}
+
+test "headless adhesion applies the plate choice and ordinary supports generate toolpaths" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let actions=r#"[{"action":"adhesion","value":"brim=none,supports=on,first-speed=35"}]"#
+        let o=arguments(["plan",path.clone(),"--machine","x1c","--plate","supertack","--orientation","z","--plate-actions",actions])?
+        let report=execute("plan",o,"")?
+        assert report.settings.support && report.settings.initial_speed==35.0 && report.settings.brim_type=="no_brim"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        assert set_adhesion(mut d,"brim=none,supports=on,first-speed=35")?
+        slice_plate(mut d)?
+        assert d.stats.support_layers>0 && d.stats.support_mm3>0.0
+    }
+}
+
+test "a revision-bound adhesion change reaches the checked X1C first layer and undoes as one edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        let original=std.json.encode(s.d.job)
+        let a=LiveAction{action:"adhesion",revision:s.revision,value:"brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off"}
+        assert desktop_action(mut s,a,true)? && !desktop_action(mut s,a,true)?
+        assert s.dirty && s.d.undo.len()==1 && !s.d.preview
+        assert s.d.job.brim_type=="outer_only" && s.d.job.brim_width==4.0 && s.d.job.brim_object_gap==0.15
+        assert !set_adhesion(mut s.d,"supports=on")?
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+            assert s.d.stats.brim_loops>0
+            let box=x1c_bounds(s.d.plan,s.d.job)?
+            let p=s.d.plan.parts[0]
+            let edge=p.brim_extent+3.5
+            assert p.brim_extent>3.0 && (box[2]-p.size.x-2.0*edge).abs()<1e-6
+            assert (box[3]-p.size.y-2.0*edge).abs()<1e-6
+            assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+            assert s.d.project_check.passed && s.d.project_check.checked_export_available
+            let code=checked_plate(preview_archive(s.d,x1c_scripts()?)?)?
+            assert hex_digest(std.crypto.sha256(code))==s.d.project_check.program_sha256
+            let spans=layer_spans(code.view_of())
+            assert !spans.is_empty()
+            for word in ["Skirt","Brim","G1 F2100","G1 F3000"] {
+                assert std.bytes.find(code.view_of(),spans[0].begin,spans[0].end,word)<spans[0].end
+            }
+        }
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert s.d.undo.is_empty() && std.json.encode(s.d.job)==original && !s.d.preview
+    }
+}
+
+test "fit adhesion offers one confirmed move without rotating or losing the original plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--add","examples/coupon.stl","--add","examples/Post.obj",
+            "--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        let value="brim=none,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off"
+        let action=LiveAction{action:"adhesion",value:value.clone()}
+        let prior=model_archive(s.d.board,s.d.plan,s.d.job)?
+        window_command(mut s,action)
+        assert s.confirm=="fit-adhesion" && !s.dirty && s.d.undo.is_empty() && s.d.job.skirts==0
+        assert !desktop_action(mut s,LiveAction{action:"fit-adhesion",value:value.clone(),revision:s.revision},true)?
+        window_command(mut s,LiveAction{action:"cancel"})
+        assert s.pending_adhesion.is_empty() && s.confirm.is_empty() && s.d.undo.is_empty()
+        window_command(mut s,action)
+        window_command(mut s,LiveAction{action:"confirm"})
+        assert s.dirty && s.d.job.skirts==1 && s.d.job.initial_speed==35.0 && s.d.undo.len()==1
+        assert s.confirm.is_empty() && s.pending_adhesion.is_empty() && plate_clearance(s.d).inside
+        for p in s.d.plan.parts {assert p.item.turns==0}
+        let proposed=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert !s.dirty && prior==model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert desktop_action(mut s,LiveAction{action:"fit-adhesion",value:value.clone(),revision:s.revision},true)?
+        assert proposed==model_archive(s.d.board,s.d.plan,s.d.job)?
+    }
+}

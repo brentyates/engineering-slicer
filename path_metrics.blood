@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+// Nominal path rates after layer cooling. These are the preview colors,
+// independent of acceleration, firmware behavior and package adjustments.
+@derive(Copy,std.Json)
+struct PathReading { speed_mm_s:f64=0.0, flow_mm3_s:f64=0.0 }
+
+@derive(Copy,std.Json)
+struct PathMetrics {
+    deposits:u64=0
+    speed_min_mm_s:f64=0.0, speed_max_mm_s:f64=0.0, speed_move:u64=0
+    flow_min_mm3_s:f64=0.0, flow_max_mm3_s:f64=0.0, flow_move:u64=0
+    speed_limit_mm_s:f64=0.0, flow_limit_mm3_s:f64=0.0
+    selected_move:u64=0, selected:PathReading=PathReading{}
+}
+
+fn path_reading(d:Desk,obj:Layer,line:Stroke) -> PathReading {
+    let rate=wall_rate(d.job,line,d.current,layer_h(d.plan,d.current),d.plan.parts[obj.part].layers,obj.solid_width)
+    let cap=d.layers[d.current].cooling_feed
+    let feed=if cap==0 || line.fixed_speed || locked_roof(line,d.job) {rate.feed} else {std.num.min(rate.feed,cap)}
+    let speed=feed.to_f64()/60.0
+    let area=rate.area
+    if line.pin_diameter>0.0 {
+        let factor=line.pin_diameter/0.40
+        area*=factor*factor
+    }
+    PathReading{speed_mm_s:speed,flow_mm3_s:area*speed}
+}
+
+// Filter the whole plane, independent of the scrubber. Keep the scale
+// stable as features are hidden. The tower has no seekable move ordinal.
+fn path_metrics(d:Desk) -> PathMetrics {
+    let m=PathMetrics{}
+    if !d.preview || d.current>=d.layers.len() {return m}
+    m.speed_limit_mm_s=0.1
+    m.flow_limit_mm3_s=d.job.flow
+    if d.current<d.plan.tools.tower.layers {
+        m.speed_limit_mm_s=m.speed_limit_mm_s.max(tower_speed(d.job,d.plan.tools.tower,d.current))
+    }
+    let n=0u64
+    for obj in d.layers[d.current].objects {
+        let included=visible_instance(d,obj.part)
+        for line in obj.lines {
+            if line.dry {continue}
+            n+=1
+            let r=path_reading(d,obj,line)
+            m.speed_limit_mm_s=m.speed_limit_mm_s.max(r.speed_mm_s)
+            if n==d.cursor.number {m.selected_move=n;m.selected=r}
+            if !included || !path_enabled(d.visibility,line.kind) {continue}
+            if m.deposits==0 || r.speed_mm_s<m.speed_min_mm_s {m.speed_min_mm_s=r.speed_mm_s}
+            if m.deposits==0 || r.flow_mm3_s<m.flow_min_mm3_s {m.flow_min_mm3_s=r.flow_mm3_s}
+            if m.deposits==0 || r.speed_mm_s>m.speed_max_mm_s {
+                m.speed_max_mm_s=r.speed_mm_s
+                m.speed_move=n
+            }
+            if m.deposits==0 || r.flow_mm3_s>m.flow_max_mm3_s {
+                m.flow_max_mm3_s=r.flow_mm3_s
+                m.flow_move=n
+            }
+            m.deposits+=1
+        }
+    }
+    if d.plan.tools.preview_only {m.speed_move=0;m.flow_move=0}
+    m
+}
+
+fn peak_move(mut d:Desk,value:str) -> bool {
+    if (value!="speed" && value!="flow") || deposit_count(d)==0 {return false}
+    let m=path_metrics(d)
+    let n=if value=="speed" {m.speed_move} else {m.flow_move}
+    if !seek_deposit(mut d,n) {return false}
+    d.shading=value.clone()
+    // Keep the user's view unless the endpoint lies outside it. A previous
+    // focused inspection may have placed the peak on another part offscreen.
+    let cam=focused_view(d,projection(d.camera,d.job,d.plan,true))
+    let end=d.layers[d.current].objects[d.cursor.object_index].lines[d.cursor.line_index].b
+    let p=screen(cam,V{x:end.x,y:end.y,z:layer_z(d.plan,d.current)})
+    if p.x<14.0 || p.y<14.0 || p.x>1426.0 || p.y>1066.0 {
+        d.camera=Camera{whole:true,orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}
+    }
+    true
+}
+
+fn path_metric_controls(mut v:ui.View<WindowAction>,d:Desk) {
+    let flow=d.shading=="flow"
+    let colored=flow || d.shading=="speed"
+    if !colored && deposit_count(d)==0 {return}
+    v.col("path-metrics",ui.Box{gap:5.0}) {mut v =>
+        let enabled=deposit_count(d)>0
+        if colored {
+            let m=path_metrics(d)
+            let limit=if flow {m.flow_limit_mm3_s} else {m.speed_limit_mm_s}
+            heading(mut v,"metric-scale",if flow {"PLANNED FLOW   /   mm³/s"} else {"PLANNED SPEED   /   mm/s"})
+            v.row("rate-scale",ui.Box{gap:2.0}) {mut v =>
+                for i in 0..5u64 {
+                    let stop=limit*i.to_f64()*0.25
+                    let fill=surface(mut v,speed_color(stop,limit))
+                    v.col("rate-stop$i",ui.Box{w:.Fixed{pt:40.0},gap:2.0,align:.Center}) {mut v =>
+                        v.rect("rate-color$i",ui.Box{style:fill,w:.Fixed{pt:40.0},h:.Fixed{pt:8.0}})
+                        caption(mut v,"rate-label$i",short_num(stop),10.5)
+                    }
+                }
+            }
+            if m.deposits==0 {
+                caption(mut v,"no-rates","No matching extrusions",12.0,0xffc785)
+                enabled=false
+            } else {
+                let scope=if d.plan.tools.preview_only {"Parts only"} else {"Filtered layer"}
+                caption(mut v,"rate-range","$scope   ·   ${m.deposits} moves",12.0,0xabbfcc)
+                caption(mut v,"speed-range","${short_num(m.speed_min_mm_s)} – ${short_num(m.speed_max_mm_s)} mm/s",12.0)
+                caption(mut v,"flow-range","${mm3dp(m.flow_min_mm3_s)} – ${mm3dp(m.flow_max_mm3_s)} mm³/s",12.0)
+            }
+        }
+        if enabled {
+            v.row("peaks",ui.Box{gap:5.0}) {mut v =>
+                action_button(mut v,"peak-move","Peak speed",false,"speed")
+                action_button(mut v,"peak-move","Peak flow",false,"flow")
+            }
+        }
+        if d.cursor.number>0 {
+            let obj=d.layers[d.current].objects[d.cursor.object_index]
+            let r=path_reading(d,obj,obj.lines[d.cursor.line_index])
+            heading(mut v,"rate-selection","PLANNED   /   MOVE ${d.cursor.number}")
+            caption(mut v,"rate-selected","${short_num(r.speed_mm_s)} mm/s   ·   ${mm3dp(r.flow_mm3_s)} mm³/s",12.0,0xffe476)
+        }
+    }
+}

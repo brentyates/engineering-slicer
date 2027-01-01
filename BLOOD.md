@@ -2,6 +2,14 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 211 development batch
+
+The [mixed plate exercise](LIVE.md#arrange-and-check-a-mixed-plate) used one bolt rail, one coupon and one post. The live native window, CLI export followed by a fresh project check, and headless MCP plan baseline returned SHA-256 `8E4DE80CDE2B2A82B7EA230D883389BCD983FFCF79EB51FAD3689D387EB36FD2`. The program had 400 layers, 20,786 deposits and 569 arcs. Move 741 of 821 on the first layer had a planned peak flow of 4.501 mm³/s. Isolated walls on layer 21 and the round openings still need review. This is an offline replay result.
+
+The first integrated test with an outer brim and a skirt failed. The paths added the skirt distance to the brim, but the leveling area took the larger of the two. A deposited centerline crossed the rear edge by 3.272 mm. The corrected bounds include both allowances on each affected part. The independent G29 check still rejects a displaced deposit. A second integration case needed a 9 mm gap for skirts on the three objects. The explicit fit-adhesion edit rearranged them without rotating or losing the per-part settings.
+
+Three agents implemented packing, path metrics and adhesion controls in parallel with shared history and integration work. Blood caught a fixed array passed where the packing function needed a mutable vector and two unhandled integer parsing failures. With the same M4 Max, Blood 0.0.28, four jobs and threads, installed Studio profiles, private Mac fixtures and fascia as below, the native run passed 864 of 864 tests in 44.080 s. A normal macOS Quit request preserved a dirty document for confirmation and rejected a live undo. A clean restoration to step 0 allowed the test process to exit normally. Forced termination and crash recovery remain outside this check.
+
 ## Build 210 development batch
 
 Three agents worked on clearance, layer navigation and process comparison in parallel. The integration work included mesh replacement, multi-file import and the shared document commands. Blood caught a borrowed placement held across a mutation, an array passed to a vector parameter and missing desktop service wiring in a dismissal test. The collision test originally used a replacement smaller than the old part. Reversing the fixtures exercised refusal and rollback. On the M4 Max with Blood 0.0.28, four jobs, four threads, installed Studio profiles, the Mac fixture kit and the optional fascia enabled, all 851 native tests passed in 28.182 s on the final warm run. An earlier run took 43.585 s. These measure local test turnaround, not a development speedup.

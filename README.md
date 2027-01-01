@@ -34,19 +34,29 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
 5. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
+## Protect your work
+
+Use **History** to review both human and AI edits and restore an earlier step. Moving back leaves later steps available for redo until the next edit. The app retains up to 48 transitions in memory. **⌘Z** undoes and **⇧⌘Z** redoes. Use **⌘O** to open and **⌘S** to choose a project destination. A normal window close or Quit prompts to save, discard or cancel when the plate has unsaved edits. Only a verified project save marks a new clean step. Exporting a printer file leaves the project state alone. Save before force quitting or switching builds.
+
 ## Prepare several parts
 
 In Prepare, use **Transform** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
 
+For mixed parts, try **Objects → Auto arrange**. Select a minimum gap with fixed rotations or allow quarter turns. The search fits rectangular footprints, checks the X1C boundaries and preserves object settings. It may miss a feasible layout. Undo restores every previous position.
+
 Use **+ Add** to import several models and arrange the whole plate in one step. To keep placement when a CAD model changes, choose **Objects → Replace mesh**. Select one revised STL or OBJ for the selected part or all linked copies. The up axis, rotation, scale, center, filament and local process settings stay with each instance. Undo restores the previous geometry.
 
 On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift inside limits** moves the group together when a translation can clear the estimated boundaries. Check brims, supports and actual moves after slicing.
+
+**More → First layer** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary 0.20 mm X1C plates. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
 
 Use **Process → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
 Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Store and apply 0.20 mm presets for ordinary X1C export. The window owns saving, replacing and deleting presets.
 
 In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
+
+**Peak speed** and **Peak flow** mark the first matching maximum among visible object deposits on this layer. The legend shows planned rates after cooling. Acceleration, package adjustments and actual machine motion can differ.
 
 ## Use an agent
 

@@ -1,0 +1,233 @@
+namespace engineering_slicer
+
+// Axis-aligned model boxes in plate coordinates. Packing inflates each
+// footprint on only its right and rear sides, so adjacent boxes incur
+// exactly one gap. The two bed limits on those sides expand with it.
+@derive(Copy)
+struct PackRect {left:f64=0.0,right:f64=0.0,front:f64=0.0,back:f64=0.0}
+@derive(Copy)
+struct PackBed {box:PackRect,cut:XY,gap:f64}
+@derive(Copy)
+struct PackEntry {index:u64,w:f64,h:f64,key:f64}
+@derive(Copy)
+struct PackSpot {box:PackRect=PackRect{},turn:bool=false}
+struct PackResult {spots:Vec<PackSpot>=[],score:f64=1e20,turned:u64=0}
+
+fn valid_pack_value(value:str) -> bool {
+    if value.len()>48 {return false}
+    let fields=value.split(",")
+    if fields.len()!=2 || !among(["fixed","rotate"],fields[1]) {return false}
+    let gap=std.num.parse_f64(fields[0]) ?? 0.0
+    gap>=2.0 && gap<=250.0
+}
+
+fn pack_available(d:Desk) -> bool {
+    if d.preview || d.job.experimental || d.plan.parts.len()<2 || d.plan.parts.len()>64 {return false}
+    let r=plate_clearance(d)
+    r.available && r.top_mm>=0.0
+}
+
+fn pack_bed(d:Desk,requested:f64) -> PackBed {
+    let r=plate_clearance(d)
+    pack_area(d.job,requested,r.brim_mm+r.skirt_mm)
+}
+
+fn pack_area(job:Job,requested:f64,edge:f64) -> PackBed {
+    let m=margin_mm(job)
+    let gap=requested.max(layout_clearance(job)).max(2.0*edge+2.0)
+    // Respect both the editor exclusion and the shifted X1C nozzle
+    // envelope. Auto brim dimensions may only be known on a later slice.
+    let box=PackRect{left:(4.0+edge).max(m),front:(22.0+edge).max(m),
+        right:(250.0-edge).min(256.0-m),back:(249.0-edge).min(256.0-m)}
+    let cut=XY{x:(18.0+edge).max(18.0+m),y:(30.0+edge).max(28.0+m)}
+    PackBed{box,cut,gap}
+}
+
+// Subtract the occupied box from every overlapping free rectangle. Keep
+// overlapping alternatives unless one contains the other. A later tall
+// part can then straddle several earlier row boundaries.
+fn pack_split(mut free:Vec<PackRect>,placed:PackRect) {
+    let next=Vec.new<PackRect>()
+    for r in free {
+        if r.left>=placed.right || r.front>=placed.back || r.right<=placed.left || r.back<=placed.front {
+            next.push(r)
+            continue
+        }
+        if r.left<placed.left {let q=r; q.right=placed.left; next.push(q)}
+        if r.right>placed.right {let q=r; q.left=placed.right; next.push(q)}
+        if r.front<placed.front {let q=r; q.back=placed.front; next.push(q)}
+        if r.back>placed.back {let q=r; q.front=placed.back; next.push(q)}
+    }
+    free.clear()
+    for i in 0..next.len() {
+        let a=next[i]
+        let keep=true
+        for j in 0..next.len() {
+            if i==j {continue}
+            let b=next[j]
+            if a.left>=b.left && a.front>=b.front && a.right<=b.right && a.back<=b.back &&
+                (j<i || a.left>b.left || a.front>b.front || a.right<b.right || a.back<b.back) {
+                keep=false
+                break
+            }
+        }
+        if keep {free.push(a)}
+    }
+}
+
+fn packed_span(a:PackRect,b:PackRect) -> PackRect {
+    if a.right<=a.left {return b}
+    PackRect{left:a.left.min(b.left),right:a.right.max(b.right),front:a.front.min(b.front),back:a.back.max(b.back)}
+}
+
+fn packed_cost(span:PackRect,gap:f64) -> f64 {
+    let w=span.right-span.left-gap
+    let h=span.back-span.front-gap
+    w.max(h)+0.1*(w+h)+0.003*w*h
+}
+
+// Try both long-edge and area order. In rotate mode each order is also
+// seeded with the opposite orientation, since the first box can determine
+// whether there is room for a second long part.
+fn pack_trial(order:Vec<PackEntry>,bed:PackBed,rotation:bool,turn_first:bool,tight:bool) -> PackResult {
+    let box=bed.box
+    box.right+=bed.gap
+    box.back+=bed.gap
+    let free:Vec<PackRect>=[box]
+    pack_split(mut free,PackRect{left:box.left,front:box.front,right:bed.cut.x,back:bed.cut.y})
+    let span=PackRect{}
+    let result=PackResult{spots:Vec.filled<PackSpot>(order.len(),PackSpot{})}
+    for k in 0..order.len() {
+        let p=order[k]
+        let best=PackSpot{}
+        let score=1e20f64
+        for turn in [false,true] {
+            if turn && (!rotation || p.w==p.h) {continue}
+            if k==0 && p.w!=p.h && turn!=turn_first {continue}
+            let w=(if turn {p.h} else {p.w})+bed.gap
+            let h=(if turn {p.w} else {p.h})+bed.gap
+            for r in free {
+                let slack_x=r.right-r.left-w
+                let slack_y=r.back-r.front-h
+                if slack_x< -1e-8 || slack_y< -1e-8 {continue}
+                for left in [r.left,r.right-w] {
+                    for front in [r.back-h,r.front] {
+                        let q=PackRect{left,front,right:left+w,back:front+h}
+                        let cost=packed_cost(packed_span(span,q),bed.gap)
+                        let fit=slack_x.min(slack_y)
+                        let rank=if tight {fit*1000.0+cost} else {cost+fit*0.00001}
+                        if rank<score-1e-8 {best=PackSpot{box:q,turn};score=rank}
+                    }
+                }
+            }
+        }
+        if score>=1e20 {return PackResult{}}
+        if best.turn {result.turned+=1}
+        result.spots[p.index]=best
+        span=packed_span(span,best.box)
+        pack_split(mut free,best.box)
+    }
+    result.score=packed_cost(span,bed.gap)
+    // Move the compact block toward bed center with a rigid translation.
+    // A step toward the front may hit the cutter. Project onto the nearest
+    // legal XY shift instead of clamping each part independently.
+    let x=128.0-(span.left+span.right-bed.gap)*0.5
+    let y=128.0-(span.front+span.back-bed.gap)*0.5
+    let low=XY{x:box.left-span.left-x,y:box.front-span.front-y}
+    let high=XY{x:box.right-span.right-x,y:box.back-span.back-y}
+    let corners=Vec.new<XY>()
+    for p in result.spots {corners.push(XY{x:bed.cut.x-p.box.left-x,y:bed.cut.y-p.box.front-y})}
+    let .Some(delta)=nearest_nudge(corners,low,high) else {return PackResult{}}
+    for p in mut result.spots {
+        p.box.left+=x+delta.x
+        p.box.right+=x+delta.x-bed.gap
+        p.box.front+=y+delta.y
+        p.box.back+=y+delta.y-bed.gap
+    }
+    move result
+}
+
+fn packed_layout(parts:Vec<Placement>,bed:PackBed,rotation:bool) -> PackResult {
+    let best=PackResult{}
+    for area in [true,false] {
+        let order=Vec.new<PackEntry>()
+        for i in 0..parts.len() {
+            let size=parts[i].size
+            let key=if area {size.x*size.y} else {size.x.max(size.y)}
+            order.push(PackEntry{index:i,w:size.x,h:size.y,key})
+        }
+        order.sort_by {a,b=>if a.key==b.key {a.index.cmp(b.index)} else {b.key.cmp(a.key)}}
+        for tight in [false,true] {
+            for mode in 0..(if rotation {3u64} else {1u64}) {
+                let r=pack_trial(order,bed,mode>0,mode==2,tight)
+                if r.score<best.score-1e-7 || ((r.score-best.score).abs()<1e-7 && r.turned<best.turned) {
+                    best=move r
+                }
+            }
+        }
+    }
+    move best
+}
+
+fn pack_plate(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !valid_pack_value(value) || !pack_available(d) {return false}
+    let fields=value.split(",")
+    let bed=pack_bed(d,std.num.parse_f64(fields[0])?)
+    let packed=packed_layout(d.plan.parts,bed,fields[1]=="rotate")
+    let state=snapshot(d)
+    if !place_packed(d,mut state,bed,packed,false)? {return false}
+    let message="Arranged ${d.plan.parts.len()} parts   /   ${mm3dp(bed.gap)} mm gap   /   ${packed.turned} turned"
+    apply_change(mut d,move state,message,true)?
+    true
+}
+
+fn place_packed(d:Desk,mut state:Revision,bed:PackBed,packed:PackResult,allow_same:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if packed.spots.len()!=d.plan.parts.len() {return false}
+    let parts=d.plan.parts.clone()
+    let changed=false
+    for i in 0..parts.len() {
+        let spot=packed.spots[i]
+        let x=(spot.box.left+spot.box.right)*0.5
+        let y=(spot.box.front+spot.box.back)*0.5
+        if spot.turn || (parts[i].center_x-x).abs().max((parts[i].center_y-y).abs())>1e-7 {changed=true}
+        if spot.turn {
+            let w=parts[i].size.x
+            parts[i].size.x=parts[i].size.y
+            parts[i].size.y=w
+            state.items[i].turns=(state.items[i].turns+1)%4
+        }
+        parts[i].center_x=x
+        parts[i].center_y=y
+    }
+    if !changed && !allow_same {return false}
+    rebase_for_job(d,mut state.items,parts,state.job)?
+    let trial=arrange(d.board.assets,state.items,state.job)?
+    if !inspect_print_area(trial,state.job,false).inside {return false}
+    for i in 0..parts.len() {
+        let p=trial.parts[i]
+        if p.axis!=parts[i].axis || (p.center_x-parts[i].center_x).abs().max((p.center_y-parts[i].center_y).abs())>1e-7 {return false}
+        for j in 0..i {
+            let q=trial.parts[j]
+            let x=(p.center_x-q.center_x).abs()-0.5*(p.size.x+q.size.x)
+            let y=(p.center_y-q.center_y).abs()-0.5*(p.size.y+q.size.y)
+            if x.max(y)<bed.gap-1e-7 {return false}
+        }
+    }
+    true
+}
+
+fn pack_controls(d:Desk,mut v:ui.View<WindowAction>) {
+    if !pack_available(d) {return}
+    let gap=pack_bed(d,2.0).gap
+    heading(mut v,"pack-title","AUTO ARRANGE   /   MIN GAP")
+    for mode in ["fixed","rotate"] {
+        caption(mut v,"pack-mode-$mode",if mode=="fixed" {"Keep rotations"} else {"Allow 90° turns"},12.0)
+        v.row("pack-$mode",ui.Box{gap:5.0}) {mut v =>
+            for mm in [gap,gap+2.0,gap+6.0] {
+                let amount=mm3dp(mm)
+                action_button(mut v,"auto-arrange","$amount mm",false,"$amount,$mode")
+            }
+        }
+    }
+    separator(mut v,"pack-line")
+}

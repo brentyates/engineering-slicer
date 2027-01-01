@@ -32,16 +32,22 @@ fn desktop(opts:Options) -> u8 needs {ui.WindowHost,ui.desktop.Host,std.sys.Unix
     let moving=false
     let timer=std.time.Timer.start()
     while !s.d.quit {
-        if !sh.poll_inputs(if moving {4u64} else {18u64},mut events,mut w,mut s,ui.OutlineText{}) {break}
+        // The Mac host defers a window or app quit to the Blood document.
+        // Drain edits queued before that event before testing dirty state.
+        if !sh.poll_inputs(if moving {4u64} else {18u64},mut events,mut w,mut s,ui.OutlineText{}) {
+            s.events.push(LiveAction{action:"request-close"})
+        }
         let ops=move s.events
         s.events=[]
         for a in ops {
             moving=among(["orbit","pan","zoom","scrub","scrub-deposit","drag-frame"],a.action)
             announce(mut s,mut w,mut sh,"You",a.action)
             window_command(mut s,a)
+            if s.d.quit {break}
             changed=true
             timer=std.time.Timer.start()
         }
+        if s.d.quit {break}
         let client:Option<std.os.Fd> = try std.sys.Unix.accept(listener)
         match move client {
             .None=>{}
@@ -159,8 +165,9 @@ fn gesture(mut c:Camera,a:LiveAction) {
 fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
     let op=a.action
     if op=="drag-frame" || op=="drag-end" {return}
+    if op=="request-close" {request_close(mut s);return}
     if op=="pause" {s.connected= !s.connected;s.revision+=1;return}
-    if op=="cancel" {s.confirm="";s.d.choice=StudioChoice{};s.notice="Kept current plate";return}
+    if op=="cancel" {s.confirm="";s.pending_adhesion="";s.d.choice=StudioChoice{};s.notice="Kept current plate";return}
     if !s.d.choice.bytes.is_empty() {
         if op=="forward" {s.member=std.num.min(s.member+1,s.d.choice.index.items.len()-1)}
         if op=="back" && s.member>0 {s.member-=1}
@@ -168,7 +175,26 @@ fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.E
             let digest=s.d.choice.index.source_sha256.clone()
             choose_member(mut s.d,digest,s.member,op=="axes") catch {_=>{s.notice="Unable to load this Studio member";return}}
             s.d.camera.orbit=true
-            s.notice="Opened plate member";s.dirty=false;record(mut s,false,"open plate member")
+            s.notice="Opened plate member";opened_project(mut s);record(mut s,false,"open plate member")
+        }
+        return
+    }
+    if s.confirm=="fit-adhesion" {
+        if op=="confirm" {
+            let value=move s.pending_adhesion
+            s.pending_adhesion=""
+            s.confirm=""
+            if !(desktop_action(mut s,LiveAction{action:"fit-adhesion",value:move value},false) ?? false) {
+                s.notice="Cannot arrange with these margins. Plate unchanged."
+            }
+        }
+        return
+    }
+    if s.confirm=="close" {
+        if op=="discard-close" {s.d.quit=true}
+        if op=="save-close" {
+            file_dialog(mut s,"save") catch {_=>{s.notice="Save failed. Plate kept open.";return}}
+            if !s.dirty {s.d.quit=true}
         }
         return
     }
@@ -255,7 +281,13 @@ fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.E
         file_dialog(mut s,act) catch {_=>{s.notice="Could not complete $act. Check the file, plate and settings."}}
         return
     }
-    if !(desktop_action(mut s,a,false) ?? false) {s.notice="Cannot apply $op to the current plate."}
+    if !(desktop_action(mut s,a,false) ?? false) {
+        if op=="adhesion" && can_fit_adhesion(s.d,a.value) {
+            s.pending_adhesion=a.value.clone()
+            s.confirm="fit-adhesion"
+            s.notice="The current positions leave too little space for this change."
+        } else {s.notice="Cannot apply $op to the current plate."}
+    }
 }
 
 fn file_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {ui.desktop.Error,std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
@@ -274,7 +306,7 @@ fn file_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Env,std.sy
             record(mut s,false,op)
         }
     } else if among(["viewer","save","export"],op) {
-        let name=if op=="viewer" {"review.gcode"} else if op=="export" {"plate.gcode.3mf"} else {"plate.3mf"}
+        let name=if op=="viewer" {"review.gcode"} else if op=="export" {"plate.gcode.3mf"} else {project_filename(s)}
         let types:Vec<str>=if op=="viewer" {["gcode"]} else {["3mf"]}
         let selected=ui.desktop.save_file(ui.desktop.SaveFileOptions{default_name:.Some(name),allowed_extensions:move types})?
         if selected is .Some(path) {save_window_file(mut s,op,path)?}
@@ -289,7 +321,8 @@ fn file_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Env,std.sy
             else {load_file(mut s.d,paths[0],false,op=="experiment")?}
             s.page=if swap || op=="add" {2u64} else {0u64}
             s.member=0
-            if s.d.choice.bytes.is_empty() {s.dirty=swap || op=="add"}
+            if swap || op=="add" {s.dirty=true}
+            else if s.d.choice.bytes.is_empty() {opened_project(mut s)}
             s.notice=s.d.status.clone()
             record(mut s,false,op)
         }

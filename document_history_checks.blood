@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+test "plate history jumps across AI and human edits and identifies the saved branch" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert project_filename(s)=="bolt-rail.3mf"
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4",revision:1},true)?
+        let dest=std.path.join(tmp.path(),"private-test.3mf")
+        save_window_file(mut s,"save",dest)?
+        assert !s.dirty && s.saved_step==1 && project_filename(s)=="private-test.3mf"
+        let saved=std.sys.Fs.read(dest)?
+        assert desktop_action(mut s,LiveAction{action:"grid",value:"2,1,8"},false)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"infill=35",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let all=edits(s)
+        assert s.dirty && all.current==3 && all.saved==1 && all.steps.len()==4
+        assert all.steps[1].label.starts_with("AI") && all.steps[2].label.starts_with("You")
+        assert !inspect_live(s,1).contains("private-test")
+        assert !desktop_action(mut s,LiveAction{action:"history-jump",value:"1"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"history-jump",value:"1",revision:1},true)?
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"1",revision:s.revision},true)?
+        assert !s.d.preview && !s.dirty && s.d.undo.len()==1 && s.d.redo.len()==2
+        assert saved==model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert s.dirty && s.d.mark.number==0 && s.d.job.walls==2
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"3"},false)?
+        assert s.dirty && s.d.redo.is_empty() && s.d.board.items.len()==2 && s.d.job.density==0.35
+        assert std.json.encode(edits(s))==std.json.encode(all)
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"0"},false)?
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=5"},false)?
+        assert s.dirty && s.d.mark.number==4 && s.d.redo.is_empty()
+        assert !desktop_action(mut s,LiveAction{action:"history-jump",value:"1"},false)?
+        let invalid=std.path.join(tmp.path(),"invalid.gcode.3mf")
+        let blocked:Option<()>=try save_window_file(mut s,"save",invalid)
+        assert blocked.is_none() && s.dirty && !std.sys.Fs.exists(invalid)?
+        assert saved==std.sys.Fs.read(dest)?
+    }
+}
+
+test "plate history retains 48 steps and protects a pending close from live edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        for i in 0..51u64 {
+            assert desktop_action(mut s,LiveAction{action:"set",value:"infill=${20+i}"},false)?
+        }
+        assert s.d.undo.len()==48 && edits(s).steps[0].number==3
+        assert !desktop_action(mut s,LiveAction{action:"history-jump",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"3"},false)?
+        assert s.d.job.density==0.22 && s.d.redo.len()==48
+        assert desktop_action(mut s,LiveAction{action:"history-jump",value:"51"},false)?
+        assert s.d.job.density==0.7 && s.d.undo.len()==48
+        s.draft.pending=true
+        request_close(mut s)
+        assert s.confirm.is_empty() && !s.d.quit
+        s.draft.pending=false
+        window_command(mut s,LiveAction{action:"request-close"})
+        assert s.confirm=="close" && !s.d.quit
+        assert !desktop_action(mut s,LiveAction{action:"undo",revision:s.revision},true)?
+        assert !among(live_actions(),"discard-close") && !among(live_actions(),"save-close")
+        window_command(mut s,LiveAction{action:"cancel"})
+        assert !s.d.quit && s.confirm.is_empty() && s.dirty
+        window_command(mut s,LiveAction{action:"request-close"})
+        window_command(mut s,LiveAction{action:"discard-close"})
+        assert s.d.quit
+    }
+}
+
+test "plate history native undo and redo return to the original clean plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=6"},false)?
+        let shell=ui.Window.headless(.Dark)
+        let scene=ui.Scene.open<WindowAction>(640,1320.0,840.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        scene.input(mut s,.Key{key:.Char{ch:'z'},mods:ui.Mods{cmd:true}})
+        assert s.events.len()==1 && s.events[0].action=="undo"
+        let first=s.events[0].clone()
+        assert desktop_action(mut s,first,false)?
+        assert !s.dirty && s.d.mark.number==0
+        scene.invalidate()
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        scene.input(mut s,.Key{key:.Char{ch:'z'},mods:ui.Mods{cmd:true,shift:true}})
+        assert s.events.len()==2 && s.events[1].action=="redo"
+        let second=s.events[1].clone()
+        assert desktop_action(mut s,second,false)? && s.dirty && s.d.job.walls==6
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        request_close(mut s)
+        assert s.d.quit && !s.dirty
+    }
+}

@@ -1,0 +1,181 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct AdhesionSettings {
+    brim:str="", width_mm:f64=5.0, gap_mm:f64=0.1, skirts:u64=0, distance_mm:f64=2.0
+    first_speed_mm_s:f64=50.0, first_fill_mm_s:f64=105.0, supports:bool=false
+}
+
+fn adhesion_settings(j:Job) -> AdhesionSettings {
+    let mode=match j.brim_type {
+        "outer_only"=>"outer", "no_brim"=>"none", "auto_brim"=>"auto", _=>j.brim_type.clone()
+    }
+    AdhesionSettings{brim:move mode,width_mm:j.brim_width,gap_mm:j.brim_object_gap,
+        skirts:j.skirts,distance_mm:j.skirt_distance,first_speed_mm_s:j.initial_speed,
+        first_fill_mm_s:j.first_fill_speed,supports:j.support}
+}
+
+fn parse_adhesion(raw:str,move r:AdhesionSettings) -> AdhesionSettings fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>128 {fail std.Malformed{at:0}}
+    let seen=Set.new<str>()
+    for field in raw.split(",") {
+        let pair=field.split("=")
+        if pair.len()!=2 || pair[1].is_empty() || !seen.insert(pair[0].clone()) {fail std.Malformed{at:0}}
+        let key=pair[0]
+        let value=pair[1]
+        if key=="brim" && among(["none","auto","outer"],value) {r.brim=value.clone()}
+        else if key=="supports" && among(["on","off"],value) {r.supports=value=="on"}
+        else if key=="skirts" {r.skirts=std.num.parse_u64(value) ?? 11}
+        else if key=="distance" {r.distance_mm=std.num.parse_f64(value)?}
+        else if key=="width" {r.width_mm=std.num.parse_f64(value)?}
+        else if key=="gap" {r.gap_mm=std.num.parse_f64(value)?}
+        else if key=="first-speed" {r.first_speed_mm_s=std.num.parse_f64(value)?}
+        else if key=="first-fill" {r.first_fill_mm_s=std.num.parse_f64(value)?}
+        else {fail std.Malformed{at:0}}
+    }
+    if !(r.width_mm>=0.0 && r.width_mm<=30.0 && r.gap_mm>=0.0 && r.gap_mm<=3.0 &&
+        r.skirts<=10 && r.distance_mm>=0.0 && r.distance_mm<=20.0 &&
+        r.first_speed_mm_s>=5.0 && r.first_speed_mm_s<=50.0 &&
+        r.first_fill_mm_s>=5.0 && r.first_fill_mm_s<=105.0) {fail std.Malformed{at:0}}
+    // An outer brim needs at least one pair of lines and a clear contact outline.
+    if r.brim=="outer" && (r.supports || r.width_mm<1.0) {fail std.Malformed{at:0}}
+    move r
+}
+
+fn valid_adhesion(value:str) -> bool {
+    let parsed:Option<AdhesionSettings>=try parse_adhesion(value,AdhesionSettings{})
+    parsed.is_some()
+}
+
+fn can_set_adhesion(d:Desk) -> bool {
+    recipe_supported(d) && can_compare_contact(d.job) && d.job.stock_pla &&
+        d.job.layer==0.20 && d.job.initial_height==0.20 && d.job.fixed_layers &&
+        d.plan.parts.len()>0 && d.plan.band.blocks==0 && !d.detail.passed &&
+        among(["outer_only","auto_brim","no_brim"],d.job.brim_type)
+}
+
+// Reuse the slicer's contact repair and ring generator. Only the first mm
+// can contribute to contact repair. Do not reslice the entire plate here.
+fn check_adhesion(d:Desk,state:Revision,fit:bool) needs {std.sys.Stdio} fails {std.Malformed} {
+    let plan=arrange(d.board.assets,state.items,state.job)?
+    let single=plan.parts.len()==1
+    let refs=0u64
+    for k in 0..plan.parts.len() {
+        let p=plan.parts[k]
+        let prior=d.plan.parts[k]
+        if p.axis!=prior.axis || (!fit && (p.center_x-prior.center_x).abs().max((p.center_y-prior.center_y).abs())>0.000001) {
+            reject("Choose a fixed orientation or move the parts before changing adhesion.")?
+        }
+        if state.job.brim_type=="no_brim" {continue}
+        let base=p.clone()
+        base.layers=std.num.min(base.layers,5u64)
+        let idx=schedule(d.board,plan,base,mut refs)?
+        let cuts=Vec.new<Section>()
+        for bin in idx.bins {
+            let section=indexed_section(idx,bin)
+            if !section.valid {reject("Cannot check the first layer of part ${k+1}.")?}
+            cuts.push(move section)
+        }
+        if cuts.is_empty() {fail std.Malformed{at:0}}
+        plan.parts[k].repaired_bottom=repair_contact(mut cuts,state.job,plan)
+        prepare_contact(mut cuts[0],idx,state.job,mut plan.parts[k],single)?
+        if state.job.brim_type=="outer_only" && cuts[0].brim.is_empty() {
+            reject("Part ${k+1} has no usable outer brim. Try Auto or None.")?
+        }
+    }
+    check_brims(plan,state.job)?
+    let _box=x1c_bounds(plan,state.job)?
+}
+
+fn propose_adhesion(d:Desk,value:str,fit:bool) -> Option<Revision> needs {std.sys.Stdio} fails {std.Malformed} {
+    if !can_set_adhesion(d) {return .None}
+    let current=adhesion_settings(d.job)
+    let parsed:Option<AdhesionSettings>=try parse_adhesion(value,current.clone())
+    let .Some(r)=parsed else {return .None}
+    if std.json.encode(current)==std.json.encode(r) {return .None}
+    let state=snapshot(d)
+    state.job.brim_type=if r.brim=="outer" {"outer_only"} else if r.brim=="auto" {"auto_brim"} else {"no_brim"}
+    state.job.brim_width=r.width_mm
+    state.job.brim_object_gap=r.gap_mm
+    state.job.skirts=r.skirts
+    state.job.skirt_distance=r.distance_mm
+    state.job.initial_speed=r.first_speed_mm_s
+    state.job.first_fill_speed=r.first_fill_mm_s
+    state.job.support=r.supports
+    state.studio_config=""
+    // Rows depend on the requested margins. Preserve absolute XY, including
+    // local process overrides and any placements imported in source space.
+    if fit {
+        if !pack_available(d) {return .None}
+        let skirt=if state.job.skirts==0 {0.0f64} else {state.job.skirt_distance+state.job.first_width*state.job.skirts.to_f64()}
+        let bed=pack_area(state.job,2.0,outer_allowance(state.job)+skirt)
+        let packed=packed_layout(d.plan.parts,bed,false)
+        if !place_packed(d,mut state,bed,packed,true)? {return .None}
+    } else if margin_mm(state.job)!=margin_mm(d.job) && state.items.len()>1 {
+        let auto=automatic_centers(d.plan.parts,state.job)?
+        for k in 0..state.items.len() {
+            if state.items[k].keep_center {continue}
+            state.items[k].dx=d.plan.parts[k].center_x-auto[k].x
+            state.items[k].dy=d.plan.parts[k].center_y-auto[k].y
+        }
+    }
+    check_adhesion(d,state,fit)?
+    .Some(move state)
+}
+
+fn can_fit_adhesion(d:Desk,value:str) -> bool needs {std.sys.Stdio} {
+    let trial=propose_adhesion(d,value,true) ?? .None
+    trial.is_some()
+}
+
+fn set_adhesion(mut d:Desk,value:str,fit:bool=false) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let .Some(state)=propose_adhesion(d,value,fit)? else {return false}
+    let label=if fit {"Arranged and applied first layer"} else {"First layer"}
+    apply_change(mut d,move state,"$label   /   $value",false,!fit)?
+    true
+}
+
+fn adhesion_step(mut v:ui.View<WindowAction>,key:str,label:str,n:f64,step:f64,lo:f64,hi:f64) {
+    v.row("adh-$key",ui.Box{align:.Center,gap:6.0}) {mut v =>
+        caption(mut v,"name-adh-$key",label)
+        v.spacer("sp-adh-$key",.Fill,.Hug)
+        action_button(mut v,"adhesion","−",false,"$key=${mm3dp((n-step).clamp(lo,hi))}","less")
+        caption(mut v,"value-adh-$key",mm3dp(n))
+        action_button(mut v,"adhesion","+",false,"$key=${mm3dp((n+step).clamp(lo,hi))}","more")
+    }
+}
+
+fn adhesion_controls(d:Desk,mut v:ui.View<WindowAction>) {
+    let j=d.job
+    if !can_set_adhesion(d) {
+        setting(mut v,"skirts","Skirt loops","${j.skirts}")
+        setting(mut v,"brim-gap","Brim gap  /  mm",fixed2(j.brim_object_gap))
+        return
+    }
+    separator(mut v,"adh-rule")
+    heading(mut v,"adh-heading","FIRST LAYER   /   BRIM")
+    v.row("adh-brim",ui.Box{align:.Center,gap:5.0}) {mut v =>
+        action_button(mut v,"adhesion","None",j.brim_type=="no_brim","brim=none")
+        action_button(mut v,"adhesion","Auto",j.brim_type=="auto_brim","brim=auto")
+        if !j.support {
+            action_button(mut v,"adhesion","Outer",j.brim_type=="outer_only",if j.brim_width<1.0 {"brim=outer,width=4"} else {"brim=outer"})
+        }
+    }
+    if j.brim_type=="outer_only" {
+        adhesion_step(mut v,"width","Width  /  mm",j.brim_width,0.5,1.0,30.0)
+    }
+    if j.brim_type!="no_brim" {adhesion_step(mut v,"gap","Brim gap  /  mm",j.brim_object_gap,0.05,0.0,3.0)}
+    adhesion_step(mut v,"skirts","Skirt loops",j.skirts.to_f64(),1.0,0.0,10.0)
+    if j.skirts>0 {adhesion_step(mut v,"distance","Skirt gap  /  mm",j.skirt_distance,0.5,0.0,20.0)}
+    adhesion_step(mut v,"first-speed","First  /  mm/s",j.initial_speed,5.0,5.0,50.0)
+    adhesion_step(mut v,"first-fill","First fill  /  mm/s",j.first_fill_speed,5.0,5.0,105.0)
+    if j.brim_type=="outer_only" {
+        action_button(mut v,"adhesion","Supports on · remove outer brim",false,"supports=on,brim=none")
+    } else {
+        action_button(mut v,"adhesion","Supports   /   ${toggle_text(j.support)}",j.support,if j.support {"supports=off"} else {"supports=on"})
+    }
+    v.row("adh-speeds",ui.Box{align:.Center,gap:5.0}) {mut v =>
+        action_button(mut v,"adhesion","Slow 35 / 50",false,"first-speed=35,first-fill=50")
+        action_button(mut v,"adhesion","Stock 50 / 105",false,"first-speed=50,first-fill=105")
+    }
+}
