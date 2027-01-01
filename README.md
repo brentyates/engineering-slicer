@@ -191,6 +191,10 @@ Select one part in **Prepare**. Use the toolbar above the bed or press **R** for
 
 Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
 
+To make an opposite-hand part, clone the original and select the copy. Choose **Mirror** above the bed, then **X** for left/right or **Y** for front/back. Use **Z** to reverse top and bottom. These are plate axes even when you orbit the camera. Choosing an axis applies one undoable edit. Escape cancels before you choose. **Flip part** rotates the object and keeps its handedness.
+
+For several objects, ⌘-click the members first. X and Y mirror their layout around the center of the selection bounds. Z keeps every base on the plate. Unselected copies stay as they were. Check the first layer and supports again, especially after Z. Try the [linked elbow example](validation/everyday218/README.md#mirror-one-linked-elbow).
+
 **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
 
 For **Lay on face**, select a part and press **F**. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. Inspect the first layer after slicing. A rotation can leave very little on the bed.

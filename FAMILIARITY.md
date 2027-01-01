@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 255 coverage
+## Build 256 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -16,7 +16,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Slice all next to Slice plate | Background job, Cancel all, results by plate, combined time and PLA estimates, individual warnings and export holds | Reuse verified previews within the same session | Selected subset of plates and job scheduling |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
-| Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and persistent locks |
+| Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), Mirror (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
@@ -56,6 +56,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 256 adds **Mirror** beside **Lay on face** above the bed. Select one copy in **Objects**, choose Mirror and pick a plate axis. Escape dismisses the axis choices. Try [the linked elbows](validation/everyday218/README.md#mirror-one-linked-elbow). The native [compact and wide checks](mirror_ui_checks.blood) exercise the light toolbar, choice buttons, cancellation, selection and Undo. There is no live reflection preview or custom mirror plane.
 
 Build 245 adds group turns to **Rotate** above the bed and **R** in Prepare. Select the [linked posts](validation/everyday218/README.md#turn-two-linked-posts-together) in order 2, 1. Choose **Plate center** and +90°. The bridge blocks the turn. Choose **Selection center** and check the two proposed centers. Drag the blue ring to another quarter turn and back. Return should apply exactly one edit. Undo should restore both posts. The same panel opens when an agent proposes a group turn. [Compact and wide window checks](group_turn_ui_checks.blood)
 

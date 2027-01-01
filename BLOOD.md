@@ -682,3 +682,15 @@ The new plate had no measured vertical openings. Both original links led to the 
 On a private eight-part plate, selecting recess #10 on part 5 also tracked shaft #9. The four CLI and headless MCP comparisons agreed. X 90° gave 3.997 and 7.788 mm. After applying that trial in the Mac window, layer 63 move 454 and layer 73 move 381 both belonged to part 5. Undo restored the original program and all 16 opening regions. The plate still carried an isolated wall warning.
 
 With four workers and local profiles the uncached Blood suite passed 1,246 tests in 93.76 seconds during concurrent checks. All 31 [everyday218/v29](validation/everyday218/README.md) cases, 25 verifier tests and 31 local kit checks passed. No physical qualification was performed.
+
+## Build 256 mirror selected objects
+
+[Mirror](mirror.blood) transforms the source coordinate that maps to the chosen plate axis. It reverses triangle winding, including fine faces, and keeps the placement rotation and scale. The staged mesh pool shares a reflected source among copies that need the same local reflection. The edit publishes only after the whole plate passes placement checks. An unsuccessful attempt removes the staged meshes. A second mirror can restore geometry, but use Undo to restore the original links and history.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --timeout 360 -k 'mirror '` with the development fixtures. All nine checks passed in 10.68 s with four workers. They include 72 pose and axis combinations, a nested pair at the clearance boundary, a stationary neighbor, preservation of redo history on rejection, editable project and recovery round trips, and native toolbar input at 1120 × 720 and 1440 × 720.
+
+In [everyday218/v30](validation/everyday218/README.md#mirror-one-linked-elbow), case 31 took 895 ms including command launches, the native session and archive inspection. The mirror moved the second elbow arm from X 138.4 to 189.6 mm while the first stayed at 66.4 mm. The six-layer, 4,976-move program matched across CLI, MCP, the open app and reopen. The live edit took one undo step. The original input digest returned on Undo.
+
+On a separate three-object plate in a 1440 × 900 light Mac window, X on object 1 conflicted with object 3. The app retained the clean input and empty history. Y succeeded. The checked 899-layer program matched a separately exported and reopened CLI project at 210,139 moves. Review flagged isolated walls, missing first-layer islands and skipped wall loops. Neither inspection nor successful replay determines printability.
+
+The full uncached suite passed 1,255 tests in 76.34 s while other checks ran. The release build took 6.53 s with cached dependencies. All 32 everyday cases, 25 verifier tests and 31 local kit checks passed. These are single observations on this Mac. No printer was used. Custom reflection planes, feature-specific jobs and a before-apply reflection preview remain outside this implementation.

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 255 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 256 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v29`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twelve fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v30`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirteen fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -25,12 +25,30 @@ The runner reports one JSON record with corpus version `everyday218/v29`. Per-ca
 | Tapered feet | Locate both missing first-layer contacts between two broad piers. Match their coordinates, vertex, width and area. Check two outer wall loops at layer 1 and four at layer 2. Verify 99.20 mm² of source area and two separate planned contact patches. |
 | Studio workspace | Import source plates 2 and 5 together and check both against separately saved 3MFs. Require CLI and MCP agreement, reject a stale input and verify that refitting overlapping posts leaves plate 5 unchanged. |
 | Angled relief | Preserve the ordinary first layer, recover one full-width outer loop on layers 2–10 and show a layer 2 warning. Require matching CLI and MCP projects, wall probes, review and exact replay. |
+| Mirrored elbows | Mirror just the second elbow on X. Preserve the centers, detach the copy and locate the long arms on opposite sides in the checked archive. Require identical CLI and MCP projects and matching replay. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow and angled relief comparisons.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief and mirrored elbow comparisons.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Mirror one linked elbow
+
+The [mirror case](mirror.blood) starts with [NestingElbow.obj](../../examples/NestingElbow.obj) at 40% scale. Use a 2 × 1 grid with an 8 mm gap. Both linked elbows measure 64 × 64 × 1.2 mm. The centers are (92, 128) and (164, 128) mm.
+
+```sh
+dir=$(mktemp -d)
+build/engineering-slicer export examples/NestingElbow.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true \
+  --plate-actions '[{"action":"transform","value":"percent=40"},{"action":"grid","value":"2,1,8"}]' -o "$dir/pair.3mf"
+build/engineering-slicer export "$dir/pair.3mf" --plate-actions '[{"action":"mirror","value":"x,2"}]' -o "$dir/mirror.3mf"
+build/engineering-slicer check-project "$dir/mirror.3mf" --plate supertack
+```
+
+In the first layer of the checked X1C archive, only the long arms reach Y 150 mm. The midpoints of the outer walls across these arms should fall at X 66.4 and 189.6 mm. An unchanged second elbow would have its arm at X 138.4 mm. Read `mirror.arm_x_mm` on case 31 (zero-based).
+
+With `--native`, the runner selects part 2 in the linked pair and applies `mirror` with `x,2`. The window must show two independent meshes at their starting centers. Check all six layers, then undo once to recover the linked input and clear the check. Reopen the mirrored CLI project in the same window and repeat the check. Both programs and reviews must match the CLI result. Read `mirror.live` for input and program digests.
 
 ## Inspect the restored outer wall
 
@@ -150,13 +168,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening twenty isolated native windows in sequence with the compiled slicer from Build 255 or later.
+On a logged-in Mac, opt in to opening twenty-one isolated native windows in sequence with the compiled slicer from Build 256 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the eighteen window-only cases and run the [Studio workspace](#import-both-studio-plates) and [angled relief](#inspect-the-restored-outer-wall) cases without opening windows. No native scenario writes a printer archive.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the eighteen window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall) and [mirror](#mirror-one-linked-elbow) cases without opening windows. No native scenario writes a printer archive.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -354,4 +372,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 31 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, eleven passing cases and eighteen skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 32 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, twelve passing cases and eighteen skipped windows. Neither failed plan should carry an archive digest.

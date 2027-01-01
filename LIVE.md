@@ -183,6 +183,7 @@ A processed request does not imply that project checks passed.
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
 | merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
+| mirror | Reflect one or several meshes in Prepare. Use `x,2`, `y,2,1` or `z,all`. The first object becomes active. X and Y mirror the group around its bounds center. Z reflects each object through its own mid-height. Requires the current target and revision. Adds a mesh, so use one ordinary action outside atomic edit groups. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
 | select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |

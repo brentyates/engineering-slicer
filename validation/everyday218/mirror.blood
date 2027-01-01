@@ -1,0 +1,145 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct MirrorRun {
+    original_program_sha256:str,mcp_identical:bool,arm_x_mm:Vec<f64>,live:Option<NativeMirror>=.None
+}
+
+@derive(std.Json)
+struct NativeMirror {
+    initial_input_sha256:str,edited_input_sha256:str,restored_input_sha256:str
+    edited_program_sha256:str,reopened_program_sha256:str,undo_steps:u64
+}
+
+// The 40% elbows have an 8 mm gap. The long arms of the two original
+// copies both run up the left side. Only the second arm should move.
+fn mirror_geometry(rows:std.json.Value,live:bool,linked:bool) -> bool {
+    if rows.len()!=2 {return false}
+    for i in 0..2u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        let size=field(row,if live {"size_mm"} else {"size"})
+        if measure(size,"x")!=64.0 || measure(size,"y")!=64.0 || (measure(size,"z")-1.2).abs()>0.0001 ||
+            measure(row,if live {"center_x_mm"} else {"center_x"})!=92.0+72.0*i.to_f64() ||
+            measure(row,if live {"center_y_mm"} else {"center_y"})!=128.0 ||
+            field(item,"turns").as_u64()!=.Some(0) || measure(item,"scale")!=0.4 || count(item,"filament")!=1 {return false}
+        if live {
+            if count(row,"number")!=i+1 || count(row,"source_instances")!=(if linked {2u64} else {1u64}) {return false}
+        } else if field(item,"source").as_u64()!=.Some(if linked {0u64} else {i}) {return false}
+    }
+    true
+}
+
+// Read the first two outer walls in the offline X1C archive. Above Y150
+// only the vertical arms remain. Require both sides of each arm there.
+fn mirror_arms(path:str) -> Vec<f64> needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let outer=false
+    let walls=0u64
+    let left=[256.0f64,256.0f64]
+    let right=[0.0f64,0.0f64]
+    for row in code.lines() {
+        if row.starts_with("; FEATURE: ") {
+            outer=row.trim()=="; FEATURE: Outer wall"
+            if outer {walls+=1}
+            if walls>2 {break}
+        }
+        if !outer || !row.starts_with("G1 X") {continue}
+        let fields=row.split(" ")
+        if fields.len()<4 || !fields[2].starts_with("Y") || !fields[3].starts_with("E") ||
+            (std.num.parse_f64(fields[3][1..]) ?? 0.0)<=0.0 || (std.num.parse_f64(fields[2][1..]) ?? 0.0)<150.0 {continue}
+        let x=std.num.parse_f64(fields[1][1..]) ?? -1.0
+        let i=if x<128.0 {0u64} else {1u64}
+        if x<left[i] {left[i]=x}
+        if x>right[i] {right[i]=x}
+    }
+    let centers=Vec.new<f64>()
+    for i in 0..2u64 {
+        let center=(left[i]+right[i])*0.5
+        if (right[i]-left[i]-12.0).abs()>0.1 || (center-(if i==0 {66.4} else {189.6})).abs()>0.1 {return []}
+        centers.push(center)
+    }
+    move centers
+}
+
+fn mirror_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let pair=std.path.join(dir,"pair.3mf")
+    let project=std.path.join(dir,"mirror.3mf")
+    let archive=std.path.join(dir,"mirror.gcode.3mf")
+    outcome.reason="The two scaled elbows did not start as linked instances."
+    let args=options("export","examples/NestingElbow.obj")
+    args.push("--plate-actions")
+    args.push(r#"[{"action":"transform","value":"percent=40"},{"action":"grid","value":"2,1,8"}]"#)
+    args.push("-o")
+    args.push(pair.clone())
+    if !ready(run(app,move args)?) {return}
+    let initial=run(app,["plan",pair.clone()])?
+    if !ready(initial) || !mirror_geometry(field(field(initial.value,"plan"),"parts"),false,true) {return}
+    let base=run(app,["check-project",pair.clone(),"--plate","supertack"])?
+    if !ready(base) || !exact(base.value) {return}
+
+    outcome.reason="Mirror X on part 2 did not save identical CLI and MCP editable files."
+    let steps=r#"[{"action":"mirror","value":"x,2"}]"#
+    if !ready(turn_export(app,pair,steps,project)?) {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"pair.3mf","plate_actions":STEPS,"output":"mirror-mcp.3mf"}}}"#.replace("STEPS",steps)
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"mirror-mcp.3mf"))? {return}
+    outcome.reason="Reopening the mirrored elbows lost a center, scale or independent source."
+    let plan=run(app,["plan",project.clone()])?
+    if !ready(plan) || !mirror_geometry(field(field(plan.value,"plan"),"parts"),false,false) {return}
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The checked mirrored program did not change or did not match the MCP replay."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"mirror-mcp.3mf","plate":"supertack"}}}"#)?
+    let original=text(base.value,"program_sha256")
+    if !exact(remote) || count(remote,"layers")!=6 || text(remote,"program_sha256")!=outcome.program_sha256 ||
+        original==outcome.program_sha256 {return}
+    outcome.reason="The outer walls did not put the first arm on the left and the mirrored arm on the right."
+    let arms=mirror_arms(archive)?
+    if arms.len()!=2 {return}
+    outcome.mirror=.Some(MirrorRun{original_program_sha256:original,mcp_identical:true,arm_x_mm:move arms})
+    if native {spawn_native(app,mut outcome,pair,"mirror")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn check_native_mirror(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.mirror.clone() else {return}
+    let path=std.path.join(std.path.parent(project) ?? "","mirror.3mf")
+    outcome.reason="The CLI mirror check could not be reproduced."
+    let cli=run(app,["check-project",path.clone(),"--plate","supertack"])?
+    if !ready(cli) || !exact(cli.value) || text(cli.value,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="The native window did not select the second linked elbow."
+    let selected=edit(peer,initial,"select","2")
+    if !yes(selected,"ok") || field(selected,"selected_parts").encode()!="[2]" ||
+        text(selected,"input_sha256")!=text(initial,"input_sha256") || field(selected,"undo").as_u64()!=.Some(0) ||
+        !mirror_geometry(field(edit(peer,selected,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="Mirroring elbow 2 did not detach it in one step while retaining both positions."
+    let edited=process_edit(peer,selected,"mirror","x,2",0)
+    if !yes(edited,"ok") || field(edited,"selected_parts").encode()!="[2]" ||
+        !mirror_geometry(field(edit(peer,edited,"inspect","1"),"objects"),true,false) {return}
+    outcome.reason="The native mirror did not reproduce the checked CLI program and review."
+    let reviewed=replay_layers(peer,edited,6,mut outcome)
+    if !yes(reviewed,"ok") || !yes(inspect_cli_match(peer,reviewed,cli.value),"ok") {return}
+    outcome.reason="Undo failed to recover the linked originals and clear the check."
+    let back=edit(peer,reviewed,"undo")
+    if !yes(back,"ok") || !unchecked(back) || text(back,"input_sha256")!=text(initial,"input_sha256") ||
+        field(back,"dirty").as_bool()!=.Some(false) || field(back,"undo").as_u64()!=.Some(0) || count(back,"redo")!=1 ||
+        !mirror_geometry(field(edit(peer,back,"inspect","1"),"objects"),true,true) {return}
+    outcome.reason="The reopened mirror did not preserve both independent elbows."
+    let opened=wait_open(peer,start_open(peer,back,"open",path))
+    if !yes(opened,"ok") || !unchecked(opened) || field(opened,"dirty").as_bool()!=.Some(false) ||
+        field(opened,"undo").as_u64()!=.Some(0) || !mirror_geometry(field(edit(peer,opened,"inspect","1"),"objects"),true,false) {return}
+    outcome.reason="The reopened mirror did not reproduce the native and CLI program and review."
+    let reopened=replay_layers(peer,opened,6,mut outcome)
+    if !yes(reopened,"ok") || !yes(inspect_cli_match(peer,reopened,cli.value),"ok") {return}
+    report.live=.Some(NativeMirror{initial_input_sha256:text(initial,"input_sha256"),edited_input_sha256:text(edited,"input_sha256"),
+        restored_input_sha256:text(back,"input_sha256"),edited_program_sha256:text(reviewed,"program_sha256"),
+        reopened_program_sha256:text(reopened,"program_sha256"),undo_steps:count(edited,"undo")})
+    outcome.mirror=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

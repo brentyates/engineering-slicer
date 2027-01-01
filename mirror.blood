@@ -1,0 +1,104 @@
+namespace engineering_slicer
+
+fn parse_mirror(value:str,count:u64) -> Vec<u64> fails {std.Malformed} {
+    if value.len()>184 || !(value.starts_with("x,") || value.starts_with("y,") || value.starts_with("z,")) {
+        fail std.Malformed{at:0}
+    }
+    parse_group(value[2..],count)?
+}
+
+fn can_mirror(d:Desk) -> bool {
+    can_replace_model(d) && !cut_preview_visible(d) && transfer_ready(d)
+}
+
+// The placement is a signed permutation followed by uniform positive
+// scaling and translation. Permute source axis indices through that same
+// rotation. A reflection is independent of the direction of its normal.
+fn mirror_source_axis(p:Placement,axis:str) -> u64 {
+    let ids=rigid_direction(V{x:0.0,y:1.0,z:2.0},p)
+    let id=if axis=="x" {ids.x} else if axis=="y" {ids.y} else {ids.z}
+    id.abs().to_u64()
+}
+
+fn mirror_vertex(v:V,axis:u64) -> V {
+    if axis==0 {return V{x: -v.x,y:v.y,z:v.z}}
+    if axis==1 {return V{x:v.x,y: -v.y,z:v.z}}
+    V{x:v.x,y:v.y,z: -v.z}
+}
+
+// Negate at the source origin to keep every coordinate exact. Placement
+// recenters the reflected bounds. Reverse winding, including fine facets
+// carried through 3MF, so exterior normals still point outwards.
+fn mirror_faces(mut faces:Vec<Tri>,axis:u64) {
+    for t in mut faces {
+        let b=mirror_vertex(t.b,axis)
+        t.a=mirror_vertex(t.a,axis)
+        t.b=mirror_vertex(t.c,axis)
+        t.c=b
+    }
+}
+
+fn mirrored_mesh(move m:Mesh,axis:u64) -> Mesh {
+    mirror_faces(mut m.faces,axis)
+    mirror_faces(mut m.fine,axis)
+    let a=mirror_vertex(m.lo,axis)
+    let b=mirror_vertex(m.hi,axis)
+    m.lo=tilt_lo(a,b)
+    m.hi=tilt_hi(a,b)
+    if !m.cleanup.is_empty() {
+        let digest=mesh_digest(m)
+        for report in mut m.cleanup {report.geometry_sha256=digest.clone()}
+    }
+    move m
+}
+
+fn stage_mirror(mut d:Desk,ids:Vec<u64>,axis:str,mut reason:str) -> (Revision,Plan) needs {std.sys.Stdio} fails {std.Malformed} {
+    let base=d.board.assets.len()
+    errdefer d.board.assets.truncate(base)
+    let state=snapshot(d)
+    state.active=ids[0]-1
+    let pivot=group_turn_pivot(d,ids,"center")
+    let parts=d.plan.parts.clone()
+    let links=Map.new<u64,u64>()
+    for n in ids {
+        let i=n-1
+        let old=state.items[i].source
+        let local=mirror_source_axis(parts[i],axis)
+        // Copies with different orientations need separate assets only
+        // when the same bed reflection acts on different source axes.
+        let key=old*3+local
+        if !links.contains(key) {
+            if !fits_mesh_budget(d,d.board.assets[old].faces.len()) {fail std.Malformed{at:n}}
+            let mesh=mirrored_mesh(d.board.assets[old].clone(),local)
+            links.insert(key,d.board.assets.len())
+            retain_mesh(mut d,move mesh)?
+        }
+        state.items[i].source=links.get(key) ?? {fail std.Malformed{at:n}}
+        state.items[i].axis=parts[i].axis
+        if ids.len()>1 {
+            if axis=="x" {parts[i].center_x=2.0*pivot.x-parts[i].center_x}
+            if axis=="y" {parts[i].center_y=2.0*pivot.y-parts[i].center_y}
+        }
+    }
+    // Z reflects each part through its own mid-height so it stays on the
+    // bed. Check all final footprints together, including stationary peers.
+    let plan=transfer_layout(d,mut state,parts) catch {_=>{
+        // Diagnose before rollback while the reflected footprints are available.
+        for n in ids {parts[n-1].item=state.items[n-1].clone()}
+        reason=group_placement_failure(d,ids,parts)
+        fail std.Malformed{at:0}
+    }}
+    (move state,move plan)
+}
+
+fn mirror_result(mut d:Desk,value:str) -> str needs {std.sys.Stdio} {
+    if !can_mirror(d) {return "Mirror needs an editable single-spool X1C plate in Prepare."}
+    let ids=parse_mirror(value,d.board.items.len()) catch {_=>{return "Mirror needs a plate axis and valid object numbers."}}
+    let axis=value[..1]
+    let reason="Check the mesh history limit."
+    let trial:Option<(Revision,Plan)>=try stage_mirror(mut d,ids,axis,mut reason)
+    let .Some((state,plan))=move trial else {return "Mirror unavailable. $reason"}
+    let target=if ids.len()==1 {"part #${ids[0]}"} else {"${ids.len()} parts"}
+    commit_change(mut d,move state,move plan,"Mirrored $target · ${std.text.upper(axis)} · Check contact before slicing",true)
+    ""
+}
