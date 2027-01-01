@@ -671,7 +671,7 @@ Use `check-project` for the replay result, `check-workspace` for each plate or `
 
 ## Use an agent
 
-For a visible decision before a group of edits, request a [named proposal](LIVE.md#review-a-group-of-edits). In the light native window, compare Current and Proposed at the same zoom, review the estimated print time, PLA and warnings, then apply or dismiss. **Pause** drops a pending proposal. **Undo group** restores the previous plate in one step. Direct atomic editing is also available. Ordinary batches still keep earlier successful edits if a later one fails.
+For a visible decision before a group of edits, request a [named proposal](LIVE.md#review-a-group-of-edits). In the light native window, compare Current and Proposed at the same zoom, review estimated print time, PLA and warnings, and enter an optional PLA price per kg to see the cost. Choose **Revise steps** to change a value, skip an optional step or add a global setting. **Update preview** checks the entire group against the unchanged plate. Choose **Apply group** or **Dismiss** when ready. **Pause** drops a pending proposal. **Undo group** restores the previous plate in one step. Direct atomic editing is also available. Ordinary batches still keep earlier successful edits if a later one fails.
 
 ```sh
 build/engineering-slicer live status

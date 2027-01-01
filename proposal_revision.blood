@@ -1,0 +1,162 @@
+namespace engineering_slicer
+
+// Keep exact inputs separate from the short history labels. Only a complete
+// successful replay replaces the staged plan. Text in progress stays local.
+@derive(std.Json)
+struct ProposalStep {action:str,value:str}
+
+struct ProposalForm {
+    initial:Vec<ProposalStep>=[],shown:Vec<ProposalStep>=[]
+    original_labels:Vec<str>=[],restoring:bool=false
+    draft:Vec<ProposalStep>=[],skipped:Vec<u64>=[],index:u64=0,problem:str="",invalid:bool=false
+}
+
+fn proposal_form(actions:Vec<LiveAction>) -> ProposalForm {
+    let rows=Vec.new<ProposalStep>()
+    for a in actions {rows.push(ProposalStep{action:a.action.clone(),value:a.value.clone()})}
+    ProposalForm{initial:rows.clone(),shown:move rows}
+}
+
+fn proposal_revised(form:ProposalForm) -> bool {
+    if form.initial.len()!=form.shown.len() {return true}
+    for i in 0..form.initial.len() {
+        if form.initial[i].action!=form.shown[i].action || form.initial[i].value!=form.shown[i].value {return true}
+    }
+    false
+}
+
+fn proposal_skips(form:ProposalForm,i:u64) -> bool {
+    for n in form.skipped {if n==i {return true}}
+    false
+}
+
+// Selection and structural operations can change what the rest of the
+// sequence addresses. Preserve them, even if an edit seems redundant.
+fn optional_proposal_step(op:str) -> bool {
+    among(["place","transform","rename-object","reset-object-name","object-process","flip-object","flip-linked",
+        "set","wall-order","reset-setting","motion-limit","spool-color","build-plate","adhesion","fit-adhesion","turn"],op)
+}
+
+fn proposal_amount(op:str) -> bool {op=="turn-parts" || op=="scale-parts"}
+
+fn can_adjust_proposal(op:str) -> bool {
+    proposal_amount(op) || among(["place","transform","rename-object","object-process","set","wall-order",
+        "reset-setting","motion-limit","spool-color","build-plate","adhesion","fit-adhesion"],op)
+}
+
+fn proposal_field(row:ProposalStep) -> str {
+    if proposal_amount(row.action) {return row.value.split(",")[0].clone()}
+    row.value.clone()
+}
+
+fn adjust_proposal(mut form:ProposalForm,op:str,value:str) {
+    if op=="group-revise" && form.draft.is_empty() {
+        form.draft=form.shown.clone()
+        form.restoring=false
+        form.skipped.clear()
+        form.problem=""
+        form.index=0
+        for i in 0..form.draft.len() {
+            if can_adjust_proposal(form.draft[i].action) {form.index=i;break}
+        }
+        return
+    }
+    if form.index>=form.draft.len() {return}
+    if form.invalid && !among(["group-value","group-cancel-edit","group-reset"],op) {return}
+    let at=form.index
+    let action=form.draft[at].action.clone()
+    if op=="group-cancel-edit" {
+        form.draft.clear()
+        form.skipped.clear()
+        form.index=0
+    } else if op=="group-reset" {
+        form.draft=form.initial.clone()
+        form.restoring=true
+        form.skipped.clear()
+        form.index=0
+    } else if op=="group-extra" && form.draft.len()<12 {
+        form.index=form.draft.len()
+        form.draft.push(ProposalStep{action:"set",value:""})
+    } else if op=="group-step" {
+        let n=std.num.parse_u64(value) ?? 0
+        if n==0 || n>form.draft.len() {return}
+        form.index=n-1
+    } else if op=="group-omit" && optional_proposal_step(action) {
+        let keep=Vec.new<u64>()
+        for n in form.skipped {if n!=at {keep.push(n)}}
+        if !proposal_skips(form,at) {keep.push(at)}
+        form.skipped=move keep
+    } else if op=="group-value" && can_adjust_proposal(action) && !proposal_skips(form,at) {
+        if value.len()>512 || (proposal_amount(action) && value.contains(",")) {
+            form.invalid=true
+            form.problem="Use one short value for this field."
+            return
+        }
+        if proposal_amount(action) {
+            let prior=form.draft[at].value
+            let n=prior.split(",")[0].len()
+            let updated="$value${prior[n..]}"
+            form.draft[at].value=move updated
+        } else {form.draft[at].value=value.clone()}
+    } else {return}
+    form.invalid=false
+    form.problem=""
+}
+
+// The caller has taken the pending group out of the workbench. No event
+// can interleave with replay. Reuse the same target, parser, planner,
+// lock checks and mesh rollback as a fresh proposal, never an atomic apply.
+fn rebuild_proposal(mut s:Workbench,move prior:GroupPreview) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if prior.editor.invalid {s.pending_group=.Some(move prior);return}
+    let rows=Vec.new<ProposalStep>()
+    let positions=Vec.new<u64>()
+    for i in 0..prior.editor.draft.len() {
+        if proposal_skips(prior.editor,i) {continue}
+        rows.push(prior.editor.draft[i].clone())
+        positions.push(i)
+    }
+    if rows.is_empty() {
+        prior.editor.problem="Keep at least one edit or dismiss the proposal."
+    } else if std.json.encode(rows)==std.json.encode(prior.editor.shown) {
+        prior.editor.problem="No changes. Use Back to keep this preview."
+    } else {
+        let body="{\"label\":${std.json.encode(prior.title)},\"steps\":${std.json.encode(rows)}}"
+        let request=LiveAction{action:"propose-group",value:move body,target:prior.target.clone(),revision:prior.id}
+        let reply=atomic_reply(mut s,request)
+        let staged=move s.pending_group
+        s.pending_group=.None
+        if move staged is .Some(next) {
+            next.editor.initial=move prior.editor.initial
+            next.editor.original_labels=move prior.editor.original_labels
+            next.top=prior.top
+            next.price=move prior.price
+            s.pending_group=.Some(move next)
+            return
+        }
+        let error=std.json.decode<AtomicFailure>(reply) ?? AtomicFailure{error:"Check the proposed steps."}
+        let step=error.failed_step
+        if step>0 && step<=positions.len() {
+            prior.editor.index=positions[step-1]
+            prior.editor.problem="Step ${prior.editor.index+1}   ·   ${error.error}"
+        } else {prior.editor.problem=error.error.clone()}
+    }
+    s.pending_group=.Some(move prior)
+}
+
+@derive(Copy,std.Json)
+struct ProposalCost {
+    price_per_kg:f64,proposed:f64,current:Option<f64>=.None,change:Option<f64>=.None
+}
+
+fn proposal_cost(s:Workbench,g:GroupPreview) -> Option<ProposalCost> {
+    let price=price_value(g.price)
+    if price<=0.0 || g.analysis.phase!="complete" {return .None}
+    let .Some(after)=g.analysis.estimate else {return .None}
+    let amount=ProposalCost{price_per_kg:price,proposed:after.pla_grams*price/1000.0}
+    if s.d.preview && full_estimate(s.d.stats) is .Some(before) {
+        let current=before.pla_grams*price/1000.0
+        amount.current=.Some(current)
+        amount.change=.Some(amount.proposed-current)
+    }
+    .Some(amount)
+}

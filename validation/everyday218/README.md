@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 310 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 311 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v72`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-one fixture cases. With `--headless`, twenty-six additional cases run for a total of 68.
+The runner reports one JSON record with corpus version `everyday218/v73`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-one fixture cases. With `--headless`, twenty-six additional cases run for a total of 68.
 
 | Case | Pass condition |
 |---|---|
@@ -670,6 +670,8 @@ The **native atomic edits and rollback** case starts with the same two rails and
 Retrying the seven valid steps at that revision must produce one Prepare revision and one history entry with all seven action labels. The prior check becomes historical. A stale rename at the old revision must fail. A fresh slice and check must match an independent CLI export of the seven edits, including the selected extrusion on rail 2. One Undo restores the clean starting input and invalidates the edited check. A third slice and check must match the original control.
 
 Build 300 also reads the seven changed fields through the isolated live socket and a separate `live-mcp` child with the same private home. Verify both bed centers, the second name and overrides, skirt loops and skirt gap. After undo the same step must still show the original comparison. A second MCP read with the old revision must fail. See `atomic.compared_fields`, `atomic.history_mcp` and `atomic.redo_detail`.
+
+Build 311 then sets a price of 27.5 per kg and stages the seven steps via `slicer_batch` with `atomic` and `preview` enabled. A concurrent agent rename must fail. Compare `atomic.proposed_grams`, `current_cost`, `proposed_cost` and `cost_change` against the checked original and edited programs. The checked plate and redo branch must survive the proposal. The runner exits without applying it. [Headless native tests](../../proposal_revision_checks.blood) separately operate the human controls.
 
 Inspect `atomic` for the revisions, counts, preserved layer and move, and all three input and program digests. This case exercises the grouped command on the private live socket. The next case sends individual commands.
 
