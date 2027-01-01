@@ -82,6 +82,11 @@ A processed request does not imply that project checks passed.
 | reset-setting | One changed numeric key such as walls. Restores that value from the captured reference and adds an undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
+| select-parts | Set a temporary selection in Prepare. Use `all` or distinct part numbers, such as `1,3`. The first is the anchor. |
+| move-mode | `on` opens top-down Move with visible X/Y handles. `off` finishes Move. |
+| place-selection | Enter the anchor center in plate millimeters, for example `78.25,72.75`. Move all selected parts by the same distance. |
+| nudge | Use `x+`, `x-`, `y+` or `y-` for 1 mm in plate coordinates. Add `fine-` for 0.1 mm, such as `fine-x+`. |
+| iso, top, bottom, front, rear, side-left, side-right | Standard camera views in Prepare and Preview. The old left and right actions orbit by a step. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
 | tip | Focus a skipped plane in Preview. Use the first ID in `tips.parts` or 0 to hide it. |
@@ -201,6 +206,12 @@ For headless MCP use `plan` with `compare_heights: true` and the same settings. 
 Read `comparison_height.choices`. Check `measured` and `reason` before using a row. Each measured row contains an `estimate` with program hash, time, material and warning, plus a `parts` list. A positive `residual_mm` means the final planned layer sits above the model top. This value excludes real-world shrinkage and printer error.
 
 With the upright 8 mm rail, the three choices give 50, 40 and 33 layers respectively. At 0.24 mm the last plane is at 7.88 mm. The result keeps five top and three bottom layers by default. The separate [Studio study](validation/height212/README.md) varies the shell counts too. To change the live plate, use `apply-height`, then `slice` and `check-project` with successive revisions. Compare `state.program_sha256` to the chosen estimate and review warnings. One undo restores the previous height.
+
+## Move a selection
+
+Read `selected_parts`, `selected` (anchor), `moving_parts` and the object centers before editing. Numbers are one-based. Use a fresh target and revision for each step. A single `place-selection` or `nudge` creates one undo step. The camera, Move tool and part selection change the window revision without changing the project. The selection is temporary. Recheck it after slicing, history changes, or edits to the plate. Select one part with `select` before editing its individual settings.
+
+On three stacked copies of the example rail, try `select-parts` with `1,2`, turn `move-mode` on and use `place-selection` with `78.25,72.75`. A second move to `128,128` would put part 2 on part 3. Inspect the rejection and confirm unchanged centers before continuing. A rejected batch leaves earlier successful edits intact.
 
 ## Inspect the printer and material
 

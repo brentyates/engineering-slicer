@@ -224,3 +224,18 @@ Repeat on the original editable two-wall bolt rail with wipe and flow limits ena
 4. Return to history step zero and replay. The opening input hash returned and the original blue rail matched the orange SuperTack program. Both warned about isolated walls on layer 21. These offline comparisons do not establish physical print quality.
 
 The uncached four-worker native run passed 981 tests with local fixtures in 45.64 seconds during concurrent development. All five public acceptance cases passed. The interrupted 24-part native replay and CLI agreed on the Build 222 program digest.
+
+## Build 224 selection and camera controls
+
+The [orientation cube](view_cube.blood) and [Move handles](move_handles.blood) use the same orthographic projection for drawing and hit testing. Pointer positions use the full 1440 × 1080 logical image at both render resolutions. [Native input tests](selection_checks.blood) exercise a cube click, a Command-modified pointer event, keyboard selection, fine movement, cancellation, text focus and a constrained drag with a six-decimal coordinate. Initial event formatting rounded both axes to three decimals. Keeping full precision through the drop message prevents unintended movement on the fixed axis. Coordinate readouts remain rounded.
+
+The [selection](selection.blood) is local to the window. The same [group edit](group_move.blood) applies to a drag, a live command or a keyboard nudge. Moving members may occupy one another's vacated positions. Clearance against the remaining objects and the X1C cutter is checked before committing the entire translation. The [group tests](group_move_checks.blood) cover undo and editable project reload.
+
+Repeat with the original editable bolt rail, both motion limits on, in an isolated native window. Inspect before taking the first step. Send the following [live commands](LIVE.md#move-a-selection) with the current target and revision.
+
+1. Duplicate twice, choose iso and select parts 1 and 2. Enable Move. Set the selection anchor to 78.25,72.75. The second center should be 78.25,98.75 and the third 128,154.
+2. Request 128,128. The window rejected this with “Part 2 too close to part 3”. The input digest, three undo steps and revision 7 were unchanged.
+3. Nudge fine-x+, slice, check and choose iso. The first two X centers became 78.35. The 40-layer program SHA-256 was `CEEFFB60071F7D1E195D4BB2E3B72F91F4A87FC36C2904B198A166840CFDCA1C`. The isolated wall warning on layer 21 remained.
+4. Visit bottom, front, rear, left side, right side, top and iso in Preview. The input and program hashes, review and four undo steps were retained. Return to Prepare and undo twice. The three original centers and input hash returned. Jumping to history step zero restored the clean single rail.
+
+The uncached four-worker native run passed all 991 tests with local fixtures in 33.68 seconds. The five public acceptance cases passed, including the unchanged 24-part program. A separate 1200 × 800 visual check of the installed Studio Prepare workspace led to moving the cube to the bottom left. Neither the simulated inputs nor the screenshots establish physical device usability or hardware print quality.

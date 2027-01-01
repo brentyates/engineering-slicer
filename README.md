@@ -40,6 +40,10 @@ Under **Prepare → Process → Global**, search for a setting such as “perime
 
 **Speed** groups first-layer and other speeds. The X1C profile fixes the outer wall target at 200 mm/s. Flow and cooling can reduce actual speeds. Run **Check project** after slicing to verify output eligibility.
 
+**Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
+
+**Change the view.** Click a face or arrow on the lower-left cube in either workspace. The house resets the camera. Keys **0–6** choose the default, top, bottom, front, rear, left and right views in order. Orbit can pass under the bed to inspect the underside. The cube hides when Move handles need that space.
+
 1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move** switches to a top view for positioning.
 2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths in the background. Orbit or zoom while the footer tracks progress. **Cancel slice** keeps the plate intact. Editing the plate discards the outdated result. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
