@@ -6,6 +6,15 @@ struct NativeRun {
     superseded_job:u64, superseded_ms:u64
     completed_job:u64, completed_ms:u64
     initial_input_sha256:str, completed_input_sha256:str
+    check:Option<NativeCheck>=.None
+}
+
+@derive(std.Json)
+struct NativeCheck {
+    cancelled_job:u64, cancelled_ms:u64
+    superseded_job:u64, superseded_ms:u64
+    completed_job:u64, completed_ms:u64
+    input_sha256:str, program_sha256:str, walls:u64, cli_sha256:str="", replay_zoom_ms:f64
 }
 
 @derive(std.Json)
@@ -21,7 +30,7 @@ fn native_request(peer:NativePeer,a:NativeAction) -> std.json.Value needs {std.s
     std.sys.Net.set_nonblocking(fd,true)?
     let buf=std.bytes.Bytes.new()
     let timer=std.time.Timer.start()
-    while timer.elapsed_ms()<2500 && buf.len()<65536 {
+    while timer.elapsed_ms()<2500 && buf.len()<196608 {
         let n=std.sys.Net.recv_upto(fd,mut buf,4096) catch {
             std.sys.IoError{kind:.WouldBlock,..}=>{std.sys.Clock.sleep(std.time.millis(2));continue}
             _=>?
@@ -63,6 +72,109 @@ fn wait_job(peer:NativePeer,target:str,id:u64) -> std.json.Value needs {std.sys.
         std.sys.Clock.sleep(std.time.millis(10))
     }
     .Null
+}
+
+fn check_unapproved(v:std.json.Value) -> bool {
+    field(v,"check_passed").as_bool()==.Some(false) &&
+        field(v,"checked_export_available").as_bool()==.Some(false) && text(v,"program_sha256").is_empty()
+}
+
+fn empty_file_receipt(peer:NativePeer,v:std.json.Value) -> bool needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let target=text(v,"target")
+    let revision=count(v,"revision")
+    if target.is_empty() || revision==0 {return false}
+    let reply=native_request(peer,NativeAction{action:"inspect",value:"1",revision,target:move target}) ?? .Null
+    let receipt=field(reply,"file_check")
+    yes(reply,"ok") && receipt.is_object() && text(receipt,"status").is_empty() &&
+        text(receipt,"program_sha256").is_empty() && text(receipt,"archive_sha256").is_empty()
+}
+
+fn check_native(peer:NativePeer,preview:std.json.Value,mut outcome:Case) -> Option<NativeCheck> needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let target=text(preview,"target")
+    let input=text(preview,"input_sha256")
+    outcome.reason="The first project check did not start with the current preview."
+    let started=edit(peer,preview,"check-start")
+    let first=count(job(started),"id")
+    if !yes(started,"ok") || !busy_job(started) || text(job(started),"kind")!="check" ||
+        first<=count(job(preview),"id") || text(job(started),"input_sha256")!=input {return .None}
+
+    outcome.reason="Orbit did not change the camera while the project check was active."
+    let orbited=edit(peer,started,"right")
+    let yaw=field(orbited,"yaw").as_f64()
+    if !yes(orbited,"ok") || !busy_job(orbited) || count(job(orbited),"id")!=first ||
+        yaw==field(started,"yaw").as_f64() || text(orbited,"input_sha256")!=input {return .None}
+    outcome.reason="The in-flight project check did not accept cancellation."
+    let cancel=edit(peer,orbited,"check-cancel")
+    if !yes(cancel,"ok") || count(job(cancel),"id")!=first {return .None}
+    let cancelled=wait_job(peer,target,first)
+    outcome.reason="Cancelling the project check changed the preview or left an approval or receipt."
+    if text(job(cancelled),"phase")!="cancelled" || text(job(cancelled),"kind")!="check" ||
+        text(cancelled,"mode")!="preview" || text(cancelled,"input_sha256")!=input ||
+        field(cancelled,"yaw").as_f64()!=yaw || !check_unapproved(cancelled) ||
+        !empty_file_receipt(peer,cancelled) {return .None}
+
+    outcome.reason="The second project check did not start."
+    let second=edit(peer,cancelled,"check-start")
+    let second_id=count(job(second),"id")
+    if !yes(second,"ok") || !busy_job(second) || second_id<=first ||
+        text(job(second),"kind")!="check" || text(job(second),"input_sha256")!=input {return .None}
+    outcome.reason="Prepare did not leave the preview during the second project check."
+    let prepare=edit(peer,second,"prepare")
+    if !yes(prepare,"ok") || text(prepare,"mode")!="prepare" || count(job(prepare),"id")!=second_id {return .None}
+    outcome.reason="The walls edit did not change the second check's inputs."
+    let walls=count(preview,"walls")+1
+    let changed=edit(peer,prepare,"set","walls=$walls")
+    let updated=text(changed,"input_sha256")
+    if !yes(changed,"ok") || count(changed,"walls")!=walls || updated.len()!=64 || updated==input {return .None}
+    let superseded=wait_job(peer,target,second_id)
+    outcome.reason="The superseded project check left an approval or receipt."
+    if text(job(superseded),"phase")!="superseded" || text(job(superseded),"kind")!="check" ||
+        text(superseded,"mode")!="prepare" || text(superseded,"input_sha256")!=updated ||
+        !check_unapproved(superseded) || !empty_file_receipt(peer,superseded) {return .None}
+
+    outcome.reason="The edited plate did not re-slice without approval."
+    let reslice=edit(peer,superseded,"slice-start")
+    let slice_id=count(job(reslice),"id")
+    if !yes(reslice,"ok") || !busy_job(reslice) || slice_id<=second_id ||
+        text(job(reslice),"kind")!="slice" {return .None}
+    let sliced=wait_job(peer,target,slice_id)
+    if text(job(sliced),"phase")!="completed" || text(sliced,"mode")!="preview" ||
+        text(sliced,"input_sha256")!=updated || !check_unapproved(sliced) {return .None}
+
+    outcome.reason="The fresh project check did not start on the edited input."
+    let retry=edit(peer,sliced,"check-start")
+    let last=count(job(retry),"id")
+    if !yes(retry,"ok") || !busy_job(retry) || last<=slice_id ||
+        text(job(retry),"kind")!="check" || text(job(retry),"input_sha256")!=updated {return .None}
+    outcome.reason="The window stopped reporting progress during motion replay."
+    let clock=std.time.Timer.start()
+    let stage=status(peer)
+    while busy_job(stage) && text(job(stage),"stage")!="Replaying motion" && clock.elapsed_ms()<30000 {
+        std.sys.Clock.sleep(std.time.millis(12))
+        stage=status(peer)
+    }
+    if !busy_job(stage) || text(stage,"target")!=target || count(job(stage),"id")!=last ||
+        text(job(stage),"stage")!="Replaying motion" {return .None}
+    outcome.reason="The preview did not respond to zoom during motion replay."
+    let watch=std.time.Timer.start()
+    let zoomed=edit(peer,stage,"zout")
+    let latency=watch.elapsed_ns().to_f64()/1e6
+    let zoom=field(zoomed,"zoom").as_f64()
+    if !yes(zoomed,"ok") || !busy_job(zoomed) || zoom==field(stage,"zoom").as_f64() {return .None}
+    let completed=wait_job(peer,target,last)
+    if field(completed,"zoom").as_f64()!=zoom {return .None}
+    let hash=text(completed,"program_sha256")
+    outcome.reason="The current project check did not grant approval or record its program digest."
+    if text(job(completed),"phase")!="completed" || text(job(completed),"kind")!="check" ||
+        text(completed,"mode")!="preview" || text(completed,"input_sha256")!=updated ||
+        !yes(completed,"check_passed") || !yes(completed,"checked_export_available") || hash.len()!=64 {return .None}
+    outcome.reason="Project check created a file receipt without saving an archive."
+    if !empty_file_receipt(peer,completed) {return .None}
+    outcome.program_sha256=hash.clone()
+    .Some(NativeCheck{cancelled_job:first,cancelled_ms:count(job(cancelled),"elapsed_ms"),
+        superseded_job:second_id,superseded_ms:count(job(superseded),"elapsed_ms"),
+        completed_job:last,completed_ms:count(job(completed),"elapsed_ms"),
+        input_sha256:move updated,program_sha256:move hash,walls,replay_zoom_ms:latency})
 }
 
 fn spawn_native(app:str,mut outcome:Case) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
@@ -149,10 +261,27 @@ fn spawn_native(app:str,mut outcome:Case) needs {std.sys.Process,std.sys.Env,std
     if field(completed,"zoom").as_f64()!=zoom || text(job(completed),"phase")!="completed" || text(completed,"mode")!="preview" ||
         count(completed,"layers")==0 || count(completed,"walls")!=walls || text(completed,"input_sha256")!=updated {return}
 
+    let review=check_native(peer,completed,mut outcome)
+    if review is .Some(result) {
+        // Recreate the edited input independently using CLI flags.
+        outcome.reason="Could not create the equivalent 24-part editable project."
+        let path=std.path.join(home.path(),"cli.3mf")
+        let args=options("export","examples/bolt-rail.obj")
+        for a in ["--copies","24","--support","--walls","${result.walls}","-o",path.clone()] {args.push(a.clone())}
+        if !ready(run(app,move args)?) {return}
+        outcome.reason="The CLI and native review disagree about approval or the exact printer program."
+        let cli=run(app,["check-project",path,"--plate","supertack"])?
+        let digest=text(cli.value,"program_sha256")
+        if !ready(cli) || !exact(cli.value) || digest!=result.program_sha256 {return}
+        let matched=result.clone()
+        matched.cli_sha256=move digest
+        review=.Some(move matched)
+    }
     outcome.native=.Some(NativeRun{cancelled_job:first,cancelled_ms:count(job(cancelled),"elapsed_ms"),
         superseded_job:second_id,superseded_ms:count(job(superseded),"elapsed_ms"),
         completed_job:last,completed_ms:count(job(completed),"elapsed_ms"),
-        initial_input_sha256:move original,completed_input_sha256:move updated})
+        initial_input_sha256:move original,completed_input_sha256:move updated,check:review.clone()})
+    if review.is_none() {return}
     outcome.status="passed"
     outcome.reason=""
 }

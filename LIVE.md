@@ -1,6 +1,6 @@
 # Work in the open Engineering Slicer window
 
-Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Fresh slices run in a background worker. The footer shows the job, input step, stage and elapsed time. Checks, comparisons and imports still run on the window thread.
+Open `build/Engineering Slicer.app` from the local checkout. A single native Blood window owns the document. AI and manual commands share settings, undo, the camera, the selected layer and the review result. Each successful action updates the view. Mouse gestures change the revision without filling the activity list. Fresh slices and project checks run in a background worker. The footer shows the job, input step, stage and elapsed time. Combined edits with rechecks, comparisons and imports still run on the window thread.
 
 From the checkout, inspect the current document first.
 
@@ -39,7 +39,9 @@ For a restart check, copy the target at revision 1, close the clean window, then
 
 Build 219 adds `desktop_build` and `slice_job` to live status. For interactive use, send `slice-start` with the current revision and target. Poll `live status` and follow the same target and job ID. A job moves from `queued` to `running`. Check `stage`, `elapsed_ms` and `input_sha256`. Orbit and zoom can change the window revision without changing the input. To cancel, verify the active job and pass the current revision and target to `slice-cancel`. Wait for `cancelled` after `cancelling`. An edit can leave the job `superseded`. Pause invalidates work started by an agent. After `failed` or a changed target, inspect the document again. Only `completed` installs the new preview.
 
-For ordered CLI and MCP batches, `slice` still waits for the preview or returns a cached one. The client stops the batch if another interaction changes the revision during the wait. A 180-second client timeout leaves the window in control. Inspect status before retrying.
+Build 220 uses the same job slot for project checks. After slicing, use `check-start` and follow `slice_job.kind` (`check` or `slice`), ID and target. Use `check-cancel` to stop a check. A completed check can still hold export. Read `check_passed`, `checked_export_available`, `review_warning` and `program_sha256` together. Export stays unavailable during the job. Cancelling a recheck retains the prior report for an unchanged preview. Prepare clears the report and supersedes an in-flight check.
+
+For ordered CLI and MCP batches, `slice` waits for the preview or returns a cached one and `check-project` waits for the review. The client stops the batch if another interaction changes the revision during the wait. A 180-second client timeout leaves the window in control. Inspect status before retrying.
 
 A processed request does not imply that project checks passed.
 
@@ -49,7 +51,9 @@ A processed request does not imply that project checks passed.
 | inspect | Optional page number starting at 1. Shows object dimensions, estimated material and time, review findings, openings and any orientation comparison. |
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
 | slice-start | Queue a fresh slice and return its job ID immediately. |
-| slice-cancel | Request cooperative cancellation of the current job. |
+| slice-cancel | Request cooperative cancellation of the active slice. |
+| check-start | Queue replay of the current preview. |
+| check-cancel | Cancel the active check and keep the preview. |
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |
 | auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Skirts or brims can require larger gaps. |
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |

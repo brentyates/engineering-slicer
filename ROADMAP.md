@@ -28,21 +28,21 @@ The gates are release decisions. The work list below includes planned improvemen
 | Increment | Required proof before moving on |
 |---|---|
 | First integrated batch | A1–A5, D1 and the first four public cases from the next-change table. Capture baseline timings now. |
-| Everyday beta | Finish A, B1–B8, C and D with E1–E6 and E9. Run the coupon, rail, wedge, mixed plate, ledge, curved housing and refusal cases from the corpus. Include a fresh-user run with no terminal. |
+| Everyday beta | Finish A including the familiarity walkthrough, B1–B8, C and D with E1–E6 and E9. Run the coupon, rail, wedge, mixed plate, ledge, curved housing and refusal cases from the corpus. Include a fresh-user run with no terminal. |
 | Single-spool release candidate | Add B9–B10, E7–E8 and F. Publish mismatches. General byte equality with Studio is a research target, never a substitute for actual job checks. |
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 219
+## Evidence at Build 220
 
 | Demonstrated offline | What is still open |
 |---|---|
-| [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 in-memory history transitions, verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Background checks, comparison and import, crash recovery and atomic multi-edit proposals |
+| [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 in-memory history transitions, verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Background comparison and import, crash recovery and atomic multi-edit proposals |
 | [Mixed objects](validation/plate206/README.md), [object overrides](validation/process207/README.md), [face placement](validation/face213/README.md), [checked cuts and flips](validation/split217/README.md) | Round-trip whole workspaces, scoped edits, import transparency, more reliable nesting and complex-model recovery |
 | [Layer and move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Unified review, full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
 | [Checked project replay](project_check_checks.blood) and independent Studio comparisons. Four rail cases replayed exactly internally. All twelve Studio exports differed from us on layer 1. | General Studio byte parity is unproven. Hardware qualification has not started. |
 | [Two-slot rehearsal](ams_rehearsal_checks.blood), [feature intent](intent.blood), [joint probes](joint_probe.blood), [tuning](tuning.blood) | Checked multicolor output and measured engineering improvements remain open. |
-| [Blood evaluation](BLOOD.md) records 953 passing native tests in 51.77 s with local fixtures during concurrent development, a 7,096-move preflight and four successful [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
+| [Blood evaluation](BLOOD.md) records 959 passing native tests in 36.63 s with local fixtures during concurrent development, a 7,096-move preflight and three matching native and CLI reviews in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
 
 ## Next four changes
 
@@ -50,12 +50,12 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Background project checks (A2–A3) | Orbit and cancel during replay. Reject stale receipts after a process edit. Confirm the same program digest and export decision as the CLI. |
+| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Repeat the first-use workflow side by side with Bambu Studio. Find the controls without a translation guide. |
 | 2 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
 | 3 | Background comparison and import (A2–A3) | Cancel a trial and a large file open. Keep the current plate, selection, history and last valid preview intact. Discard results if another document opens. |
 | 4 | Repeated interruption and public coverage (A3, E1, K1, L1) | Automate close and reopen mid-job, measure memory and input latency, and extend the [public runner](validation/everyday218/README.md) to a curved housing and a supported ledge. |
 
-Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-intended-plate) and verified staged saves. [Build 219](BLOOD.md#build-219-background-slicing) added the slice worker, cooperative cancellation and a measured native interruption case. A2 and A3 stay open until the other jobs and lifecycle tests pass. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
+Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-intended-plate) and verified staged saves. [Build 219](BLOOD.md#build-219-background-slicing) added the slice worker, cooperative cancellation and a measured native interruption case. [Build 220](BLOOD.md#build-220-background-project-checks) extended this to project replay with matching CLI approval and printer program. A2 and A3 stay open until the other jobs and lifecycle tests pass. Follow with the import report, unified review queue and the first full Gate 1 run. Address any data-loss or incorrect-output defect first.
 
 ## A · A Mac app that can own real work
 
@@ -68,6 +68,10 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **A7** Make the main operations discoverable with Mac menus, shortcuts, focus order, accessible names, readable units and errors beside fields. Test compact and Retina windows, keyboard-only use and high contrast.
 - [ ] **A8** Match expected navigation with orbit, pan, zoom about the pointer, fit plate, fit selection, presets and reset. Test a mouse and trackpad, reverse scroll, picking through a bore and a drag canceled without moving a part.
 - [ ] **A9** Keep history meaningful. Group continuous gestures, show before/after values and actor, preserve clean markers and reclaim unreachable meshes. Stress 100 replacements, branches and undos.
+
+- [ ] **A10** Make Bambu Studio on the Mac the primary everyday UI reference, with OrcaSlicer and PrusaSlicer as cross-checks. Match Prepare and Preview tabs, Slice plate at top right, left Printer, Project Filaments, Global and Objects controls, then Quality, Strength, Speed, Support and Others. Keep active settings and modified values recognizable.
+- [ ] **A11** Put placement tools above the bed. Match selection, manipulation, view orientation, shortcuts, camera controls, layer and move sliders, visibility, color choices, time and material results. Compare actual screen captures, mouse and trackpad flows at compact and wide sizes.
+- [ ] **A12** Treat familiarity as a release gate for the everyday workflow. Open a real project, place and edit two objects, set wall loops, infill, supports and adhesion, slice, inspect one layer and one move, check, save and reopen. Record each control the user had to hunt for or relearn. Keep custom tools secondary and defer deliberate divergence until the user is comfortable.
 
 ## B · From CAD files to an organized project
 

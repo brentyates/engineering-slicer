@@ -34,7 +34,7 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths in the background. Orbit or zoom while the footer tracks progress. **Cancel slice** keeps the plate intact. Editing the plate discards the outdated result. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
 4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
-5. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
+5. Run **Check project**. Continue inspecting layers during replay. **Cancel check** keeps your preview. Returning to Prepare discards the pending review. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
 ## Protect your work
 

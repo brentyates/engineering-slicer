@@ -23,10 +23,12 @@ Exit 0 indicates every executed check passed and required prerequisites were ava
 
 ## Native interruption
 
-On a logged-in Mac, opt in to opening an isolated native window with the compiled slicer from Build 219 or later.
+On a logged-in Mac, opt in to opening an isolated native window with the compiled slicer from Build 220 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
 The runner launches a 24-copy rail plate with its own temporary home and verifies the private socket's peer PID before sending live commands. It orbits during the first slice and cancels it, changes wall count during the second, verifies rejection of an edit from the old revision, and checks that zooming during the third slice survives installation of the edited preview. The report includes terminal job IDs, worker elapsed times and input digests. Cleanup terminates and reaps only the spawned child. Ordinary runs list this scenario as skipped.
+
+After that preview is installed, the runner orbits and cancels a background project check. It starts a second check, returns to Prepare, and changes the wall count. The cancelled and superseded checks must leave no approval or file receipt. The runner then slices the new input and waits for a fresh project check to grant checked-export approval and report its program digest. During the motion replay stage it measures the time for a live zoom request and verifies the new zoom survives completion. The runner independently creates the edited 24-part project with the CLI and requires matching program digests, exact replay and the same export decision. No printer archive is saved during the native scenario.
