@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 273 coverage
+## Build 274 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -188,6 +188,8 @@ From the checked Slicing Result, select Show and follow the highlighted cross wi
 Build 263 used simulated clicks on a 1440 × 900 pt Mac window. A real converted plate showed four second-wall markers. Next visited layers 40, 40, 41 and 41 and returned to the first mark. All four boxes were covered. The thin-spur control showed a 6.889 mm gap to the nearest planned model bead on layer 3. An agent can show the same location in the window using the current target and revision. Check legibility and the distinction between skipped paths and missing material with a human user.
 
 ## Inspect a recovered wall
+
+On the [faceted rails](validation/everyday218/README.md#inspect-the-faceted-rails), use **Show L2** in **Slicing Result → Recovered wall**. Look for an outer and inner wall on both rails. The gap above their shared base should remain open. Build 274 also verified a 140-layer belt in light mode. **Recovered walls × 3** opened layer 43. **Isolated walls** selected move 1,743 on layer 128. **Skipped wall loops** focused the fourth mark on layer 123. All three views kept the same checked program and clean document.
 
 1. Open the [relief strip project](validation/everyday218/README.md#inspect-the-restored-outer-wall) in Prepare. Slice and check the plate.
 2. In Preview, find **Recovered walls × 9** below the estimate. Click **Show L2**. The right slider should show only layer 2. Inspect the relief and step to the layer above and below it.

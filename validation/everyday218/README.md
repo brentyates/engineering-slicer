@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 273 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 274 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v47`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-six fixture cases. With `--native`, twenty-one additional cases run for a total of 48.
+The runner reports one JSON record with corpus version `everyday218/v48`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-seven fixture cases. With `--native`, twenty-one additional cases run for a total of 49.
 
 | Case | Pass condition |
 |---|---|
@@ -39,12 +39,30 @@ The runner reports one JSON record with corpus version `everyday218/v47`. Per-ca
 | Sloped shelf | Repair the two lost solid fill regions, preserve a 3.994 mm opening on five layers and inspect the largest area correction. |
 | Bevel plate | Recover the second wall at layer 2. Match the quick probe to full replay and inspect the warning without losing the check. |
 | Tangent bracket | Keep both sides of layer 13, check the two adjacent cuts and inspect the recovered section in Preview. |
+| Faceted rails | Recover the left rail at layer 2, verify inner and outer walls on both rails in the checked archive and locate the warning in Preview. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection, named groups, print exclusions, edit locks, the sloped shelf, the bevel plate and the tangent bracket.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection, named groups, print exclusions, edit locks, the sloped shelf, the bevel plate, the tangent bracket and the faceted rails.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Inspect the faceted rails
+
+The [faceted rails](../../examples/FacetedRails.obj) share a 0.2 mm base. Above the base, the left rail has a sloping side with several very short facets. In Build 273 the outer wall on that side failed to close on layer 2. Only the right rail retained its wall paths at that height. The outline fell 12 mm short on the left and layer 3 had a 40.425 mm isolated span.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+"$app" export examples/FacetedRails.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true -o "$out/facets.3mf"
+"$app" probe-walls "$out/facets.3mf" --layers 1,2,3,4 | jq '.layers[] | [.layer,.source_mm.loops,.nominal_mm.loops,.restored]'
+"$app" check-project "$out/facets.3mf" --plate supertack | jq '[.wall_checks,.review.findings,.walls.longest_mm]'
+```
+
+Read `cases[48].faceted_rails`. The [case](faceted_rails.blood) requires one outer loop on layer 1 and two on each higher layer. Only layer 2 needs recovery. The CLI and MCP must agree on project bytes, probes, wall checks, review and program. The checked archive must replay with four layers, 473 moves and no isolated span. For each wall type, positive extrusion moves on layer 2 must end five times on the left rail and four times on the right.
+
+With `--native`, the runner follows `restored-1-2`. In Preview select **Show** on **Recovered wall**. Check that layer 2 has both rails, each with an inner and an outer wall. The reviewed program and undo history should remain intact. These checks leave physical wall strength and adhesion unverified.
 
 ## Inspect the horizontal bore tangent
 
@@ -351,13 +369,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening isolated native windows in sequence with the compiled slicer from Build 273 or later.
+On a logged-in Mac, opt in to opening isolated native windows in sequence with the compiled slicer from Build 274 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall) and [tangent bracket](#inspect-the-horizontal-bore-tangent) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall), [tangent bracket](#inspect-the-horizontal-bore-tangent) and [faceted rails](#inspect-the-faceted-rails) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -573,4 +591,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 48 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, twenty-five passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 49 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, twenty-six passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
