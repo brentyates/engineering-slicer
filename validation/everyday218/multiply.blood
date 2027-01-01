@@ -1,0 +1,56 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct MultiplyRun {
+    mcp_identical:bool,unplaced:u64,marked:Vec<u64>,checked_copies:u64,source_restored:bool
+}
+
+fn multiply_case(app:str,root:str,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let path=std.path.join(root,"repeat-elbow.3mf")
+    let archive=std.path.join(root,"repeat-elbow.gcode.3mf")
+    let args=options("export","examples/NestingElbow.obj")
+    args.push("-o")
+    args.push(path.clone())
+    outcome.reason="Could not export the elbow control."
+    if !ready(run(app,move args)?) {return}
+    checked(app,path,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Could not open the elbow control."
+    spawn_native(app,mut outcome,path,"multiply")?
+}
+
+fn check_native_multiply(app:str,dir:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The live and MCP plans differed or the three elbows did not get separate plates."
+    let template=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"plate-plan","value":"3:1","target":"TARGET","revision":REV}}}"#
+    let msg=template.replace("TARGET",text(initial,"target")).replace("REV","${count(initial,"revision")}")
+    let plan=plate_tool(app,dir,msg,false,true)?
+    if !yes(plan,"ok") || field(plan,"plates").encode()!="[[1],[1],[1]]" || field(plan,"remaining").encode()!="[0]" ||
+        plan.encode()!=edit(peer,initial,"plate-plan","3:1").encode() {return}
+    outcome.reason="An over-capacity request changed the document or lost its shortfall."
+    let overflow=edit(peer,initial,"plate-plan","12:1")
+    if yes(overflow,"ok") || field(overflow,"remaining").encode()!="[1]" ||
+        yes(edit(peer,initial,"plate-multiply","12:1"),"ok") {return}
+    outcome.reason="Approval failed to select just the new plates or accepted a stale request."
+    let created=plate_tool(app,dir,msg.replace("plate-plan","plate-multiply"),false,true)?
+    if !plate_step(initial,created,2) || field(created,"marked_plates").encode()!="[2,3,4]" ||
+        !yes(created,"can_undo_plate") || yes(edit(peer,initial,"plate-multiply","3:1"),"ok") {return}
+    outcome.reason="Slice selected did not reproduce the checked program on all new tabs."
+    let started=edit(peer,created,"slice-plates-start","2,3,4")
+    if !busy_job(started) || field(job(started),"plate_numbers").encode()!="[2,3,4]" {return}
+    let done=wait_job(peer,text(created,"target"),count(job(started),"id"))
+    if text(job(done),"phase")!="completed" || yes(slice_row(done,1),"checked") {return}
+    for n in 2..=4u64 {
+        let row=slice_row(done,n)
+        if !yes(row,"checked") || text(row,"program_sha256")!=outcome.program_sha256 {return}
+    }
+    outcome.reason="Undo did not restore the original plate and its clean state."
+    let undo=edit(peer,done,"plate-undo")
+    if !yes(undo,"ok") || yes(undo,"dirty") || field(undo,"plates").len()!=1 || text(undo,"target")!=text(initial,"target") ||
+        text(undo,"input_sha256")!=text(initial,"input_sha256") || !unchecked(undo) {return}
+    outcome.multiplied=.Some(MultiplyRun{mcp_identical:true,unplaced:1,marked:[2,3,4],checked_copies:3,source_restored:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

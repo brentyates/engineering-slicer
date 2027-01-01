@@ -86,7 +86,7 @@ Read `recovery` on the live state. During `pending` or `invalid` the app accepts
 
 Build 218 introduces live protocol 2. Use a matching client and window. Read status before editing and confirm the intended model and selection. In **History**, compare the window prefix and document number with the status result. This app supports one live window per build and up to 12 editable plates in a [workspace](README.md#work-with-several-plates).
 
-Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-from-selection`, `plate-copy`, `plate-select`, `plate-delete`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
+Read `plate_number` and the ordered `plates` array for selection, names, changed flags, part and layer counts, undo and redo depth, checks and program digests. Positions follow the tab order. The target stays with a given plate through reordering. A batch may use `plate-multiply`, `plate-from-selection`, `plate-copy`, `plate-select`, `plate-delete`, `plate-undo`, `plate-move` or `plate-send` only as its last step. Reinspect before acting on the resulting selection. Saving an entire workspace or making an individual 3MF copy requires the native file dialog.
 
 For a requested removal, inspect `plate_delete_problem` and the plate name. Use `plate-delete` with the exact current `plate_number` as a string, plus the target and revision. This edits the live workspace immediately. Confirm `deleted_plates` increased and inspect the new target. When `undo_plate_deletion` is true, `plate-undo` restores the removed plate and switches to its original target. A durable workspace save clears the list history. The numeric suffix of a target can exceed 12 even though there are at most 12 tabs. Never derive a target from a position.
 
@@ -243,6 +243,8 @@ A processed request does not imply that project checks passed.
 | slice-plates, slice-plates-start | Check one or more tabs in a multi-plate workspace. Use a comma-separated value such as `1,3`. Cancel with `slice-cancel`. |
 | slice-all, slice-all-start | Slice and replay every supported plate, reusing unchanged successful checks. Follow one job ID. Cancel with `slice-cancel`. |
 | object-visibility | Prepare only. Send `hide:2,1` or `only:2,1` in the exact order of `selected_parts`. Use `show:1,3` or `all` to reveal. Hiding never excludes an instance from the slice. |
+| plate-plan | Read-only. Preview `3:2,1` for three sets or `3,8:2,1` for three of #2 and eight of #1. Supply the current target, revision and exact ordered selection. |
+| plate-multiply | Apply the same request with the same target and revision. The source stays in place. Read the new target and marked plates before slicing. |
 | plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
 | plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
@@ -576,6 +578,8 @@ CLI and headless MCP `plate_actions` accept `group-objects` and `ungroup-objects
 
 Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. Only `included_in_slice` controls print participation. Hiding and excluding are independent. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
 
+For [Multiply across plates](README.md#multiply-across-plates), use `live plate-plan '3,8:1,2' "$revision" "$target"` or supply the same action and value to `slicer_live`. Inspect `ok`, `remaining` and `plates`. Each row gives the quantities on one proposed plate. Columns follow the ordered IDs, or a single column counts whole sets when `together` is true. For example, `[[1,8],[1,0],[1,0]]` puts all eight copies of #2 on the first new plate. A failed plan adds nothing. Use `plate-multiply` to apply a complete request, then read `marked_plates`. Use `plate-undo` before editing a new tab or saving the workspace to remove all the new tabs in one step.
+
 On a three-object plate select the two you want, for example `select-parts` with `2,1`. Preview their layout using `object-visibility` with `only:2,1`. To make a project containing just those parts, end a batch with `{"action":"plate-from-selection","value":"2,1"}`. Confirm the new tab, target, part count, coordinates and empty hidden list before requesting `slice` and `check-project`. The new IDs follow the original object list, with the first selected object active. The new plate owns its mesh copies and history. If no edits have been made, use `plate-undo` when available to return to the original plate. The original selection returns to its single active object.
 
 ## Exclude an instance from a print
@@ -645,7 +649,7 @@ For headless `prepare_project`, use numeric `direction` in degrees and `wall_ord
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 35 numbers with ranges and ten choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
+Inspect the intended window. `process_fields` lists up to 40 numbers with ranges and twelve choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 

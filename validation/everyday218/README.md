@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 312 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 313 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v74`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-two fixture cases. With `--headless`, twenty-six additional cases run for a total of 69.
+The runner reports one JSON record with corpus version `everyday218/v75`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-two fixture cases. With `--headless`, twenty-seven additional cases run for a total of 70.
 
 | Case | Pass condition |
 |---|---|
@@ -572,7 +572,7 @@ The report identifies the surface as `headless`. Every live case requires a head
 
 [Case 62](blank.blood) starts without a model. It checks for zero assets, prevents an empty slice, sets both motion limits and four walls, then adds the rail and Post. Undo must restore the configured blank input and redo must restore both objects. The 400-layer result must match the program and ordered findings from a separate CLI export. Inspect `cases[61].blank`.
 
-Each instance uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-six live cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall), [tangent bracket](#inspect-the-horizontal-bore-tangent), [faceted rails](#inspect-the-faceted-rails), [support settings](#adjust-support-under-the-ledge), [support start](#inspect-the-support-start), [support placement](#restrict-support-to-the-build-plate) and [top interface](#inspect-the-top-support-interface) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
+Each instance uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-seven live cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection), [print exclusion](#exclude-a-linked-post), [edit lock](#lock-a-linked-post), [sloped shelf](#inspect-the-sloped-shelf), [bevel plate](#inspect-the-recovered-inner-wall), [tangent bracket](#inspect-the-horizontal-bore-tangent), [faceted rails](#inspect-the-faceted-rails), [support settings](#adjust-support-under-the-ledge), [support start](#inspect-the-support-start), [support placement](#restrict-support-to-the-build-plate) and [top interface](#inspect-the-top-support-interface) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -923,9 +923,13 @@ In **Preview → Speed → G-code speeds**, select the low and peak feeds on the
 
 Read `cases[67].speed_review` for the two file exports, independent archive scan and live selections. The four rows sum to 604 deposits. The scan also checks all later extrusion rows for a total of 4,672 deposits. After Undo and a fresh check, the control program digest must return. Hardware speed and first-layer adhesion remain unmeasured.
 
+### Multiply across plates and slice the new tabs
+
+[Case 70](multiply.blood) packages a checked [elbow](../../examples/NestingElbow.obj) and opens its editable control in a private native session. Compare `plate-plan` over the socket and MCP. Twelve extra copies leave one unplaced in eleven free tabs. Refuse that edit and accept three extra copies at the original revision. Reject a replay against the old target. Check that only plates 2, 3 and 4 are marked, slice them and require the original program digest on each one. Leave plate 1 unchecked. Undo once and require the original clean target and input digest. Read `cases[69].multiplied` for the result.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 69 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 70 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

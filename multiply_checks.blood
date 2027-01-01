@@ -1,0 +1,223 @@
+namespace engineering_slicer
+
+fn repeat_fixture(path:str,copies:str="1") -> Workbench needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let args=arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+        "--copies",copies.clone(),"--limit-flow","true","--limit-wipes","true"])?
+    let s=Workbench{session_id:"0123456789abcdef0123456789abcdef",d:workspace_for(path,args)?}
+    capture_process(mut s,"Opened plate")
+    move s
+}
+
+test "multiply across plates rejects incomplete quantities and preserves originals and fresh target IDs" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/NestingElbow.obj")?
+        let source=input_identity(s.d)
+        let rev=s.revision
+        let earlier=live_target(s)
+        for bad in ["1","0:1","705:1","03:1","1:all","1:","1:2","1:1,1","1,2:1","2:1:1","1,:1","2:01"," 3:1"] {
+            assert !move_fixture(mut s,"plate-multiply",bad)?
+        }
+        let failed=multiply_plan(s,"12:1")
+        assert !failed.info.ok && failed.info.remaining==[1u64] && failed.info.plates.len()==11
+        assert !move_fixture(mut s,"plate-multiply","12:1")?
+        assert s.revision==rev && input_identity(s.d)==source && !s.dirty && !workspace_open(s)
+        let plan=multiply_plan(s,"3:1")
+        assert plan.info.ok && plan.info.objects==3 && plan.sheets.len()==3 && plan.info.remaining==[0u64]
+        let request=LiveAction{action:"plate-multiply",value:"3:1",revision:rev,target:earlier.clone()}
+        s.connected=false
+        assert !desktop_action(mut s,request,true)?
+        s.connected=true
+        assert desktop_action(mut s,request,true)?
+        let first=live_target(s)
+        assert first!=earlier && s.revision==rev+1 && current_plate(s)==2 && plate_count(s)==4
+        assert !desktop_action(mut s,request,true)? && s.plates.changes.len()==1 && can_undo_plate(s)
+        for i in 2..=4u64 {assert plate_changed(s,i) && !plate_checked(s,i)}
+        assert move_fixture(mut s,"plate-select","4")?
+        assert move_fixture(mut s,"plate-undo")? && live_target(s)==earlier && !workspace_open(s)
+        assert input_identity(s.d)==source && !s.dirty && s.plates.parked.is_empty()
+        assert move_fixture(mut s,"plate-multiply","2:1")?
+        assert live_target(s)!=first && plate_count(s)==3
+        assert move_fixture(mut s,"plate-select","3")?
+        assert move_fixture(mut s,"rename-object","Keep this edit")?
+        assert move_fixture(mut s,"plate-select","2")?
+        assert !can_undo_plate(s) && !move_fixture(mut s,"plate-undo")? && plate_count(s)==3
+    }
+}
+
+test "multiply across plates keeps named sets rigid linked and independently undoable after tab reordering" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"rename-object","Left locator")?
+        assert move_fixture(mut s,"object-process","walls=4,infill=33")?
+        assert move_fixture(mut s,"select-parts","2,1")?
+        assert move_fixture(mut s,"group-objects","2,1:Pair")?
+        assert move_fixture(mut s,"arrange-pin","on:2,1")?
+        assert move_fixture(mut s,"object-lock","on:2,1")?
+        let original=input_identity(s.d)
+        let dx=s.d.plan.parts[0].center_x-s.d.plan.parts[1].center_x
+        let dy=s.d.plan.parts[0].center_y-s.d.plan.parts[1].center_y
+        assert !move_fixture(mut s,"plate-multiply","2:1,2")?
+        assert !move_fixture(mut s,"plate-multiply","2,3:2,1")?
+        let report=multiply_plan(s,"33:2,1")
+        assert report.info.ok && report.info.together && report.info.objects==66 && report.sheets.len()>=2
+        let total=0u64
+        for sheet in report.sheets {
+            let p=sheet.plan.parts
+            let names=Set.new<str>()
+            assert p.len()<=64 && p.len()%2==0 && inspect_print_area(sheet.plan,sheet.state.job,false).inside
+            for i in 0..p.len()/2 {
+                let a=p[2*i]
+                let b=p[2*i+1]
+                assert (b.center_x-a.center_x-dx).abs()<1e-7 && (b.center_y-a.center_y-dy).abs()<1e-7
+                assert !a.item.selection_group.is_empty() && a.item.selection_group==b.item.selection_group
+                assert names.insert(a.item.selection_group.clone()) && b.item.walls==4 && b.item.name=="Left locator"
+                assert !a.item.edit_locked && !b.item.arrange_fixed && a.item.source==b.item.source
+                total+=1
+            }
+        }
+        assert total==33 && move_fixture(mut s,"plate-multiply","33:2,1")?
+        assert s.d.board.assets.len()==1 && s.d.undo.is_empty()
+        assert move_fixture(mut s,"plate-order","1")? && current_plate(s)==1
+        assert move_fixture(mut s,"plate-undo")? && current_plate(s)==2
+        assert move_fixture(mut s,"plate-undo")? && current_plate(s)==1 && plate_count(s)==1
+        assert input_identity(s.d)==original && s.d.board.items[0].edit_locked && s.d.board.items[1].arrange_fixed
+    }
+}
+
+test "multiply across plates assigns individual counts in priority order and reopens every workspace position" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"rename-object","One")?
+        assert move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"rename-object","Two")?
+        assert move_fixture(mut s,"object-process","walls=3,infill=25")?
+        assert move_fixture(mut s,"select-parts","2,1")?
+        let start=live_target(s)
+        let plan=multiply_plan(s,"60,8:2,1")
+        assert plan.info.ok && plan.info.objects==68 && !plan.info.together
+        assert std.json.encode(plan.info.plates)=="[[60,4],[0,4]]"
+        assert std.json.encode(plan.info)==std.json.encode(multiply_plan(s,"60,8:2,1").info)
+        assert move_fixture(mut s,"plate-multiply","60,8:2,1")?
+        assert s.d.board.items.len()==64 && s.d.board.assets.len()==1
+        for i in 0..64u64 {
+            let p=s.d.board.items[i]
+            if i<60 {assert p.name=="Two" && p.walls==3 && p.density==0.25}
+            else {assert p.name=="One" && p.walls==0}
+        }
+        let .Some(payload)=plates_copy(s) else {assert false;return}
+        let bytes=encode_plates(payload)?
+        let result=decode_plates(bytes)?
+        assert result.desks.len()==3 && result.active==1
+        for i in 0..2u64 {
+            let desk=result.desks[i+1]
+            assert desk.board.assets.len()==1 && desk.plan.parts.len()==plan.sheets[i].plan.parts.len()
+            for k in 0..desk.plan.parts.len() {
+                let actual=desk.plan.parts[k]
+                let expected=plan.sheets[i].plan.parts[k]
+                assert actual.item.name==expected.item.name && actual.item.walls==expected.item.walls
+                assert (actual.center_x-expected.center_x).abs()<0.000001 && (actual.center_y-expected.center_y).abs()<0.000001
+            }
+        }
+        assert move_fixture(mut s,"plate-undo")? && s.dirty && live_target(s)==start
+        assert s.d.board.items.len()==2 && !workspace_open(s)
+    }
+}
+
+test "multiply across plates guards an open quantity editor against agent edits stale approval and pause" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let request=LiveAction{action:"plate-multiply",value:"3:1"}
+        let json=std.json.Value.parse(std.json.encode(request))?
+        assert parse_live_step(json,1)?.value=="3:1" && find_live("plate-plan").contains("plate-plan")
+        assert among(live_actions(),"plate-multiply") && !among(atomic_actions(),"plate-multiply")
+        window_command(mut s,LiveAction{action:"multiply-open"})
+        assert s.multiply.open && document_draft(s)
+        request.revision=s.revision
+        request.target=live_target(s)
+        assert !live_refusal(s,request).is_empty() && !desktop_action(mut s,request,true)?
+        window_command(mut s,LiveAction{action:"multiply-preview"})
+        assert s.multiply.preview.info.ok && !s.dirty
+        window_command(mut s,LiveAction{action:"multiply-input",value:"4"})
+        assert !s.multiply.preview.info.ok && s.multiply.preview.sheets.is_empty()
+        window_command(mut s,LiveAction{action:"multiply-apply"})
+        assert plate_count(s)==1 && !s.dirty
+        window_command(mut s,LiveAction{action:"multiply-preview"})
+        s.revision+=1
+        window_command(mut s,LiveAction{action:"multiply-apply"})
+        assert plate_count(s)==1 && !s.multiply.open && !s.dirty
+        window_command(mut s,LiveAction{action:"multiply-open"})
+        window_command(mut s,LiveAction{action:"pause"})
+        assert !s.connected && !s.multiply.open && !s.dirty
+    }
+}
+
+test "multiply across plates marks only new tabs for slicing and restores prior marks on undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/NestingElbow.obj")?
+        assert move_fixture(mut s,"plate-copy")?
+        s.plates.rows[0].marked=true
+        s.plates.results=false
+        let original=live_target(s)
+        assert move_fixture(mut s,"plate-multiply","3:1")? && current_plate(s)==3
+        assert marked_plates(s)==[3u64,4u64,5u64] && show_plate_results(s)
+        assert move_fixture(mut s,"plate-select","1")? && can_undo_plate(s)
+        assert move_fixture(mut s,"plate-undo")? && plate_count(s)==2 && current_plate(s)==1
+        assert marked_plates(s)==[1u64] && !show_plate_results(s)
+        assert move_fixture(mut s,"plate-select","2")? && live_target(s)==original
+        assert move_fixture(mut s,"plate-undo")? && !s.dirty
+    }
+}
+
+test "multiply across plates operates from native Objects and the object menu in headless light mode" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1080.0f32,1440.0f32] {
+            let s=repeat_fixture("examples/NestingElbow.obj")?
+            s.page=2
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1015,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let settings=workspace_root().child("work").child("settings")
+            let open=settings.child("-multiply-open-")
+            assert scene.rect_of(open).is_some()
+            window_command(mut s,LiveAction{action:"open-context",value:"1,610,401",revision:s.revision})
+            assert s.context.open && context_row(s.context,"multiply-open")>0
+            window_command(mut s,LiveAction{action:"context-pick",value:"${context_row(s.context,"multiply-open")}"})
+            assert s.multiply.open
+            let root=ui.Id.root().child("root")
+            let nav=root.child("navigation")
+            let panel=root.child("work").child("copies")
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let input=panel.child("quantity")
+            let .Some(box)=scene.rect_of(input) else {assert false;return}
+            assert box.y>38.0 && box.x+box.w<=366.0
+            scene.input(mut s,.Focus{id:input})
+            scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+            scene.input(mut s,.Key{key:.Char{ch:'3'}})
+            assert s.events.len()==1 && s.events[0].value=="3"
+            let change=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,change)
+            for op in ["multiply-preview","multiply-tab","multiply-apply"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if op=="multiply-tab" {panel.child("-multiply-tab-3")} else {nav.child("nav-$op-")}
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>0.0 && b.x+b.w<=width && b.y>0.0 && b.y+b.h<680.0
+                scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+                scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+                assert s.events.len()==1 && s.events[0].action==op
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                if op=="multiply-tab" {
+                    assert s.multiply.index==2 && s.multiply.preview.info.objects==3
+                    assert !s.dirty && desktop_frame(s,false).width==1440
+                }
+            }
+            assert !s.multiply.open && plate_count(s)==4 && current_plate(s)==2 && s.dirty && can_undo_plate(s)
+        }
+    }
+}

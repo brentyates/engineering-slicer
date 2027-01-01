@@ -90,7 +90,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 35 numbers and eleven choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 40 numbers and thirteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -107,6 +107,17 @@ Object overrides appear separately below the global changes. Select an object to
 **Speed** groups first-layer, other-layer and travel speeds. The standard single-spool X1C 0.4 mm SuperTack PLA process lets you change the outer wall, gap, support, interface and travel targets. In Preview choose **Speed**, then select **Low** or **Peak** under **G-code speeds** to find the first move at that rate. Flow and cooling can lower the commanded speed. Run **Check project** to verify output eligibility. [Try the two-part example](#set-and-inspect-speeds).
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
+
+### Multiply across plates
+
+In **Prepare → Objects**, select the parts in priority order. Choose **Multiply across plates…** there or in the right-click menu. The quantities are additional copies. Your original plate stays in place.
+
+- Enter `3` to repeat the whole selection three times, keeping the relative positions and orientations. Select an entire named group and use this mode to repeat it.
+- Enter `3,8` for three of the first part and eight of the second. Check **Selection order** to see which is which. Later parts can fill gaps on earlier new plates.
+- Choose **Preview plates**. Select each proposed tab to check the layout. If the request won't fit, read the unplaced counts and reduce the quantities. **Cancel** or Escape leaves the workspace unchanged.
+- Choose **Add plates**. Only the new tabs are marked for **Slice selected**. **Undo plate change** removes the whole addition and restores the earlier marks. Do this before editing a generated tab or saving the workspace. Save an editable `.esplates` workspace to keep the layouts.
+
+Try `3` with [NestingElbow.obj](examples/NestingElbow.obj) opened Z up. Expect one elbow on each of three new tabs. This planner keeps orientations fixed and uses bounding boxes, so interlocking shapes may fit more densely with **Clone**. It checks bed margins and adhesion clearance, with a minimum gap of 2 mm between copies. It uses free tabs only, up to 12 total plates with 64 objects each. Copies retain object settings and start unlocked and unpinned. This workflow covers standard single-spool X1C PLA on SuperTack with a 0.4 mm nozzle.
 
 ### Clone or delete a selection
 
