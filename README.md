@@ -34,6 +34,14 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
 5. Run **Check project**. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
+## Prepare several parts
+
+In Prepare, use **Transform** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
+
+Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Store and apply 0.20 mm presets for ordinary X1C export. The window owns saving, replacing and deleting presets.
+
+In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. Filters affect the drawing. The exported program always includes the full plate.
+
 ## Use an agent
 
 ```sh

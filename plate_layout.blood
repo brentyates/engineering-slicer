@@ -1,0 +1,238 @@
+namespace engineering_slicer
+
+@derive(Copy)
+struct CopyPattern {columns:u64, rows:u64, gap:f64}
+
+fn copy_pattern(value:str) -> Option<CopyPattern> {
+    if value.len()>64 {return .None}
+    let words=value.split(",")
+    if words.len()!=3 {return .None}
+    let columns=std.num.parse_u64(words[0]) ?? 0
+    let rows=std.num.parse_u64(words[1]) ?? 0
+    let gap=std.num.parse_f64(words[2]) ?? 0.0
+    if columns==0 || rows==0 || columns>64 || rows>64 || columns*rows>64 || columns*rows<2 ||
+        !(gap>=2.0 && gap<=500.0) {return .None}
+    .Some(CopyPattern{columns,rows,gap})
+}
+
+fn valid_layout_value(op:str,value:str) -> bool {
+    if op=="clone-near" {return value.is_empty()}
+    if op=="grid" {return copy_pattern(value).is_some()}
+    op=="layout" && among(["center","align-left","align-right","align-bottom","align-top","align-x","align-y","space-x","space-y","row","column"],value)
+}
+
+fn layout_clearance(job:Job) -> f64 {
+    if job.skirts==0 && !among(["outer_only","anchor","tabs"],job.brim_type) {2.0} else {2.0*margin_mm(job)+2.0}
+}
+
+struct GridExclusion {left:f64,right:f64,front:f64,back:f64}
+
+// Each existing part excludes a rectangle of grid origins per copy.
+// Find the closest feasible origin by sweeping their X boundaries and
+// inspecting the free Y intervals. Gaps between rows can hold other parts.
+fn copy_origin(d:Desk,grid:CopyPattern,clone_only:bool) -> Option<XY> {
+    let seed=d.plan.parts[d.active]
+    let clearance=layout_clearance(d.job)
+    if grid.gap<clearance {return .None}
+    let pitch_x=seed.size.x+grid.gap
+    let pitch_y=seed.size.y+grid.gap
+    let span_x=(grid.columns-1).to_f64()*pitch_x
+    let span_y=(grid.rows-1).to_f64()*pitch_y
+    let x0=margin_mm(d.job)+seed.size.x*0.5
+    let y0=margin_mm(d.job)+seed.size.y*0.5
+    let x1=d.job.bed-x0-span_x
+    let y1=d.job.bed-y0-span_y
+    let cutter_x=x0
+    let cutter_y=y0
+    if d.machine=="x1c" {
+        let skirt=if d.job.skirts==0 {0.0f64} else {d.job.skirt_distance+d.job.first_width*d.job.skirts.to_f64()}
+        x0=x0.max(4.0+skirt+seed.size.x*0.5)
+        y0=y0.max(22.0+skirt+seed.size.y*0.5)
+        x1=x1.min(250.0-skirt-seed.size.x*0.5-span_x)
+        y1=y1.min(249.0-skirt-seed.size.y*0.5-span_y)
+    }
+    if x0>x1 || y0>y1 {return .None}
+    let cx=seed.center_x-span_x*0.5
+    let cy=seed.center_y-span_y*0.5
+    let bounds=Vec.new<GridExclusion>()
+    if d.machine=="x1c" || d.job.body_only {
+        let cut_x=if d.machine=="x1c" {18.0f64} else {20.0f64}
+        let cut_y=if d.machine=="x1c" {28.0f64} else {30.0f64}
+        bounds.push(GridExclusion{left:0.0,right:cutter_x+cut_x,front:0.0,back:cutter_y+cut_y})
+    }
+    for k in 0..d.plan.parts.len() {
+        if !clone_only && k==d.active {continue}
+        let p=d.plan.parts[k]
+        let w=0.5*(p.size.x+seed.size.x)+clearance
+        let h=0.5*(p.size.y+seed.size.y)+clearance
+        for col in 0..grid.columns {
+            let x=p.center_x-col.to_f64()*pitch_x
+            if x+w<=x0 || x-w>=x1 {continue}
+            for row in 0..grid.rows {
+                let y=p.center_y-row.to_f64()*pitch_y
+                if y+h<=y0 || y-h>=y1 {continue}
+                bounds.push(GridExclusion{left:x-w,right:x+w,front:y-h,back:y+h})
+            }
+        }
+    }
+    bounds.sort_by {a,b=>a.front.cmp(b.front)}
+    let xs:Vec<f64>=[cx.clamp(x0,x1),x0,x1]
+    for b in bounds {
+        if b.left>=x0 && b.left<=x1 {xs.push(b.left)}
+        if b.right>=x0 && b.right<=x1 {xs.push(b.right)}
+    }
+    let best:Option<XY>=.None
+    let cost=1e20f64
+    for x in xs {
+        let dx=x-cx
+        if dx*dx>=cost {continue}
+        let low=y0
+        for j in 0..=bounds.len() {
+            let high=y1
+            if j<bounds.len() {
+                let b=bounds[j]
+                if x<=b.left || x>=b.right {continue}
+                high=high.min(b.front)
+            }
+            if low<=high {
+                let y=cy.clamp(low,high)
+                let dy=y-cy
+                let score=dx*dx+dy*dy
+                if score<cost {
+                    cost=score
+                    best=.Some(XY{x,y})
+                }
+            }
+            if j<bounds.len() {low=low.max(bounds[j].back)}
+            if low>y1 {break}
+        }
+    }
+    best
+}
+
+fn place_copies(d:Desk,mut parts:Vec<Placement>,op:str,value:str) -> bool {
+    let clone_only=op=="clone-near"
+    let pattern=if clone_only {CopyPattern{columns:1,rows:1,gap:layout_clearance(d.job)}} else {
+        let .Some(g)=copy_pattern(value) else {return false}
+        g
+    }
+    let count=pattern.columns*pattern.rows
+    let start=if clone_only {0u64} else {1u64}
+    if parts.len()+count-start>64 {return false}
+    let .Some(at)=copy_origin(d,pattern,clone_only) else {return false}
+    let seed=parts[d.active].clone()
+    if !clone_only {
+        parts[d.active].center_x=at.x
+        parts[d.active].center_y=at.y
+    }
+    for i in start..count {
+        let p=seed.clone()
+        p.center_x=at.x+(i%pattern.columns).to_f64()*(p.size.x+pattern.gap)
+        p.center_y=at.y+(i/pattern.columns).to_f64()*(p.size.y+pattern.gap)
+        parts.push(move p)
+    }
+    true
+}
+
+struct LayoutEntry {number:u64,center:f64,width:f64}
+
+fn spread_parts(mut parts:Vec<Placement>,job:Job,mode:str) -> bool {
+    let row=mode=="row" || mode=="column"
+    let x=mode=="row" || mode=="space-x"
+    if parts.len()<2 || (!row && parts.len()<3) {return false}
+    let order=Vec.new<LayoutEntry>()
+    let total=0.0f64
+    for i in 0..parts.len() {
+        let p=parts[i]
+        let width=if x {p.size.x} else {p.size.y}
+        order.push(LayoutEntry{number:i,center:if x {p.center_x} else {p.center_y},width})
+        total+=width
+    }
+    order.sort_by {a,b=>if a.center==b.center {a.number.cmp(b.number)} else {a.center.cmp(b.center)}}
+    let last=order[order.len()-1]
+    let left=order[0].center-order[0].width*0.5
+    let span=last.center+last.width*0.5-left
+    let gaps=(order.len()-1).to_f64()
+    let clearance=layout_clearance(job)
+    if row {
+        let low=margin_mm(job)
+        let high=job.bed-low
+        if job.machine=="x1c" {
+            let skirt=if job.skirts==0 {0.0f64} else {job.skirt_distance+job.first_width*job.skirts.to_f64()}
+            low=low.max((if x {4.0} else {22.0})+skirt)
+            high=high.min((if x {250.0} else {249.0})-skirt)
+        }
+        span=(total+(2.0*margin_mm(job)+2.0)*gaps).min(high-low)
+        left=((job.bed-span)*0.5).max(low).min(high-span)
+    }
+    let gap=(span-total)/gaps
+    if gap+1e-7<clearance {return false}
+    for item in order {
+        let center=left+item.width*0.5
+        if x {
+            parts[item.number].center_x=center
+            if row {parts[item.number].center_y=job.bed*0.5}
+        } else {
+            parts[item.number].center_y=center
+            if row {parts[item.number].center_x=job.bed*0.5}
+        }
+        left+=item.width+gap
+    }
+    true
+}
+
+fn align_parts(mut parts:Vec<Placement>,job:Job,mode:str) -> bool {
+    if among(["space-x","space-y","row","column"],mode) {return spread_parts(mut parts,job,mode)}
+    let left=job.bed
+    let right=0.0f64
+    let front=job.bed
+    let back=0.0f64
+    for p in parts {
+        left=left.min(p.center_x-p.size.x*0.5)
+        right=right.max(p.center_x+p.size.x*0.5)
+        front=front.min(p.center_y-p.size.y*0.5)
+        back=back.max(p.center_y+p.size.y*0.5)
+    }
+    for p in mut parts {
+        match mode {
+            "center"=>{p.center_x+=(job.bed-left-right)*0.5;p.center_y+=(job.bed-front-back)*0.5}
+            "align-x"=>p.center_x=(left+right)*0.5
+            "align-y"=>p.center_y=(front+back)*0.5
+            "align-left"=>p.center_x=left+p.size.x*0.5
+            "align-right"=>p.center_x=right-p.size.x*0.5
+            "align-bottom"=>p.center_y=front+p.size.y*0.5
+            "align-top"=>p.center_y=back-p.size.y*0.5
+            _=>return false
+        }
+    }
+    true
+}
+
+fn layout_part(mut d:Desk,op:str,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if d.preview || !valid_layout_value(op,value) {return false}
+    let parts=d.plan.parts.clone()
+    if op=="layout" {
+        if !align_parts(mut parts,d.job,value) {return false}
+    } else if !place_copies(d,mut parts,op,value) {return false}
+    let changed=parts.len()!=d.plan.parts.len()
+    for i in 0..parts.len() {
+        let p=parts[i]
+        let x=p.center_x-0.5*p.size.x
+        let y=p.center_y-0.5*p.size.y
+        if !in_bounds(d.job,x,y,p.size.x,p.size.y) {return false}
+        if d.machine=="x1c" && x-margin_mm(d.job)<18.0 && y-margin_mm(d.job)<28.0 {return false}
+        for k in 0..i {
+            if too_close(d.job,p,parts[k],p.center_x,p.center_y) {return false}
+        }
+        if !changed && ((p.center_x-d.plan.parts[i].center_x).abs()>1e-7 ||
+            (p.center_y-d.plan.parts[i].center_y).abs()>1e-7) {changed=true}
+    }
+    if !changed {return false}
+    let state=snapshot(d)
+    for i in d.board.items.len()..parts.len() {state.items.push(parts[i].item.clone())}
+    if op=="clone-near" {state.active=parts.len()-1}
+    rebase_centers(d,mut state.items,parts)?
+    let message=if op=="layout" {"Layout · $value"} else {"Plate · ${parts.len()} parts"}
+    apply_change(mut d,move state,message,true)?
+    true
+}

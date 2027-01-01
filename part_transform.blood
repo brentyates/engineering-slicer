@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+// All dimensions refer to the final pose. Preserve untouched values at
+// full precision when showing rounded defaults in the native editor.
+struct TransformDraft {
+    pending:bool=false, edited_size:bool=false, mode:str="percent", amount:str="", x:str="", y:str=""
+    axis:i64= -1, rotation:i64= -1
+}
+@derive(Copy)
+struct PartTarget {
+    axis:i64, turns:u64, scale:f64, center:XY, size:V
+}
+
+fn read_transform(raw:str) -> TransformDraft fails {std.Malformed} {
+    if raw.is_empty() || raw.len()>128 {fail std.Malformed{at:0}}
+    let t=TransformDraft{}
+    for field in raw.split(",") {
+        let pair=field.split("=")
+        if pair.len()!=2 || pair[1].is_empty() {fail std.Malformed{at:0}}
+        let k=pair[0]
+        let v=pair[1]
+        if k=="up" && t.axis<0 {
+            for j in 0..6u64 {if v==up_axis(j) {t.axis=j.to_i64()}}
+            if t.axis<0 {fail std.Malformed{at:0}}
+        } else if k=="rotate" && t.rotation<0 {
+            if !among(["0","90","180","270"],v) {fail std.Malformed{at:0}}
+            t.rotation=std.num.parse_i64(v) ?? 0
+        } else if among(["percent","size-x","size-y","size-z"],k) && t.amount.is_empty() {
+            let n=std.num.parse_f64(v)?
+            if !(n>0.0 && n<=1000.0) || (k=="percent" && n<5.0) {fail std.Malformed{at:0}}
+            t.mode=k.clone()
+            t.amount=v.clone()
+        } else if (k=="x" && t.x.is_empty()) || (k=="y" && t.y.is_empty()) {
+            let n=std.num.parse_f64(v)?
+            if !(n>=0.0 && n<=500.0) {fail std.Malformed{at:0}}
+            if k=="x" {t.x=v.clone()} else {t.y=v.clone()}
+        } else {fail std.Malformed{at:0}}
+    }
+    move t
+}
+
+fn target_for(d:Desk,t:TransformDraft) -> PartTarget fails {std.Malformed} {
+    let p=d.plan.parts[d.active]
+    let axis=if t.axis<0 {p.axis} else {t.axis}
+    let turns=if t.rotation<0 {p.item.turns} else {t.rotation.to_u64()/90}
+    let mesh=d.board.assets[p.item.source]
+    let a=rotate(mesh.lo,axis)
+    let b=rotate(mesh.hi,axis)
+    let dx=(a.x-b.x).abs()
+    let dy=(a.y-b.y).abs()
+    let x=if turns%2==0 {dx} else {dy}
+    let y=if turns%2==0 {dy} else {dx}
+    let z=(a.z-b.z).abs()
+    let scale=p.item.scale
+    if !t.amount.is_empty() {
+        let desired=std.num.parse_f64(t.amount)?
+        scale=desired/(if t.mode=="size-x" {x} else if t.mode=="size-y" {y} else if t.mode=="size-z" {z} else {100.0})
+    }
+    let center=XY{x:p.center_x,y:p.center_y}
+    if !t.x.is_empty() {center.x=std.num.parse_f64(t.x)?}
+    if !t.y.is_empty() {center.y=std.num.parse_f64(t.y)?}
+    PartTarget{axis,turns,scale,center,size:V{x:x*scale,y:y*scale,z:z*scale}}
+}
+
+fn target_warning(d:Desk,t:PartTarget) -> str {
+    let p=d.plan.parts[d.active].clone()
+    if !(t.scale>=0.05 && t.scale<=10.0) {return "Scale must be 5–1000%"}
+    if !(t.size.z>=0.08 && t.size.z<=d.job.height && t.size.z>d.plan.first*0.5) {return "Outside printable height"}
+    if (t.scale-p.item.scale).abs()<1e-12 && t.axis==p.axis && t.turns==p.item.turns &&
+        (t.center.x-p.center_x).abs().max((t.center.y-p.center_y).abs())<1e-7 {return "No change"}
+    p.size=t.size
+    footprint_warning(d,d.active,p,t.center)
+}
+
+fn transform_error(d:Desk,raw:str) -> str {
+    if d.preview {return "Return to Prepare to transform a part"}
+    let parsed:Option<TransformDraft>=try read_transform(raw)
+    let .Some(draft)=parsed else {return "Check size, rotation and center values"}
+    let result:Option<PartTarget>=try target_for(d,draft)
+    let .Some(t)=result else {return "Enter a valid size and center"}
+    target_warning(d,t)
+}
+
+fn transform_part(mut d:Desk,raw:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if d.preview {return false}
+    let draft=read_transform(raw)?
+    let target=target_for(d,draft)?
+    if !target_warning(d,target).is_empty() {return false}
+    let i=d.active
+    let state=snapshot(d)
+    if draft.axis>=0 {state.items[i].axis=target.axis}
+    state.items[i].turns=target.turns
+    state.items[i].scale=target.scale
+
+    // Offsets in a 3MF project refer to the automatic rows. Recompute
+    // those origins before applying the absolute centers, even for peers.
+    let parts=d.plan.parts.clone()
+    parts[i].size=target.size
+    parts[i].center_x=target.center.x
+    parts[i].center_y=target.center.y
+    rebase_centers(d,mut state.items,parts)?
+    let msg="Part ${i+1}   /   ${target_dimensions(target)}   /   ${mm3dp(target.scale*100.0)}%   /   ${target.turns*90}°"
+    apply_change(mut d,move state,msg,true,true)?
+    true
+}
+
+fn target_dimensions(t:PartTarget) -> str {
+    "${mm3dp(t.size.x)} × ${mm3dp(t.size.y)} × ${mm3dp(t.size.z)} mm"
+}
+
+fn rebase_centers(d:Desk,mut items:Vec<Piece>,parts:Vec<Placement>) needs {std.sys.Stdio} fails {std.Malformed} {
+    if items.len()!=parts.len() || items.is_empty() || items.len()>64 {fail std.Malformed{at:0}}
+    let auto=automatic_centers(parts,d.job)?
+    for k in 0..parts.len() {
+        let base=auto[k]
+        if items[k].keep_center {
+            let mesh=d.board.assets[items[k].source]
+            base.x=(mesh.lo.x+mesh.hi.x)*0.5
+            base.y=(mesh.lo.y+mesh.hi.y)*0.5
+        }
+        items[k].dx=parts[k].center_x-base.x
+        items[k].dy=parts[k].center_y-base.y
+    }
+}

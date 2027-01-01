@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+struct GridDraft { pending:bool=false, columns:str="2", rows:str="2", gap:str="8" }
+
+fn grid_value(t:GridDraft) -> str {"${t.columns},${t.rows},${t.gap}"}
+
+fn grid_problem(d:Desk,raw:str) -> str {
+    let .Some(g)=copy_pattern(raw) else {return "Use 2–64 parts and a gap ≥ 2 mm"}
+    if d.board.items.len()+g.columns*g.rows>65 {return "Plate limit is 64 parts"}
+    if g.gap<layout_clearance(d.job) {return "Gap must be ≥ ${mm3dp(layout_clearance(d.job))} mm"}
+    let faces=d.board.assets[d.board.items[d.active].source].faces.len()
+    if d.plan.triangles+faces*(g.rows*g.columns-1)>4000000 {return "Plate triangle limit exceeded"}
+    if copy_origin(d,g,false).is_none() {return "No clear space for this grid"}
+    ""
+}
+
+fn grid_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if !s.grid.pending {
+        if a.action!="edit-grid" || s.d.preview || s.editing_xy {return}
+        s.page=2
+        s.grid=GridDraft{pending:true,gap:mm3dp(layout_clearance(s.d.job).max(8.0))}
+        s.notice="Set the number of copies across and up the plate"
+        return
+    }
+    match a.action {
+        "grid-x"=>s.grid.columns=a.value.clone()
+        "grid-y"=>s.grid.rows=a.value.clone()
+        "grid-gap"=>s.grid.gap=a.value.clone()
+        "cancel-grid"=>{s.grid=GridDraft{};s.notice="Kept the original plate"}
+        "apply-grid"=>{
+            let value=grid_value(s.grid)
+            let issue=grid_problem(s.d,value)
+            if !issue.is_empty() {s.notice=issue.clone();return}
+            if !(desktop_action(mut s,LiveAction{action:"grid",value},false) ?? false) {
+                s.notice="Could not place copies with the current plate constraints"
+            }
+        }
+        _=>s.notice="Apply or cancel the copy grid first"
+    }
+}
+
+fn grid_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let t=s.grid
+    let raw=grid_value(t)
+    let issue=grid_problem(s.d,raw)
+    let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0x0e1921,1.0)),color:.Some(ui.Color.from_rgb(0xf0f6fb,1.0)),
+        pad:ui.Insets.xy(7.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
+    let spec=ui.FieldSpec{w:.Fixed{pt:68.0},h:.Fixed{pt:31.0},style}
+    heading(mut v,"copies-title","COPY GRID   /   PART ${s.d.active+1}")
+    caption(mut v,"copies-source",ellipsis(s.d.board.items[s.d.active].name,26),15.0,0xffffff)
+    v.row("columns",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"cols","Columns   /   X")
+        v.spacer("col-gap",.Fill,.Hug)
+        v.field("grid-cols","Columns",t.columns.clone(),spec,|move val| .Command("grid-x",move val))
+    }
+    v.row("rows",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"rows-label","Rows   /   Y")
+        v.spacer("row-gap",.Fill,.Hug)
+        v.field("grid-rows","Rows",t.rows.clone(),spec,|move val| .Command("grid-y",move val))
+    }
+    v.row("gap",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"gap-label","Edge gap   /   mm")
+        v.spacer("gap-space",.Fill,.Hug)
+        v.field("grid-space","Gap in mm",t.gap.clone(),spec,|move val| .Command("grid-gap",move val))
+    }
+    separator(mut v,"grid-line")
+    if !issue.is_empty() {caption(mut v,"grid-warning",issue,12.0,0xff9069)}
+    else if copy_pattern(raw) is .Some(g) {
+        let part=s.d.plan.parts[s.d.active]
+        let x=g.columns.to_f64()*(part.size.x+g.gap)-g.gap
+        let y=g.rows.to_f64()*(part.size.y+g.gap)-g.gap
+        caption(mut v,"grid-results","${g.columns*g.rows} parts including original",14.0,0x74e4bc)
+        caption(mut v,"grid-footprint","${mm3dp(x)} × ${mm3dp(y)} mm")
+    }
+    v.row("apply-copies",ui.Box{gap:7.0}) {mut v =>
+        action_button(mut v,"apply-grid","Create grid",issue.is_empty())
+        action_button(mut v,"cancel-grid","Cancel")
+    }
+}
+
+fn layout_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    heading(mut v,"selected-tool","SELECTED PART   /   ${s.d.active+1}")
+    v.row("tools",ui.Box{gap:5.0}) {mut v =>
+        action_button(mut v,"edit-transform","Transform")
+        action_button(mut v,"clone-near","Clone")
+        action_button(mut v,"edit-grid","Grid")
+    }
+    if s.d.plan.parts.len()>1 {
+        heading(mut v,"layout-label","LAYOUT   /   ALL PARTS")
+        v.row("layout-rows",ui.Box{gap:5.0}) {mut v =>
+            action_button(mut v,"layout","Center",false,"center")
+            action_button(mut v,"layout","Row",false,"row")
+            action_button(mut v,"layout","Column",false,"column")
+        }
+        for group in [["left","x","right"],["bottom","y","top"]] {
+            v.row("align-${group[0]}",ui.Box{gap:5.0}) {mut v =>
+                for mode in group {
+                    let title=if mode=="x" || mode=="y" {"Mid ${std.text.upper(mode)}"} else {mode.clone()}
+                    action_button(mut v,"layout",title,false,"align-$mode")
+                }
+            }
+        }
+        if s.d.plan.parts.len()>2 {
+            v.row("distribution",ui.Box{gap:5.0}) {mut v =>
+                action_button(mut v,"layout","Space X",false,"space-x")
+                action_button(mut v,"layout","Space Y",false,"space-y")
+            }
+        }
+    }
+    separator(mut v,"layout-line")
+}

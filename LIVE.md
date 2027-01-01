@@ -42,6 +42,12 @@ The syntax is `live ACTION [VALUE] [REVISION]`. Supply the current revision for 
 | object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
 | fit-object | Center the top view on the selected part. Select another part to move the focus. |
 | show-infill | After slicing, jump to the layer with the largest volume of sparse fill for that instance. Requires a nonzero sparse path. |
+| transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
+| grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
+| clone-near | Add a copy without moving existing parts. The older duplicate action rearranges the entire plate. |
+| layout | All parts. Use center, row, column, align-left, align-right, align-bottom, align-top, align-x, align-y, space-x or space-y. Spacing equalizes edge gaps. |
+| recipe | Apply a saved slot from 1 to 4. Inspect `recipes.entries` first. Preset changes leave object overrides intact. |
+| visibility | In Preview, `object` toggles isolation, `all` resets, `toggle=walls` and `solo=infill` filter groups. Other groups are skin, bridges, support, adhesion and other. Read `visibility_counts` for current-layer moves and hidden markers. |
 | place | In Prepare, set the selected part’s absolute center in plate mm. Supply X,Y as a single string and the current revision. |
 | select, layer, bore | One-based index. Slice before choosing layers. Check the project before inspecting measured bores. |
 | turn, orient, larger, smaller, east, west, north, south | Transform the selected part |
@@ -63,6 +69,15 @@ Use `outline-layer` for the worst missing edge or first finding. Check `outline_
 After **Compare G-code** or `live compare-file`, inspect `comparison` using `live inspect` or `slicer_inspect`. An empty status means there is no comparison for this preview. Check `status` for byte equality (`exact`) before looking at layer and deposit. Decimal strings preserve small extrusion differences. Missing axis words stay blank. The locator uses positive XY extrusion moves in marked relative-extrusion layers. It can miss changes in unmarked programs. No file path, arbitrary feature comment or G-code line is sent to MCP. A slice-changing edit clears the result. Switching tabs without editing preserves it.
 
 After a manual export or verification, `slicer_inspect` and `live inspect` show the latest `file_check`. The status is empty before any check, `archive` for the exact 3MF saved from this review, `program` for matching G-code without a confirmed archive match, and `failed` for rejected files. Inspect the hashes and `viewer_verified` separately. These results describe the last readback. Later changes on disk require another check. Review geometry warnings even when the saved file matches. File destinations and confirmation stay in the window.
+
+## Replay plate edits offline
+
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, transform, place, object-process, grid, clone-near, layout and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+
+```sh
+steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
+build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" --measure-paths true
+```
 
 ## MCP
 

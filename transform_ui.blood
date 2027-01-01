@@ -1,0 +1,152 @@
+namespace engineering_slicer
+
+// Only send changed fields. Never feed rounded display values back into
+// the document when the user changes a different dimension.
+fn transform_value(d:Desk,t:TransformDraft) -> str {
+    let p=d.plan.parts[d.active]
+    let fields=Vec.new<str>()
+    for v in [t.amount.clone(),t.x.clone(),t.y.clone()] {
+        if v.is_empty() || v.contains(",") || v.contains("=") {return ""}
+    }
+    if t.edited_size {fields.push("${t.mode}=${t.amount}")}
+    if t.axis!=p.axis {fields.push("up=${up_axis(t.axis.to_u64())}")}
+    if t.rotation!=p.item.turns.to_i64()*90 {fields.push("rotate=${t.rotation}")}
+    if t.x!=mm3dp(p.center_x) {fields.push("x=${t.x}")}
+    if t.y!=mm3dp(p.center_y) {fields.push("y=${t.y}")}
+    if fields.is_empty() {return "rotate=${t.rotation}"}
+    std.text.join(fields,",")
+}
+
+fn draft_target(s:Workbench) -> Option<PartTarget> {
+    let parsed:Option<TransformDraft>=try read_transform(transform_value(s.d,s.transform))
+    let .Some(t)=parsed else {return .None}
+    try target_for(s.d,t)
+}
+
+fn target_amount(t:PartTarget,mode:str) -> str {
+    std.json.encode(if mode=="size-x" {t.size.x} else if mode=="size-y" {t.size.y} else if mode=="size-z" {t.size.z} else {100.0*t.scale})
+}
+
+fn transform_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=a.action
+    let p=s.d.plan.parts[s.d.active]
+    if !s.transform.pending {
+        if op!="edit-transform" || s.editing_xy || s.d.preview || s.draft.pending || s.drag.number>0 {return}
+        s.page=2
+        s.transform=TransformDraft{pending:true,axis:p.axis,rotation:p.item.turns.to_i64()*90,
+            amount:mm3dp(p.item.scale*100.0),x:mm3dp(p.center_x),y:mm3dp(p.center_y)}
+        s.notice="Set one size. Other dimensions scale with it."
+        return
+    }
+    match op {
+        "transform-size"=>{s.transform.amount=a.value.clone();s.transform.edited_size=true}
+        "transform-x"=>s.transform.x=a.value.clone()
+        "transform-y"=>s.transform.y=a.value.clone()
+        "transform-axis"=>{for k in 0..6u64 {if a.value==up_axis(k) {s.transform.axis=k.to_i64()}}}
+        "transform-rotate"=>s.transform.rotation=std.num.parse_i64(a.value) ?? 0
+        "transform-mode"=>{
+            if s.transform.mode==a.value {return}
+            let t=draft_target(s) ?? PartTarget{axis:p.axis,turns:p.item.turns,scale:p.item.scale,center:XY{x:p.center_x,y:p.center_y},size:p.size}
+            s.transform.mode=a.value.clone()
+            s.transform.amount=target_amount(t,a.value)
+        }
+        "cancel-transform"=>{s.transform=TransformDraft{};s.notice="Kept current dimensions and placement"}
+        "apply-transform"=>{
+            let value=transform_value(s.d,s.transform)
+            let why=transform_error(s.d,value)
+            if !why.is_empty() {s.notice=why.clone();return}
+            if !(desktop_action(mut s,LiveAction{action:"transform",value},false) ?? false) {
+                s.notice="Could not plan this transform. Check the pose and plate constraints."
+            }
+        }
+        _=>s.notice="Apply or cancel the transform first"
+    }
+    if s.transform.pending && !s.transform.edited_size && (op=="transform-axis" || op=="transform-rotate") {
+        if draft_target(s) is .Some(next) {s.transform.amount=target_amount(next,s.transform.mode)}
+    }
+}
+
+fn transform_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let draft=s.transform
+    let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0x0e1921,1.0)),color:.Some(ui.Color.from_rgb(0xf0f6fb,1.0)),
+        pad:ui.Insets.xy(7.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
+    let spec=ui.FieldSpec{w:.Fixed{pt:84.0},h:.Fixed{pt:31.0},style}
+    heading(mut v,"transform-title","TRANSFORM   /   PART ${s.d.active+1}")
+    caption(mut v,"transform-axis-label","Up axis")
+    v.row("up-choices",ui.Box{gap:4.0}) {mut v =>
+        for i in 0..6u64 {
+            let axis=up_axis(i)
+            action_button(mut v,"transform-axis",std.text.upper(axis),draft.axis==i.to_i64(),axis)
+        }
+    }
+    caption(mut v,"transform-angle","Rotation on plate")
+    v.row("turn-choices",ui.Box{gap:5.0}) {mut v =>
+        for i in 0..4i64 {action_button(mut v,"transform-rotate","${i*90}°",draft.rotation==i*90,"${i*90}")}
+    }
+    separator(mut v,"transform-line")
+    caption(mut v,"transform-size-label","Uniform scale")
+    v.row("size-mode",ui.Box{gap:5.0}) {mut v =>
+        for mode in ["percent","size-x","size-y","size-z"] {
+            let text=if mode=="percent" {"%"} else {std.text.upper(mode[5..])}
+            action_button(mut v,"transform-mode",text,mode==draft.mode,mode)
+        }
+    }
+    v.row("size-row",ui.Box{gap:7.0,align:.Center}) {mut v =>
+        v.field("transform-number","Target size",draft.amount.clone(),spec,|move val| .Command("transform-size",move val))
+        caption(mut v,"size-units",if draft.mode=="percent" {"% of original"} else {"mm along ${std.text.upper(draft.mode[5..])}"})
+    }
+    heading(mut v,"transform-center","PLATE CENTER   /   mm")
+    v.row("transform-xy",ui.Box{gap:6.0,align:.Center}) {mut v =>
+        caption(mut v,"transform-label-x","X")
+        v.field("transform-cx","Plate center X",draft.x.clone(),spec,|move val| .Command("transform-x",move val))
+        caption(mut v,"transform-label-y","Y")
+        v.field("transform-cy","Plate center Y",draft.y.clone(),spec,|move val| .Command("transform-y",move val))
+    }
+    separator(mut v,"target-line")
+    heading(mut v,"target","PREVIEW   /   X × Y × Z")
+    if draft_target(s) is .Some(t) {
+        let warning=target_warning(s.d,t)
+        let valid=warning.is_empty() || warning=="No change"
+        caption(mut v,"target-size",target_dimensions(t),14.0,if valid {0x74e4bc} else {0xff9069})
+        caption(mut v,"target-note",if valid {"${mm3dp(t.scale*100.0)}%   ·   ${t.turns*90}°"} else {warning.clone()},13.0,if valid {0xb5c8d3} else {0xff9069})
+    } else {caption(mut v,"bad-size","Check size and center values",13.0,0xff9069)}
+    v.row("transform-commit",ui.Box{gap:6.0}) {mut v =>
+        action_button(mut v,"apply-transform","Apply transform",true)
+        action_button(mut v,"cancel-transform","Cancel")
+    }
+}
+
+fn visible_drag(s:Workbench) -> PlateDrag {
+    if s.grid.pending {
+        let raw=grid_value(s.grid)
+        let parts=s.d.plan.parts.clone()
+        if grid_problem(s.d,raw).is_empty() && place_copies(s.d,mut parts,"grid",raw) {
+            for k in 0..parts.len() {
+                if k==s.d.active || k>=s.d.plan.parts.len() {
+                    parts[k].translation.x+=parts[k].center_x-s.d.plan.parts[s.d.active].center_x
+                    parts[k].translation.y+=parts[k].center_y-s.d.plan.parts[s.d.active].center_y
+                }
+            }
+            return PlateDrag{copies:move parts}
+        }
+        return PlateDrag{}
+    }
+    if !s.transform.pending {return s.drag.clone()}
+    let .Some(t)=draft_target(s) else {return PlateDrag{}}
+    if !(t.scale>=0.05 && t.scale<=10.0) {return PlateDrag{}}
+    let reason=target_warning(s.d,t)
+    PlateDrag{number:s.d.active+1,moved:true,proposal:.Some(t),center:t.center,
+        warning:if reason=="No change" {""} else {reason.clone()}}
+}
+
+fn preview_transform(mut p:Placement,mesh:Mesh,t:PartTarget) {
+    p.axis=t.axis
+    p.item.scale=t.scale
+    p.item.turns=t.turns
+    p.size=t.size
+    p.center_x=t.center.x
+    p.center_y=t.center.y
+    let a=linear_part(mesh.lo,p.item,p.axis)
+    let b=linear_part(mesh.hi,p.item,p.axis)
+    p.translation=V{x:t.center.x-0.5*(a.x+b.x),y:t.center.y-0.5*(a.y+b.y),z: -a.z.min(b.z)}
+}

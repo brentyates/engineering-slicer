@@ -2,6 +2,14 @@
 
 Engineering Slicer has two goals. Develop a useful X1 Carbon slicer and evaluate how well AI agents can maintain a complex, performance-critical product written in Blood. This record describes an early experimental build.
 
+## Build 209 development batch
+
+Three parallel coding agents handled placement, visibility and preset storage. Shared document commands and integration were developed alongside them. The integration run caught a collision when duplicating a part after deletion. Duplicate now recomputes automatic placement. Clone retains existing centers. No overall speedup has been established from one batch.
+
+On the same M4 Max with Blood 0.0.28, installed Studio profiles, local kit and fascia enabled, 836 native cases passed in 33.278 s. A new dense-grid regression was refused by the compiler because the test passed ownership to a read-only parameter. After correcting that call, the single test passed in 6.297 s. It saved and reloaded 44 instances with 2 mm gaps and checked every center. Both timings include compilation.
+
+The [six-rail steps](LIVE.md#replay-plate-edits-offline) produced identical placement records through export and headless MCP plan. Checking the reopened editable project matched the live window's X1C program, SHA-256 `C9C33D65548AECDA1FE5767C764B959674FBEF0DB44D4632C8C89FDD0C1DF6BC`. The program contains 44 layers, 41,971 deposits and 4,847 arcs. Live visibility isolated 24 infill moves on part 5 out of 592 deposits on layer 26. Isolated wall paths remain on layer 23. This is an internal replay comparison. No physical validation or Studio equality is implied.
+
 ## Build 208
 
 On the same M4 Max and Blood 0.0.28 toolchain, a four-job incremental release build after adjusting the preview layout took 4.175 s. The native suite with four workers, installed Studio profiles, the private fixture kit and the fascia model ran 827 tests in 30.119 s with verdict caching off and no failures. Timing includes compilation and is a single observation. The private files are excluded from the public repository. Use the commands below for a local run.

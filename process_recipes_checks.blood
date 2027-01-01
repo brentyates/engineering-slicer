@@ -1,0 +1,91 @@
+namespace engineering_slicer
+
+test "process preset persistence rejects stale, malformed and unknown data without overwriting it" {
+    provide {std.sys.Host} {
+        let root=std.r#test.TempDir.with_prefix("local-presets")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let dir=std.path.join(root.path(),"settings")
+        let file=std.path.join(dir,"process-presets.json")
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?
+        let shelf=read_recipes(dir)?
+        assert shelf.entries.is_empty() && !shelf.unavailable
+        assert !change_recipes(mut shelf,dir,d.job,0,false)?
+        assert change_recipes(mut shelf,dir,d.job,4,false)?
+        let stale=read_recipes(dir)?
+        assert stale.entries.len()==1 && stale.entries[0].slot==4
+        d.job.walls=6
+        assert change_recipes(mut shelf,dir,d.job,4,false)?
+        assert !change_recipes(mut stale,dir,d.job,4,true)?
+        let loaded=read_recipes(dir)?
+        assert loaded.entries.len()==1 && loaded.entries[0].walls==6
+        assert change_recipes(mut loaded,dir,d.job,4,true)?
+        assert read_recipes(dir)?.entries.is_empty()
+        let r=recipe_current(d.job,1)
+        let row=std.json.encode(r)
+        let duplicate:Vec<ProcessPreset>=[r.clone(),r.clone()]
+        let entries=std.json.encode(duplicate)
+        let extra=row.replace("{",r#"{"output":"/unknown","#)
+        let valid=std.json.encode(RecipeFile{version:1,entries:[r.clone()]})
+        for content in ["{",valid.replace(r#""version":1"#,r#""version":99"#),
+            valid.replace(row,extra),valid.replace("[$row]",entries),
+            valid.replace(r#""walls":6"#,r#""walls":0"#),valid.replace(r#""slot":1"#,r#""slot":7"#),
+            valid.replace(r#""pattern":"grid""#,r#""pattern":"bogus""#)] {
+            assert content!=valid
+            std.sys.Fs.write_atomic(file,content)?
+            let rejected:Option<RecipeShelf>=try read_recipes(dir)
+            assert rejected.is_none()
+            let _ignored:Option<bool>=try change_recipes(mut loaded,dir,d.job,1,false)
+            assert std.sys.Fs.read_text(file)?==content
+        }
+    }
+}
+
+test "process preset live edits preserve machine, motion limits and local overrides with one undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let local=r#"[{"part":2,"walls":4,"density":0.325}]"#
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--copies","2","--overrides",local,"--limit-flow","true","--limit-wipes","true"])?)?}
+        let j=s.d.job
+        let r=recipe_current(j,2)
+        let original=std.json.encode(j)
+        r.layer_mm=0.16
+        r.walls=3
+        r.density=0.275
+        r.pattern="cubic"
+        r.supports=true
+        r.top=7
+        r.bottom=4
+        s.recipes.entries.push(r.clone())
+        assert !among(live_actions(),"recipe-save") && !among(live_actions(),"recipe-delete")
+        for invalid in ["0","5","01","../2","2.json","","2,3"] {
+            assert !desktop_action(mut s,LiveAction{action:"recipe",value:invalid.clone(),revision:1},true)?
+        }
+        assert !desktop_action(mut s,LiveAction{action:"recipe",value:"2"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"recipe",value:"1",revision:1},true)?
+        recipe_command(mut s,LiveAction{action:"recipe-delete",value:"2"})
+        assert s.recipes.pending=="delete-2"
+        assert !desktop_action(mut s,LiveAction{action:"recipe",value:"2",revision:1},true)?
+        recipe_command(mut s,LiveAction{action:"recipe-confirm-delete",value:"1"})
+        recipe_command(mut s,LiveAction{action:"recipe-cancel",value:"2"})
+        assert s.recipes.entries.len()==1 && s.recipes.pending.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"recipe","value":"2"}"#)?,2)?
+        assert inspect_live(s,1).contains("\"recipes\"")
+        assert desktop_action(mut s,step,true)? && !desktop_action(mut s,step,true)?
+        assert !s.d.preview && !s.d.project_check.checked_export_available && s.dirty
+        assert s.d.undo.len()==1 && s.revision==3 && s.d.job.layer==0.16 && s.d.job.initial_height==0.20
+        assert s.d.job.walls==3 && s.d.job.density==0.275 && s.d.job.support && s.d.job.pattern=="cubic"
+        assert s.d.job.top==7 && s.d.job.bottom==4 && s.d.job.limit_flow && s.d.job.limit_wipes
+        assert s.d.job.machine=="x1c" && s.d.job.build_plate=="supertack" && s.d.job.nozzle_mm==0.4
+        assert instance_process(s.d,1).walls==4 && instance_process(s.d,1).infill_percent==32.5
+        assert !desktop_action(mut s,LiveAction{action:"recipe",value:"2",revision:3},true)?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert std.json.encode(s.d.job)==original && s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        assert s.d.job.walls==3
+        s.d.job.experimental=true
+        assert !recipe_supported(s.d)
+    }
+}
