@@ -443,9 +443,17 @@ CLI and headless MCP `plate_actions` accept `group-objects` and `ungroup-objects
 
 ## Inspect visibility and slice a selection
 
-Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. All current instances participate in slicing, including hidden ones. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
+Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. Only `included_in_slice` controls print participation. Hiding and excluding are independent. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
 
 On a three-object plate select the two you want, for example `select-parts` with `2,1`. Preview their layout using `object-visibility` with `only:2,1`. To make a project containing just those parts, end a batch with `{"action":"plate-from-selection","value":"2,1"}`. Confirm the new tab, target, part count, coordinates and empty hidden list before requesting `slice` and `check-project`. The new IDs follow the original object list, with the first selected object active. The new plate owns its mesh copies and history. If no edits have been made, use `plate-undo` when available to return to the original plate. The original selection returns to its single active object.
+
+## Exclude an instance from a print
+
+Use `select-parts` in Prepare, then send `print-objects` with `off:3,2` to exclude the two selected objects in that exact order. Use `on:3,2` to restore them. Read the current target and revision before editing. A mismatched order, no change or excluding the last printable part is refused. One successful command creates one Undo step. A new slice and check are required.
+
+After `slice` inspect `objects[].included_in_slice` and `objects[].usage` on each page. Excluded rows have no deposit volume. Coverage, tips, openings, material and warning locations refer to original one-based object numbers. Printed object identifiers inside the machine program follow the printable subset.
+
+CLI and headless MCP `plate_actions` take explicit numbers, for example `[{"action":"print-objects","value":"off:2"}]`. Inspect `plan.parts[].item.print_excluded` after `plan`. Use `export` to retain the full editable project and `check-project` to verify the printable result. [Run the linked post example](validation/everyday218/README.md#exclude-a-linked-post).
 
 ## Transfer selected parts to another plate
 

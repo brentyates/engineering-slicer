@@ -810,3 +810,15 @@ The compiler rejected string addition in a new boundary test and an unhandled mi
 [Case 43](validation/everyday218/README.md#recall-a-named-selection) reproduced the original 30-layer program after saving, renaming and reopening a two-object selection. All 43 workflows, 25 verifier tests and 31 temporary Mac kit checks passed.
 
 In a light 1440 × 900 pt test window, a simulated click and keyboard input named three members of an eight-object project. A simultaneous live edit during text entry completed zero steps. The first layout wrapped a short group name early. After widening the label, the same edit over live MCP matched the input identity from the text field. Clicking **Select group** on the sixth row restored members 6, 1 and 2 in that order. The original, reopened CLI and live checked slices had the same 79-layer program SHA-256. All retained an isolated wall warning for part 8 on layer 2, with a longest span of 37.232 mm. Undo returned to the original clean input. This was an offline comparison against the same engine. Studio byte comparisons and physical evaluation remain separate.
+
+## Build 268 Exclude objects from print
+
+[Print projection](print_projection.blood) computes new automatic row offsets for the included instances and verifies their centers and up axes against the full layout. The linked mesh pool stays shared. Sectioning, supports, labels, adhesion, motion and archive metadata use only the printed instances. Preview translates the results back to document numbers. [Tests](print_projection_checks.blood) cover a nonfirst instance printed alone, removal of the tallest object, coverage and independent visibility.
+
+[Storage tests](print_storage_checks.blood) check agreement between editable metadata and the XML build list. Project version 2 marks print exclusions. A separate run of Build 267 rejected a version 2 file. Projects without exclusions keep the original metadata format. A checkpoint with an excluded object in Undo or Redo still needs version 2.
+
+[Case 44](validation/everyday218/README.md#exclude-a-linked-post) matched all six tested entries between checked archives from exclusion and explicit removal. Re-enabling the linked copy recovered the original program. The native, CLI and MCP paths agreed. This uses a same-engine control. The Studio byte checks remain independent.
+
+On an eight-object project, excluding five objects preserved the three remaining centers and matched a separate CLI removal of the same five parts. The three printable rows measured 98, 79 and 66 layers at 0.16, 0.20 and 0.24 mm respectively. At 0.20 mm the three-object slice warned of an isolated wall on part 1, layer 49 (15.392 mm). Undo restored the original 79-layer program and its warning on part 8, layer 2 (37.232 mm). No physical print was attempted.
+
+With four workers, local fixtures and installed X1C profiles, 1,377 uncached native tests passed in 66.93 s. The concurrent incremental release build took 8.832 s. All 44 workflow cases, 25 verifier tests and 31 offline kit checks passed. Shared-machine timings include contention.

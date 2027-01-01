@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 267 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 268 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v41`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-one fixture cases.
+The runner reports one JSON record with corpus version `everyday218/v42`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus twenty-two fixture cases.
 
 | Case | Pass condition |
 |---|---|
@@ -34,12 +34,21 @@ The runner reports one JSON record with corpus version `everyday218/v41`. Per-ca
 | Align and space | Align two free parts against a pinned post, then space the assembly. Match independent absolute placement, clearance, program, archive replay and MCP bytes. |
 | Hide objects and copy a selection | Remove the bridge from the three-part control, preserve the linked posts and overrides, then compare the two programs against the native views and plates. |
 | Recall a named selection | Group one linked post with the bridge. Save, rename, reopen and dissolve the group. Preserve overrides and the original program. Reject a partial rename without leaving an output file. |
+| Exclude a linked post | Keep all three editable objects, turn off printing for the second linked post, compare the printer archive to explicit removal and restore the full program. |
 
-The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection and named groups.
+The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection, named groups and print exclusions.
 
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Exclude a linked post
+
+The [print selection case](print_selection.blood) uses two linked posts and a bridge. Send `print-objects` with `off:2` to exclude Locator. Reopen the editable project and inspect all three objects. Locator must keep its placement, source link, three wall loops and 25% infill. Turning off both remaining parts must fail without writing a file. CLI and MCP must produce the same editable bytes.
+
+Read `cases[43].print_selection`. The checked program must differ from the full plate and match a separate project with Locator removed. Compare both checked archives byte for byte on six entries under `Metadata/` covering G-code, object bounds, slice information, model settings and both preview images. Re-enable Locator with `on:2` and reproduce the original checked program.
+
+With `--native`, inspect `cases[43].native_print_selection`. Refuse stale selection order and exclusion of the last printable objects, then undo and reopen the CLI project. Preview must show only rows 1 and 3 as printable, with positive model volumes. All three rows must stay visible, with no model, adhesion or support volume on row 2. Re-enable Locator and check that a fresh review restores the full program.
 
 ## Recall a named selection
 
@@ -278,13 +287,13 @@ build/engineering-slicer studio "$out/housing.3mf"
 
 ## Native review and interruption
 
-On a logged-in Mac, opt in to opening thirty-one isolated native windows in sequence with the compiled slicer from Build 267 or later.
+On a logged-in Mac, opt in to opening thirty-two isolated native windows in sequence with the compiled slicer from Build 268 or later.
 
 ```sh
 BLOOD_THREADS=4 build/everyday-acceptance --native "$PWD/build/engineering-slicer"
 ```
 
-Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection) and [named group](#recall-a-named-selection) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
+Each window uses its own temporary home. The runner verifies the private socket's peer PID before sending live commands. Cleanup terminates and reaps only the spawned child. Ordinary CLI runs skip the twenty-one window-only cases and run the [Studio workspace](#import-both-studio-plates), [angled relief](#inspect-the-restored-outer-wall), [mirror](#mirror-one-linked-elbow), [resize](#resize-one-linked-elbow), [measurement](#measure-two-placed-posts), [tapered spur](#compare-skipped-inner-and-outer-loops), [pinned post](#pin-one-linked-post), [alignment](#align-against-a-pinned-post), [selection](#hide-objects-and-copy-a-selection), [named group](#recall-a-named-selection) and [print exclusion](#exclude-a-linked-post) cases without opening windows. The independent-copy comparison uses the offline CLI to package two temporary checked archives for inspection. The live window never exports a printer file.
 
 The **native first-layer island focus** case reopens the [two-foot project](#inspect-two-missing-contacts) and checks the same program digest. It selects First layer and uses `review-focus islands` to inspect the first footprint, then `first-island 2` for the second. Each footprint must stay selected through layer 2. Island 3 must be rejected without moving the camera selection or advancing the revision. Bed view clears focus. Navigation must preserve the review, undo history, content revision and program digest.
 
@@ -500,4 +509,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 43 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, twenty passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 44 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, twenty-one passing cases and twenty-one skipped windows. Neither failed plan should carry an archive digest.

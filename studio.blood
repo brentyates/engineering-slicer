@@ -97,6 +97,7 @@ fn slice_with_control(mut d:Desk,mut scan:BoreScan,cancel:Option<std.tasks.Cance
     job.output = ""
     let plan = arrange(d.board.assets,d.board.items,job)?
     plan.tools.compact=d.plan.tools.compact.clone()
+    let rows=if has_exclusions(plan) {plan.parts.clone()} else {[]}
     let tips=TipView{}
     let sections = sections_with_tips(d.board,job,mut plan,mut tips,cancel)?
     finish_tips(mut tips,plan)
@@ -113,6 +114,11 @@ fn slice_with_control(mut d:Desk,mut scan:BoreScan,cancel:Option<std.tasks.Cance
     if d.detail.passed && d.detail.bridge.status=="adjusted" {cached.bridge=d.detail.bridge.choice}
     let issue=WallIssue{}
     let stats=run_supported_control(job,plan,sections,cached,mut issue,mut mut_stats,mut layers,mut spool,true,MachineScripts {},true,cancel,progress)?
+    if !rows.is_empty() {
+        let ids=print_rows(rows)
+        restore_print_rows(mut plan,rows,ids,mut stats)
+        restore_print_paths(ids,mut layers,mut tips,mut scan)
+    }
     let slot=stats.canopy.oblique
     if !slot.split.is_empty() {
         let id=roof_find(stats.support_reach,slot.layer)
@@ -151,7 +157,7 @@ fn slice_with_control(mut d:Desk,mut scan:BoreScan,cancel:Option<std.tasks.Cance
     d.cursor=PreviewCursor{}
     d.layers = move layers
     d.current = d.layers.len()/2
-    for p in d.plan.parts { d.current = std.num.min(d.current,p.layers/2) }
+    for p in d.plan.parts { if !p.item.print_excluded {d.current = std.num.min(d.current,p.layers/2)} }
     d.preview = true
     d.status = if d.stats.brim_loops>0 { "Slice complete · ${d.stats.brim_loops} brim loops" } else { "Slice complete" }
     for p in d.plan.parts { if p.repaired_bottom>0 { d.status = "Thin bottom layers repaired. Inspect contact area." } }
@@ -597,7 +603,7 @@ fn edit_plate(mut d: Desk,op: str) needs { std.sys.Stdio } fails { std.Malformed
         }
         "reset" => {
             let p = state.items[i].clone()
-            state.items[i] = Piece { source:p.source, arrange_fixed:p.arrange_fixed, selection_group:p.selection_group.clone(),
+            state.items[i] = Piece { source:p.source, arrange_fixed:p.arrange_fixed, selection_group:p.selection_group.clone(), print_excluded:p.print_excluded,
                 name:p.name.clone(), custom_name:p.custom_name, source_label:p.source_label.clone() }
         }
         "inherit" => {
@@ -626,13 +632,28 @@ fn preview_body(d:Desk,scripts:MachineScripts,mut stats:Stats) -> std.bytes.Byte
 fn preview_body_control(d:Desk,scripts:MachineScripts,mut stats:Stats,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> std.bytes.Bytes needs {std.sys.Stdio} fails {std.Malformed} {
     if d.plan.tools.preview_only { reject("Two-colour model preview cannot be packaged")? }
     if !d.preview || d.layers.len()!=d.plan.layers { reject("Slice this plate before packaging")? }
+    let projection:Option<Plan>=.None
+    let indices=Vec.new<u64>()
+    if has_exclusions(d.plan) {
+        let k=0u64
+        for p in d.plan.parts {
+            if p.item.print_excluded {indices.push(d.plan.parts.len())}
+            else {indices.push(k);k+=1}
+        }
+        projection=.Some(replay_layout(d)?)
+    }
     let body = std.bytes.Bytes.with_capacity(d.spool.len())
     let pos = XY { x:0.0,y:0.0 }
     for i in 0..d.layers.len() {
         check_worker_cancel(signal)?
         let offset=body.len()
         let start_xy=pos
-        emit(mut body,mut stats,mut pos,d.layers[i],i,d.job,d.plan,scripts)
+        if projection is .Some(printing) {
+            for obj in d.layers[i].objects {
+                if obj.part>=indices.len() || indices[obj.part]>=printing.parts.len() {reject("Unexpected excluded object in Preview. Slice again.")?}
+            }
+            emit_transfer(mut body,mut stats,mut pos,d.layers[i],i,d.job,printing,scripts,Transfer{},indices)
+        } else {emit(mut body,mut stats,mut pos,d.layers[i],i,d.job,d.plan,scripts)}
         if i==0 && contact_brim(d.job.brim_type) {
             slot_readback(body.view_of()[offset..],d.stats.landings,d.job,true)?
             check_landings(body.view_of()[offset..],d.layers[i].objects[0],d.stats.landings)?
@@ -676,7 +697,8 @@ fn preview_archive_control(d:Desk,scripts:MachineScripts,signal:Option<std.sync.
     check_reach(d.job,d.stats.support_reach)?
     let body = preview_body_control(d,scripts,mut stats,signal)?
     check_worker_cancel(signal)?
-    let payload=plate_archive(d.board,d.plan,d.job,scripts,body,mut stats,d.studio_config)?
+    let payload=if has_exclusions(d.plan) {plate_archive(d.board,replay_layout(d)?,d.job,scripts,body,mut stats,d.studio_config)?}
+        else {plate_archive(d.board,d.plan,d.job,scripts,body,mut stats,d.studio_config)?}
     if !d.gauge_sha256.is_empty() && hex_digest(std.crypto.sha256(checked_plate(payload.clone())?))!=d.gauge_sha256 {
         reject("Program differs from the checked trial. Review the plate again.")?
     }
@@ -690,7 +712,8 @@ fn preview_archive_control(d:Desk,scripts:MachineScripts,signal:Option<std.sync.
 fn preview_estimate(d:Desk,scripts:MachineScripts) -> (Schedule,f64,MotionAudit,u64,u64) needs { std.sys.Stdio } fails { std.Malformed } {
     let stats = Stats {}
     let body = preview_body(d,scripts,mut stats)?
-    let schedule=estimate_program(d.plan,d.job,scripts,body,mut stats)?
+    let schedule=if has_exclusions(d.plan) {estimate_program(replay_layout(d)?,d.job,scripts,body,mut stats)?}
+        else {estimate_program(d.plan,d.job,scripts,body,mut stats)?}
     // Machine wipes change the departure point of the next travel.
     (move schedule,stats.travel_mm,move stats.x1c_motion,stats.flow_limited_moves,stats.support_limited_moves)
 }

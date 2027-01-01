@@ -108,15 +108,25 @@ Click one member and choose **Select group**. That member becomes the anchor. Hi
 
 To rename, select the whole group and press ⌘G. To clear membership, choose **Ungroup** on a member. Undo restores the group. To change members, ungroup and select the new set. Each part can belong to one group per plate. Names are case-sensitive. A new individual duplicate starts ungrouped. When moving or copying between plates, an incoming group with a conflicting name gets a suffix such as “(2)”.
 
+### Exclude objects from a print
+
+In **Prepare → Process → Objects**, click **Exclude** beside a part you want to keep for later. For several parts, select their rows and click **Exclude selected** or right-click and choose **Exclude from print**. Use **Include** to bring a part back. Each change takes one Undo step and clears any previous slice and check.
+
+Striped objects stay on the bed and remain editable. They still occupy space during placement and Arrange. A duplicate inherits its source's print status. Keep at least one printable object on each plate. This workflow supports standard single-spool X1C projects with a 0.4 mm nozzle.
+
+Check the count under the bed and in **Slicing Result**. Preview uses the original part numbers for the remaining paths and reports zero material for excluded rows. The checked printer file omits excluded instances from geometry, toolpaths, thumbnails and printer metadata. Save the **editable project** to retain all the parts, placements and print choices.
+
+Saved exclusions require Build 268 or newer. Older versions reject these editable projects. Recovery also requires the new version when an Undo or Redo step contains exclusions. [Compare exclusion with removing a linked copy](validation/everyday218/README.md#exclude-a-linked-post).
+
 ### Hide objects or slice a selection
 
 **Hide only changes the Prepare view.** In **Process → Objects**, click **Hide** beside a part, or select several parts and use **Isolate**. The right-click menu offers the same controls. Hidden objects no longer intercept clicks or measurement picks. Select a hidden name to reveal it, use **Show** beside a row or click **Show all** under the bed.
 
-Hidden objects still occupy space. **Arrange** can move them. **Slice plate** includes every object, and Preview reports how many were hidden in Prepare. Preview path filters are separate. Cut and replacement comparisons can show the full plate. Visibility stays with an open tab. Adding, deleting or changing sources can clear it. Saved and recovered projects open with all objects visible.
+Hidden objects still occupy space. **Arrange** can move them. **Slice plate** includes hidden objects unless you exclude them, and Preview reports how many were hidden in Prepare. Preview path filters are separate. Cut and replacement comparisons can show the full plate. Visibility stays with an open tab. Adding, deleting or changing sources can clear it. Saved and recovered projects open with all objects visible.
 
-**To slice only some objects**, select those objects on a standard single-spool X1C plate, then choose **Copy to new plate**. Choose at least one and leave at least one outside the selection. The app switches to a separate plate with the selected objects at their original coordinates. Check the new object count and use **Slice plate**. **Slice all** includes the original plate too.
+**To keep a separate plate for some objects**, select those objects on a standard single-spool X1C plate, then choose **Copy to new plate**. Choose at least one and leave at least one outside the selection. The app switches to a separate plate with the selected objects at their original coordinates. Check the new object count and use **Slice plate**. **Slice all** includes the original plate too.
 
-The copy retains the plate settings, object overrides, names, pins and links between selected copies. Editing the new plate leaves the source alone. Before editing the new plate, use **Undo plate change** to remove it. To keep both layouts, save a workspace. [Repeat the two-post check](validation/everyday218/README.md#hide-objects-and-copy-a-selection).
+The copy retains the plate settings, object overrides, print choices, names, pins and links between selected copies. Include at least one printable object in the selection. Editing the new plate leaves the source alone. Before editing the new plate, use **Undo plate change** to remove it. To keep both layouts, save a workspace. [Repeat the two-post check](validation/everyday218/README.md#hide-objects-and-copy-a-selection).
 
 ## Reload from disk
 

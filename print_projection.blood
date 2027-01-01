@@ -1,0 +1,106 @@
+namespace engineering_slicer
+
+// Project the full editing layout onto the printable instances before
+// computing cuts, supports, labels, adhesion, motion or leveling bounds.
+// The asset pool remains borrowed. Parts keep their absolute bed coordinates.
+fn print_rows(parts:[Placement]) -> Vec<u64> {
+    let ids=Vec.new<u64>()
+    for i in 0..parts.len() {if !parts[i].item.print_excluded {ids.push(i+1)}}
+    move ids
+}
+
+fn has_exclusions(plan:Plan) -> bool {
+    for p in plan.parts {if p.item.print_excluded {return true}}
+    false
+}
+
+fn output_parts(board:Board,parts:[Placement],job:Job) -> Vec<Placement> needs {std.sys.Stdio} fails {std.Malformed} {
+    let selected=Vec.new<Placement>()
+    for p in parts {if !p.item.print_excluded {selected.push(p.clone())}}
+    if selected.is_empty() {reject("Keep at least one printable object.")?}
+    let bases=automatic_centers(selected,job)?
+    for i in 0..selected.len() {
+        let item=selected[i].item
+        let base=bases[i]
+        if item.keep_center {
+            let mesh=board.assets[item.source]
+            base.x=(mesh.lo.x+mesh.hi.x)*0.5
+            base.y=(mesh.lo.y+mesh.hi.y)*0.5
+        }
+        selected[i].item.dx=selected[i].center_x-base.x
+        selected[i].item.dy=selected[i].center_y-base.y
+    }
+    move selected
+}
+
+fn printable_plan(board:Board,plan:Plan,job:Job) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+    let parts=output_parts(board,plan.parts,job)?
+    let items=Vec.new<Piece>()
+    for p in parts {items.push(p.item.clone())}
+    let result=arrange(board.assets,items,job)?
+    for i in 0..parts.len() {
+        let p=parts[i]
+        let q=result.parts[i]
+        if p.axis!=q.axis || (p.center_x-q.center_x).abs().max((p.center_y-q.center_y).abs())>1e-7 {
+            reject("Excluding objects would change the position of another object.")?
+        }
+    }
+    move result
+}
+
+// A sliced document keeps the full object list and editable offsets.
+// Recreate only the printable placements, retaining all section results.
+fn replay_layout(d:Desk) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+    let plan=d.plan.clone()
+    plan.parts=output_parts(d.board,d.plan.parts,d.job)?
+    move plan
+}
+
+fn source_row(ids:[u64],part:u64) -> u64 {
+    if part==0 {return 0}
+    ids[part-1]
+}
+
+fn restore_print_rows(mut plan:Plan,parts:[Placement],ids:[u64],mut stats:Stats) {
+    let full=Vec.new<Placement>()
+    let usage=Vec.new<ObjectUsage>()
+    let k=0u64
+    for row in parts {
+        let p=row.clone()
+        let use=ObjectUsage{number:full.len()+1}
+        if p.item.print_excluded {p.layers=0}
+        else {
+            p=plan.parts[k].clone()
+            p.item=row.item.clone()
+            if k<stats.objects.len() {use=stats.objects[k].clone();use.number=full.len()+1}
+            k+=1
+        }
+        full.push(move p)
+        usage.push(move use)
+    }
+    if !stats.objects.is_empty() {stats.objects=move usage}
+    plan.parts=move full
+    stats.outline.part=source_row(ids,stats.outline.part)
+    for r in mut stats.outline.contacts {r.part=source_row(ids,r.part)}
+    for r in mut stats.outline.locations {r.part=source_row(ids,r.part)}
+    for r in mut stats.outline.islands {r.part=source_row(ids,r.part)}
+    for r in mut stats.wall_checks.restored {r.part=source_row(ids,r.part)}
+    for r in mut stats.skin_repairs {r.part=source_row(ids,r.part)}
+}
+
+fn restore_print_paths(ids:[u64],mut layers:Vec<PlateLayer>,mut tips:TipView,mut scan:BoreScan) {
+    for layer in mut layers {
+        for row in mut layer.contact_plans {row.part=source_row(ids,row.part)}
+        for obj in mut layer.objects {
+            obj.part=ids[obj.part]-1
+            for w in mut obj.island_scan.missing {w.island.part=obj.part+1}
+            if obj.wall_check.restored is .Some(found) {
+                let row=found.clone()
+                row.part=obj.part+1
+                obj.wall_check.restored=.Some(move row)
+            }
+        }
+    }
+    for tip in mut tips.planes {tip.info.part=source_row(ids,tip.info.part)}
+    for probe in mut scan.probes {probe.zone.part=source_row(ids,probe.zone.part)}
+}
