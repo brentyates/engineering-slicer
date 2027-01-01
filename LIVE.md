@@ -10,6 +10,10 @@ build/engineering-slicer live inspect
 build/engineering-slicer live find orientation
 ```
 
+## Respect the feature guide and Device
+
+When `state.feature_guide` is true, status and inspect remain available. Wait for the user to return to the workspace and read the target and revision again. Saving a checked archive and verifying a transferred copy are local window actions. The live interface cannot send a job or change printer settings.
+
 ## Respect an open object menu
 
 Status reports `context_menu` as `object`, `selection`, `plate` or an empty string. Right-clicking another part can change the selection. While a menu is open, only status and inspection are available to live clients. Read the current target, revision and selected parts again after it closes.
@@ -578,7 +582,9 @@ For headless `prepare_project`, use numeric `direction` in degrees and `wall_ord
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 28 numbers with ranges and nine choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+Inspect the intended window. `process_fields` lists up to 30 numbers with ranges and nine choice destinations. Motion limits share a destination and have separate values. Only numeric fields accept `set`.
+
+Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
 For **On build plate only**, send `{"action":"adhesion","value":"supports=on,support-plate-only=on"}` as one revision-checked edit. To leave Enable support unchanged send just `support-plate-only=on` or `support-plate-only=off`. Use `reset-setting support-plate-only` for the current reference. Read `state.normal_support.plate_only` for the saved switch and `state.normal_support.enabled` for support generation. The CLI accepts `--support --support-plate-only true` and headless MCP accepts `"support":true,"support_plate_only":true`.
 

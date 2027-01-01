@@ -4,12 +4,14 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 284 coverage
+## Build 285 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
+| Feature guide (⌘F) | Find settings and tools by location or availability. Search “support” to compare enabled settings, limited painting and missing tree supports. | The guide describes common desktop tasks and available process fields | Full Studio inventory and profile translation |
+| Device | Current plate, Slice, Check, Export and whole-file verification of a local copy | Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
 | Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Recent files |
 | Open → Studio project | Source units, transforms, skipped setting counts, paint and volume diagnostics, Open all plates, Arrange all and per-plate reports | Imports geometry, remaps each slot to PLA 1 and starts with fresh settings | Studio profile conversion, painted regions and modifiers |
 | Plates in the top bar | Switch tabs, add, duplicate, rename, reorder, undo list changes, save a workspace or one plate, restore history, transfer selected parts, Undo both | Single-spool X1C, up to 12 nonempty Studio plates, move leaves one or more parts behind | Delete an edited plate, drag objects between plates |
@@ -19,7 +21,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform and independent scale grips (S), rotation rings (R), lay on face (F), Mirror preview (X, Y, Z), cut and temporary multi-selection | Group translation and Z turns in 90° steps around selection, anchor or plate center | Arbitrary group angles, group scaling and custom mirror planes |
 | Measure above bed (U) | Distance, axis offsets, three-point angle, face angle, parallel plane spacing, circular rim diameter, centers and parallel rim gap | Full planar rims only, visible triangle selection for edges | Persistent dimensions, partial arcs and elliptical openings |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
-| Process → Global | Five categories, local presets, search and individual resets for 28 numbers and ten choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
+| Process → Global | Five categories, local presets, search and individual resets for 30 numbers and ten choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
 | Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. A new plate can contain only the selected objects. | Drag selection to another plate |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
@@ -31,7 +33,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Split and Merge | Prepare → Process → Objects shows Split to objects for a single selection and Merge objects for a group | Bed-level solids and matching overrides on standard single-spool X1C plates | Split to parts, floating parts, per-volume settings and toolbar shortcuts |
 | Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, reload from disk, make a linked copy independent, review or replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
-| Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
+| Strength | Wall loops, top and bottom counts and minimum thicknesses, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches, Minimum layer time and Min print speed under Cooling | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Full preset comparison view |
@@ -70,6 +72,14 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
 | Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
+
+## Build 285 walkthrough
+
+1. Look for Printer, Plate type, the numbered filament slot and the Global or Objects switch down the left edge. Open Presets and return to Quality. Check the initial layer height marked Profile.
+2. Press ⌘F, type “top shell thickness” and choose Show. Enter 1.21 mm. Set the bottom minimum to 0.81 mm. Compare the [three heights](validation/everyday218/README.md#compare-shell-thickness).
+3. Open Preview and expand Color scheme. Pick a mode, inspect the current layer counts and scrub the two rails. Open Device after checking the project and cancel the export confirmation. Confirm that the preview layer and plate remain unchanged.
+
+The Bambu Studio reference window had a first-run wizard over the center. Placement comparisons cover the visible controls around it. A person familiar with Studio still needs to judge mouse and trackpad behavior side by side.
 
 ## Evidence and exit decision
 

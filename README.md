@@ -28,6 +28,22 @@ build/engineering-slicer preflight
 
 If preflight rejects a profile, leave the digest checks enabled. The [Mac build guide](START.md) includes bundling and an offline two-part exercise.
 
+## Find familiar controls
+
+In **Prepare**, start at the top left with Printer, Plate type and Project Filaments. Click the numbered swatch to change the display color. Open **Process → Global → Presets** for the process picker or **Objects** for individual parts. Above the bed, M moves, R rotates, S scales, F picks a face and U measures. **Support setup** opens the Support tab. With support enabled, the toolbar offers painting.
+
+Use **Feature guide** or **⌘F** to search for Studio terms. Try “tree”, “AMS” or “wall loops”. Filter by location and **Available**, **Partial** or **Missing**. **Show** opens a setting. **Slice plate** explicitly starts a slice when a Preview is needed. Escape returns to your workspace. The guide holds live edits until you close it. Finish any draft or active tool first.
+
+In **Preview**, open the **Color scheme** selector in **Slicing Result**. The legend counts visible moves by type on the active layer. Use the two handles on the right for layers and the bottom slider for moves. [Everyday coverage](FAMILIARITY.md) lists the tested limits.
+
+## Get a sliced file for the X1C
+
+Open **Device** to see the active plate and its next action. **Slice plate** opens Preview. Inspect the paths, **Check project** and resolve any holds. **Export 3MF** asks for confirmation and saves a local `.gcode.3mf` with the G-code, plate metadata and thumbnails. Keep your editable project separately with **Save project**.
+
+After saving, return to **Device → Verify copy** to compare a transferred file, including one on a mounted microSD card, with that verified export. This checks the SHA-256 of the entire archive while the matching review remains current. A changed archive can contain the same instructions. Check the source and copy again if it differs.
+
+Bambu documents [remote authorization and SD-card starts](https://blog.bambulab.com/firmware-update-introducing-new-authorization-control-system-2/) and [Bambu Connect and optional LAN Developer Mode](https://blog.bambulab.com/updates-and-third-party-integration-with-bambu-connect/). Possible manual routes are opening the sliced file separately in Bambu Connect or reviewing a copy on microSD. Neither has been qualified with this app on an X1C. Engineering Slicer performs no printer discovery, transfer, control or print start. No firmware change or account is needed for the offline checks.
+
 ## Try it
 
 The native workspace defaults to light mode. The [everyday coverage table](FAMILIARITY.md) lists the controls available in each area and the gaps that remain.
@@ -36,7 +52,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 28 numbers and ten choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 30 numbers and ten choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -402,11 +418,17 @@ These estimates cover the sampled length of each region. Near a shoulder, a sing
 
 **Compare bed contact before applying a rotation.** On a sliced plate, the angle panel shows **Current** and **Trial** footprints at the same scale. Teal is planned first-layer model extrusion. Red is uncovered source and purple is extrusion outside the source. Compare contact area, the fraction of the first cut covered and the number and size of separate patches. A rotation can increase contact while leaving a larger fraction uncovered. The estimates exclude supports, brims and skirts and cannot predict adhesion. After all checks finish, available choices appear first with their original numbers.
 
-Choose **Quality → Compare layer heights** to see estimated time, material and the largest part height error for 0.16, 0.20 and 0.24 mm. The first layer stays at 0.20 mm. Shell counts stay fixed, so skin thickness changes. **Apply** changes the height in one undo step. Slice again and check the project before exporting. [Try the rail comparison](LIVE.md#compare-layer-heights).
+Choose **Quality → Compare layer heights** to see estimated time, material and the largest part height error for 0.16, 0.20 and 0.24 mm. The first layer stays at 0.20 mm. Requested layer counts stay fixed. A shell thickness minimum can increase the effective count. **Apply** changes the height in one undo step. Slice again and check the project before exporting. [Try the rail comparison](LIVE.md#compare-layer-heights).
 
 Use **Strength → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
-Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+Use **Presets** or **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers and minimum thicknesses, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+
+### Set minimum shell thickness
+
+Under **Strength**, choose the number of top and bottom layers and optionally set **Top shell thickness** and **Bottom shell thickness** from 0 to 10 mm. Zero uses only the layer count. The slicer uses the larger of the requested count and the full layers needed to meet the minimum. At the bed it includes the actual first layer. A raised bottom uses regular layers. These are nominal depths. Short regions can become entirely solid.
+
+On the standard single-spool X1C plate, try 1.21 mm above and 0.81 mm below. The 0.20 mm preset uses seven and five layers. The 0.16 mm preset uses eight above, five at the bed and six at raised bottoms. Use **Compare layer heights** to review each choice. See the [replay instructions](validation/everyday218/README.md#compare-shell-thickness).
 
 ### Change wall order and infill direction
 

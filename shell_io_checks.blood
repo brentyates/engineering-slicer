@@ -1,0 +1,83 @@
+namespace engineering_slicer
+
+test "new shell minima are typed headless settings with independent bounds" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tools=std.json.Value.parse(tools_list())?.get("tools")?
+        let count=0u64
+        for i in 0..tools.len() {
+            let tool=tools.at(i)?
+            let name=tool.get("name")?.as_str() ?? ""
+            if !among(["prepare_project","plan","slice","estimate","export","package","benchmark","orient"],name) {continue}
+            let fields=tool.get("inputSchema")?.get("properties")?
+            for key in ["top_thickness","bottom_thickness"] {
+                let entry=fields.get(key)?
+                assert entry.get("type")?.as_str()==.Some("number")
+                assert entry.get("default")?.as_f64()==.Some(0.0)
+                assert entry.get("minimum")?.as_f64()==.Some(0.0)
+                assert entry.get("maximum")?.as_f64()==.Some(10.0)
+            }
+            count+=1
+        }
+        assert count==8
+        for raw in [r#"{"model":"examples/Post.obj","plate":"supertack","top_thickness":"0.8"}"#,
+                    r#"{"model":"examples/Post.obj","plate":"supertack","bottom_thickness":false}"#,
+                    r#"{"model":"examples/Post.obj","plate":"supertack","top_thickness":-0.001}"#,
+                    r#"{"model":"examples/Post.obj","plate":"supertack","bottom_thickness":10.001}"#] {
+            let args=std.json.Value.parse(raw)?
+            assert std.json.Value.parse(call_tool("plan",args,""))?.get("isError")?.as_bool()==.Some(true)
+        }
+    }
+}
+
+test "default shell minima preserve project bytes and version while nonzero minima survive a guarded reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let base=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        let archive=project_zip(base.board,base.plan,base.job,false)?
+        let text=std.text.from_utf8(archive.bytes(project_metadata(),zip.Options.default())?)?
+        assert !text.contains("top_thickness") && !text.contains("bottom_thickness") && project_info(archive)?.version==1
+        let zero=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--top-thickness","0","--bottom-thickness","0"])?)?
+        assert model_archive(zero.board,zero.plan,zero.job)?==model_archive(base.board,base.plan,base.job)?
+        assert input_identity(base)==input_identity(zero)
+        let custom=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--top-thickness","1.21","--bottom-thickness","10"])?)?
+        assert input_identity(base)!=input_identity(custom)
+        let bytes=model_archive(custom.board,custom.plan,custom.job)?
+        validate_editable_save(bytes,.Some(save_plate(custom)))?
+        let saved=saved_job(bytes,false)?
+        assert saved.top_thickness==1.21 && saved.bottom_thickness==10.0
+        assert saved.top==base.job.top && saved.bottom==base.job.bottom
+        let tmp=std.r#test.TempDir.with_prefix("shell-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"post.3mf"),bytes)?
+        let args=std.json.Value.parse(r#"{"model":"post.3mf","plate":"supertack","top_thickness":0}"#)?
+        assert std.json.Value.parse(call_tool("plan",args,tmp.path()))?.get("isError")?.as_bool()==.Some(true)
+    }
+}
+
+test "version five validates thickness and independent support paint bindings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--support","--orientation","z","--plate","supertack","--bottom-thickness","1.2"])?)?
+        assert paint_support(mut d,"block,13")?
+        let original=project_zip(d.board,d.plan,d.job,false)?
+        let p=project_info(original)?
+        assert p.version==5 && p.settings.top_thickness==0.0 && p.settings.bottom_thickness==1.2
+        let bytes=model_archive(d.board,d.plan,d.job)?
+        assert decode_board("ledge.3mf",bytes)?.items[0].support_paint==d.board.items[0].support_paint
+        for issue in ["downgrade","range","missing","bad face"] {
+            let bad=zip.Archive.new()
+            let meta=project_info(original)?
+            if issue=="downgrade" {meta.version=4}
+            if issue=="range" {meta.settings.bottom_thickness=10.01}
+            if issue=="bad face" {meta.items[0].support_paint[0].face=999}
+            bad.put(project_metadata(),std.json.encode(meta),.Deflated)?
+            if issue!="missing" {bad.put(paint_entry(),original.bytes(paint_entry(),zip.Options.default())?,.Deflated)?}
+            let file="3D/3dmodel.model"
+            bad.put(file,original.bytes(file,zip.Options.default())?,.Deflated)?
+            let result:Option<Board>=try decode_board("bad.3mf",bad.to_bytes())
+            assert result.is_none()
+        }
+    }
+}

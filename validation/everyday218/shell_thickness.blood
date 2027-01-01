@@ -1,0 +1,174 @@
+namespace everyday_acceptance
+
+@derive(Copy,std.Json)
+struct PostShells {
+    layers:u64=0,bottom_layers:u64=0,top_layers:u64=0
+    first_sparse:u64=0,last_sparse:u64=0,bridge_layer:u64=0
+    bottom_mm:f64=0.0,top_mm:f64=0.0
+}
+
+@derive(std.Json)
+struct ShellThicknessRun {
+    up:str,baseline_sha256:str,before:PostShells,after:PostShells,mcp_identical:bool
+    native_heights:Vec<f64>=[],native_top:Vec<u64>=[],native_bottom:Vec<u64>=[]
+    native_undo_sha256:Option<str>=.None
+}
+
+// Require actual infill extrusions on every Post layer. Use cumulative Z, as
+// the per-feature bridge height can be twice the scheduled layer thickness.
+fn post_shells(path:str) -> PostShells needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let z=Vec.new<f64>()
+    let fill=Vec.new<str>()
+    let feature=""
+    let r=PostShells{}
+    for row in code.lines() {
+        if row=="; MACHINE_END_GCODE_START" {break}
+        if row=="; CHANGE_LAYER" {r.layers+=1;feature="";continue}
+        if r.layers==0 {continue}
+        if row.starts_with("; Z_HEIGHT: ") {
+            let h=std.num.parse_f64(row[12..].trim()) ?? 0.0
+            if z.len()+1!=r.layers || (h-r.layers.to_f64()*0.2).abs()>0.0001 {return PostShells{}}
+            z.push(h)
+            fill.push("")
+            continue
+        }
+        if row.starts_with("; FEATURE: ") {
+            feature=match row.trim() {
+                "; FEATURE: Bottom surface"=>"bed"
+                "; FEATURE: Internal solid infill"=>"solid"
+                "; FEATURE: Sparse infill"=>"sparse"
+                "; FEATURE: Bridge"=>"bridge"
+                "; FEATURE: Top surface"=>"top"
+                _=>""
+            }
+            continue
+        }
+        if feature.is_empty() || !row.starts_with("G1 X") {continue}
+        let words=row.split(" ")
+        if words.len()<4 || !words[2].starts_with("Y") || !words[3].starts_with("E") ||
+           (std.num.parse_f64(words[3][1..]) ?? 0.0)<=0.0 {continue}
+        let k=r.layers-1
+        if k>=fill.len() {return PostShells{}}
+        if !fill[k].is_empty() && fill[k]!=feature {return PostShells{}}
+        fill[k]=feature.clone()
+        if feature=="sparse" {
+            if r.first_sparse==0 {r.first_sparse=r.layers}
+            r.last_sparse=r.layers
+        }
+        if feature=="bridge" {r.bridge_layer=r.layers}
+    }
+    if z.len()!=r.layers || r.first_sparse<=1 || r.last_sparse+1!=r.bridge_layer || r.bridge_layer>=r.layers {return PostShells{}}
+    for i in 0..r.layers {
+        let expected=if i==0 {"bed"} else if i+1==r.layers {"top"}
+            else if i+1==r.bridge_layer {"bridge"}
+            else if i+1>=r.first_sparse && i+1<=r.last_sparse {"sparse"} else {"solid"}
+        if fill[i]!=expected {return PostShells{}}
+    }
+    r.bottom_layers=r.first_sparse-1
+    r.top_layers=r.layers-r.last_sparse
+    r.bottom_mm=z[r.bottom_layers-1]
+    r.top_mm=((z[r.layers-1]-z[r.last_sparse-1])*1000.0).round()/1000.0
+    r
+}
+
+fn shell_thickness_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let input=std.path.join(dir,"shells.obj")
+    let changed=std.path.join(dir,"shells.3mf")
+    let base=std.path.join(dir,"shells-base.3mf")
+    let before_file=std.path.join(dir,"shells-base.gcode.3mf")
+    let after_file=std.path.join(dir,"shells.gcode.3mf")
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/Post.obj")?)?
+    outcome.reason="Prepare the Post with 1.21 mm top and 0.81 mm bottom minimums."
+    let prepared=run(app,["prepare-project",input.clone(),"--plate","supertack","--top-thickness","1.21",
+        "--bottom-thickness","0.81","-o",changed.clone()])?
+    let p=prepared.value
+    let up=text(p,"selected_up")
+    if !ready(prepared) || !yes(p,"passed") || !yes(p,"saved") || up.is_empty() || !exact(field(p,"check")) {return}
+    outcome.reason="MCP preparation did not reproduce the shell settings and CLI program."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prepare_project","arguments":{"model":"shells.obj","plate":"supertack","top_thickness":1.21,"bottom_thickness":0.81}}}"#
+    let remote=plate_tool(app,dir,request)?
+    if !yes(remote,"passed") || text(remote,"selected_up")!=up || !exact(field(remote,"check")) ||
+        text(field(remote,"check"),"program_sha256")!=text(p,"predicted_sha256") {return}
+
+    outcome.reason="Save the original Post at the same orientation, height and motion limits."
+    if !ready(run(app,["export",input.clone(),"--machine","x1c","--orientation",up.clone(),"--plate","supertack",
+        "--limit-flow","true","--limit-wipes","true","-o",base.clone()])?) {return}
+    let control=Case{name:"Post original shells"}
+    checked(app,base,before_file,mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    checked(app,changed,after_file,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The reopened shell project should preserve the new program and differ from the control."
+    if outcome.program_sha256!=text(p,"predicted_sha256") || outcome.program_sha256==control.program_sha256 {return}
+    let before=post_shells(before_file)?
+    let after=post_shells(after_file)?
+    outcome.shell_thickness=.Some(ShellThicknessRun{up,baseline_sha256:control.program_sha256.clone(),before,after,mcp_identical:true})
+    outcome.reason="The Post must grow from 3 to 5 bottom layers and 5 to 7 top layers, including the first bridge."
+    if before.layers==0 || after.layers!=before.layers || before.bottom_layers!=3 || before.top_layers!=5 ||
+        after.bottom_layers!=5 || after.top_layers!=7 || before.bottom_mm!=0.6 || before.top_mm!=1.0 ||
+        after.bottom_mm!=1.0 || after.top_mm!=1.4 {return}
+    if native {spawn_native(app,mut outcome,base,"shell-thickness")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn shell_settings(v:std.json.Value,top:f64,bottom:f64,top_layers:u64,bottom_layers:u64) -> bool {
+    let shells=field(v,"shells")
+    yes(v,"ok") && count(v,"top_shell")==5 && count(v,"bottom_shell")==3 &&
+        measure(shells,"top_mm")==top && measure(shells,"bottom_mm")==bottom &&
+        count(shells,"top_layers")==top_layers && count(shells,"bottom_layers")==bottom_layers
+}
+
+fn check_native_thickness(app:str,project:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.shell_thickness.clone() else {return}
+    outcome.reason="The original Post should have 5 top layers and 3 bottom layers without thickness overrides."
+    if measure(initial,"height")!=0.2 || !shell_settings(initial,0.0,0.0,5,3) {return}
+    let layers=report.before.layers
+    let base=replay_layers(peer,initial,layers,mut outcome)
+    if !yes(base,"check_passed") || text(base,"program_sha256")!=report.baseline_sha256 {return}
+    outcome.reason="Changing both thicknesses should keep the requested counts and update only the effective shells."
+    let top=process_edit(peer,base,"set","top-thickness=1.21",1)
+    if !shell_settings(top,1.21,0.0,7,3) {return}
+    let changed=process_edit(peer,top,"set","bottom-thickness=0.81",2)
+    if !shell_settings(changed,1.21,0.81,7,5) || !yes(process_page(peer,changed,2),"ok") {return}
+    outcome.reason="The native Post must agree with the CLI shell program and its review."
+    let cli_path=std.path.join(std.path.parent(project) ?? "","shells.3mf")
+    let cli=run(app,["check-project",cli_path.clone(),"--plate","supertack"])?
+    let current=replay_layers(peer,changed,layers,mut outcome)
+    if !ready(cli) || !exact(cli.value) || text(current,"program_sha256")!=outcome.program_sha256 ||
+        !yes(inspect_cli_match(peer,current,cli.value),"ok") {return}
+
+    // The first layer stays at 0.20 mm. At 0.16, measuring every layer at
+    // the nominal height would incorrectly request a sixth bottom layer.
+    for size in ["0.16","0.24"] {
+        outcome.reason="Shell counts must follow height $size with the 0.20 mm first layer."
+        let thin=size=="0.16"
+        let next=process_edit(peer,current,"set","height=$size",3)
+        if !shell_settings(next,1.21,0.81,if thin {8} else {6},if thin {5} else {4}) {return}
+        report.native_heights.push(measure(next,"height"))
+        report.native_top.push(count(field(next,"shells"),"top_layers"))
+        report.native_bottom.push(count(field(next,"shells"),"bottom_layers"))
+        current=move next
+    }
+    outcome.reason="Undo both heights and shell minimums, then reproduce the original Post."
+    let fine=edit(peer,current,"undo")
+    if !shell_settings(fine,1.21,0.81,8,5) || measure(fine,"height")!=0.16 {return}
+    let normal=edit(peer,fine,"undo")
+    if text(normal,"input_sha256")!=text(changed,"input_sha256") || !shell_settings(normal,1.21,0.81,7,5) {return}
+    let one=edit(peer,normal,"undo")
+    if !yes(one,"ok") || !unchecked(one) || text(one,"input_sha256")!=text(top,"input_sha256") || count(one,"undo")!=1 {return}
+    let restored=edit(peer,one,"undo")
+    if !shell_settings(restored,0.0,0.0,5,3) || field(restored,"dirty").as_bool()!=.Some(false) || count(restored,"redo")!=4 ||
+        text(restored,"input_sha256")!=text(initial,"input_sha256") || !yes(process_page(peer,restored,0),"ok") {return}
+    let verified=replay_layers(peer,restored,layers,mut outcome)
+    if !yes(verified,"check_passed") || text(verified,"program_sha256")!=report.baseline_sha256 {return}
+    report.native_undo_sha256=.Some(text(verified,"program_sha256"))
+    outcome.shell_thickness=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

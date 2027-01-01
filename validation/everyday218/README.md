@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 284 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 285 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -8,7 +8,7 @@ mkdir -p build
 BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 ```
 
-The runner reports one JSON record with corpus version `everyday218/v58`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-three fixture cases. With `--native`, twenty-five additional cases run for a total of 59.
+The runner reports one JSON record with corpus version `everyday218/v59`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-four fixture cases. With `--native`, twenty-five additional cases run for a total of 60.
 
 | Case | Pass condition |
 |---|---|
@@ -44,6 +44,7 @@ The runner reports one JSON record with corpus version `everyday218/v58`. Per-ca
 | Support start | Locate the first exposed support move above a short floor. Verify the 18 support pairs separately and preserve the Build 275 program. |
 | On build plate only | Remove all 19 elevated support planes on the short floor, keep bed support on the ledge and undo the native edit. |
 | Top support interface | Check the ledge’s last two support layers at 0.20 mm and zero spacing, select the first interface move in Preview and undo the change. |
+| [Minimum shell thickness](shell_thickness.blood) | Compare the requested millimeters, effective counts, saved programs and sparse infill bounds on the Post. |
 | Support painting | Keep the bore clear by blocking its ceiling or enforcing only the ledge. Verify identical checked programs, native Undo and offline MCP. |
 
 The runner writes editable projects and checked archives only in a private temporary directory and removes them after the run. It records program and archive digests where available. A held program digest identifies the rejected candidate. The default run uses the offline CLI and a local MCP subprocess for the Studio imports, linked group turn, tapered feet, nested elbow, angled relief, mirrored elbow, independent dimensions, placed posts, tapered spurs, pinned posts, alignment, the two-post selection, named groups, print exclusions, edit locks, the sloped shelf, the bevel plate, the tangent bracket, the faceted rails, normal support settings, the support step, support placement and top support interfaces.
@@ -51,6 +52,18 @@ The runner writes editable projects and checked archives only in a private tempo
 Exit 0 indicates every executed check passed and required prerequisites were available. Exit 1 indicates a failed check. Exit 2 indicates setup or required templates are unavailable, or the invocation is invalid. The JSON counts executed cases as passed plus failed. Missing templates leave the dependent cases unavailable. This run covers one support-matrix row and does not qualify hardware.
 
 The housing and ledge also undergo independent X1C archive inspection. For the ledge, a second inspection with zero contact gap locates the longest isolated wall span. The inspected program digest, layer and move counts, height and motion must match the checked project. Read `replay` for isolated walls and `audit.support_miss_mm` for the sampled support length more than 0.40 mm from prior support paths across all paired layers. A passing ledge case can still have a wall warning at layer 161 or support gaps nearer the bed. These checks leave physical backing, adhesion and support removal unverified.
+
+## Compare shell thickness
+
+[Case 60](shell_thickness.blood) reports `cases[59].shell_thickness`. In a fresh directory, use the source checkout and installed profiles to make an editable test file.
+
+```sh
+build/engineering-slicer export examples/Post.obj --machine x1c --plate supertack --orientation y \
+  --limit-flow true --limit-wipes true --top-thickness 1.21 --bottom-thickness 0.81 -o thick.3mf
+build/engineering-slicer check-project thick.3mf --plate supertack
+```
+
+Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
 
 ## Compare wall order and infill direction
 
@@ -744,4 +757,4 @@ build/engineering-slicer studio "$out/mixed-start.3mf"
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 59 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-one passing cases and twenty-five skipped windows. Neither failed plan should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--native` invocation. Expect exit 2 and 60 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, two failed plans, thirty-one passing cases and twenty-five skipped windows. Neither failed plan should carry an archive digest.
