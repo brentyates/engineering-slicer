@@ -4,6 +4,8 @@ A native macOS slicer written in [Blood](https://github.com/anomalyco/blood). Pr
 
 **Experimental and offline.** The first target is the Bambu Lab X1 Carbon with a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. No physical print has been qualified. A successful archive check verifies file consistency and specific motion constraints. It cannot confirm fit, adhesion, strength or safe operation on a particular printer.
 
+[Project roadmap](ROADMAP.md) · [Next four changes](ROADMAP.md#next-four-changes) · [Acceptance corpus](ROADMAP.md#acceptance-corpus)
+
 ## Start on Apple Silicon
 
 Use Xcode Command Line Tools and [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Run from the extracted source directory.
