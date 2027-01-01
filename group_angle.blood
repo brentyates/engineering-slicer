@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+fn valid_group_angle(text:str) -> bool {
+    if text.is_empty() || text.len()>16 {return false}
+    let point=false
+    for i in 0..text.len() {
+        let c=text.byte(i)
+        if c==45 && i==0 {continue}
+        if c==46 && !point {point=true;continue}
+        if c<48 || c>57 {return false}
+    }
+    let a=std.num.parse_f64(text) ?? 0.0
+    a.abs()>=0.001 && a.abs()<360.0
+}
+
+fn exact_group_turns(text:str) -> u64 {
+    let a=std.num.parse_f64(text) ?? 0.0
+    if a==90.0 || a== -270.0 {1u64} else if a.abs()==180.0 {2u64}
+    else if a== -90.0 || a==270.0 {3u64} else {0u64}
+}
+
+struct RotatedSource {id:u64,origin:V}
+
+// Bed Z rotations commute with an instance's quarter turns. Share one new
+// source for each original source and up axis, even at different scales.
+fn angled_source(mut d:Desk,part:Placement,degrees:f64,painted:bool) -> RotatedSource needs {std.sys.Stdio} fails {std.Malformed} {
+    let p=part.clone()
+    p.item.turns=0
+    let f=rigid_angle_frame(p,"z",degrees)?
+    let original=d.board.assets[p.item.source]
+    if !fits_mesh_budget(d,original.faces.len()) {fail std.Malformed{at:0}}
+    let (origin,lo,hi)=rigid_bounds(original,f)?
+    let mesh=reindex_pose(rigid_asset_at(original,f,origin,lo,hi)?,painted)?
+    let id=d.board.assets.len()
+    retain_mesh(mut d,move mesh)?
+    RotatedSource{id,origin}
+}
+
+fn stage_group_turn(mut d:Desk,value:str,mut reason:str) -> (Revision,Plan) needs {std.sys.Stdio} fails {std.Malformed} {
+    reason="Enter a signed angle from 0.001° to under 360°."
+    let members=parse_group_turn(value,d.board.items.len())?
+    let words=value.split(",")
+    if exact_group_turns(words[0])!=0 {
+        return plan_group_turn(d,value) catch {_=>{reason=turn_failure(d,value);fail std.Malformed{at:0}}}
+    }
+    let locked=locked_member(d,members)
+    if locked>0 {reason=lock_notice(locked);fail std.Malformed{at:locked}}
+    if !pack_available(d) || d.plan.parts.len()!=d.board.items.len() {
+        reason="Use a single-spool X1C plate in Prepare."
+        fail std.Malformed{at:0}
+    }
+    let pivot=group_turn_pivot(d,members,words[1])
+    let degrees=std.num.parse_f64(words[0])?
+    let (sin,cos)=std.f64.sin_cos(degrees*std.f64.PI/180.0)
+    let state=snapshot(d)
+    state.active=members[0]-1
+    state.job.intent.review.confirmed=false
+    let parts=d.plan.parts.clone()
+    let base=d.board.assets.len()
+    errdefer d.board.assets.truncate(base)
+    let sources=Map.new<u64,RotatedSource>()
+    for n in members {
+        let i=n-1
+        let p=d.plan.parts[i]
+        let key=p.item.source*6+p.axis.to_u64()
+        if !sources.contains(key) {
+            let painted=false
+            for other in members {
+                let q=d.plan.parts[other-1]
+                if q.item.source==p.item.source && q.axis==p.axis && !q.item.support_paint.is_empty() {painted=true;break}
+            }
+            reason="Part $n   ·   Check mesh precision and history limits."
+            let fresh=angled_source(mut d,p,degrees,painted)?
+            sources.insert(key,move fresh)
+        }
+        let entry=sources.get(key) ?? {fail std.Malformed{at:n}}
+        let mesh=d.board.assets[entry.id]
+        state.items[i].axis=0
+        state.items[i].source=entry.id
+        state.items[i].keep_center=false
+        parts[i].item=state.items[i].clone()
+        parts[i].axis=0
+        let size=pose_size(mesh,p.item.scale)
+        if p.item.turns%2==1 {let w=size.x;size.x=size.y;size.y=w}
+        parts[i].size=size
+        // Rotate the original translation, then undo the recentering used
+        // by rigid_asset_at. Rotating box centers alone drifts on L shapes.
+        let local=V{x:entry.origin.x+(mesh.lo.x+mesh.hi.x)*0.5,y:entry.origin.y+(mesh.lo.y+mesh.hi.y)*0.5,z:0.0}
+        let offset=linear_part(local,state.items[i],0)
+        let x=p.translation.x-pivot.x
+        let y=p.translation.y-pivot.y
+        parts[i].center_x=pivot.x+cos*x-sin*y+offset.x
+        parts[i].center_y=pivot.y+sin*x+cos*y+offset.y
+    }
+    checked_group_plan(d,move state,parts) catch {_=>{
+        reason=group_placement_failure(d,members,parts)
+        fail std.Malformed{at:0}
+    }}
+}

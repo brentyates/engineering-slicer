@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 307 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 308 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v69`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-eight fixture cases. With `--headless`, twenty-six additional cases run for a total of 65.
+The runner reports one JSON record with corpus version `everyday218/v70`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus thirty-nine fixture cases. With `--headless`, twenty-six additional cases run for a total of 66.
 
 | Case | Pass condition |
 |---|---|
@@ -861,9 +861,15 @@ The CLI applies `[{"action":"scale-parts","value":"x=108,center,2,1"}]` and offl
 
 Read `cases[64].scale_selection` for the control digest, bounds rejection and MCP comparison. With `--headless`, a rejected edit must leave the revision unchanged. Verify the live selection order 2, 1, inspect all three parts, undo and redo, then reproduce the checked program. The [native interaction tests](../../group_scale_checks.blood) exercise the S key, toolbar, corner grip, Shift snap, Escape, proposal review and all three pivots separately.
 
+### Turn linked posts by 30°
+
+[Case 66](angled_selection.blood) uses `[{"action":"turn-parts","value":"30,center,2,1"}]` on the assembly above. Both posts keep their shared source. The first center moves to (102.019238, 93) mm and the second to (153.980762, 123) mm. Check the bridge and the settings on Locator after reopening. The CLI and MCP editable projects must match byte for byte.
+
+The control rotates each post separately and places it at its calculated center. This creates separate sources. Keep both program digests in `cases[65].angled_selection`. Require exactly 30 object ID comments to change from 16 to 30 and 20 from 31 to 45. Compare every other byte, including motion and extrusion. With `--headless`, verify one undo step, redo and a checked 30-layer replay against the linked program.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 65 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 66 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

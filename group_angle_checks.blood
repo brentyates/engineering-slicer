@@ -1,0 +1,187 @@
+namespace engineering_slicer
+
+test "free group turns preserve asymmetric geometry at three pivots with mixed scales and quarters" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for mode in ["center","anchor","plate"] {
+            let path="examples/step.obj"
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","y","--copies","3"])?)?}
+            assert move_center(mut s.d,2,XY{x:209.0,y:201.0})?
+            assert move_center(mut s.d,0,XY{x:79.0,y:113.0})?
+            assert move_center(mut s.d,1,XY{x:147.0,y:123.0})?
+            s.d.active=0
+            assert transform_part(mut s.d,"percent=135,rotate=270")?
+            assert set_object_process(mut s.d,"walls=5,infill=32.5")?
+            let initial=input_identity(s.d)
+            let before=s.d.plan.parts.clone()
+            let pivot=group_turn_pivot(s.d,[2,1],mode)
+            let (sin,cos)=std.f64.sin_cos(-32.5*std.f64.PI/180.0)
+            let steps=s.d.undo.len()
+            assert turn_parts(mut s.d,"-32.5,$mode,2,1")?
+            assert s.d.active==1 && s.d.undo.len()==steps+1 && s.d.board.assets.len()==2
+            assert s.d.board.items[0].walls==5 && s.d.board.items[0].density==0.325
+            for i in 0..3u64 {
+                let a=before[i]
+                let b=s.d.plan.parts[i]
+                assert a.item.scale==b.item.scale && b.item.source==(if i==2 {0u64} else {1u64})
+                let old=s.d.board.assets[0]
+                let fresh=s.d.board.assets[b.item.source]
+                assert fresh.faces.len()==old.faces.len()
+                for j in 0..old.faces.len() {
+                    let u=old.faces[j]
+                    let v=fresh.faces[j]
+                    let source=[u.a,u.b,u.c]
+                    let target=[v.a,v.b,v.c]
+                    for k in 0..3u64 {
+                        let x=locate(source[k],a)
+                        let y=locate(target[k],b)
+                        assert (x.z-y.z).abs()<1e-6
+                        if i==2 {assert x.x==y.x && x.y==y.y;continue}
+                        let dx=x.x-pivot.x
+                        let dy=x.y-pivot.y
+                        assert (y.x-(pivot.x+cos*dx-sin*dy)).abs()<0.000002
+                        assert (y.y-(pivot.y+sin*dx+cos*dy)).abs()<0.000002
+                    }
+                }
+            }
+            let edited=input_identity(s.d)
+            assert edited!=initial
+            history(mut s.d,true)?
+            assert input_identity(s.d)==initial
+            history(mut s.d,false)?
+            assert input_identity(s.d)==edited
+            let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+            let opened=decode_checkpoint(encode_checkpoint(copy)?)?
+            assert input_identity(opened)==edited
+            history(mut opened,true)?
+            assert input_identity(opened)==initial
+        }
+    }
+}
+
+test "free group turns split only distinct up axes and keep exact quarter turns on the old source" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for angle in ["45","270","-270","90.0","-180","0.001","359.9"] {
+            let s=proposal_test_plate()?
+            assert move_center(mut s.d,0,XY{x:70.0,y:108.0})?
+            assert move_center(mut s.d,1,XY{x:180.0,y:108.0})?
+            s.d.active=0
+            assert transform_part(mut s.d,"up=y")?
+            let start=input_identity(s.d)
+            assert turn_parts(mut s.d,"$angle,center,all")?
+            if exact_group_turns(angle)>0 {
+                assert s.d.board.assets.len()==1 && s.d.board.items[0].turns==exact_group_turns(angle)
+            } else {
+                assert s.d.board.assets.len()==3 && s.d.board.items[0].source!=s.d.board.items[1].source
+                assert s.d.plan.parts[0].axis==0 && s.d.plan.parts[1].axis==0
+            }
+            history(mut s.d,true)?
+            assert input_identity(s.d)==start
+        }
+    }
+}
+
+test "free group turns reject out of bounds placement and locks without retaining trial meshes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_center(mut s.d,0,XY{x:52.0,y:58.0})?
+        assert move_center(mut s.d,1,XY{x:205.0,y:58.0})?
+        let initial=input_identity(s.d)
+        let n=s.d.undo.len()
+        for angle in ["-88.1","-80","-62.375","-40.0"] {
+            let error=group_turn_result(mut s.d,"$angle,anchor,1,2")
+            assert error.contains("printable area") && s.d.board.assets.len()==1
+            assert input_identity(s.d)==initial && s.d.undo.len()==n
+        }
+        s.d.board.items[0].edit_locked=true
+        assert group_turn_result(mut s.d,"20,center,2,1").contains("locked")
+        assert s.d.board.assets.len()==1
+    }
+}
+
+test "free group turns validate decimal fields and allow 64 ordered rows through live parsing" {
+    provide {std.sys.Host} {
+        let list="-179.12345678901,anchor,1"
+        for i in 2..=64u64 {list="$list,$i"}
+        assert list.len()==206 && parse_group_turn(list,64)?.len()==64
+        for op in ["turn-parts","preview-turn-parts"] {
+            let body=std.json.Value.parse(std.json.encode(LiveAction{action:op.clone(),value:list.clone()}))?
+            assert parse_live_step(body,1)?.value==list
+        }
+        for angle in ["nan","1e1","--1","-","0.0",".","1..0"," 45","-360","360.001","0.0009","1\n","99.123456789012345"] {
+            assert !valid_group_angle(angle)
+        }
+        assert valid_group_angle("45") && valid_group_angle("-0.001") && valid_group_angle("179.75")
+    }
+}
+
+test "free group turns use the numeric field and cancel a ring drag back to staged geometry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let initial=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"select-parts",value:"2,1"})
+        window_command(mut s,LiveAction{action:"bed"})
+        assert begin_group_turn(mut s,"")
+        let scene=ui.Scene.open<WindowAction>(1010,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let shell=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("handle-settings")
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        let .Some(field)=scene.rect_of(panel.child("turn-field").child("angle-value")) else {assert false;return}
+        assert field.w>70.0 && field.x+field.w<366.0
+        window_command(mut s,LiveAction{action:"rotation-input",value:"12.5"})
+        assert s.turn.meshes.len()==1 && s.turn.placed.len()==2 && s.d.board.assets.len()==1
+        let draft=mesh_digest(s.turn.meshes[0])
+        let ring=selection_ring(s)
+        let a=ring_point(ring,0.0)
+        let b=ring_point(ring,21.3)
+        assert begin_handle(mut s,a.x,a.y)
+        handle_sample(mut s,b.x,b.y,false)
+        assert s.events.len()==1 && s.events[0].value=="z,33.8"
+        let event=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,event)
+        assert handle_preview(s).value=="33.8,center,2,1" && mesh_digest(s.turn.meshes[0])!=draft
+        assert desktop_frame(s,true).width==720
+        end_handle(mut s,true)
+        s.events.clear()
+        assert handle_preview(s).value=="12.5,center,2,1" && mesh_digest(s.turn.meshes[0])==draft
+        assert input_identity(s.d)==initial && s.d.undo.is_empty() && s.d.board.assets.len()==1
+        scene.invalidate()
+        let _=scene.step(s,mut shell,ui.OutlineText{})
+        let .Some(apply)=scene.rect_of(panel.child("turn-options").child("-apply-rotation-")) else {assert false;return}
+        assert apply.x+apply.w<=366.0 && apply.y+apply.h<690.0
+        window_command(mut s,LiveAction{action:"apply-rotation"})
+        assert !s.turn.pending && s.d.undo.len()==1 && s.d.board.assets.len()==2 && mesh_digest(s.d.board.assets[1])==draft
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==initial
+    }
+}
+
+test "free group turns isolate meshes through atomic rejection proposal analysis cancel apply and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let initial=input_identity(s.d)
+        let steps=r#"[{"action":"turn-parts","value":"12.5,center,2,1"},{"action":"rename-object","value":"Cross rail"}]"#
+        let invalid=atomic_test_request(s,steps.replace(r#"{"action":"rename-object","value":"Cross rail"}"#,r#"{"action":"turn-parts","value":"30,plate,1,3"}"#))
+        assert !live_ok(atomic_reply(mut s,invalid)) && s.d.board.assets.len()==1 && s.d.undo.is_empty()
+        let accepted=""
+        for op in ["group-dismiss","group-apply"] {
+            let proposal=LiveAction{action:"propose-group",target:live_target(s),revision:s.revision,
+                value:"{\"label\":\"Turn rails\",\"steps\":$steps}"}
+            assert live_ok(atomic_reply(mut s,proposal))
+            let .Some(g)=s.pending_group else {assert false;return}
+            assert g.meshes.len()==1 && s.d.board.assets.len()==1 && input_identity(s.d)==initial
+            assert group_canvas(s.d,g).width==1440
+            let review=group_snapshot(s.d.board.assets,g)
+            assert review.board.assets.len()==2 && review.board.items[0].source==1
+            accepted=input_identity(review)
+            slice_for_review(mut review)?
+            assert !review.layers.is_empty()
+            window_command(mut s,LiveAction{action:op.clone()})
+            assert s.pending_group.is_none()
+            if op=="group-dismiss" {assert s.d.board.assets.len()==1 && input_identity(s.d)==initial}
+        }
+        assert input_identity(s.d)==accepted && s.d.board.assets.len()==2 && s.d.undo.len()==1
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==initial
+    }
+}

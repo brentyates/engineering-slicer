@@ -1,0 +1,96 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct AngledCheck {
+    degrees:f64=30.0,linked_program_sha256:str,individual_program_sha256:str
+    changed_label_lines:u64,mcp_identical:bool,live_verified:bool=false,undo_redo:bool=false
+}
+
+// Post centers are 30 mm either side of (128,108). A 30 degree turn
+// moves each 15 mm in Y and 15 sqrt(3) mm in X relative to that pivot.
+fn angled_posts(rows:std.json.Value,live:bool) -> bool {
+    if rows.len()!=3 {return false}
+    let xs=[102.01923788646684f64,153.98076211353316,128.0]
+    let ys=[93.0f64,123.0,153.0]
+    let names=["Spacer post","Locator","Bridge"]
+    for i in 0..3u64 {
+        let row=rows.at(i) ?? .Null
+        let item=if live {row.clone()} else {field(row,"item")}
+        let size=field(row,if live {"size_mm"} else {"size"})
+        if text(item,"name")!=names[i] || (measure(row,if live {"center_x_mm"} else {"center_x"})-xs[i]).abs()>0.00001 ||
+            (measure(row,if live {"center_y_mm"} else {"center_y"})-ys[i]).abs()>0.00001 {return false}
+        if i==2 {
+            if !ruler_xyz(size,24.0,10.0,4.0) {return false}
+        } else if (measure(size,"x")-20.3923048454).abs()>0.00001 || (measure(size,"y")-23.3205080757).abs()>0.00001 ||
+            measure(size,"z")!=6.0 {return false}
+        if live {
+            if count(row,"source_instances")!=(if i==2 {1u64} else {2u64}) {return false}
+            if i==1 && (count(field(row,"process"),"walls")!=3 || measure(field(row,"process"),"infill_percent")!=25.0) {return false}
+        } else if field(item,"source").as_u64()!=.Some(if i==2 {1u64} else {0u64}) ||
+            (i==1 && (count(item,"walls")!=3 || measure(item,"density")!=0.25)) {return false}
+    }
+    true
+}
+
+fn angled_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"saved")
+    let start=std.path.join(dir,"turn-start.3mf")
+    let project=std.path.join(dir,"angled.3mf")
+    let manual=std.path.join(dir,"individual-angles.3mf")
+    let steps=r#"[{"action":"turn-parts","value":"30,center,2,1"}]"#
+    outcome.reason="Rotated post coordinates, links or overrides changed on reopen."
+    if !ready(turn_export(app,start,steps,project)?) || !angled_posts(pin_rows(app,project)?,false) {return}
+    outcome.reason="CLI and MCP angle exports differ."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"turn-start.3mf","plate_actions":STEPS,"output":"angled-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request.replace("STEPS",steps))?.is_object() ||
+        std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"angled-mcp.3mf"))? {return}
+    let individual=r#"[{"action":"rotate-part","value":"z,30"},{"action":"place","value":"102.01923788646684,93"},{"action":"select","value":"2"},{"action":"rotate-part","value":"z,30"},{"action":"place","value":"153.98076211353316,123"}]"#
+    outcome.reason="Could not independently turn and place both posts."
+    if !ready(turn_export(app,start,individual,manual)?) {return}
+    let control=run(app,["check-project",manual.clone(),"--plate","supertack"])?
+    if !ready(control) || !exact(control.value) {return}
+    checked(app,project,std.path.join(dir,"angled.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Expected only the 50 object ID comments from two independent post meshes to differ."
+    let hash=text(control.value,"program_sha256")
+    let a=rail_program(app,project,std.path.join(dir,"linked-angle.gcode.3mf"),outcome.program_sha256)?
+    let b=rail_program(app,manual,std.path.join(dir,"individual-angle.gcode.3mf"),hash)?
+    let post=0u64
+    let bridge=0u64
+    for line in a.lines() {
+        if line=="; OBJECT_ID: 16" {post+=1}
+        if line=="; OBJECT_ID: 31" {bridge+=1}
+    }
+    if post!=30 || bridge!=20 || a.replace("\n; OBJECT_ID: 16\n","\n; OBJECT_ID: 30\n").replace("\n; OBJECT_ID: 31\n","\n; OBJECT_ID: 45\n")!=b {return}
+    outcome.angled_selection=.Some(AngledCheck{linked_program_sha256:outcome.program_sha256.clone(),
+        individual_program_sha256:hash.clone(),changed_label_lines:post+bridge,mcp_identical:true})
+    if native {
+        outcome.reason="Could not open the original plate for free rotation."
+        spawn_native(app,mut outcome,start,"angle-selection")?
+    } else {outcome.status="passed";outcome.reason=""}
+}
+
+fn check_native_angled(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.angled_selection.clone() else {return}
+    outcome.reason="Live turn changed the post geometry, bridge or linked sources."
+    let moved=process_edit(peer,initial,"turn-parts","30,center,2,1",0)
+    if !yes(moved,"ok") || field(moved,"selected_parts").encode()!="[2,1]" || count(moved,"undo")!=1 ||
+        !angled_posts(field(edit(peer,moved,"inspect","1"),"objects"),true) {return}
+    outcome.reason="Undo or redo lost the original assembly or its free rotation."
+    let back=edit(peer,moved,"undo")
+    if !yes(back,"ok") || text(back,"input_sha256")!=text(initial,"input_sha256") || yes(back,"dirty") {return}
+    let again=edit(peer,back,"redo")
+    if !yes(again,"ok") || text(again,"input_sha256")!=text(moved,"input_sha256") {return}
+    result.undo_redo=true
+    outcome.reason="The live 30 degree turn differs from the reopened linked program."
+    let verified=replay_layers(peer,again,30,mut outcome)
+    if !yes(verified,"check_passed") || !yes(verified,"checked_export_available") ||
+        text(verified,"program_sha256")!=outcome.program_sha256 {return}
+    result.live_verified=true
+    outcome.angled_selection=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}
