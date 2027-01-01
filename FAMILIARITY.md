@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 239 coverage
+## Build 240 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -13,10 +13,10 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Prepare and file controls | Background Open, Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Whole Studio plate or individual item, one material for whole plates, bounded recovery history | Recent files, switching between multiple editable plates |
 | Printer | X1C 0.4 mm Standard, independent plate choice, bed temperatures and early setup notes | Single-spool presets only | Per-setting provenance and preset management |
 | Project Filaments | Slot and material display, temperature and flow details, single-spool color in Prepare and Preview | Generic PLA only | Material profile editing and checked AMS output |
-| Toolbar above bed | Copy, arrange, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
+| Toolbar above bed | Copy, Arrange with fixed-angle nesting, XY move handles, uniform scale grips (S), rotation rings (R), lay on face (F), cut and temporary multi-selection | Group movement supports translation | Group transforms, pivots and persistent locks |
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 19 numbers and eight choices | Changed compares with the opened plate or last applied settings | Region overrides, named portable profiles and migration |
-| Process → Objects | Name a copy, restore its source label, replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
+| Process → Objects | Nest with a minimum gap and optional rotation, name a copy, restore its source label, replace one or linked meshes, flip one or linked copies, inspect effective wall loops and infill, inherited or explicit values, independent Use Global controls | Two per-object settings | Full object, part and modifier tree |
 | Quality | Standard layer heights, seam settings and arc controls | Explanations for output limits | Painted seam control |
 | Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
 | Speed | First-layer perimeter and fill, inner wall, sparse and solid infill, top surface and bridge speeds, individual flow and wipe switches | Switches require a standard SuperTack plate. Outer wall shows its profile target | Travel, gap, support and acceleration controls |
@@ -48,6 +48,8 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
 
 ## Evidence and exit decision
+
+Build 240 keeps **Copy + fit** and **Auto arrange** in **Objects**. Open the [large elbow](examples/NestingElbow.obj) with Z up and duplicate it. Two ordinary bounding boxes would span 320 mm. Check that the arms now fit together. Under **Allow 90° turns**, choose **4 mm**. Look for the half turn in the selected part's settings, two distinct gaps in Top view and the nested-parts note above the list. Undo once restores the first placement. Undo again restores one part.
 
 Build 239 keeps the chooser beneath the top bar. Open the [two-plate example](validation/everyday218/README.md) from Prepare. Check the slot conversion, choose **Open whole plate** and look in **Process → Objects** for two posts and a bridge. Select a post to see the linked copies. Slice and inspect the result on the right. The [light window checks](studio_choice_panel_checks.blood) exercise both rows and the import summary at 1120 × 720 and 1440 × 900.
 

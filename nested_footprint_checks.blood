@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+// 40 × 40 mm L, 8 mm arms, 3 mm high. Both caps are triangulated
+// across the reflex corner. Each vertical quad fans into two triangles.
+fn nested_elbow_obj() -> str {
+    r#"v 0 0 0
+v 40 0 0
+v 40 8 0
+v 8 8 0
+v 8 40 0
+v 0 40 0
+v 0 0 3
+v 40 0 3
+v 40 8 3
+v 8 8 3
+v 8 40 3
+v 0 40 3
+f 1 3 2
+f 1 4 3
+f 1 5 4
+f 1 6 5
+f 7 8 9
+f 7 9 10
+f 7 10 11
+f 7 11 12
+f 1 2 8 7
+f 2 3 9 8
+f 3 4 10 9
+f 4 5 11 10
+f 5 6 12 11
+f 6 1 7 12
+"#
+}
+
+fn nested_elbow_desk(y:f64) -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    let model="Elbow.obj"
+    let mesh=read_text_mesh(nested_elbow_obj(),true)?
+    validate(mesh)?
+    let job=studio_geometry_job(model)?
+    job.support=false
+    job.brim_type="no_brim"
+    job.skirts=0
+    let board=Board{assets:[move mesh],items:[
+        Piece{source:0,name:"Lower",axis:0,keep_center:true,dx:92.0,dy:92.0},
+        Piece{source:0,name:"Upper",axis:0,turns:2,keep_center:true,dx:92.0,dy:y-20.0}]}
+    let plan=arrange(board.assets,board.items,job)?
+    Desk{board:move board,plan:move plan,job:move job,active:1,camera:Camera{},model,machine:"x1c",
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+}
+
+test "nested footprints distinguish interlocking elbow arms from contact and an insufficient gap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        // The boxes overlap 40 × 30 mm. The lower arm ends at Y=100,
+        // the upper right leg starts at 102. The opposite gap is 132–134.
+        let d=nested_elbow_desk(122.0)?
+        assert d.plan.parts.len()==2 && d.board.assets[0].faces.len()==20
+        let a=d.plan.parts[0]
+        let b=d.plan.parts[1]
+        assert a.center_x==112.0 && a.center_y==112.0 && b.center_x==112.0 && b.center_y==122.0
+        assert a.size.x==40.0 && a.size.y==40.0 && b.item.turns==2
+        for y in [121.99f64,120.0,118.0,112.0] {
+            let bad:Option<Desk>=try nested_elbow_desk(y)
+            assert bad.is_none()
+            assert !center_warning(d,1,XY{x:112.0,y}).is_empty()
+        }
+        assert center_warning(d,0,XY{x:112.0,y:112.0}).is_empty()
+        assert center_warning(d,1,XY{x:112.0,y:122.0}).is_empty()
+    }
+}
+
+test "nested footprints share move validation with live edits and survive undo and editable project replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=Workbench{d:nested_elbow_desk(170.0)?}
+        let original=std.json.encode(s.d.board.items)
+        assert desktop_action(mut s,LiveAction{action:"place",value:"112,122",revision:s.revision},true)?
+        let placed=std.json.encode(s.d.board.items)
+        let rev=s.revision
+        assert s.d.active==1 && s.d.undo.len()==1 && s.d.plan.parts[1].center_y==122.0
+        assert !desktop_action(mut s,LiveAction{action:"place",value:"112,121.99",revision:rev},true)?
+        assert !desktop_action(mut s,LiveAction{action:"place",value:"112,112"},false)?
+        assert s.revision==rev && s.d.undo.len()==1 && std.json.encode(s.d.board.items)==placed
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert std.json.encode(s.d.board.items)==original && s.d.plan.parts[1].center_y==170.0
+        assert desktop_action(mut s,LiveAction{action:"redo"},true)?
+        assert std.json.encode(s.d.board.items)==placed
+        let tmp=std.r#test.TempDir.with_prefix("nested-elbows")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dest=std.path.join(tmp.path(),"Elbows.3mf")
+        save_window_file(mut s,"save",dest)?
+        assert !s.dirty
+        let reopened=workspace_for(dest,arguments(["studio",dest.clone()])?)?
+        assert reopened.board.assets.len()==1 && reopened.plan.parts.len()==2
+        let p=reopened.plan.parts[1]
+        assert p.item.turns==2 && p.center_x==112.0 && p.center_y==122.0
+        assert !reopened.job.support && reopened.job.brim_type=="no_brim" && reopened.job.skirts==0
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            let check=Workbench{d:move reopened}
+            assert desktop_action(mut check,LiveAction{action:"slice"},true)?
+            assert desktop_action(mut check,LiveAction{action:"check-project"},true)?
+            let r=check.d.project_check
+            assert r.exact && r.replay_checked && r.checked_export_available && r.passed
+            assert r.layers==15 && r.moves>0
+        }
+    }
+}
+
+test "nested footprints check the proposed pose even when a rotation leaves the bounding box unchanged" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=nested_elbow_desk(122.0)?
+        let original=std.json.encode(d.board.items)
+        // Matching rotations overlay the left legs. Upscaling the upper
+        // elbow brings the bottom of its right leg into contact. The small
+        // copy sits fully inside the lower arm without crossing its edges.
+        for value in ["rotate=0","percent=110","percent=10,x=112,y=96"] {
+            assert !transform_error(d,value).is_empty()
+            assert !transform_part(mut d,value)?
+        }
+        assert d.undo.is_empty() && std.json.encode(d.board.items)==original
+        assert transform_error(d,"percent=75,y=127").is_empty()
+        assert transform_part(mut d,"percent=75,y=127")?
+        assert d.plan.parts[1].size.x==30.0 && d.plan.parts[1].center_y==127.0
+        history(mut d,true)?
+        assert std.json.encode(d.board.items)==original
+    }
+}

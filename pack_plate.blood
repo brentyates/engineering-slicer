@@ -10,7 +10,7 @@ struct PackBed {box:PackRect,cut:XY,gap:f64}
 @derive(Copy)
 struct PackEntry {index:u64,w:f64,h:f64,key:f64}
 @derive(Copy)
-struct PackSpot {box:PackRect=PackRect{},turn:bool=false}
+struct PackSpot {box:PackRect=PackRect{},turns:u64=0}
 struct PackResult {spots:Vec<PackSpot>=[],score:f64=1e20,turned:u64=0}
 
 fn valid_pack_value(value:str) -> bool {
@@ -116,25 +116,29 @@ fn pack_trial(order:Vec<PackEntry>,bed:PackBed,rotation:bool,turn_first:bool,tig
                         let cost=packed_cost(packed_span(span,q),bed.gap)
                         let fit=slack_x.min(slack_y)
                         let rank=if tight {fit*1000.0+cost} else {cost+fit*0.00001}
-                        if rank<score-1e-8 {best=PackSpot{box:q,turn};score=rank}
+                        if rank<score-1e-8 {best=PackSpot{box:q,turns:if turn {1u64} else {0u64}};score=rank}
                     }
                 }
             }
         }
         if score>=1e20 {return PackResult{}}
-        if best.turn {result.turned+=1}
+        if best.turns>0 {result.turned+=1}
         result.spots[p.index]=best
         span=packed_span(span,best.box)
         pack_split(mut free,best.box)
     }
     result.score=packed_cost(span,bed.gap)
+    center_pack(move result,span,bed)
+}
+
+fn center_pack(move result:PackResult,span:PackRect,bed:PackBed) -> PackResult {
     // Move the compact block toward bed center with a rigid translation.
     // A step toward the front may hit the cutter. Project onto the nearest
     // legal XY shift instead of clamping each part independently.
     let x=128.0-(span.left+span.right-bed.gap)*0.5
     let y=128.0-(span.front+span.back-bed.gap)*0.5
-    let low=XY{x:box.left-span.left-x,y:box.front-span.front-y}
-    let high=XY{x:box.right-span.right-x,y:box.back-span.back-y}
+    let low=XY{x:bed.box.left-span.left-x,y:bed.box.front-span.front-y}
+    let high=XY{x:bed.box.right+bed.gap-span.right-x,y:bed.box.back+bed.gap-span.back-y}
     let corners=Vec.new<XY>()
     for p in result.spots {corners.push(XY{x:bed.cut.x-p.box.left-x,y:bed.cut.y-p.box.front-y})}
     let .Some(delta)=nearest_nudge(corners,low,high) else {return PackResult{}}
@@ -173,7 +177,11 @@ fn pack_plate(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Mal
     if !valid_pack_value(value) || !pack_available(d) {return false}
     let fields=value.split(",")
     let bed=pack_bed(d,std.num.parse_f64(fields[0])?)
-    let packed=packed_layout(d.plan.parts,bed,fields[1]=="rotate")
+    let rotate=fields[1]=="rotate"
+    let packed=packed_layout(d.plan.parts,bed,rotate)
+    if packed.spots.is_empty() && footprint_allowed(d.job) {
+        packed=nested_layout(d.board.assets,d.plan.parts,bed,rotate)
+    }
     let state=snapshot(d)
     if !place_packed(d,mut state,bed,packed,false)? {return false}
     let message="Arranged ${d.plan.parts.len()} parts   /   ${mm3dp(bed.gap)} mm gap   /   ${packed.turned} turned"
@@ -189,13 +197,13 @@ fn place_packed(d:Desk,mut state:Revision,bed:PackBed,packed:PackResult,allow_sa
         let spot=packed.spots[i]
         let x=(spot.box.left+spot.box.right)*0.5
         let y=(spot.box.front+spot.box.back)*0.5
-        if spot.turn || (parts[i].center_x-x).abs().max((parts[i].center_y-y).abs())>1e-7 {changed=true}
-        if spot.turn {
+        if spot.turns>0 || (parts[i].center_x-x).abs().max((parts[i].center_y-y).abs())>1e-7 {changed=true}
+        if spot.turns%2==1 {
             let w=parts[i].size.x
             parts[i].size.x=parts[i].size.y
             parts[i].size.y=w
-            state.items[i].turns=(state.items[i].turns+1)%4
         }
+        state.items[i].turns=(state.items[i].turns+spot.turns)%4
         parts[i].center_x=x
         parts[i].center_y=y
     }
@@ -210,7 +218,8 @@ fn place_packed(d:Desk,mut state:Revision,bed:PackBed,packed:PackResult,allow_sa
             let q=trial.parts[j]
             let x=(p.center_x-q.center_x).abs()-0.5*(p.size.x+q.size.x)
             let y=(p.center_y-q.center_y).abs()-0.5*(p.size.y+q.size.y)
-            if x.max(y)<bed.gap-1e-7 {return false}
+            if x.max(y)<bed.gap-1e-7 && (!footprint_allowed(state.job) ||
+                !footprints_clear(d.board.assets,p,q,p.center_x,p.center_y,bed.gap)) {return false}
         }
     }
     true

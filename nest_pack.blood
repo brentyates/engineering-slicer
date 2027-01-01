@@ -1,0 +1,177 @@
+namespace engineering_slicer
+
+// Try projected contours only when the rectangular search failed. Feature
+// coordinates propose poses. Acceptance always uses the full meshes and
+// the requested gap. Exhaustion is inconclusive and never accepts a pose.
+struct NestBudget {candidates:u64=8192,faces:u64=4000000,visits:u64=12000000}
+struct NestEdges {x:Vec<f64>=[],y:Vec<f64>=[]}
+
+fn nest_unique(mut values:Vec<f64>,v:f64,limit:u64) {
+    if values.len()>=limit {return}
+    for prior in values {if (prior-v).abs()<1e-7 {return}}
+    values.push(v)
+}
+
+fn nest_edges(mesh:Mesh,p:Placement) -> NestEdges {
+    let a=linear_part(mesh.lo,p.item,p.axis)
+    let b=linear_part(mesh.hi,p.item,p.axis)
+    let mid=XY{x:(a.x+b.x)*0.5,y:(a.y+b.y)*0.5}
+    let edges=NestEdges{x:[-0.5*p.size.x,0.5*p.size.x],y:[-0.5*p.size.y,0.5*p.size.y]}
+    let n=std.num.min(mesh.faces.len(),128u64)
+    for k in 0..n {
+        let f=mesh.faces[k*mesh.faces.len()/n]
+        for v in [f.a,f.b,f.c] {
+            let u=linear_part(v,p.item,p.axis)
+            nest_unique(mut edges.x,u.x-mid.x,6)
+            nest_unique(mut edges.y,u.y-mid.y,6)
+        }
+        if edges.x.len()==6 && edges.y.len()==6 {break}
+    }
+    move edges
+}
+
+// Align a candidate edge with an opposing edge plus clearance. Include
+// both sides of every recess, even if their bounding boxes are square.
+fn nest_positions(base:f64,placed:Vec<f64>,next:Vec<f64>,gap:f64) -> Vec<f64> {
+    let out:Vec<f64>=[base]
+    nest_unique(mut out,base+placed[1]-next[0]+gap,20)
+    nest_unique(mut out,base+placed[0]-next[1]-gap,20)
+    for a in placed {
+        nest_unique(mut out,base+a-next[0]+gap,20)
+        nest_unique(mut out,base+a-next[1]-gap,20)
+    }
+    for b in next {
+        nest_unique(mut out,base+placed[1]-b+gap,20)
+        nest_unique(mut out,base+placed[0]-b-gap,20)
+    }
+    move out
+}
+
+fn nest_box(p:Placement,x:f64,y:f64,gap:f64) -> PackRect {
+    PackRect{left:x-0.5*p.size.x,right:x+0.5*p.size.x+gap,front:y-0.5*p.size.y,back:y+0.5*p.size.y+gap}
+}
+
+// The corner exclusion is monotone in both axes. If the complete block
+// cannot clear it at the farthest legal translation, no smaller shift can.
+fn nest_fits(span:PackRect,candidate:PackRect,placed:Vec<Placement>,bed:PackBed) -> bool {
+    let dx=bed.box.right+bed.gap-span.right
+    let dy=bed.box.back+bed.gap-span.back
+    if span.left+dx<bed.box.left || span.front+dy<bed.box.front {return false}
+    if candidate.left+dx<bed.cut.x && candidate.front+dy<bed.cut.y {return false}
+    for p in placed {
+        if p.center_x-0.5*p.size.x+dx<bed.cut.x && p.center_y-0.5*p.size.y+dy<bed.cut.y {return false}
+    }
+    true
+}
+
+fn nest_separate(assets:Vec<Mesh>,placed:Vec<Placement>,p:Placement,x:f64,y:f64,gap:f64,mut budget:NestBudget) -> bool {
+    let mesh=assets[p.item.source]
+    for q in placed {
+        if (q.center_x-x).abs()>=0.5*(p.size.x+q.size.x)+gap ||
+            (q.center_y-y).abs()>=0.5*(p.size.y+q.size.y)+gap {continue}
+        let other=assets[q.item.source]
+        let cost=mesh.faces.len()+mesh.fine.len()+other.faces.len()+other.fine.len()
+        if cost>budget.faces {return false}
+        budget.faces-=cost
+        if !bounded_mesh_gap(mesh,p,other,q,x,y,gap,mut budget.visits) {return false}
+    }
+    true
+}
+
+fn nest_orient(p:Placement,turns:u64) -> Placement {
+    let r=p.clone()
+    r.item.turns=(p.item.turns+turns)%4
+    if turns%2==1 {r.size.x=p.size.y;r.size.y=p.size.x}
+    move r
+}
+
+fn nest_trial(assets:Vec<Mesh>,parts:Vec<Placement>,order:Vec<PackEntry>,bed:PackBed,rotate:bool,first:u64,mut budget:NestBudget) -> PackResult {
+    let placed=Vec.new<Placement>()
+    let edges=Vec.new<NestEdges>()
+    let span=PackRect{}
+    let result=PackResult{spots:Vec.filled<PackSpot>(order.len(),PackSpot{})}
+    for entry in order {
+        let part=parts[entry.index]
+        let spot=PackSpot{}
+        let score=1e20f64
+        if placed.is_empty() {
+            let p=nest_orient(part,first)
+            spot=PackSpot{box:nest_box(p,0.0,0.0,bed.gap),turns:first}
+            if !nest_fits(spot.box,spot.box,placed,bed) {return PackResult{}}
+        } else {
+            for turn in [0u64,2,1,3] {
+                if !rotate && turn!=0 {continue}
+                let p=nest_orient(part,turn)
+                let next=nest_edges(assets[p.item.source],p)
+                for i in 0..placed.len() {
+                    let q=placed[i]
+                    let xs=nest_positions(q.center_x,edges[i].x,next.x,bed.gap)
+                    let ys=nest_positions(q.center_y,edges[i].y,next.y,bed.gap)
+                    for x in xs {
+                        for y in ys {
+                            if budget.candidates==0 {return PackResult{}}
+                            budget.candidates-=1
+                            let box=nest_box(p,x,y,bed.gap)
+                            let larger=packed_span(span,box)
+                            let rank=packed_cost(larger,bed.gap)
+                            if rank>=score-1e-8 || !nest_fits(larger,box,placed,bed) {continue}
+                            if !nest_separate(assets,placed,p,x,y,bed.gap,mut budget) {continue}
+                            spot=PackSpot{box,turns:turn}
+                            score=rank
+                        }
+                    }
+                }
+            }
+            if score>=1e20 {return PackResult{}}
+        }
+        let p=nest_orient(part,spot.turns)
+        p.center_x=(spot.box.left+spot.box.right-bed.gap)*0.5
+        p.center_y=(spot.box.front+spot.box.back-bed.gap)*0.5
+        edges.push(nest_edges(assets[p.item.source],p))
+        placed.push(move p)
+        span=packed_span(span,spot.box)
+        result.spots[entry.index]=spot
+        if spot.turns>0 {result.turned+=1}
+    }
+    result.score=packed_cost(span,bed.gap)
+    center_pack(move result,span,bed)
+}
+
+fn nested_layout(assets:Vec<Mesh>,parts:Vec<Placement>,bed:PackBed,rotate:bool) -> PackResult {
+    let order=Vec.new<PackEntry>()
+    for i in 0..parts.len() {
+        let size=parts[i].size
+        order.push(PackEntry{index:i,w:size.x,h:size.y,key:size.x*size.y})
+    }
+    order.sort_by {a,b=>if a.key==b.key {a.index.cmp(b.index)} else {b.key.cmp(a.key)}}
+    let budget=NestBudget{}
+    for first in 0..(if rotate {4u64} else {1u64}) {
+        let result=nest_trial(assets,parts,order,bed,rotate,first,mut budget)
+        if !result.spots.is_empty() {return move result}
+        if budget.candidates==0 {break}
+    }
+    PackResult{}
+}
+
+// Add, Copy + fit and Arrange reset every offset. If no ordinary rows
+// fit, encode the nested centers as offsets from the common bed origin.
+// Replay then only needs the stored items and ordinary placement checks.
+fn nest_automatic(mut parts:Vec<Placement>,origins:Vec<XY>,job:Job,assets:Vec<Mesh>) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if parts.len()<2 || !footprint_allowed(job) {return false}
+    let mid=job.bed*0.5
+    for i in 0..parts.len() {
+        let item=parts[i].item
+        if item.keep_center || item.dx!=0.0 || item.dy!=0.0 || origins[i].x!=mid || origins[i].y!=mid {return false}
+    }
+    let bed=pack_area(job,2.0,0.0)
+    let packed=nested_layout(assets,parts,bed,false)
+    if packed.spots.len()!=parts.len() {
+        reject("No fixed layout found with 2 mm clearance. Try fewer parts or another rotation.")?
+    }
+    for i in 0..parts.len() {
+        let box=packed.spots[i].box
+        parts[i].item.dx=(box.left+box.right)*0.5-mid
+        parts[i].item.dy=(box.front+box.back)*0.5-mid
+    }
+    true
+}

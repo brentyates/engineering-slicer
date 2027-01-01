@@ -33,12 +33,13 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 239
+## Evidence at Build 240
 
 | Demonstrated offline | What is still open |
 |---|---|
 | [Native Blood app](START.md), [shared commands](LIVE.md), revision checks, Pause, 48 history transitions, [local recovery](recovery_checks.blood), verified staged saves, [background slicing](LIVE.md#follow-a-background-slice) with cancellation and stale result protection | Recovery format migration and sustained responsiveness on large meshes |
 | [Background comparisons](LIVE.md#follow-a-comparison) for three layer grids, process changes and six orientations. A [24-part run](validation/everyday218/heights.blood) kept the selected layer, move, zoom, checked program and review through cancellation and retry. | Background file comparisons and nearby angles, deep cancellation during support and pricing, end-to-end input latency. |
+| [Projected clearance](projected_gap.blood) and [automatic nesting](nest_pack.blood) for ordinary X1C plates. [Two large elbows](validation/everyday218/elbows.blood) fit with a 4 mm gap, matching native, CLI and MCP results. | Locked parts, support and skirt envelopes, denser layouts, explicit distinction between an exhausted search and a geometric impossibility |
 | [Studio plate choice](studio_choice_panel.blood), linked copies and [geometry receipts](studio_plate.blood). Native, CLI and offline MCP agree on the public assembly. | Broader import reports, Studio settings and modifier support, several editable plates per document |
 | [Retained history](validation/history238/README.md), [linked replacements](validation/everyday218/history.blood), step summaries, recovery from the previous build and automatic release of unreachable geometry | Broader change descriptions, peak memory under pressure, migration to a future checkpoint format |
 | [Background import](LIVE.md#follow-an-import) and [cancellation](import_worker_checks.blood) with checked output preserved through failure, cancel and retry | Sustained input latency, peak memory, startup and repeated close during import |
@@ -97,7 +98,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **B6** Reload a changed CAD export or replace linked copies. Show a geometry difference, retain valid placements and overrides, and ask for review of any displaced feature references before slicing.
 - [ ] **B7** Diagnose open edges, flipped normals, zero-area triangles, nonmanifold vertices, crossings, nested shells and disconnected bodies. Highlight witness faces. Provide reversible, bounded repairs with before/after volume and hole checks.
 - [ ] **B8** Split disconnected shells into editable objects or parts and combine parts with preserved relative transforms. Check assembly alignment after save, reopen and undo.
-- [ ] **B9** Nest actual footprints around locked parts with rotation options, minimum gaps, skirts, brims, supports and machine exclusions. Pack an interlocking L pair missed by rectangular bounds and explain a genuinely impossible placement.
+- [ ] **B9** Nest actual footprints around locked parts with rotation options, minimum gaps, skirts, brims, supports and machine exclusions. Pack an interlocking L pair missed by rectangular bounds and explain a genuinely impossible placement. [Build 240](nest_pack_checks.blood) covers the L pair with Auto or no brim, no skirt and no supports. The search has work limits.
 - [ ] **B10** Spread overflow onto additional plates by material, quantity and user priority. Preserve locked groups, identify leftovers and reproduce the arrangement from a saved plan.
 
 ## C · Ordinary slicing, preview and review

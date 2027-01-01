@@ -133,7 +133,18 @@ In Prepare, select a part and choose **Cut**. Enter the height above the bed and
 
 When a tip is too narrow to print, Preview can offer a cut at the last deposited Z. This shortens the model. Use it only if losing that material is acceptable. The original export hold stays in effect until you make an edit and check the result. [Try the wedge and a rail with through-holes](validation/cut216/README.md).
 
-For mixed parts, try **Objects → Auto arrange**. Select a minimum gap with fixed rotations or allow quarter turns. The search fits rectangular footprints, checks the X1C boundaries and preserves object settings. It may miss a feasible layout. Undo restores every previous position.
+For mixed parts, try **Objects → Auto arrange**. Pick a minimum gap and keep rotations fixed or allow turns in multiples of 90°. If rectangles cannot fit, the standard single-spool SuperTack workflow can nest projected shapes with Auto or no brim, supports off and no skirt. Add, Copy + fit and Arrange also try nesting with rotations fixed if ordinary rows fail. Undo restores the previous layout.
+
+Try [NestingElbow.obj](examples/NestingElbow.obj) with Z up. Use **Copy + fit**, then choose **4 mm** under **Allow 90° turns**. The second elbow turns 180°. The two 160 mm shapes share a 160 × 196 mm area with 4 mm between the arms. Slice to check the actual brim and toolpaths.
+
+```sh
+build/engineering-slicer export examples/NestingElbow.obj --machine x1c --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true \
+  --plate-actions '[{"action":"duplicate"},{"action":"auto-arrange","value":"4,rotate"}]' -o elbows.3mf
+build/engineering-slicer check-project elbows.3mf --plate supertack
+```
+
+The requested gap applies to that arrangement. Later manual moves enforce the normal 2 mm part clearance. The search can miss a feasible layout. Large meshes and complex interlocking shapes can exceed the [search limits](BLOOD.md#build-240--projected-clearance).
 
 Use **+ Add** to import several models and arrange the whole plate in one step. To keep placement when a CAD model changes, choose **Objects → Replace mesh**. Select one revised STL or OBJ for the selected part or all linked copies. The up axis, rotation, scale, center, filament and local process settings stay with each instance. Undo restores the previous geometry.
 

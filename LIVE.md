@@ -120,7 +120,7 @@ A processed request does not imply that project checks passed.
 | compare-heights-start, compare-process-start, compare-axes-start | Start a [background comparison](#follow-a-comparison) with the same inputs as the corresponding comparison below. |
 | compare-cancel | Cancel the active comparison. Preserve the checked preview. |
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |
-| auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Skirts or brims can require larger gaps. |
+| auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Rotation permits multiples of 90°. The requested gap applies to this operation. Skirts or brims can require larger gaps. |
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
 | peak-move | In Preview, choose `speed` or `flow`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
@@ -221,12 +221,16 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are select, rename-object, reset-object-name, flip-object, flip-linked, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, place, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
 build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --plate-actions "$steps" --measure-paths true
 ```
+
+### Check nested parts
+
+On the [large elbow](examples/NestingElbow.obj), use `duplicate`, then `auto-arrange` with `4,rotate`. Inspect `objects` for centers (128, 110) and (128, 146) mm and two quarter turns on the second elbow. `clearance.projected_pairs` counts pairs whose spacing needed a projected check. It is a count, independent of the requested gap. The normal 2 mm floor still applies to later moves. For this pair, placing the selected second part at (128, 143.99) must fail without a revision change. Slice and check the actual toolpaths before export.
 
 ## Arrange and check a mixed plate
 

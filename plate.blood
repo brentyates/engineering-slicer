@@ -63,11 +63,15 @@ fn check_item(p: Piece, count: u64) needs { std.sys.Stdio } fails { std.Malforme
     }
 }
 
+fn placement_epsilon(a:Placement,b:Placement) -> f64 {
+    if a.item.keep_center && b.item.keep_center {0.0001} else {1e-6}
+}
+
 // Use the same clearance for a drag preview and the final plate plan.
 fn too_close(job:Job,part:Placement,other:Placement,x:f64,y:f64) -> bool {
     // Studio serializes translations through float. Preserve a 2 mm gap.
-    let epsilon=if part.item.keep_center && other.item.keep_center {0.0001} else {1e-6}
-    let space=if job.skirts==0 && !among(["outer_only","anchor","tabs"],job.brim_type) {2.0} else {2.0*margin_mm(job)+2.0}
+    let epsilon=placement_epsilon(part,other)
+    let space=layout_clearance(job)
     (other.center_x-x).abs()<0.5*(part.size.x+other.size.x)+space-epsilon &&
         (other.center_y-y).abs()<0.5*(part.size.y+other.size.y)+space-epsilon
 }
@@ -121,15 +125,17 @@ fn automatic_centers(parts: Vec<Placement>, job: Job) -> Vec<XY> needs { std.sys
     move best
 }
 
-fn position(mut parts: Vec<Placement>, job: Job) needs { std.sys.Stdio } fails { std.Malformed } {
+fn position(mut parts: Vec<Placement>, job: Job, assets:Vec<Mesh>, auto_nest:bool) -> bool needs { std.sys.Stdio } fails { std.Malformed } {
     let best=automatic_centers(parts,job)?
+    let single=single_plate_parts(parts)
+    let nested=auto_nest && single && nest_automatic(mut parts,best,job,assets)?
     for i in 0..parts.len() {
         let x = (if parts[i].item.keep_center { parts[i].center_x } else { best[i].x })+parts[i].item.dx
         let y = (if parts[i].item.keep_center { parts[i].center_y } else { best[i].y })+parts[i].item.dy
         let sz = parts[i].size
         if !in_bounds(job,x-sz.x*0.5,y-sz.y*0.5,sz.x,sz.y) { reject("Part ${i+1} is outside the printable area")? }
         for k in 0..i {
-            if too_close(job,parts[i],parts[k],x,y) {
+            if placement_conflict(assets,job,parts[i],parts[k],x,y,single) {
                 reject("Parts ${k+1} and ${i+1} are too close")?
             }
         }
@@ -138,6 +144,7 @@ fn position(mut parts: Vec<Placement>, job: Job) needs { std.sys.Stdio } fails {
         parts[i].translation.x += x
         parts[i].translation.y += y
     }
+    nested
 }
 
 fn arrange(assets: Vec<Mesh>,items: Vec<Piece>,job: Job) -> Plan needs { std.sys.Stdio } fails { std.Malformed } {
@@ -146,7 +153,7 @@ fn arrange(assets: Vec<Mesh>,items: Vec<Piece>,job: Job) -> Plan needs { std.sys
 
 // Pass the six unscaled evaluations only for repeated placements of
 // one immutable mesh. Bed limits and instance transforms still apply.
-fn arrange_poses(assets:Vec<Mesh>,items:Vec<Piece>,job:Job,poses:[Pose]) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+fn arrange_poses(assets:Vec<Mesh>,items:Vec<Piece>,job:Job,poses:[Pose],auto_nest:bool=false) -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
     if items.is_empty() || items.len() > 64 { reject("A plate takes 1 to 64 parts")? }
     check_intent(job,items)?
     if !(job.edge_allowance_mm>=0.0 && job.edge_allowance_mm<=0.05) || (!job.tapered_edges && job.edge_allowance_mm>0.0) {reject("Taper edge allowance must be 0 to 0.05 mm per side with recovery enabled")?}
@@ -328,7 +335,7 @@ fn arrange_poses(assets:Vec<Mesh>,items:Vec<Piece>,job:Job,poses:[Pose]) -> Plan
         fraction = fraction.max(pose.load_z_fraction)
         if parts.len() == 1 { angle = pose.angle }
     }
-    position(mut parts,job)?
+    let nested=position(mut parts,job,assets,auto_nest)?
     for p in parts {
         left = left.min(p.center_x-0.5*p.size.x)
         right = right.max(p.center_x+0.5*p.size.x)
@@ -373,6 +380,7 @@ fn arrange_poses(assets:Vec<Mesh>,items:Vec<Piece>,job:Job,poses:[Pose]) -> Plan
     }
     result.parts = move parts
     result.center = XY { x: (left+right)*0.5,y:(front+back)*0.5 }
+    if nested && !inspect_print_area(result,job,false).inside {reject("Nested layout exceeds printable limits")?}
     move result
 }
 
@@ -431,7 +439,7 @@ fn process_for(job: Job,p: Piece) -> Job {
     move j
 }
 
-fn check_brims(plan:Plan,job:Job) needs { std.sys.Stdio } fails { std.Malformed } {
+fn check_brims(plan:Plan,job:Job,assets:Vec<Mesh>,envelopes:Vec<PackRect>) needs { std.sys.Stdio } fails { std.Malformed } {
     for i in 0..plan.parts.len() {
         let p = plan.parts[i]
         if p.brim_extent<=0.0 { continue }
@@ -449,6 +457,8 @@ fn check_brims(plan:Plan,job:Job) needs { std.sys.Stdio } fails { std.Malformed 
             let q = plan.parts[k]
             let m = q.brim_extent+skirt
             if (p.center_x-q.center_x).abs()<w+0.5*q.size.x+m && (p.center_y-q.center_y).abs()<h+0.5*q.size.y+m {
+                if job.brim_type=="auto_brim" && footprint_allowed(job) && single_plate_parts(plan.parts) &&
+                    brim_projection_clear(envelopes[i],envelopes[k],q,assets[q.item.source]) {continue}
                 reject("Brim overlaps another part's clearance. Increase the spacing.")?
             }
         }

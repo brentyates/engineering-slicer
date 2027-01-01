@@ -1,0 +1,130 @@
+namespace engineering_slicer
+
+// The fast rectangle test settles most placements. For tightly nested
+// single-spool models compare the union of *all* faces in XY, including
+// overhangs and submicron faces. A projected side may be a line or a point.
+// Auto brim remains subject to check_brims once sectioning finds its size.
+fn footprint_allowed(job:Job) -> bool {
+    ordinary_grid_job(job) && everyday_height(job.layer) && !job.support &&
+        job.skirts==0 && (job.brim_type=="no_brim" || job.brim_type=="auto_brim")
+}
+
+fn single_plate_parts(parts:Vec<Placement>) -> bool {
+    for p in parts {if p.item.filament!=1 {return false}}
+    true
+}
+
+// A separating axis with at least the requested gap proves clearance.
+// Closest features of disjoint planar triangles are edge/vertex or
+// vertex/vertex. Try both sets of edge normals and all vertex differences.
+// Never infer separation just from distances between boundary segments
+// (one footprint can be contained in the other).
+fn axis_clears(a:Tri,b:Tri,x:f64,y:f64,gap2:f64) -> bool {
+    let norm=x*x+y*y
+    if norm<1e-24 {return false}
+    let u=a.a.x*x+a.a.y*y
+    let v=a.b.x*x+a.b.y*y
+    let w=a.c.x*x+a.c.y*y
+    let p=b.a.x*x+b.a.y*y
+    let q=b.b.x*x+b.b.y*y
+    let r=b.c.x*x+b.c.y*y
+    let delta=(u.min(v).min(w)-p.max(q).max(r)).max(p.min(q).min(r)-u.max(v).max(w))
+    delta>0.0 && delta*delta>=gap2*norm
+}
+
+fn edge_axes_clear(a:Tri,b:Tri,gap2:f64) -> bool {
+    axis_clears(a,b,a.a.y-a.b.y,a.b.x-a.a.x,gap2) ||
+    axis_clears(a,b,a.b.y-a.c.y,a.c.x-a.b.x,gap2) ||
+    axis_clears(a,b,a.c.y-a.a.y,a.a.x-a.c.x,gap2)
+}
+
+fn triangle_gap_clear(a:Tri,b:Tri,gap2:f64) -> bool {
+    if edge_axes_clear(a,b,gap2) || edge_axes_clear(b,a,gap2) {return true}
+    for v in [a.a,a.b,a.c] {
+        if axis_clears(a,b,v.x-b.a.x,v.y-b.a.y,gap2) ||
+           axis_clears(a,b,v.x-b.b.x,v.y-b.b.y,gap2) ||
+           axis_clears(a,b,v.x-b.c.x,v.y-b.c.y,gap2) {return true}
+    }
+    false
+}
+
+// Derive the trial transform from immutable mesh bounds. The cached
+// translation may still belong to a previous orientation or drag position.
+fn projected_pose(m:Mesh,p:Placement,x:f64,y:f64) -> Placement {
+    let q=p.clone()
+    let lo=linear_part(m.lo,p.item,p.axis)
+    let hi=linear_part(m.hi,p.item,p.axis)
+    q.translation=V{x:x-0.5*(lo.x+hi.x),y:y-0.5*(lo.y+hi.y),z:0.0}
+    move q
+}
+
+fn shadow_face(m:Mesh,p:Placement,i:u64) -> Tri {
+    let t=joint_face(m,i)
+    let a=locate(t.a,p)
+    let b=locate(t.b,p)
+    let c=locate(t.c,p)
+    a.z=0.0
+    b.z=0.0
+    c.z=0.0
+    Tri{a,b,c}
+}
+
+// Build the existing spatial tree on the smaller mesh. Search exhaustion
+// must be conservative even for adversarial meshes with coincident bounds.
+fn projected_search(a:Mesh,p:Placement,b:Mesh,q:Placement,gap:f64,mut remaining:u64) -> bool {
+    let n=b.faces.len()+b.fine.len()
+    let count=a.faces.len()+a.fine.len()
+    if n==0 || count==0 || n>500000 || n+count>4000000 || !(gap>=1.99 && gap<=250.0) {return false}
+    let gap2=gap*gap
+    let boxes=Vec.with_capacity<JointBox>(n)
+    let ids=Vec.with_capacity<u64>(n)
+    let nodes=Vec.new<JointNode>()
+    for i in 0..n {boxes.push(joint_box(shadow_face(b,q,i)));ids.push(i)}
+    let root=joint_tree(mut nodes,mut ids,boxes,0,n,0)
+    let stack=Vec.with_capacity<u64>(40)
+    for i in 0..count {
+        let tri=shadow_face(a,p,i)
+        let bound=joint_box(tri)
+        stack.push(root)
+        while !stack.is_empty() {
+            if remaining==0 {return false}
+            remaining-=1
+            let node=nodes[stack[stack.len()-1]]
+            stack.truncate(stack.len()-1)
+            if box_distance_sq(bound,node.box)>=gap2 {continue}
+            if node.left!=0 {stack.push(node.left);stack.push(node.right);continue}
+            for k in node.start..node.stop {
+                if remaining==0 {return false}
+                remaining-=1
+                let id=ids[k]
+                if box_distance_sq(bound,boxes[id])>=gap2 {continue}
+                if !triangle_gap_clear(tri,shadow_face(b,q,id),gap2) {return false}
+            }
+        }
+    }
+    true
+}
+
+fn mesh_gap_clear(a:Mesh,p:Placement,b:Mesh,q:Placement,x:f64,y:f64,gap:f64) -> bool {
+    let remaining=12000000u64
+    bounded_mesh_gap(a,p,b,q,x,y,gap,mut remaining)
+}
+
+fn bounded_mesh_gap(a:Mesh,p:Placement,b:Mesh,q:Placement,x:f64,y:f64,gap:f64,mut remaining:u64) -> bool {
+    if remaining==0 {return false}
+    let u=projected_pose(a,p,x,y)
+    let v=projected_pose(b,q,q.center_x,q.center_y)
+    if a.faces.len()+a.fine.len()<b.faces.len()+b.fine.len() {return projected_search(b,v,a,u,gap,mut remaining)}
+    projected_search(a,u,b,v,gap,mut remaining)
+}
+
+fn footprints_clear(assets:Vec<Mesh>,a:Placement,b:Placement,x:f64,y:f64,gap:f64) -> bool {
+    if a.item.source>=assets.len() || b.item.source>=assets.len() {return false}
+    mesh_gap_clear(assets[a.item.source],a,assets[b.item.source],b,x,y,gap)
+}
+
+fn placement_conflict(assets:Vec<Mesh>,job:Job,a:Placement,b:Placement,x:f64,y:f64,eligible:bool) -> bool {
+    if !too_close(job,a,b,x,y) {return false}
+    if !eligible || !footprint_allowed(job) {return true}
+    !footprints_clear(assets,a,b,x,y,2.0-placement_epsilon(a,b))
+}

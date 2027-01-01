@@ -1,0 +1,120 @@
+namespace engineering_slicer
+
+fn large_elbows() -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    let d=nested_elbow_desk(170.0)?
+    for item in mut d.board.items {item.scale=4.0;item.turns=0}
+    // Both elbows point the same way. Shifts along both axes
+    // give 4 mm between the 32 mm legs. Neither box fits beside its peer.
+    d.board.items[0].dx=90.0
+    d.board.items[0].dy=90.0
+    d.board.items[1].dx=126.0
+    d.board.items[1].dy=126.0
+    d.plan=arrange(d.board.assets,d.board.items,d.job)?
+    move d
+}
+
+test "auto arrange nests large elbows with half turns, exact requested gap and stable undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=large_elbows()?
+        let bed=pack_bed(d,4.0)
+        assert packed_layout(d.plan.parts,bed,true).spots.is_empty()
+        let original=std.json.encode(d.board.items)
+        let s=Workbench{d:move d}
+        assert desktop_action(mut s,LiveAction{action:"auto-arrange",value:"4,rotate"},false)?
+        let packed=std.json.encode(s.d.board.items)
+        assert s.page==2 && s.d.active==1 && s.d.undo.len()==1 && plate_clearance(s.d).inside
+        let a=s.d.plan.parts[0]
+        let b=s.d.plan.parts[1]
+        assert a.item.turns==0 && b.item.turns==2
+        let dx=(a.center_x-b.center_x).abs()
+        let dy=(a.center_y-b.center_y).abs()
+        assert dx.min(dy)==0.0 && dx.max(dy)==36.0
+        assert footprints_clear(s.d.board.assets,a,b,a.center_x,a.center_y,4.0)
+        assert !footprints_clear(s.d.board.assets,a,b,a.center_x,a.center_y,4.001)
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert std.json.encode(s.d.board.items)==original
+        let actions=r#"[{"action":"auto-arrange","value":"4,rotate"}]"#
+        let (updated,job)=prepare_actions(move s.d.board,move s.d.job,actions)?
+        assert std.json.encode(updated.items)==packed && job.machine=="x1c"
+    }
+}
+
+test "auto arrange fixed elbow nesting retains rotations, respects limits and rejects impossible spacing" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=large_elbows()?
+        assert pack_plate(mut d,"8,fixed")?
+        let a=d.plan.parts[0]
+        let b=d.plan.parts[1]
+        assert a.item.turns==0 && b.item.turns==0 && plate_clearance(d).inside
+        assert footprints_clear(d.board.assets,a,b,a.center_x,a.center_y,8.0)
+        let packed=std.json.encode(d.board.items)
+        assert !pack_plate(mut d,"210,rotate")?
+        assert d.undo.len()==1 && std.json.encode(d.board.items)==packed
+    }
+}
+
+test "auto arrange respects cutter reach, search limits and unsupported adhesion when nesting" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=large_elbows()?
+        let bed=pack_bed(d,2.0)
+        // A compact pair occupies 160 x 194 before adding a 2 mm
+        // planning allowance at the far edges of the span.
+        let span=PackRect{left:4.0,front:22.0,right:166.0,back:218.0}
+        bed.box.right=164.0
+        bed.box.back=216.0
+        assert !nest_fits(span,span,[],bed)
+        bed.box.right+=17.0
+        assert nest_fits(span,span,[],bed)
+        let a=d.plan.parts[0]
+        let b=d.plan.parts[1]
+        let budget=NestBudget{faces:0}
+        assert !nest_separate(d.board.assets,[a.clone()],b,b.center_x,b.center_y,2.0,mut budget)
+        let spent=NestBudget{visits:1}
+        assert !nest_separate(d.board.assets,[a.clone()],b,b.center_x,b.center_y,2.0,mut spent)
+        let original=std.json.encode(d.board.items)
+        d.job.support=true
+        assert !pack_plate(mut d,"4,rotate")?
+        d.job.support=false
+        d.job.skirts=1
+        assert !pack_plate(mut d,"4,rotate")?
+        assert d.undo.is_empty() && std.json.encode(d.board.items)==original
+    }
+}
+
+test "auto arrange fixed nesting after Copy and Add saves the offsets for replay and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let src=nested_elbow_obj().replace("40","160").replace("v 8 ","v 32 ").replace(" 8 0\n"," 32 0\n").replace(" 8 3\n"," 32 3\n")
+        for append in [false,true] {
+            let d=nested_elbow_desk(170.0)?
+            load_document(mut d,fixture_file("First.obj",src),false,false,false)?
+            let original=std.json.encode(d.board.items)
+            let s=Workbench{d:move d}
+            assert s.d.plan.parts.len()==1 && s.d.plan.parts[0].size.x==160.0
+            if append {
+                load_document(mut s.d,fixture_file("Added.obj",src),true,false,false)?
+            } else {assert desktop_action(mut s,LiveAction{action:"duplicate"},false)?}
+            assert s.d.active==1 && s.d.undo.len()==1 && s.d.plan.parts.len()==2
+            let nested=std.json.encode(s.d.board.items)
+            let n=if append {2u64} else {1u64}
+            assert s.d.board.assets.len()==n && plate_clearance(s.d).inside
+            let a=s.d.plan.parts[0]
+            let b=s.d.plan.parts[1]
+            assert a.item.turns==0 && b.item.turns==0
+            assert (a.center_x-b.center_x).abs()==34.0 && (a.center_y-b.center_y).abs()==34.0
+            let file=model_archive(s.d.board,s.d.plan,s.d.job)?
+            let saved=checked_board("Nested.3mf",file,false)?
+            let replay=arrange(saved.assets,saved.items,s.d.job)?
+            assert saved.assets.len()==n && std.json.encode(saved.items)==nested
+            for i in 0..2u64 {
+                assert replay.parts[i].center_x==s.d.plan.parts[i].center_x
+                assert replay.parts[i].center_y==s.d.plan.parts[i].center_y
+            }
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+            assert std.json.encode(s.d.board.items)==original
+            assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+            assert desktop_action(mut s,LiveAction{action:"auto-arrange",value:"4,rotate"},false)?
+            assert desktop_action(mut s,LiveAction{action:"arrange"},false)?
+            assert s.d.plan.parts[1].item.turns==2 && plate_clearance(s.d).inside
+        }
+    }
+}
