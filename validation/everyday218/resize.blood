@@ -1,0 +1,107 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ResizeRun {
+    original_program_sha256:str,mcp_identical:bool,walls:Vec<ElbowWalls>
+    live:Option<NativeElbow>=.None,proposal_preserved_input:Option<bool>=.None
+}
+
+@derive(std.Json)
+struct ElbowWalls {
+    layers:u64=0,top_mm:f64=0.0,first_span_x_mm:f64=0.0,first_span_y_mm:f64=0.0
+}
+
+struct WallBounds {
+    left:f64=256.0,right:f64=0.0,front:f64=256.0,back:f64=0.0
+}
+
+// Each arm is a closed polygon on every occupied layer. Read the actual
+// deposited outer wall vertices on either side of the unoccupied X128.
+fn resized_walls(path:str) -> Vec<ElbowWalls> needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let regions=Vec.new<WallBounds>()
+    let z=Vec.new<f64>()
+    let outer=false
+    for row in code.lines() {
+        if row.starts_with("; Z_HEIGHT: ") {
+            if z.len()>=12 {return []}
+            let height=std.num.parse_f64(row[12..].trim()) ?? 0.0
+            if (height-0.2*(z.len()+1).to_f64()).abs()>0.0001 {return []}
+            z.push(height)
+            regions.push(WallBounds{})
+            regions.push(WallBounds{})
+            outer=false
+        }
+        if row.starts_with("; FEATURE: ") {outer=row.trim()=="; FEATURE: Outer wall"}
+        if !outer || !row.starts_with("G1 X") {continue}
+        let words=row.split(" ")
+        if words.len()<4 || !words[2].starts_with("Y") || !words[3].starts_with("E") ||
+           (std.num.parse_f64(words[3][1..]) ?? 0.0)<=0.0 {continue}
+        let x=std.num.parse_f64(words[1][1..]) ?? -1.0
+        let y=std.num.parse_f64(words[2][1..]) ?? -1.0
+        if x<0.0 || y<0.0 || z.is_empty() {return []}
+        let k=regions.len()-if x<128.0 {2u64} else {1}
+        regions[k].left=regions[k].left.min(x)
+        regions[k].right=regions[k].right.max(x)
+        regions[k].front=regions[k].front.min(y)
+        regions[k].back=regions[k].back.max(y)
+    }
+    if z.len()!=12 {return []}
+    let walls=Vec.new<ElbowWalls>()
+    for part in 0..2u64 {
+        let wall=ElbowWalls{}
+        let width=if part==0 {64.0f64} else {50.0}
+        let center=if part==0 {92.0f64} else {164.0}
+        for i in 0..z.len() {
+            let r=regions[i*2+part]
+            if part==0 && i>=6 {
+                if r.right>=r.left {return []}
+                continue
+            }
+            // The first layer includes foot compensation. Later layers
+            // are inset by half the 0.42 mm line width on each edge.
+            let inset=if i==0 {0.4f64} else {0.21}
+            if (r.left-(center-width*0.5+inset)).abs()>0.1 ||
+               (r.right-(center+width*0.5-inset)).abs()>0.1 ||
+               (r.back-r.front-(64.0-2.0*inset)).abs()>0.1 {return []}
+            if i==0 {
+                wall.first_span_x_mm=r.right-r.left
+                wall.first_span_y_mm=r.back-r.front
+            }
+            wall.layers+=1
+            wall.top_mm=z[i]
+        }
+        walls.push(move wall)
+    }
+    move walls
+}
+
+// A second disposable app session can stop with the proposal still open.
+// Never try to approve a human-only action from live control.
+fn check_resize_proposal(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.resize.clone() else {return}
+    outcome.reason="The independent dimensions preview changed the plate or failed to show the requested size."
+    let selected=edit(peer,initial,"select","2")
+    if !yes(selected,"ok") || field(selected,"selected_parts").encode()!="[2]" {return}
+    let proposed=edit(peer,selected,"preview-resize","x=50,z=2.4")
+    let h=field(proposed,"handle_preview")
+    let size=field(h,"size_mm")
+    if !yes(proposed,"ok") || text(h,"tool")!="resize" || !yes(h,"proposed") || !text(h,"warning").is_empty() ||
+        text(h,"value")!="x=50,z=2.4" || measure(size,"x")!=50.0 || measure(size,"y")!=64.0 || (measure(size,"z")-2.4).abs()>0.0001 ||
+        count(proposed,"revision")!=count(selected,"revision")+1 || !unchecked(proposed) {return}
+    for key in ["target","content_revision","input_sha256","undo","redo","dirty"] {
+        if field(proposed,key).encode()!=field(initial,key).encode() {return}
+    }
+    outcome.reason="A direct edit bypassed the pending resize proposal or changed the original meshes."
+    let blocked=edit(peer,proposed,"resize","x=48")
+    if field(blocked,"ok").as_bool()!=.Some(false) {return}
+    let read=edit(peer,proposed,"inspect","1")
+    if !yes(read,"ok") || field(field(read,"state"),"handle_preview").encode()!=h.encode() ||
+        !elbow_geometry(field(read,"objects"),true,true) {return}
+    report.proposal_preserved_input=.Some(true)
+    outcome.resize=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

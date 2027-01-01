@@ -1,0 +1,137 @@
+namespace engineering_slicer
+
+// Dimensions are absolute millimeters in the current plate pose. A missing
+// axis is zero only in the parsed request, never in an applied edit.
+fn parse_resize(value:str) -> V fails {std.Malformed} {
+    if value.is_empty() || value.len()>128 || value.ends_with(",") || value.starts_with(",") || value.contains(",,") {
+        fail std.Malformed{at:0}
+    }
+    let size=origin3()
+    for field in value.split(",") {
+        let pair=field.split("=")
+        if pair.len()!=2 || pair[1].is_empty() || pair[1].trim()!=pair[1] {fail std.Malformed{at:0}}
+        let amount=std.num.parse_f64(pair[1])?
+        if !(amount>0.0 && amount<=1000.0) {fail std.Malformed{at:0}}
+        if pair[0]=="x" && size.x==0.0 {size.x=amount}
+        else if pair[0]=="y" && size.y==0.0 {size.y=amount}
+        else if pair[0]=="z" && size.z==0.0 {size.z=amount}
+        else {fail std.Malformed{at:0}}
+    }
+    size
+}
+
+fn can_resize(d:Desk) -> bool {
+    can_replace_model(d) && !cut_preview_visible(d) && transfer_ready(d)
+}
+
+fn resize_size(d:Desk,value:str) -> V fails {std.Malformed} {
+    if d.active>=d.plan.parts.len() {fail std.Malformed{at:0}}
+    let current=d.plan.parts[d.active].size
+    let size=parse_resize(value)?
+    if size.x==0.0 {size.x=current.x}
+    if size.y==0.0 {size.y=current.y}
+    if size.z==0.0 {size.z=current.z}
+    size
+}
+
+// Imported and reopened source vertices have binary32 precision. Center
+// changed coordinates before rounding to avoid precision loss on offset
+// CAD exports. Leave every unedited coordinate exactly as it was.
+fn resize_point(v:V,origin:V,k:V) -> V {
+    V{x:if k.x==1.0 {v.x} else {((v.x-origin.x)*k.x).to_f32().to_f64()},
+      y:if k.y==1.0 {v.y} else {((v.y-origin.y)*k.y).to_f32().to_f64()},
+      z:if k.z==1.0 {v.z} else {((v.z-origin.z)*k.z).to_f32().to_f64()}}
+}
+
+fn resize_geometry(mesh:Mesh,p:Placement,size:V) -> Mesh fails {std.Malformed} {
+    // The current rotation is a signed permutation. Source-axis stretch
+    // factors are positive, so shell order and winding stay unchanged.
+    let f=[1.0f64,1.0,1.0]
+    f[mirror_source_axis(p,"x")]=size.x/p.size.x
+    f[mirror_source_axis(p,"y")]=size.y/p.size.y
+    f[mirror_source_axis(p,"z")]=size.z/p.size.z
+    for ratio in f {if !(ratio>=0.05 && ratio<=10.0) {fail std.Malformed{at:0}}}
+    let k=V{x:f[0],y:f[1],z:f[2]}
+    let c=V{x:0.5*(mesh.lo.x+mesh.hi.x),y:0.5*(mesh.lo.y+mesh.hi.y),z:0.5*(mesh.lo.z+mesh.hi.z)}
+    let out=Mesh{lo:resize_point(mesh.lo,c,k),hi:resize_point(mesh.hi,c,k),
+        faces:Vec.with_capacity<Tri>(mesh.faces.len()),fine:Vec.with_capacity<Tri>(mesh.fine.len()),
+        skipped:mesh.skipped,shell_ends:mesh.shell_ends.clone(),cleanup:mesh.cleanup.clone()}
+    for i in 0..mesh.faces.len()+mesh.fine.len() {
+        let t=joint_face(mesh,i)
+        let q=Tri{a:resize_point(t.a,c,k),b:resize_point(t.b,c,k),c:resize_point(t.c,c,k)}
+        if i<mesh.faces.len() {out.faces.push(q)}
+        else {
+            // Fine triangles may lie outside the regular mesh bounds. Keep
+            // their coordinates within the import and recovery domain.
+            for v in [q.a,q.b,q.c] {
+                if !(v.x.abs()<=1e6 && v.y.abs()<=1e6 && v.z.abs()<=1e6) {fail std.Malformed{at:i}}
+            }
+            out.fine.push(q)
+        }
+    }
+    if !out.cleanup.is_empty() {
+        if !paired_source(out) {fail std.Malformed{at:0}}
+        let digest=mesh_digest(out)
+        for report in mut out.cleanup {report.geometry_sha256=digest.clone()}
+    }
+    reindex_pose(move out)?
+}
+
+fn resize_basic_warning(d:Desk,size:V) -> str {
+    if !can_resize(d) {return "Choose a standard single-spool part in Prepare"}
+    let old=d.plan.parts[d.active].size
+    for k in [size.x/old.x,size.y/old.y,size.z/old.z] {
+        if !(k>=0.05 && k<=10.0) {return "Use 5–1000% of each current dimension"}
+    }
+    if !(size.z>=0.08 && size.z>d.plan.first*0.5 && size.z<=d.job.height) {return "Outside printable height"}
+    if length(sub(size,old))<1e-7 {return "No change"}
+    if !fits_mesh_budget(d,d.board.assets[d.board.items[d.active].source].faces.len()) {return "Save and reopen to compact mesh history"}
+    ""
+}
+
+fn resize_warning(d:Desk,size:V) -> str {
+    let why=resize_basic_warning(d,size)
+    if !why.is_empty() {return why.clone()}
+    let i=d.active
+    let p=d.plan.parts[i].clone()
+    p.size=size
+    let center=XY{x:p.center_x,y:p.center_y}
+    let bounds=footprint_warning(d,i,p,center,false)
+    // Do the costly projection only when rectangles overlap and this job
+    // permits interlocking. Never project the old unscaled mesh here.
+    if !bounds.starts_with("Too close") || !footprint_allowed(d.job) {return bounds.clone()}
+    // A height-only preview leaves the existing projected vertices intact.
+    // Apply still validates the rebuilt mesh and all final placements.
+    if size.x==d.plan.parts[i].size.x && size.y==d.plan.parts[i].size.y {return ""}
+    let m=resize_geometry(d.board.assets[p.item.source],d.plan.parts[i],size) catch {_=>{return "Check mesh precision"}}
+    mesh_warning(d,i,p,center,m)
+}
+
+fn resize_result(mut d:Desk,value:str) -> str needs {std.sys.Stdio} {
+    let size=resize_size(d,value) catch {_=>{return "Resize needs positive dimensions in mm, e.g. x=40,z=8."}}
+    let why=resize_basic_warning(d,size)
+    if !why.is_empty() {return "Resize unavailable. $why"}
+    let i=d.active
+    let p=d.plan.parts[i].clone()
+    let mesh=resize_geometry(d.board.assets[p.item.source],p,size) catch {_=>{return "Resize would damage the mesh. Check small features."}}
+    let span=rigid_direction(pose_size(mesh,p.item.scale),p)
+    let actual=V{x:span.x.abs(),y:span.y.abs(),z:span.z.abs()}
+    if length(sub(size,actual))>0.00005 {return "Resize lost precision at a mesh boundary."}
+    if length(sub(p.size,actual))<1e-7 {return "Resize unavailable. No change"}
+    let parts=d.plan.parts.clone()
+    parts[i].size=actual
+    let warning=mesh_warning(d,i,parts[i],XY{x:p.center_x,y:p.center_y},mesh)
+    if !warning.is_empty() {return "Resize unavailable. $warning"}
+    let base=d.board.assets.len()
+    let state=snapshot(d)
+    state.items[i].source=base
+    state.items[i].axis=p.axis
+    retain_mesh(mut d,move mesh) catch {_=>{return "Resize would damage the mesh. Check small features."}}
+    let plan=transfer_layout(d,mut state,parts) catch {_=>{
+        d.board.assets.truncate(base)
+        return "Resize unavailable. Check the plate limits and clearance."
+    }}
+    let text="${mm3dp(actual.x)} × ${mm3dp(actual.y)} × ${mm3dp(actual.z)} mm"
+    commit_change(mut d,move state,move plan,"Resized part #${i+1} · $text · Check holes and fit",true)
+    ""
+}

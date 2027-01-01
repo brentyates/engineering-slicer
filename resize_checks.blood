@@ -1,0 +1,116 @@
+namespace engineering_slicer
+
+test "resize core accepts only distinct positive millimeter dimensions" {
+    let size=parse_resize("z=12.5,x=40")?
+    assert size.x==40.0 && size.y==0.0 && size.z==12.5
+    for bad in ["","x","x=0","x=-1","x=NaN","x=inf","z=1e400","x=1000.01","X=1","x=1,x=2","size-x=1","x=1,","x= 1","x=1,,y=2","y=2,z=","=4","x==5"] {
+        let parsed:Option<V>=try parse_resize(bad)
+        assert parsed.is_none()
+    }
+}
+
+test "resize core stretches asymmetric vertices in plate space across all 24 up and turn poses" {
+    provide {std.sys.Host} {
+        let d=nested_elbow_desk(170.0)?
+        d.board.items.truncate(1)
+        d.active=0
+        d.board.assets[0]=rigid_tetra()
+        d.board.items[0].scale=2.5
+        d.board.items[0].walls=3
+        d.board.items[0].density=0.325
+        for up in 0..6i64 {
+            for turn in 0..4u64 {
+                d.board.items[0].axis=up
+                d.board.items[0].turns=turn
+                d.plan=arrange(d.board.assets,d.board.items,d.job)?
+                let p=d.plan.parts[0].clone()
+                let size=V{x:15.0,y:6.25,z:20.0}
+                assert resize_result(mut d,"x=15,z=20,y=6.25").is_empty()
+                let q=d.plan.parts[0]
+                assert q.axis==up && q.item.turns==turn && q.item.scale==2.5 && q.item.keep_center
+                assert q.item.walls==3 && q.item.density==0.325 && q.item.name==p.item.name
+                assert q.center_x==p.center_x && q.center_y==p.center_y && length(sub(q.size,size))<1e-9
+                let m=d.board.assets[q.item.source]
+                assert paired_source(m)
+                let volume=0.0f64
+                for i in 0..m.faces.len() {
+                    let a=d.board.assets[0].faces[i]
+                    let b=m.faces[i]
+                    volume+=facet_volume(b)
+                    let before=[a.a,a.b,a.c]
+                    let after=[b.a,b.b,b.c]
+                    for j in 0..3u64 {
+                        let v=locate(before[j],p)
+                        v.x=p.center_x+(v.x-p.center_x)*size.x/p.size.x
+                        v.y=p.center_y+(v.y-p.center_y)*size.y/p.size.y
+                        v.z*=size.z/p.size.z
+                        assert length(sub(v,locate(after[j],q)))<1e-8
+                    }
+                }
+                assert (volume-20.0).abs()<1e-8
+                history(mut d,true)?
+            }
+        }
+    }
+}
+
+test "resize core leaves linked peers and unedited coordinates exact and rejects nested collisions" {
+    provide {std.sys.Host} {
+        let d=nested_elbow_desk(122.0)?
+        let original=input_identity(d)
+        let first=std.json.encode(d.plan.parts[0])
+        let size=resize_size(d,"z=6")?
+        assert size.x==40.0 && size.y==40.0 && size.z==6.0
+        assert resize_warning(d,size).is_empty()
+        assert resize_result(mut d,"z=6").is_empty()
+        assert d.board.items[0].source==0 && d.board.items[1].source==1 && d.undo.len()==1
+        assert std.json.encode(d.plan.parts[0])==first
+        assert d.plan.parts[1].size.z==6.0 && d.plan.parts[1].center_y==122.0
+        for i in 0..d.board.assets[0].faces.len() {
+            let a=d.board.assets[0].faces[i]
+            let b=d.board.assets[1].faces[i]
+            assert a.a.x==b.a.x && a.a.y==b.a.y
+        }
+        history(mut d,true)?
+        let serial=d.serial
+        let why=resize_warning(d,resize_size(d,"y=45")?)
+        assert why.contains("part 1") && resize_result(mut d,"y=45").contains(why)
+        for bad in ["x=40","y=1.9","z=31","x=240","z=0.02","x=0"] {
+            assert !resize_result(mut d,bad).is_empty()
+        }
+        assert d.board.assets.len()==2 && d.redo.len()==1 && d.undo.is_empty()
+        assert d.serial==serial && input_identity(d)==original
+        history(mut d,false)?
+        assert d.plan.parts[1].size.z==6.0
+    }
+}
+
+test "resize core reindexes fine edges and preserves cleanup records and shell boundaries" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let m=rigid_tetra()
+        let q=V{x:0.0002,y:0.0,z:0.0}
+        let a=m.faces[0]
+        let b=m.faces[1]
+        m.faces[0]=Tri{a:a.a,b:a.b,c:q}
+        m.faces.push(Tri{a:q,b:a.b,c:a.c})
+        m.faces[1]=Tri{a:b.a,b:q,c:b.c}
+        m.faces.push(Tri{a:q,b:b.b,c:b.c})
+        let tiny=reindex_pose(move m)?
+        assert tiny.fine.len()==2 && paired_source(tiny)
+        let p=rigid_test_part()
+        let full=resize_geometry(tiny,p,V{x:30.0,y:p.size.y,z:p.size.z})?
+        assert full.faces.len()==6 && full.fine.is_empty() && full.skipped==0 && paired_source(full)
+        let board=checked_board("opposed.stl",std.bytes.Bytes.into_vec(extra_pair(0.75)),true)?
+        let repaired=resize_geometry(board.assets[0],p,V{x:15.0,y:p.size.y,z:p.size.z})?
+        let copy=decode_recovery_mesh(recovery_mesh_bytes(repaired)?.view_of())?
+        assert copy.cleanup.len()==1 && copy.cleanup[0].geometry_sha256==mesh_digest(copy)
+        assert copy.cleanup[0].geometry_sha256!=board.assets[0].cleanup[0].geometry_sha256
+        let d=member_desk(adjoining_boxes("")?,StudioMember{source_plate:1,item:1,object_id:7,instance_id:0})?
+        let part=d.plan.parts[0]
+        let size=part.size
+        size.x*=1.5
+        let shells=resize_geometry(d.board.assets[0],part,size)?
+        assert shells.shell_ends.len()==2 && shells.shell_ends==d.board.assets[0].shell_ends
+        validate(shells)?
+    }
+}

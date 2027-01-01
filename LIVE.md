@@ -211,6 +211,8 @@ A processed request does not imply that project checks passed.
 | lay-flat | Place a supporting face on the bed using a one-based triangle number. One undo restores the previous mesh. |
 | dismiss-faces | Leave the face panel without changing geometry. A manual selection must be completed in the window. |
 | preview-rotate | Stage a rotation such as `x,-22.5` for the user to review. Requires the current revision. |
+| resize | Set absolute dimensions of the active part in plate mm, e.g. `x=50,z=2.4`. Omitted axes retain full precision. Detaches the selected copy and can distort holes. Use in Prepare with a single selection and current target and revision. |
+| preview-resize | Stage the same dimensions in **Scale → Independent**. The user can adjust, apply or cancel in the window. |
 | preview-transform | Stage a transform such as `percent=130` for the user to review. Requires the current revision. |
 | rotate-part | Use a plate axis and signed degrees, e.g. `z,-22.5`. Magnitude must be at least 0.001° and below 360°. |
 | transform | In Prepare, one uniform size such as `size-y=60` or `percent=110`. Optionally include `rotate=90`, `up=z`, and center `x=128,y=120`. Dimensions describe the final orientation. |
@@ -267,11 +269,13 @@ After a manual export or verification, `slicer_inspect` and `live inspect` show 
 
 Select one part in Prepare. Read its target and current revision. To show a proposal, end a live batch with `{"action":"preview-rotate","value":"z,75"}` or `{"action":"preview-transform","value":"percent=130"}`. The preview actions use the same input formats as the immediate edits `rotate-part` and `transform`. Keep the immediate actions for changes you intend to commit directly.
 
+To change dimensions independently, use `{"action":"preview-resize","value":"x=50,z=2.4"}`. The proposal uses the committed plate orientation. For example, Y stays exact even if the field rounds its displayed value. The live tool is `resize`. The direct action `resize` creates a new mesh for the selected copy and cannot join an atomic edit group. Each requested dimension must be 5–1000% of its current size and satisfy bed, height and clearance checks. Review fit after applying, since the round-hole analysis can omit stretched features.
+
 Read `state.handle_preview` in inspection for the tool, proposed flag, drag state, value, dimensions in mm and any warning. The ordinary object list still describes the committed plate. A proposal advances the window revision while leaving the document and its history intact. The user can adjust it and choose Apply or Cancel in the window. The app rejects further live edits until the user finishes. Read the current state again before proceeding.
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, turn-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, place, merge-objects, split-objects, object-process, grid, clone-near, layout, shift-inside, auto-arrange, adhesion, fit-adhesion and remove. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `transform_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'

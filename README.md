@@ -191,6 +191,16 @@ Select one part in **Prepare**. Use the toolbar above the bed or press **R** for
 
 Check the shape on the bed and the dimensions on the left. **Apply** or Return commits one undo step. **Cancel** or Escape drops the preview. An agent can show you a [proposed edit](LIVE.md#preview-a-transform-together) in these same controls.
 
+### Set independent dimensions
+
+Select one part and press **S**. **Uniform** keeps the proportions. Choose **Independent** to type X, Y and Z sizes in mm or drag a red, green or blue grip. Shift snaps a drag to whole millimeters. Each percentage compares the proposed dimension to the current part. An edge-on axis may have no visible grip. Orbit the view or type its size.
+
+Check **Current** against **Preview**. **Reset sizes** restores the starting dimensions. **Apply sizes** changes only this copy, holds its XY center and seats its base on the plate. One Undo also restores the original copy links. The part retains its uniform scale setting on the resized mesh. The independent controls use the committed pose. Apply any orientation change first.
+
+**Check holes and fit.** Changing one axis stretches every feature along it. A circular opening can become oval and drop out of the round-hole report. Re-slice and inspect the actual walls. The [linked elbow example](validation/everyday218/README.md#resize-one-linked-elbow) shows how to change the width and height while keeping the depth.
+
+### Mirror and arrange
+
 To make an opposite-hand part, clone the original and select the copy. Choose **Mirror** above the bed, then **X** for left/right or **Y** for front/back. Use **Z** to reverse top and bottom. These are plate axes even when you orbit the camera. Choosing an axis applies one undoable edit. Escape cancels before you choose. **Flip part** rotates the object and keeps its handedness.
 
 For several objects, ⌘-click the members first. X and Y mirror their layout around the center of the selection bounds. Z keeps every base on the plate. Unselected copies stay as they were. Check the first layer and supports again, especially after Z. Try the [linked elbow example](validation/everyday218/README.md#mirror-one-linked-elbow).

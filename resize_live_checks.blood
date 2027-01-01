@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+test "resize live checks syntax, revision, selection and pause before editing a linked mesh" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        let before=input_identity(s.d)
+        for op in ["resize","preview-resize"] {
+            let request=LiveAction{action:op.clone(),value:"x=50,z=2.4",target:live_target(s),revision:s.revision}
+            let step=std.json.Value.parse(std.json.encode(request))?
+            let missing:Option<LiveAction>=try parse_live_step(step,0)
+            assert missing.is_none()
+            for value in ["","x","x=","x=0","z=-1","z=NaN","x=1,x=2","x=1,,y=2","y=2,","x=1,up=y","percent=100","x=1,y=2,z=3,turn=0"] {
+                let row=std.json.Value.parse(std.json.encode(LiveAction{action:op.clone(),value:value.clone()}))?
+                let invalid:Option<LiveAction>=try parse_live_step(row,s.revision)
+                assert invalid.is_none()
+            }
+            assert parse_live_step(step,s.revision)?.value==request.value
+            let wrong=request.clone()
+            wrong.target="0123456789abcdef0123456789abcdef.2.1"
+            assert !live_refusal(s,wrong).is_empty() && live_refusal(s,request).is_empty()
+            s.connected=false
+            assert !desktop_action(mut s,request,true)?
+            s.connected=true
+            let atomic=atomic_test_request(s,"[{\"action\":\"$op\",\"value\":\"x=25\"}]")
+            assert !live_ok(atomic_reply(mut s,atomic))
+            assert move_fixture(mut s,"select-parts","1,2")?
+            assert !move_fixture(mut s,op,"z=2.4")?
+            assert move_fixture(mut s,"select","2")?
+            assert !live_refusal(s,request).is_empty() && !desktop_action(mut s,request,true)?
+        }
+        assert !handle_editor(s) && s.d.board.assets.len()==1 && input_identity(s.d)==before
+        assert !s.dirty && s.d.undo.is_empty()
+    }
+}
+
+test "resize live proposal stays separate until a person applies it and respects cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=mirror_test_plate()?
+        assert move_fixture(mut s,"select","2")?
+        assert move_fixture(mut s,"place","180,170")?
+        let before=input_identity(s.d)
+        let count=s.d.undo.len()
+        let step=std.json.Value.parse(r#"{"action":"preview-resize","value":"x=50,z=2.4"}"#)?
+        let a=parse_live_step(step,s.revision)?
+        a.target=live_target(s)
+        assert desktop_action(mut s,a,true)?
+        let draft=handle_preview(s)
+        assert s.transform.pending && s.proposed && draft.proposed && draft.tool=="resize"
+        assert draft.size_mm.x==50.0 && draft.size_mm.y==8.0 && draft.size_mm.z==2.4
+        assert !move_fixture(mut s,"resize","x=30")? && !move_fixture(mut s,"undo")?
+        assert !move_fixture(mut s,"apply-transform")? && !move_fixture(mut s,"cancel-transform")?
+        assert s.d.board.assets.len()==1 && input_identity(s.d)==before && s.d.undo.len()==count
+        window_command(mut s,LiveAction{action:"cancel-transform"})
+        assert !s.proposed && !s.transform.pending && input_identity(s.d)==before
+        assert !desktop_action(mut s,a,true)? && s.d.undo.len()==count
+        assert move_fixture(mut s,"preview-resize",a.value)?
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert !s.proposed && !s.transform.pending && s.d.undo.len()==count+1
+        let after=input_identity(s.d)
+        assert after!=before && s.d.mark.label.contains("AI proposal")
+        assert length(sub(s.d.plan.parts[1].size,draft.size_mm))<1e-6
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        let rev=s.revision
+        let pool=s.d.board.assets.len()
+        // At X 180 a 160 mm part would leave the plate. Keep redo available.
+        assert !move_fixture(mut s,"resize","x=160")? && input_identity(s.d)==before
+        assert s.revision==rev && s.d.board.assets.len()==pool && s.d.redo.len()==1
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+    }
+}
+
+test "resize live uses placed axes and preserves untouched copies through editable 3MF and recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        s.d.active=1
+        assert transform_part(mut s.d,"percent=125,rotate=90,x=180.25,y=170.75")?
+        assert rename_object(mut s.d,"Wider step")?
+        assert set_object_process(mut s.d,"walls=4,infill=32.5")?
+        let left=shell_points(s.d,0)
+        let right=shell_points(s.d,2)
+        let expected=shell_points(s.d,1)
+        // A rotated 16 × 8 × 9 mm step at 125% measures 10 × 20 × 11.25 mm.
+        for v in mut expected {
+            v.x=180.25+5.0*(v.x-180.25)
+            v.z=v.z*2.4/11.25
+        }
+        let before=input_identity(s.d)
+        let steps=r#"[{"action":"select","value":"2"},{"action":"resize","value":"x=50,z=2.4"}]"#
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let plan=arrange(board.assets,board.items,job)?
+        let count=s.d.undo.len()
+        assert move_fixture(mut s,"resize","x=50,z=2.4")?
+        let after=input_identity(s.d)
+        assert before!=after && s.d.undo.len()==count+1 && s.d.active==1
+        assert same_shell_points(shell_points(s.d,1),expected)
+        let project=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert project==model_archive(board,plan,job)?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==after
+        history(mut restored,true)?
+        assert input_identity(restored)==before && mesh_usage(restored).active_sources==1
+        history(mut restored,false)?
+        assert input_identity(restored)==after && mesh_usage(restored).active_sources==2
+        load_document(mut s.d,Upload{name:"steps.3mf",bytes:move project},false,false,false)?
+        let second=s.d.board.items[1]
+        assert second.walls==4 && second.density==0.325 && second.name=="Wider step"
+        assert second.turns==1 && second.scale==1.25
+        assert s.d.board.items[0].source==s.d.board.items[2].source && s.d.board.items[0].source!=second.source
+        assert same_shell_points(shell_points(s.d,0),left) && same_shell_points(shell_points(s.d,2),right)
+        assert same_shell_points(shell_points(s.d,1),expected)
+    }
+}
