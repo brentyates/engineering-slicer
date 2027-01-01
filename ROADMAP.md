@@ -2,7 +2,7 @@
 
 **Destination** · A daily driver for one Apple Silicon Mac and a Bambu Lab X1 Carbon, and a credible public evaluation of Blood for production software built with AI agents. Both outcomes matter. The first supported setup is a 0.4 mm nozzle, Cool Plate SuperTack and Generic PLA on a single spool.
 
-**Current milestone** · Make the everyday single-spool workflow dependable. Start with [the next four changes](#next-four-changes). Keep the ordinary path usable at every milestone. This is a living plan. Unchecked items are proposed acceptance criteria, including work on features that already have partial implementations.
+**Current milestone** · Make the everyday single-spool workflow dependable. Default to a light native UI with its own visual identity. Keep everyday controls where an experienced slicer user expects them, track [working, partial and missing functions](FAMILIARITY.md) and defer layout experiments until the workflows have caught up. Start with [the next four changes](#next-four-changes). Keep the ordinary path usable at every milestone. This is a living plan. Unchecked items are proposed acceptance criteria, including work on features that already have partial implementations.
 
 ## What the finished product feels like
 
@@ -14,7 +14,7 @@ I keep one version and compare it to the conventional slice. The saved project r
 
 | Gate | Demonstration | Depends on |
 |---|---|---|
-| Gate 1 · Everyday Mac workflow | A fresh install handles a revised multi-part plate, interrupted work, review, save, reopen and checked offline export without terminal intervention. Human and agent can trade control safely. | A, B1–B8, C, D, E1–E6 and E9 |
+| Gate 1 · Everyday Mac workflow | A fresh install handles a revised multi-part plate, interrupted work, review, save, reopen and checked offline export without terminal intervention. Human and agent can trade control safely. An experienced Bambu Studio user completes the [familiarity walkthrough](FAMILIARITY.md) without needing a new control map. | A, B1–B8, C, D, E1–E6 and E9 |
 | Gate 2 · Single-spool X1C | Repeated, explicitly authorized jobs satisfy declared fit and functional criteria on the target machine. A held job remains held on every surface. | Gate 1, B9–B10, E, F |
 | Gate 3 · Multicolor | A two-slot PLA assembly and a part with two colors at the same height complete setup, preview, independent verification and authorized physical evaluation. | Gate 2, G1–G7 |
 | Gate 4 · Engineering advantage | At least two opt-in path strategies and one constrained optimizer yield repeatable, measured benefits on functional parts through native UI, CLI and MCP. | Gate 1, H–J and the physical evidence from F |
@@ -33,7 +33,7 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 220
+## Evidence at Build 221
 
 | Demonstrated offline | What is still open |
 |---|---|
@@ -42,7 +42,7 @@ The gates are release decisions. The work list below includes planned improvemen
 | [Layer and move inspection](validation/preview208/README.md), [height trials](validation/height212/README.md), [tip inspection](validation/tip214/WEDGE.md), [wall diagnosis](validation/island215/README.md) | Unified review, full deposited-geometry coverage, cross-project comparisons and proof on physical parts |
 | [Checked project replay](project_check_checks.blood) and independent Studio comparisons. Four rail cases replayed exactly internally. All twelve Studio exports differed from us on layer 1. | General Studio byte parity is unproven. Hardware qualification has not started. |
 | [Two-slot rehearsal](ams_rehearsal_checks.blood), [feature intent](intent.blood), [joint probes](joint_probe.blood), [tuning](tuning.blood) | Checked multicolor output and measured engineering improvements remain open. |
-| [Blood evaluation](BLOOD.md) records 959 passing native tests in 36.63 s with local fixtures during concurrent development, a 7,096-move preflight and three matching native and CLI reviews in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
+| [Blood evaluation](BLOOD.md) records 961 passing native tests in 36.61 s with local fixtures during concurrent development, a 7,096-move preflight and matching program hashes in the [24-part interruption runs](validation/everyday218/README.md). | Coverage without private data, sustained memory and UI behavior, reproducible workflow comparisons and a production recommendation |
 
 ## Next four changes
 
@@ -50,7 +50,7 @@ Start these together against one shared definition of the current document, plat
 
 | Order | Work that can proceed in parallel | First merge test |
 |---|---|---|
-| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Repeat the first-use workflow side by side with Bambu Studio. Find the controls without a translation guide. |
+| 1 | Familiar Prepare and Preview workspaces (A10–A12) | Build 221 establishes the [native layout and slider controls](studio_workspace.blood). Close the remaining [walkthrough gaps](FAMILIARITY.md), starting with profiles, numeric fields and manipulation. Verify them side by side with Bambu Studio. |
 | 2 | Recovery and remaining save checks (A4–A5) | Kill an isolated session after replace and split. Recover both edits, preserve the saved file and undo the last edit. Exercise overwrite and Save As in the actual Mac panel. |
 | 3 | Background comparison and import (A2–A3) | Cancel a trial and a large file open. Keep the current plate, selection, history and last valid preview intact. Discard results if another document opens. |
 | 4 | Repeated interruption and public coverage (A3, E1, K1, L1) | Automate close and reopen mid-job, measure memory and input latency, and extend the [public runner](validation/everyday218/README.md) to a curved housing and a supported ledge. |
@@ -69,7 +69,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **A8** Match expected navigation with orbit, pan, zoom about the pointer, fit plate, fit selection, presets and reset. Test a mouse and trackpad, reverse scroll, picking through a bore and a drag canceled without moving a part.
 - [ ] **A9** Keep history meaningful. Group continuous gestures, show before/after values and actor, preserve clean markers and reclaim unreachable meshes. Stress 100 replacements, branches and undos.
 
-- [ ] **A10** Make Bambu Studio on the Mac the primary everyday UI reference, with OrcaSlicer and PrusaSlicer as cross-checks. Match Prepare and Preview tabs, Slice plate at top right, left Printer, Project Filaments, Global and Objects controls, then Quality, Strength, Speed, Support and Others. Keep active settings and modified values recognizable.
+- [ ] **A10** Default to light mode and keep a distinctive visual style. Make Bambu Studio on the Mac the primary everyday UI reference, with OrcaSlicer and PrusaSlicer as cross-checks. Match Prepare and Preview tabs, Slice plate at top right, left Printer, Project Filaments, Global and Objects controls, then Quality, Strength, Speed, Support and Others. Keep active settings and modified values recognizable.
 - [ ] **A11** Put placement tools above the bed. Match selection, manipulation, view orientation, shortcuts, camera controls, layer and move sliders, visibility, color choices, time and material results. Compare actual screen captures, mouse and trackpad flows at compact and wide sizes.
 - [ ] **A12** Treat familiarity as a release gate for the everyday workflow. Open a real project, place and edit two objects, set wall loops, infill, supports and adhesion, slice, inspect one layer and one move, check, save and reopen. Record each control the user had to hunt for or relearn. Keep custom tools secondary and defer deliberate divergence until the user is comfortable.
 

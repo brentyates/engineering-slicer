@@ -21,7 +21,7 @@ From Build 219 each build has its own live socket. Run one live window per build
 
 ## Check two parts
 
-Use [the rail exercise](validation/process207/README.md). The **Process** panel sets plate defaults. The **Objects** panel lists individual parts. A dot marks an override. In **Edit part**, a highlighted **Plate** means the value follows the plate. Type a number to override it. **Use plate** clears both overrides. Changes invalidate the previous slice.
+Use [the rail exercise](validation/process207/README.md). Choose **Process → Global** for plate defaults. Use **Quality** for layer height, **Strength** for walls and infill, **Support** for supports and **Others** for adhesion. **Inspector** opens the preparation details. **Slicing Result** shows or hides the preview details. See the [everyday walkthrough](FAMILIARITY.md). The **Objects** panel lists individual parts. A dot marks an override. In **Edit part**, a highlighted **Plate** means the value follows the plate. Type a number to override it. **Use plate** clears both overrides. Changes invalidate the previous slice.
 
 **Fit part** centers the selected instance. **Show infill** zooms to its busiest sparse infill layer and keeps all plate paths available. The model mass excludes bed adhesion, support, purge and startup. Wall and sparse-fill masses are subsets of the model mass.
 

@@ -1,0 +1,49 @@
+# Everyday UI acceptance
+
+**A person who already slices projects in Bambu Studio should be able to prepare and review a normal plate here without learning a new layout.** This is part of Gate 1 and the Blood evaluation. Familiarity is a product requirement even if a workflow already works through commands.
+
+Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
+
+## Build 221 coverage
+
+The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
+
+| Look here | Working | Partial | Missing from everyday use |
+|---|---|---|---|
+| Prepare and file controls | Open, add, replace, save, dirty close prompt, undo and redo | Import selected plates from Studio | Crash recovery, recent files, switching between multiple editable plates |
+| Printer | X1C setup check and active plate and nozzle readout | Machine switching | Combined printer, plate and nozzle preset selection |
+| Project Filaments | Assigned slot and material display | Color preview | Everyday material editor and checked AMS output |
+| Toolbar above bed | Copy, arrange, move, scale, rotate, lay on face and cut | Numeric transforms and picking | Multi-select manipulation handles and clickable view cube |
+| Process → Global | Five familiar categories and local presets | Numeric entry and preset management | Search and per-field reset to preset |
+| Process → Objects | Selection, individual wall and infill overrides | Per-object setting coverage | Full object, part and modifier tree |
+| Quality | Standard layer heights, seam settings and arc controls | Step controls for many values | Painted seam control |
+| Strength | Wall loops, top and bottom layers, sparse infill density and pattern | Independent object overrides | Local modifier volumes |
+| Speed | Speed limit | Initial-layer speeds under Others | Per-feature speed and acceleration editor |
+| Support | Enable support | Additional support capabilities outside the ordinary panel | Support painting and interface controls |
+| Others | Brim, skirt and adhesion tools | First-layer options depend on the plate | Full preset comparison view |
+| Preview | Vertical layer and horizontal move selection, color modes, filters and estimates | Single-layer and layer-floor controls | Two draggable range handles and a per-feature time breakdown |
+| Upper right | Slice, check, cancel, export a verified offline archive | Review holds require inspecting the result | Printer connection and job monitoring remain outside this offline milestone |
+
+## Compare by task
+
+Run the same tasks in both applications with a mouse, then with a trackpad. Use a two-part plate, a single tall part and a complex mechanical assembly. Start with the same nozzle, bed and filament. Try a compact Mac window and a large display. Record the first place someone looks, actions taken, errors, unexpected camera changes and whether they needed guidance. Verify the resulting settings and paths as well as control placement.
+
+| Task | First place to look in Engineering Slicer | What still needs proof or work |
+|---|---|---|
+| Open and inspect a plate | Prepare, with a whole-bed view and the active model name under the bed | Finder open and drop, recent files, view cube, shortcuts and multi-plate behavior |
+| Confirm the machine | Printer, plate and nozzle at upper left, then Project Filaments | A realistic printer and plate selector, compatible presets, modified values and conflict feedback. The current nozzle and material readouts describe the loaded job. |
+| Change layer height or seam | Process → Global → Quality | Editable numeric fields, preset picking, setting search, help and resets |
+| Add walls and change infill | Strength → Wall loops and Sparse infill density | Verify scope and units after a preset change and reopen |
+| Change speeds, supports and adhesion | Speed, Support and Others | Expand speed and support groups, verify advanced visibility. Speed currently exposes a limit and Support exposes a switch. |
+| Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |
+| Arrange and resize | Toolbar over the bed, then object settings | Familiar transform handles, selection shortcuts, keyboard nudges, toolbar icons and multi-select. Test moving, copying, arranging, rotating, scaling, laying flat and cutting. |
+| Inspect a slice | Slice plate at upper right, Preview tab, Slicing Result and line-type colors on the right | Verify camera gestures, color and time breakdowns, layer-range handles, travel and seam visibility. Test bottom, top and one interior layer. |
+| Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
+| Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
+| Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |
+
+## Evidence and exit decision
+
+The [native scene test](studio_workspace_checks.blood) checks navigation, process categories, object access and slider input at several widths. The [public acceptance runner](validation/everyday218/README.md) verifies the review program and intervening edits. Neither proves a human found the controls naturally.
+
+For each walkthrough, keep the reference version, fixture, display size, input device, first unexpected action, affected control, correction and repeat result. Keep personal screenshots and projects private. Treat any lost edit, incorrect scope, accidental action or misleading export state as a blocker. Fix repeated search or relearning in the ordinary path before treating this gate as passed. Ask the user to evaluate a runnable milestone before making deliberate changes to the layout. The user walkthrough is still open.

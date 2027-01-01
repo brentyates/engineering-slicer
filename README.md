@@ -4,7 +4,7 @@ A native macOS slicer written in [Blood](https://github.com/anomalyco/blood). Pr
 
 **Experimental and offline.** The first target is the Bambu Lab X1 Carbon with a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. No physical print has been qualified. A successful archive check verifies file consistency and specific motion constraints. It cannot confirm fit, adhesion, strength or safe operation on a particular printer.
 
-[Project roadmap](ROADMAP.md) · [Next four changes](ROADMAP.md#next-four-changes) · [Acceptance corpus](ROADMAP.md#acceptance-corpus)
+[Familiar controls](FAMILIARITY.md) · [Project roadmap](ROADMAP.md) · [Next four changes](ROADMAP.md#next-four-changes) · [Acceptance corpus](ROADMAP.md#acceptance-corpus)
 
 ## Start on Apple Silicon
 
@@ -30,10 +30,12 @@ If preflight rejects a profile, leave the digest checks enabled. The [Mac build 
 
 ## Try it
 
-1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move XY** switches to a top view for positioning.
+The native workspace defaults to light mode. The [everyday coverage table](FAMILIARITY.md) lists the controls available in each area and the gaps that remain.
+
+1. Open the sample coupon. In Prepare, click a part to select it. Drag to orbit, right-drag to pan and scroll to zoom. **Move** switches to a top view for positioning.
 2. Choose **Objects → Copy + fit**. Select the second copy, choose **Edit part**, set four wall loops and 32.5% infill, then choose **Apply to part**. Either setting can follow the plate independently.
 3. **Slice plate** computes the paths in the background. Orbit or zoom while the footer tracks progress. **Cancel slice** keeps the plate intact. Editing the plate discards the outdated result. Under **Objects**, compare the model mass and choose **Show infill** to inspect the layer with the most sparse fill. Select another part to move the focused view.
-4. Use the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
+4. Use the right slider to choose a layer and the lower slider to step through extrusion moves. The current path is white with a yellow ring at its end. Choose **All** to restore the full layer. [Try it on two rails](validation/preview208/README.md).
 5. Run **Check project**. Continue inspecting layers during replay. **Cancel check** keeps your preview. Returning to Prepare discards the pending review. Review warnings even if the program matches on replay. If offered, **Limit speeds & recheck** is a separate undoable change. **Save project** preserves the editable plate. Export decisions stay in the window.
 
 ## Protect your work
@@ -42,13 +44,13 @@ Use **History** to review both human and AI edits and restore an earlier step. M
 
 ## Prepare several parts
 
-In Prepare, use **Transform** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
+In Prepare, use **Scale** for exact sizing, up axis, quarter turns and XY center. Select one final dimension in mm or a percentage to scale uniformly. **Objects → Clone** finds space near a part. **Grid** makes a spaced array and includes the original. **Copy + fit** duplicates and automatically rearranges the plate. Alignment and spacing controls apply to all parts. Each operation takes one undo step.
 
-In Prepare, select a part and choose **Lay on face / Rotate** on the right. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. For an exact turn, select X, Y or Z, enter signed degrees and choose **Rotate**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
+In Prepare, select a part and choose **Rotate / Lay on face** above the plate. Click a face in the viewport or choose a plane by estimated contact area. The amber highlight shows visible contact patches. Check the proposed dimensions and choose **Lay flat**. For an exact turn, select X, Y or Z, enter signed degrees and choose **Rotate**. Inspect the first layer after slicing. A rotation can leave very little on the bed.
 
 Both commands keep the XY center and create an independent mesh for that copy. Scale and per-part process overrides stay in place. Future axis and rotation controls refer to the new mesh. Undo restores the previous mesh and links. [Reproduce the angled rail](validation/face213/README.md).
 
-In Prepare, select a part and choose **Horizontal cut**. Enter the height above the bed and choose **Lower**, **Upper** or **Both**. Red marks material to remove. With both pieces kept, green marks the lower piece and blue marks the upper. The lower stays in place and the upper moves to a free spot on the plate.
+In Prepare, select a part and choose **Cut**. Enter the height above the bed and choose **Lower**, **Upper** or **Both**. Red marks material to remove. With both pieces kept, green marks the lower piece and blue marks the upper. The lower stays in place and the upper moves to a free spot on the plate.
 
 **Check cut** slices a copy. **Compare flips** tries each way the selected pieces can sit on the bed. Choose a row and use **Preview placement** to inspect it. Review the dimensions, bed faces and warnings. **Apply cut** changes only the selected copy. Slice and check the new plate. One Undo restores the original. [Try the split rail](validation/split217/README.md).
 
@@ -60,15 +62,15 @@ Use **+ Add** to import several models and arrange the whole plate in one step. 
 
 On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift inside limits** moves the group together when a translation can clear the estimated boundaries. Check brims, supports and actual moves after slicing.
 
-**More → First layer** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary X1C plates with a 0.20 mm first layer. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
+**Others → Bed adhesion** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary X1C plates with a 0.20 mm first layer. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
 
 If Preview flags a skipped top cut, choose **Inspect tip**. The pink line shows the skipped section over the last deposited layer. **Try nearby angles** screens 36 rotations of the selected part. Choose **Check** to slice a separate copy and review the result. Inspect edge gaps, openings and isolated walls before applying any change. **Apply** uses one undo step. Slice and check again. [Try the wedge example](validation/tip214/WEDGE.md).
 
-Choose **Process → Compare layer heights** to see estimated time, material and the largest part height error for 0.16, 0.20 and 0.24 mm. The first layer stays at 0.20 mm. Shell counts stay fixed, so skin thickness changes. **Apply** changes the height in one undo step. Slice again and check the project before exporting. [Try the rail comparison](LIVE.md#compare-layer-heights).
+Choose **Quality → Compare layer heights** to see estimated time, material and the largest part height error for 0.16, 0.20 and 0.24 mm. The first layer stays at 0.20 mm. Shell counts stay fixed, so skin thickness changes. **Apply** changes the height in one undo step. Slice again and check the project before exporting. [Try the rail comparison](LIVE.md#compare-layer-heights).
 
-Use **Process → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
+Use **Strength → Compare plate settings** to try wall count, infill or supports on the current plate. Review both estimates and warnings. **Keep current** dismisses the result. **Apply trial** makes one undoable edit and requires a new slice and project check. The [offline example](LIVE.md#compare-process-settings) also works through CLI and MCP.
 
-Use **Process** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
+Use **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. Presets cover layer height, walls, infill, pattern, top and bottom layers and support. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
 In Preview, choose **Only part** and **Solo** to isolate a feature, then **Show all** to restore the paths. **Single** shows only the selected layer. **Start here** sets the bottom of the visible stack. **Stack** restores the full range. Use ↑ and ↓ for layers, Shift with ↑ or ↓ to find the next visible feature, and ← and → for individual moves. Filters affect the drawing. The exported program always includes the full plate.
 
