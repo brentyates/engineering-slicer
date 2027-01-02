@@ -243,9 +243,19 @@ Pass the reviewed `source_sha256` and a comma-separated list of distinct availab
 
 List with `studio-parts` or MCP `studio_parts`. Read each nullable `items[].strength` by source plate and object ID. In this listing, `walls: 0` and `infill_percent: -1` are absent or unavailable. Check `walls_problem` and `infill_problem`. Explicit zero infill is valid. Per-volume changes cannot be applied across an entire object.
 
-Supply the listed `source_sha256` with `--studio-objects walls`, `infill` or `both` (MCP string `studio_objects`). This selection is independent of global `studio_settings`. It works with one item, one plate or all plates, including refit. Missing fields inherit. A selection with no matching changes, a stale digest or a problem on any requested field fails before publication. Check `selected_object_settings` and `applied_objects`. Each changed instance has a source plate, one-based destination part, object ID and nullable applied values. Recheck the output before export.
+Inspect `items[].strength.speeds` for Studio object overrides. Each entry gives a known Studio `source`, part control `key`, canonical decimal `value` in mm/s and `problem`. A rejected field has an empty value. Missing entries carry no override. Volume settings, duplicates, relative values and unsupported speeds cannot become part speeds. See the [limits and review controls](README.md#review-studio-object-settings).
 
-For live control inspect `objects[].studio_strength` and `objects[].process` after the user opens the project. Send `studio-objects` with value `walls`, `infill` or `both` in Prepare using the current target and revision. The edit covers only the active plate and has one Undo. Locked changes and conflicting custom values block the batch. To change one instance, select it and use `object-process` with the reviewed value. Inspect again between actions. Only applied overrides survive a save and reopen.
+| `--studio-objects` or MCP `studio_objects` | Fields requested |
+|---|---|
+| `walls`, `infill` | Wall count or sparse infill density |
+| `both` | Wall count and sparse infill density |
+| `outer-speed`, `inner-speed`, `sparse-speed` | One corresponding part speed |
+| `speeds` | All three part speeds |
+| `all` | All five object fields |
+
+Supply the listed `source_sha256` with the chosen mode. This selection is independent of global `studio_settings`. It works with one item, one plate or all plates, including refit. Missing fields inherit. A selection with no matching changes, a stale digest or a problem on any requested field fails before publication. Check `selected_object_settings` and `applied_objects`. Each changed instance has a source plate, one-based destination part, object ID, nullable strength values and a `speeds` list of the fields actually copied. Recheck the output before export.
+
+For live control inspect `objects[].studio_strength` and `objects[].process` after the user opens the project. Read `objects[].studio_strength.speeds` and send `studio-objects` with one mode from the table in Prepare using the current target and revision. The edit covers only the active plate and has one Undo. Locked changes and conflicting custom values block the batch. To change one instance, select it and use `object-process` with the reviewed value. Inspect again between actions. Only applied overrides survive a save and reopen.
 
 ### When a Studio archive needs a choice
 
@@ -706,7 +716,7 @@ Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_
 
 ## Set speeds on a part
 
-Select one unlocked copy on a standard single-spool X1C SuperTack PLA plate. Inspect `objects[].process` for `outer_mm_s`, `inner_mm_s` and `sparse_mm_s` with the corresponding `custom_outer`, `custom_inner` and `custom_sparse` flags. The summary counts copies with any explicit speed in `speed_overrides`. An explicit match with Global is still an override. The same limits apply as for height ranges.
+Select one unlocked copy on a standard single-spool X1C SuperTack PLA plate. Inspect `objects[].process` for `outer_mm_s`, `inner_mm_s` and `sparse_mm_s` with the corresponding `custom_outer`, `custom_inner` and `custom_sparse` flags. The `inspect` response counts copies with any explicit speed in `speed_overrides`. An explicit match with Global is still an override. The same limits apply as for height ranges.
 
 Send `object-process` with `outer-speed=24,inner-speed=34,sparse-speed=44`, then `height-range` with `4-8:outer-speed=20.5`. Slice again. With the current target and revision send `object-speed` with `inner` and inspect `speed_detail`. Expect `speed_source` to be `object`. A range overriding only the outer wall leaves the inner wall under part control. For `range-speed` with `1,outer` expect `height-range` and a part target in `object_mm_s` of 24. A zero `object_mm_s` means no explicit part target for this move. See the [CLI example](README.md#change-speed-on-one-copy).
 

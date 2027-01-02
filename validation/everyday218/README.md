@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 388 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 389 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v136`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seventy-one fixture cases. With `--headless`, thirty-seven additional cases run for a total of 109.
+The runner reports one JSON record with corpus version `everyday218/v137`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seventy-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 110.
 
 | Case | Pass condition |
 |---|---|
+| [Studio object speeds](studio_speeds.blood) | Case 110 checks linked instances on two plates, volume conflicts, CLI and MCP agreement, feed commands and seven Preview selections. |
 | [Part and range speeds](object_speeds.blood) | Case 109 compares three 400-layer programs, checks per-feature ownership in Preview and recovers both prior programs with undo. |
 | [Height range speeds](range_speeds.blood) | Case 108 checks both posts under two cooling settings and follows three speed overrides into Preview. |
 | [Support above a shelf](bottom_support.blood) | Case 107 reads both interface stacks and checks the bottom gap, live navigation and three undos. |
@@ -106,6 +107,16 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Transfer Studio object speeds
+
+[Case 110](studio_speeds.blood) adds object metadata to the centimeter-based Studio fixture. The two rotated copies of object 7 on plate 2 and its original on plate 5 specify outer, inner and sparse targets of 12.5, 16 and 18 mm/s. Object 8 on plate 2 requests only an outer wall target of 14 mm/s. The first conversion includes a conflicting volume setting and must leave no workspace. The corrected source must reject the earlier digest.
+
+List the corrected file with `studio-parts`. Inspect `items[].strength.speeds` and use the resulting `source_sha256` with `--all-plates true --studio-objects speeds`. Compare the resulting workspace with offline MCP and check both tabs against separate project imports. The plate 2 project must also match manual edits on a geometry-only conversion byte for byte.
+
+Read `cases[109].studio_speeds`. The archive reader pairs 3,701 deposits by part, layer, role, XY, extrusion and arc parameters. Expect unchanged first-layer feeds on all 274 deposits. The linked copies use F750 on 232 outer wall moves, F960 on 224 inner wall moves and F1080 on 572 sparse infill moves. The bridge uses F840 for 76 outer wall moves. Shared cooling can change other feeds.
+
+Reopen the workspace and run **Slice all**. Verify both program hashes. In Preview use `object-speed` for each applied field. Expect moves 237, 233 and 53 on the first post, 125, 121 and 32 on the second, then 5 on the bridge. Confirm the second tab retains its checked program.
 
 ## Check speed overrides on one copy
 
@@ -1299,7 +1310,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 109 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 110 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

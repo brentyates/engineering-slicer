@@ -720,13 +720,16 @@ jq '{process: .settings.process, process_changes}' review.json
 
 ## Review Studio object settings
 
-Open a Studio 3MF, then go to **Prepare → Process → Objects** and select a part. When the source specifies a wall count or sparse infill density, the green panel shows the Studio plate and object number. Opening the file alone keeps the new plate defaults.
+Open a Studio 3MF, then go to **Prepare → Process → Objects** and select a part. When the source specifies wall loops, sparse infill density or a supported part speed, the green panel shows the Studio plate and object number. Opening the file alone keeps the new plate defaults.
 
 - **Use on part** copies one value to the selected instance. This lets two copies of the same mesh use different settings.
-- **Apply Studio settings** copies both available fields across the active plate in one undo step. Review any locks or conflicting overrides first. An explicit 0% means no sparse infill. Missing fields inherit the plate settings.
+- **Apply Studio settings** copies wall loops and infill density across the active plate in one undo step. Review any locks or conflicting overrides first. An explicit 0% means no sparse infill. Missing fields inherit the plate settings.
+- **Apply Studio speeds** copies outer wall, inner wall and sparse infill speeds across the active plate. If one copy already has a different explicit speed, review it first. **Replace** changes that single speed on the selected copy.
 - **Slice plate** to inspect the result. Saving retains the applied overrides. Reopen the original Studio file to see the suggestions again.
 
-The [importer](studio_strength.blood) accepts 1–16 wall loops and 0–100% sparse infill at the object level. Duplicate, invalid and per-volume values carry a reason. They block a batch that requests that field. Other valid fields remain available individually. [CLI, MCP and live control](LIVE.md#select-studio-object-values) can review and apply the same settings.
+To check a transfer, select the copy in **Preview → Objects** and choose **Show outer wall speed**. Compare the part target with the commanded feed. Layer 1 keeps its own settings. Height ranges, flow limits, overhangs and cooling can change the result. The [linked posts example](validation/everyday218/README.md#transfer-studio-object-speeds) compares two plates with and without the imported speeds.
+
+The [importer](studio_strength.blood) accepts 1–16 wall loops and 0–100% sparse infill at the object level. [Speed import](studio_object_speeds.blood) accepts absolute values in mm/s with up to three decimal places on a standard single-spool X1C SuperTack PLA plate. Limits are 5–200 for outer walls, 5–300 for inner walls and 5–270 for sparse infill. Percentages and Auto need manual review. Duplicate, invalid and per-volume values carry a reason. They block a batch that requests that field. Other valid fields remain available individually. [CLI, MCP and live control](LIVE.md#select-studio-object-values) can review and apply the same settings.
 
 ## Open all Studio plates
 

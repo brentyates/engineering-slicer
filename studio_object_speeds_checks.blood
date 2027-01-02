@@ -1,0 +1,166 @@
+namespace engineering_slicer
+
+fn studio_rates_fixture(conflict:bool=false) -> Vec<u8> fails {zip.Error} {
+    let source=zip.Archive.from_bytes(strength_fixture()?)?
+    let target=zip.Archive.new()
+    for name in ["3D/3dmodel.model","Metadata/project_settings.config"] {
+        target.put(name,source.bytes(name,zip.Options.default())?,.Deflated)?
+    }
+    let xml=std.text.from_utf8(source.bytes("Metadata/model_settings.config",zip.Options.default())?) ?? ""
+    xml=xml.replace(r#"value="Shoe"/>"#,r#"value="Shoe"/><metadata key="outer_wall_speed" value="21.125"/><metadata key="inner_wall_speed" value="30"/><metadata key="sparse_infill_speed" value="42"/>"#)
+    xml=xml.replace(r#"value="Anchor"/>"#,r#"value="Anchor"/><metadata key="outer_wall_speed" value="45"/>"#)
+    if conflict {
+        xml=xml.replace(r#"<part id="1" subtype="normal_part"/>"#,r#"<part id="1" subtype="normal_part"><metadata key="inner_wall_speed" value="99999-private"/></part>"#)
+    }
+    target.put("Metadata/model_settings.config",xml,.Deflated)?
+    target.to_bytes()
+}
+
+test "Studio object speeds keep problems local and do not expose arbitrary values" {
+    for raw in ["","-3","4.99","200.001","3e1","30%","auto","0","11.1234","[25,30]","private-value"] {
+        let s=StudioObjectStrength{}
+        read_studio_strength(mut s,"outer_wall_speed",raw,false)
+        assert strength_present(s) && s.speeds.len()==1 && s.speeds[0].value.is_empty()
+        assert s.speeds[0].problem.contains("200") && !std.json.encode(s).contains("private")
+    }
+    for first in [true,false] {
+        let s=StudioObjectStrength{}
+        read_studio_strength(mut s,"sparse_infill_speed","270",first)
+        read_studio_strength(mut s,"sparse_infill_speed","100",!first)
+        read_studio_strength(mut s,"inner_wall_speed","300",false)
+        read_studio_strength(mut s,"inner_wall_speed","300",false)
+        read_studio_strength(mut s,"outer_wall_speed","5.005",false)
+        assert s.speeds.len()==3 && s.speeds[0].problem.contains("Volume") && s.speeds[0].value.is_empty()
+        assert s.speeds[1].problem.contains("Duplicate") && s.speeds[1].value.is_empty()
+        assert s.speeds[2].value=="5.005" && s.speeds[2].problem.is_empty()
+    }
+}
+
+test "Studio object speeds adopt independently of global process and legacy strength modes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-rates")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bytes=studio_rates_fixture()?
+        let src=std.path.join(tmp.path(),"source.3mf")
+        std.sys.Fs.write_atomic(src,bytes)?
+        let listing=parts_command(arguments(["studio-parts","source.3mf"])?,tmp.path())?
+        let .Some(first)=listing.items[0].strength else {assert false;return}
+        assert first.speeds.len()==3 && listing.applied_objects.is_empty()
+        for mode in ["all","speeds","both","inner-speed","outer-speed","sparse-speed"] {
+            let name="$mode.esplates"
+            let o=arguments(["studio-parts","source.3mf","--all-plates","true","--refit","true","--source-sha256",
+                listing.source_sha256.clone(),"--studio-settings","outer-speed","--studio-objects",mode.clone(),"-o",name.clone()])?
+            let report=parts_command(o,tmp.path())?
+            let changed=if mode=="inner-speed" || mode=="sparse-speed" {4u64} else {5u64}
+            assert report.applied_objects.len()==changed && report.selected_object_settings==mode
+            let data=decode_plates(std.sys.Fs.read(std.path.join(tmp.path(),name))?)?
+            assert data.desks.len()==2
+            for d in data.desks {
+                assert d.job.outer_speed==84.0
+                for i in 0..d.board.items.len() {
+                    let p=instance_process(d,i)
+                    let many=mode=="all" || mode=="speeds"
+                    assert p.custom_outer==(many || mode=="outer-speed")
+                    assert p.custom_inner==(i!=3 && (many || mode=="inner-speed"))
+                    assert p.custom_sparse==(i!=3 && (many || mode=="sparse-speed"))
+                    assert p.custom_infill==(mode=="all" || mode=="both")
+                    assert p.outer_mm_s==if !p.custom_outer {84.0} else if i==3 {45.0} else {21.125}
+                    if p.custom_inner {assert p.inner_mm_s==30.0}
+                    if p.custom_sparse {assert p.sparse_mm_s==42.0}
+                }
+            }
+        }
+        assert std.sys.Fs.read(src)?==bytes
+    }
+}
+
+test "Studio object speeds reject mixed volume scope atomically and allow unaffected fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let raw=studio_rates_fixture(true)?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        assert !std.json.encode(index).contains("99999-private")
+        let s=Workbench{page:2,d:studio_plate(archive,index,4)?}
+        let before=input_identity(s.d)
+        assert studio_object_plan(s.d,"speeds").problem.contains("Volume")
+        for mode in ["inner-speed","speeds","all"] {
+            assert !move_fixture(mut s,"studio-objects",mode)? && input_identity(s.d)==before && s.d.undo.is_empty()
+        }
+        assert move_fixture(mut s,"studio-objects","outer-speed")? && override_count(s.d,"outer-speed")==4
+        assert move_fixture(mut s,"studio-objects","sparse-speed")? && override_count(s.d,"speed-limit")==3
+        assert override_count(s.d,"inner-speed")==0 && override_count(s.d,"walls")==0
+    }
+}
+
+test "Studio object speeds guard live revisions pause locks and existing overrides across linked plates" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("studio-speed-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src=std.path.join(tmp.path(),"speeds.3mf")
+        std.sys.Fs.write_atomic(src,studio_rates_fixture()?)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[src.clone()],"open",true) && finish_test_trial(mut s)
+        window_command(mut s,LiveAction{action:"studio-all"})
+        assert finish_test_trial(mut s) && plate_count(s)==2
+        let before=input_identity(s.d)
+        assert override_count(s.d,"speeds")==0 && inspect_live(s,1).contains("21.125")
+        let a=parse_live_step(std.json.Value.parse(r#"{"action":"studio-objects","value":"all"}"#)?,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,a,true)?
+        s.connected=true
+        assert desktop_action(mut s,a,true)? && s.d.undo.len()==1
+        assert override_count(s.d,"speeds")==4 && override_count(s.d,"walls")==3
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert !desktop_action(mut s,a,true)? && input_identity(s.d)==before
+        assert move_fixture(mut s,"select","2")? && move_fixture(mut s,"object-lock","on:2")?
+        assert !move_fixture(mut s,"studio-objects","speeds")? && override_count(s.d,"speeds")==0
+        assert move_fixture(mut s,"undo")? && move_fixture(mut s,"select","1")? && move_fixture(mut s,"object-process","inner-speed=25")?
+        let prior=input_identity(s.d)
+        assert !move_fixture(mut s,"studio-objects","all")? && input_identity(s.d)==prior
+        assert move_fixture(mut s,"studio-objects","outer-speed")? && instance_process(s.d,0).inner_mm_s==25.0
+        assert move_fixture(mut s,"plate-select","2")? && override_count(s.d,"speeds")==0
+        assert move_fixture(mut s,"studio-objects","speeds")? && instance_process(s.d,0).inner_mm_s==30.0
+    }
+}
+
+test "Studio object speeds light sidebar can take one field then the remaining plate without replacing linked copies" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let raw=studio_rates_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{page:2,d:studio_plate(archive,index,4)?}
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1389,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("settings").child("studio-strength")
+            for stage in 0..2u64 {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if stage==0 {root.child("from-outer-speed").child("take-object-process-outer-speed=21.125")}
+                    else {root.child("batch-studio-objects-speeds")}
+                let .Some(first)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..160u64 {
+                    if scene.rect_of(id) is .Some(button) && button.y+button.h<height-60.0 {break}
+                    scene.input(mut s,.Wheel{x:first.x+4.0,y:height-170.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=0.0 && button.x+button.w<=366.0 && button.y>=50.0 && button.y+button.h<height-40.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert s.d.undo.len()==stage+1 && s.d.board.items[0].object_speeds.outer==21125 && s.d.board.assets.len()==3
+                assert s.d.board.items[0].source==s.d.board.items[1].source
+                assert override_count(s.d,"outer-speed")==if stage==0 {1u64} else {4u64}
+                assert override_count(s.d,"inner-speed")==if stage==0 {0u64} else {3u64}
+            }
+            assert move_fixture(mut s,"undo")? && override_count(s.d,"outer-speed")==1 && override_count(s.d,"inner-speed")==0
+        }
+    }
+}

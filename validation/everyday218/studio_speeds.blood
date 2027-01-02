@@ -1,0 +1,151 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct StudioSpeedRun {
+    source_sha256:str="",workspace_sha256:str="",baseline_sha256:str="",second_sha256:str=""
+    applied:u64=0,outer:u64=0,inner:u64=0,sparse:u64=0,bridge:u64=0,first_layer:u64=0
+    matched_manual:bool=false,matched_mcp:bool=false,volume_rejected:bool=false,preview_moves:Vec<u64>=[]
+}
+
+fn studio_speed_fixture(volume:bool=false) -> Vec<u8> fails {zip.Error} {
+    let source=zip.Archive.from_bytes(studio_fixture()?)?
+    let out=zip.Archive.new()
+    for entry in ["[Content_Types].xml","_rels/.rels","3D/3dmodel.model"] {
+        out.put(entry,source.bytes(entry,zip.Options.default())?,.Deflated)?
+    }
+    let xml=std.text.from_utf8(source.bytes("Metadata/model_settings.config",zip.Options.default())?) ?? ""
+    xml=xml.replace(r#"<object id="7">"#,r#"<object id="7"><metadata key="outer_wall_speed" value="12.5"/><metadata key="inner_wall_speed" value="16"/><metadata key="sparse_infill_speed" value="18"/>"#)
+    xml=xml.replace(r#"<object id="8">"#,r#"<object id="8"><metadata key="outer_wall_speed" value="14"/>"#)
+    if volume {
+        xml=xml.replace(r#"<part id="8" subtype="normal_part"/>"#,r#"<part id="8" subtype="normal_part"><metadata key="inner_wall_speed" value="27"/></part>"#)
+    }
+    out.put("Metadata/model_settings.config",xml,.Deflated)?
+    out.to_bytes()
+}
+
+fn check_studio_feeds(a:Vec<BandMove>,b:Vec<BandMove>,mut report:StudioSpeedRun) -> bool {
+    if a.len()!=3701 || a.len()!=b.len() {return false}
+    for i in 0..a.len() {
+        let m=b[i]
+        if !same_deposit(a[i],m) {return false}
+        if m.layer==1 {
+            if a[i].feed!=m.feed {return false}
+            report.first_layer+=1
+        } else if m.part==31 {
+            if m.role=="Outer wall" {
+                if m.feed!=840.0 {return false}
+                report.bridge+=1
+            }
+        } else if m.role=="Outer wall" {
+            if m.feed!=750.0 {return false}
+            report.outer+=1
+        } else if m.role=="Inner wall" {
+            if m.feed!=960.0 {return false}
+            report.inner+=1
+        } else if m.role=="Sparse infill" {
+            if m.feed!=1080.0 {return false}
+            report.sparse+=1
+        }
+    }
+    report.outer==232 && report.inner==224 && report.sparse==572 && report.bridge==76 && report.first_layer==274
+}
+
+fn studio_speeds_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"studio-speeds")
+    std.sys.Fs.create_dir(dir)?
+    let src="$dir/Source.3mf"
+    let workspace="$dir/Speeds.esplates"
+    outcome.reason="Volume overrides on the bridge should block the entire workspace before publishing."
+    std.sys.Fs.write_atomic(src,studio_speed_fixture(true)?)?
+    let bad=run(app,["studio-parts",src.clone()])?
+    let old=text(bad.value,"source_sha256")
+    if !ready(bad) || old.len()!=64 || !bad.value.encode().contains("Volume speed") {return}
+    let blocked=run(app,["studio-parts",src.clone(),"--all-plates","true","--source-sha256",old.clone(),"--studio-objects","speeds","-o",workspace.clone()])?
+    if blocked.code==0 || blocked.code>=254 || std.sys.Fs.exists(workspace)? {return}
+    let raw=studio_speed_fixture()?
+    std.sys.Fs.write_atomic(src,raw)?
+    outcome.reason="A stale source digest must not authorize the new settings."
+    let stale=run(app,["studio-parts",src.clone(),"--all-plates","true","--source-sha256",old,"--studio-objects","speeds","-o",workspace.clone()])?
+    if stale.code==0 || stale.code>=254 || std.sys.Fs.exists(workspace)? {return}
+    let listed=run(app,["studio-parts",src.clone()])?
+    let digest=text(listed.value,"source_sha256")
+    if !ready(listed) || digest.len()!=64 || field(listed.value,"applied_objects").len()!=0 {return}
+    let report=StudioSpeedRun{source_sha256:digest.clone(),volume_rejected:true}
+    outcome.reason="CLI and MCP should produce the same workspace for all four instances."
+    let cli=run(app,["studio-parts",src.clone(),"--all-plates","true","--source-sha256",digest.clone(),"--studio-objects","speeds","-o",workspace.clone()])?
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"Source.3mf","all_plates":true,"source_sha256":HASH,"studio_objects":"speeds","output":"Remote.esplates"}}}"#.replace("HASH",std.json.encode(digest))
+    let remote=plate_tool(app,dir,request)?
+    let edits=field(cli.value,"applied_objects")
+    if !ready(cli) || !yes(cli.value,"saved") || edits.len()!=4 || field(remote,"applied_objects").encode()!=edits.encode() ||
+        std.sys.Fs.read(workspace)?!=std.sys.Fs.read("$dir/Remote.esplates")? || std.sys.Fs.read(src)?!=raw {return}
+    for i in 0..4u64 {
+        let row=edits.at(i) ?? .Null
+        let n=if i==2 {1u64} else {3u64}
+        let plate=if i==3 {5u64} else {2u64}
+        if field(row,"speeds").len()!=n || count(row,"source_plate")!=plate {return}
+    }
+    report.applied=edits.len()
+    report.matched_mcp=true
+    report.workspace_sha256=text(cli.value,"saved_sha256")
+    outcome.reason="Each tab must reproduce an independently converted project."
+    let check=run(app,["check-workspace",workspace.clone()])?
+    if !ready(check) || !yes(check.value,"passed") || count(check.value,"checked")!=2 {return}
+    for plate in ["2","5","base"] {
+        let id=if plate=="5" {"5"} else {"2"}
+        let path="$dir/$plate.3mf"
+        let args:Vec<str>=["studio-parts",src.clone(),"--source-plate",id.clone(),"--whole-plate","true","--source-sha256",digest.clone(),"-o",path.clone()]
+        if plate!="base" {args.push("--studio-objects");args.push("speeds")}
+        if !ready(run(app,move args)?) {return}
+        let c=run(app,["check-project",path,"--plate","supertack"])?
+        if !ready(c) || !exact(c.value) {return}
+        if plate=="5" {report.second_sha256=text(c.value,"program_sha256")}
+        if plate!="base" && !matches_plate(check.value,if id=="2" {1u64} else {2u64},c.value) {return}
+    }
+    outcome.reason="Manual object settings should reproduce the conversion byte for byte."
+    let steps=r#"[{"action":"object-process","value":"outer-speed=12.5,inner-speed=16,sparse-speed=18"},{"action":"select","value":"2"},{"action":"object-process","value":"outer-speed=12.5,inner-speed=16,sparse-speed=18"},{"action":"select","value":"3"},{"action":"object-process","value":"outer-speed=14"}]"#
+    if !ready(run(app,["export","$dir/base.3mf","--plate-actions",steps,"-o","$dir/manual.3mf"])?) ||
+        std.sys.Fs.read("$dir/manual.3mf")?!=std.sys.Fs.read("$dir/2.3mf")? {return}
+    report.matched_manual=true
+    let control=Case{name:"Original Studio geometry"}
+    checked(app,"$dir/base.3mf","$dir/base.gcode.3mf",mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    report.baseline_sha256=control.program_sha256.clone()
+    checked(app,"$dir/2.3mf","$dir/2.gcode.3mf",mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Compare actual feed commands for both linked posts and the bridge."
+    if !check_studio_feeds(band_moves("$dir/base.gcode.3mf",true)?,band_moves("$dir/2.gcode.3mf",true)?,mut report) {return}
+    outcome.studio_speeds=.Some(move report)
+    if native {spawn_native(app,mut outcome,workspace,"studio-speeds")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_studio_speeds(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.studio_speeds.clone() else {return}
+    outcome.reason="Reopen the converted workspace and reproduce both checked programs."
+    if count(initial,"parts")!=3 || count(edit(peer,initial,"inspect","1"),"speed_overrides")!=3 {return}
+    let current=slice_workspace(peer,initial,0,mut outcome)
+    if !yes(current,"ok") || text(current,"program_sha256")!=outcome.program_sha256 ||
+        text(slice_row(current,2),"program_sha256")!=report.second_sha256 {return}
+    outcome.reason="Locate the imported speeds on both copies and the bridge after reopening."
+    for part in ["1","2","3"] {
+        current=edit(peer,current,"select",part)
+        if !yes(current,"ok") {return}
+        for role in ["outer","inner","sparse"] {
+            if part=="3" && role!="outer" {continue}
+            let rate=if part=="3" {14.0f64} else if role=="outer" {12.5} else if role=="inner" {16.0} else {18.0}
+            current=edit(peer,current,"object-speed",role)
+            let detail=field(edit(peer,current,"inspect","1"),"speed_detail")
+            if !yes(current,"checked_export_available") || count(detail,"part")!=(std.num.parse_u64(part) ?? 0) ||
+                text(detail,"speed_source")!="object" || measure(detail,"target_mm_s")!=rate || measure(detail,"command_mm_s")!=rate {return}
+            report.preview_moves.push(count(detail,"deposit"))
+        }
+    }
+    current=edit(peer,current,"plate-select","2")
+    if !yes(current,"checked_export_available") || count(edit(peer,current,"inspect","1"),"speed_overrides")!=1 || text(current,"program_sha256")!=report.second_sha256 {return}
+    outcome.studio_speeds=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}
