@@ -190,6 +190,16 @@ On ordinary SuperTack plates, **Flip part** turns the selected part over and ret
 
 Open **Prior findings** to see the earlier report. Historical entries cannot select paths or approve export. A missing reading may mean the relevant feature disappeared. For example, switching off support removes the paths needed to measure support gaps. The comparison lasts only in the current document session.
 
+### Compare a flip on a second plate
+
+1. In **Preview → Slicing Result → Isolated walls**, choose **Show** and then **Try flip on new plate**. You can also start in **Prepare → Objects**. **Try all** flips linked copies together when they share the same up axis.
+2. Choose **Slice selected**. The two plates are already marked. Results keeps the total for printing both, then shows the difference for the higher numbered plate compared with the lower one. Each tab retains its own warnings and export status.
+3. Switch between the tabs to inspect the first layer, support and remaining warnings. To drop the trial before editing it or saving the workspace, use **Manage plates → Undo plate change**. To keep both, save the workspace. To keep just the trial as a separate project, select it and use **Save plate as 3MF…**.
+
+On [Step](examples/step.obj) with Z up and Gyroid, the [checked example](validation/everyday218/README.md#compare-a-flipped-step) changes the longest isolated wall from 13.11 mm to 4.06 mm. The new longest span is on a different layer. Both plates still have a warning. This measurement alone cannot predict sag.
+
+To compare any two plates, mark them with **+** under **Results**. Reopened workspaces need a fresh slice. Differences require complete checked estimates. Wall lengths appear only when both checks measured them.
+
 ## Object shortcuts in Prepare
 
 Right-click or Control-click a part on the plate or its name under **Process → Objects**. The menu opens at the pointer. Choose an action there, or use the arrow keys and Return. Escape or a click outside closes the menu. Drag with the right button to pan as usual.

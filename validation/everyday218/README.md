@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 318 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 319 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v80`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-six fixture cases. With `--headless`, twenty-seven additional cases run for a total of 74.
+The runner reports one JSON record with corpus version `everyday218/v81`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-seven fixture cases. With `--headless`, twenty-seven additional cases run for a total of 75.
 
 | Case | Pass condition |
 |---|---|
+| [Compare a flipped Step](flip.blood) | Keep two exact programs and both warnings, verify the estimated differences through CLI and MCP and undo the trial at the original deposit. |
 | [Assemble three tabs](assemble.blood) | Verify independent inputs and programs, byte-identical CLI and MCP saves, refusal of partial loads, marked plates and one list undo. |
 | [Three fixed infill patterns](lattice.blood) | Verify angles and crossings on the recessed rail, compare MCP and CLI projects, repeat the edits in a private scene and undo to Grid. |
 | [Five-slope ramp](overhang_ramp.blood) | Compare a portable preset to direct and inline MCP exports. Locate the archived low and peak feeds in Preview and undo all five changes. |
@@ -965,9 +966,26 @@ The reader tests both endpoints of each positive sparse extrusion against the ex
 
 With `--headless`, the private document starts on Coupon. An attempted two-file append ending in a missing file must preserve the original target, tab count, clean state and slice input. Adding the two valid files marks only tabs 2 and 3. The original target must no longer authorize edits. Slice all three plates, compare every checked program and undo the entire append in one action. The clean Coupon tab must retain its program.
 
+### Compare a flipped Step
+
+[Case 75](flip.blood) checks two separate 45-layer programs. Read `cases[74].flips`. Reproduce the offline comparison with fresh output names.
+
+```sh
+app=build/engineering-slicer
+"$app" export examples/step.obj --machine x1c --orientation z --plate supertack \
+    --pattern gyroid --limit-flow true --limit-wipes true -o Step.3mf
+"$app" export Step.3mf --plate-actions '[{"action":"flip-object"}]' -o Flipped.3mf
+"$app" assemble-workspace Step.3mf --add Flipped.3mf --active-plate 2 -o Pair.esplates
+"$app" check-workspace Pair.esplates
+```
+
+The longest isolated span drops by just over 9 mm. The estimate increases by about 8 seconds and uses about 0.01 g less PLA. Both orientations still have a warning. Asking MCP for plates 2,1 must produce the same signed differences in tab order.
+
+With `--headless`, reject the trial before focusing the warning. Use live MCP to try a flip from layer 31, deposit 23. The new plate must start unsliced and both tabs must be marked. Reject the stale target. Check both programs and all three differences. One plate undo must restore the original target, cursor, camera, checked program, history counts and clean state.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 74 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 75 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -998,4 +1016,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 74 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 43 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 75 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 44 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.

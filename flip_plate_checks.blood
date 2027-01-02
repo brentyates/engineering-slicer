@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+test "flip plate keeps the original warning, measures both spans and restores the review cursor" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/step.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--pattern","gyroid","--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip"},false)?
+        assert desktop_action(mut s,LiveAction{action:"review-focus",value:"walls"},false)?
+        let before=live_summary(s)
+        assert before.layer==31 && before.deposit==23
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let root=workspace_root()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(b)=scene.rect_of(root.child("work").child("slicing-result").child("finding-walls").child("-plate-flip-")) else {assert false;return}
+        assert b.x>=802.0 && b.x+b.w<=1048.0 && b.y>0.0 && b.y+b.h<=720.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="plate-flip"
+        let a=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,a)
+        assert current_plate(s)==2 && marked_plates(s)==[1u64,2u64] && show_plate_results(s)
+        assert !s.d.preview && s.d.undo.is_empty() && live_summary(s).plate_comparison.is_none()
+        assert desktop_action(mut s,LiveAction{action:"slice-plates-start",value:"1,2",revision:s.revision},true)?
+        assert finish_test_trial(mut s) && s.slice_job.reused==1
+        let report=live_summary(s)
+        let .Some(pair)=report.plate_comparison else {assert false;return}
+        assert pair.first==1 && pair.second==2 && (pair.delta_span_mm ?? 0.0)< -9.0
+        assert pair.delta_grams<0.0 && pair.delta_seconds>0.0
+        for row in report.plates {assert row.checked && row.exact && row.review=="warning"}
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(bar)=scene.rect_of(root.child("plate-comparison").child("walls")) else {assert false;return}
+        assert bar.x>200.0 && bar.x+bar.w<1120.0 && bar.y+bar.h<240.0
+        assert desktop_action(mut s,LiveAction{action:"plate-undo",revision:s.revision},true)?
+        let restored=live_summary(s)
+        assert !s.dirty && !workspace_open(s) && restored.program_sha256==before.program_sha256
+        assert restored.review_focus=="walls" && restored.deposit==23 && restored.layer==31 && review_flip(s)
+    }
+}
+
+test "flip plate turns linked copies only and protects edits on the new plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--machine","x1c",
+            "--plate","supertack","--copies","2","--add","examples/Post.obj"])?)?}
+        s.d.active=1
+        assert rename_object(mut s.d,"Driven rail")? && set_object_process(mut s.d,"walls=4,infill=0")?
+        let old=s.d.plan.parts.clone()
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"plate-flip-linked"}"#)?,s.revision)?
+        assert desktop_action(mut s,step,true)?
+        assert !desktop_action(mut s,step,true)?
+        assert s.d.active==1 && s.d.undo.is_empty() && s.d.serial==0 && can_undo_plate(s)
+        for i in 0..3u64 {
+            let a=old[i]
+            let b=s.d.plan.parts[i]
+            assert b.item.name==a.item.name && b.item.walls==a.item.walls && b.item.density==a.item.density
+            assert b.center_x==a.center_x && b.center_y==a.center_y
+            if i==2 {assert a.axis==b.axis} else {assert b.axis==opposite_axis(a.axis)}
+        }
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=5"},false)?
+        assert !can_undo_plate(s) && !desktop_action(mut s,LiveAction{action:"plate-undo"},false)?
+        assert desktop_action(mut s,LiveAction{action:"plate-select",value:"1"},false)?
+        assert s.d.undo.len()==2 && s.d.plan.parts[1].axis==old[1].axis && !can_undo_plate(s)
+    }
+}
+
+test "flip plate refuses locked, stale, mixed and full requests and restores prior marks" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--machine","x1c",
+            "--plate","supertack","--copies","2"])?)?}
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip",value:"2"},false)?
+        s.group=[1,2]
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip"},false)?
+        s.group.clear()
+        assert desktop_action(mut s,LiveAction{action:"object-lock",value:"on:1"},false)?
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip"},false)?
+        s.d.active=1
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip-linked"},false)?
+        assert !workspace_open(s) && desktop_action(mut s,LiveAction{action:"plate-copy"},false)?
+        s.d.active=1
+        s.plates.rows[0].marked=true
+        assert desktop_action(mut s,LiveAction{action:"plate-flip"},false)?
+        assert marked_plates(s)==[2u64,3u64] && flip_copies(s.d)==0
+        assert !desktop_action(mut s,LiveAction{action:"plate-flip-linked"},false)?
+        assert desktop_action(mut s,LiveAction{action:"plate-undo"},false)?
+        assert current_plate(s)==2 && marked_plates(s)==[1u64] && !s.plates.results
+        for _ in 2..PLATE_LIMIT {assert desktop_action(mut s,LiveAction{action:"plate-copy"},false)?}
+        assert plate_count(s)==PLATE_LIMIT && !desktop_action(mut s,LiveAction{action:"plate-flip"},false)?
+    }
+}
+
+test "flip plate comparison requires two exact estimates and never invents a missing span" {
+    let a=LivePlate{number:2,name:"A",selected:false,changed:false,checked:true,exact:true,parts:1,layers:2,undo:0,redo:0,
+        program_sha256:"a",estimated_seconds:20.0,grams:3.0,longest_span_mm:.Some(1.0)}
+    let b=a.clone()
+    b.number=5
+    b.estimated_seconds=15.0
+    b.grams=4.0
+    b.longest_span_mm=.None
+    let rows:Vec<LivePlate>=[a.clone(),b.clone()]
+    let .Some(p)=plate_pair(rows,[2,5]) else {assert false;return}
+    assert p.delta_span_mm.is_none() && p.delta_seconds== -5.0 && p.delta_grams==1.0
+    assert plate_pair(rows,[2]).is_none() && plate_pair(rows,[2,5,6]).is_none()
+    b.exact=false
+    assert plate_pair([a.clone(),b.clone()],[2,5]).is_none()
+    b.exact=true
+    b.grams=0.0
+    assert plate_pair([a.clone(),b.clone()],[2,5]).is_none()
+}

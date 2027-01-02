@@ -190,6 +190,10 @@ Build 220 uses the same job slot for project checks. After slicing, use `check-s
 
 ### Follow a workspace slice
 
+For [a flip trial](README.md#compare-a-flip-on-a-second-plate), select one part in Prepare, or focus the exact `walls` finding with `review-focus` in Preview. Use `plate-flip` or `plate-flip-linked`. Check the new target and the two numbers in `marked_plates`. Send them as a comma-separated value to `slice-plates-start`. A still-current checked preview can be reused. Before editing the trial or saving, `plate-undo` removes the trial and restores the previous marks.
+
+For exactly two marked plates with checked, exact programs and complete estimates, live state includes `plate_comparison`. Offline `check-workspace` and MCP `check_workspace` use the two requested plates. The `first` and `second` fields follow tab order. Read `delta_seconds` and `delta_grams` as second minus first. `first_span_mm`, `second_span_mm` and `delta_span_mm` describe the longest isolated wall on each plate when both are measured. They may refer to different parts or layers. Missing comparisons are null. Always check each row's review and export fields separately.
+
 To check a subset, send `slice-plates-start` with `value` such as `"3,1"`, a fresh revision and the current target. Use `slice-plates` to wait. Numbers refer to the current one-based tab order, even if an imported tab has a name like “Plate 5”. Duplicate or missing numbers are rejected. A completed run marks the requested rows in Results. `marked_plates` lists the current marks, which can also be changed locally. `plate_number` at the top level still identifies the active tab.
 
 In `slice_job`, `plate_numbers` is the requested list in tab order. `plate_index` counts progress within that list, `plate_count` is its size and `plate_number` is the workspace tab being processed. For example, if tab 1 was reused and 3 needs checking, the job starts on tab 3 at position 2 of 2. The active tab can be outside this list and stay in Prepare. Previous results remain visible until the whole batch finishes.
@@ -249,6 +253,7 @@ A processed request does not imply that project checks passed.
 | plate-multiply | Apply the same request with the same target and revision. The source stays in place. Read the new target and marked plates before slicing. |
 | plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
 | plate-move, plate-send | In Prepare move or copy the exact selection to an existing plate. Use `2:1,3` for parts 1 and 3 in that order to plate 2. Both switch to the destination. |
+| plate-flip, plate-flip-linked | Copy the active plate and flip one part or all its same-pose linked copies. No value. End the batch here and refresh target and revision. |
 | plate-select, plate-copy | Switch by one-based position or duplicate the current plate. Read the returned target before further edits. |
 | plate-order, plate-rename | Move the current plate to a one-based position or give it a name of 1–64 UTF-8 bytes. Rename also works in a one-tab workspace. |
 | plate-delete | Remove the active workspace plate by current one-based position. The last remaining plate and plates with locked objects are protected. |

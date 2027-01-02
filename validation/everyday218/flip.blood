@@ -1,0 +1,85 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct FlipRun {
+    first:str="",second:str="",delta_seconds:f64=0.0,delta_grams:f64=0.0,delta_span_mm:f64=0.0
+    mcp_checked:bool=false,live_checked:bool=false,restored:bool=false
+}
+
+fn flip_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"flip")
+    std.sys.Fs.create_dir(dir)?
+    let a=std.path.join(dir,"Step.3mf")
+    let b=std.path.join(dir,"Flipped.3mf")
+    let saved=std.path.join(dir,"Pair.esplates")
+    let args=options("export","examples/step.obj")
+    for v in ["--pattern","gyroid","-o",a.clone()] {args.push(v.clone())}
+    outcome.reason="Could not create both Step controls."
+    if !ready(run(app,move args)?) || !ready(run(app,["export",a.clone(),"--plate-actions",r#"[{"action":"flip-object"}]"#,"-o",b.clone()])?) {return}
+    checked(app,a,std.path.join(dir,"Step.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    let other=Case{name:"Inverted Step"}
+    checked(app,b,std.path.join(dir,"Flipped.gcode.3mf"),mut other)?
+    outcome.reason="Could not verify two different checked Step programs."
+    if other.status!="passed" || other.program_sha256==outcome.program_sha256 {return}
+    let report=FlipRun{first:outcome.program_sha256.clone(),second:other.program_sha256.clone()}
+    if !ready(run(app,["assemble-workspace",a.clone(),"--add",b.clone(),"--active-plate","2","-o",saved.clone()])?) {return}
+    let check=run(app,["check-workspace",saved])?
+    if !ready(check) || !yes(check.value,"passed") || count(check.value,"needs_review")!=2 {return}
+    for n in 1..=2u64 {
+        let row=slice_row(check.value,n)
+        let hash=if n==1 {report.first.clone()} else {report.second.clone()}
+        if text(row,"program_sha256")!=hash || text(row,"review")!="warning" {return}
+    }
+    outcome.reason="Expected a shorter isolated span, lower mass and longer estimated time on the flipped tab."
+    let pair=field(check.value,"plate_comparison")
+    report.delta_span_mm=field(pair,"delta_span_mm").as_f64() ?? 0.0
+    report.delta_seconds=field(pair,"delta_seconds").as_f64() ?? 0.0
+    report.delta_grams=field(pair,"delta_grams").as_f64() ?? 0.0
+    if count(pair,"first")!=1 || count(pair,"second")!=2 || report.delta_span_mm>= -9.0 || report.delta_seconds<=0.0 || report.delta_grams>=0.0 {return}
+    outcome.reason="MCP reversed selection must preserve tab order and both checked estimates."
+    let remote=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Pair.esplates","plates":"2,1"}}}"#)?
+    if !yes(remote,"passed") || field(remote,"plate_comparison").encode()!=pair.encode() {return}
+    report.mcp_checked=true
+    outcome.flips=.Some(move report)
+    if native {spawn_native(app,mut outcome,a,"flip")?;return}
+    outcome.reason=""
+    outcome.status="passed"
+}
+
+fn native_flip(app:str,dir:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.flips.clone() else {return}
+    let base=replay_layers(peer,initial,45,mut outcome)
+    outcome.reason="The Step control must focus its actual isolated wall before making a trial."
+    if text(base,"program_sha256")!=report.first || yes(edit(peer,base,"plate-flip"),"ok") {return}
+    let focus=edit(peer,base,"review-focus","walls")
+    if text(focus,"review_focus")!="walls" || count(focus,"layer")!=31 || count(focus,"deposit")!=23 {return}
+    outcome.reason="Live MCP must create an unsliced trial and mark both tabs without touching the first."
+    let template=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"plate-flip","target":"TARGET","revision":REV}}}"#
+    let msg=template.replace("TARGET",text(focus,"target")).replace("REV","${count(focus,"revision")}")
+    let trial=plate_tool(app,dir,msg,false,true)?
+    if !plate_step(focus,trial,2) || field(trial,"marked_plates").encode()!="[1,2]" || field(trial,"plate_comparison").is_object() ||
+        text(slice_row(trial,1),"program_sha256")!=report.first || count(trial,"layers")!=0 || yes(edit(peer,focus,"plate-flip"),"ok") {return}
+    outcome.reason="The live comparison must match both checked controls and all three CLI differences."
+    let start=edit(peer,trial,"slice-plates-start","1,2")
+    if !busy_job(start) {return}
+    let done=wait_job(peer,text(trial,"target"),count(job(start),"id"))
+    let pair=field(done,"plate_comparison")
+    if text(job(done),"phase")!="completed" || text(slice_row(done,1),"program_sha256")!=report.first ||
+        text(slice_row(done,2),"program_sha256")!=report.second || field(pair,"delta_grams").as_f64()!=.Some(report.delta_grams) ||
+        field(pair,"delta_seconds").as_f64()!=.Some(report.delta_seconds) || field(pair,"delta_span_mm").as_f64()!=.Some(report.delta_span_mm) {return}
+    report.live_checked=true
+    outcome.reason="One plate undo must return to the same checked deposit and camera."
+    let restored=edit(peer,done,"plate-undo")
+    if !yes(restored,"ok") || yes(restored,"dirty") || field(restored,"plates").len()!=1 {return}
+    for key in ["target","input_sha256","program_sha256","review_focus","layer","layer_floor","deposit","zoom","yaw","tilt","pan_x","pan_y","undo","redo"] {
+        if field(restored,key).encode()!=field(focus,key).encode() {return}
+    }
+    report.restored=true
+    outcome.flips=.Some(move report)
+    outcome.reason=""
+    outcome.status="passed"
+}

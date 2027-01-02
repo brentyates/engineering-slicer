@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 318 coverage
+## Build 319 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -51,6 +51,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Support | Enable support, threshold angle, On build plate only, top Z distance with rounded layer count, support/object XY distance, base pattern spacing, top interface layers and spacing, Support painting with Block, Enforce, Erase and Enforcers only | Connected flat patches on standard single-spool SuperTack PLA | Freehand brushes, bottom interface and pattern controls |
 | Others | Brim, skirt and adhesion tools | Adhesion depends on the plate | Speed and adhesion presets |
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
+| Prepare → Objects or Preview → Isolated walls → Show | [Try flip on new plate](README.md#compare-a-flip-on-a-second-plate) keeps the original and marks both plates. Slice selected compares estimated time, PLA and longest isolated wall. | Ordinary single-spool projects and opposite poses. A pair compares whole plates. | Side-by-side 3D views and physical validation |
 | Slicing Result → Isolated walls | [Show](README.md#inspect-an-isolated-wall) locates the deposit, highlights the longest isolated span over the previous layer and identifies a measured step over a wider opening. | Cross only above 8,192 segments. Round vertical steps only. | Navigating each separate span and testing physical sag |
 | Slicing Result → Time & PLA | [Select an object](README.md#estimate-time-and-pla-by-object), inspect model, support, adhesion and shared material, enter a price per kg, and compare time and grams by feature. | Labeled single-spool X1C estimates. The price is local to the window. | Physical calibration, energy and AMS purge costs |
 | Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Physical comparison of gestures |
