@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v115`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v116`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -126,6 +126,14 @@ For the [500-layer project](#compare-preview-colors-and-layer-times), fit Post o
 ## Follow the nozzle between extrusions
 
 The [motion case](motion_events.blood) reads the saved mixed plate G-code independently of the predictor. Inspect `cases[56].motion_events`. On the 400-layer variant expect 22,767 deposits, 4,981 travels, 2,835 stationary retractions, 4,131 wipe segments, 2,834 primes and 3,234 lifts or descents. The CLI and MCP lists must agree. The native case checks all 13 events on layer 100 against the file, rejects event 14, steps back, clears the cursor and verifies the checked program and undo history.
+
+The same case then selects **G-code** on the bottom slider. Compare `checked_steps` with the 34 entries in `sequence`. These entries come directly from the archive in file order. For the 21 deposited moves, verify the G1/G2/G3 command, endpoint after the 2 mm Y correction and modal feed. For each other motion, verify the event and its preceding extrusion count. Check rejection past the last step, reverse one step and jump to 17. Switching back must keep wipe 9 selected with the same checked document.
+
+To create this 400-layer fixture, run the following command in the checkout.
+
+```sh
+build/engineering-slicer export examples/bolt-rail.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --add examples/Post.obj --add examples/coupon.stl --brim-type outer_only --brim-width 8 --skirts 2 --skirt-distance 6 -o mixed.3mf
+```
 
 For an interactive check use the [500-layer variant](#compare-preview-colors-and-layer-times). Select Post, Fit part, layer 100 and Single. Click **Events** and drag to event 9. Expect a G1 wipe of −0.76 mm at F4736 after extrusion 8. Right arrow advances to a stationary −0.04 mm at F1800. Press E, enter 11 and press Return. The move should rise from Z 16.04 to 16.44 mm while moving to X 176.571 and machine Y 101.834. Event 4 is a G3 lift with I 1.217. Use **All** to return to deposits. The layer 26 isolated wall warning remains open.
 

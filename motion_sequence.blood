@@ -1,0 +1,129 @@
+namespace engineering_slicer
+
+// One-based positions in the layer's model motion stream. No commands
+// for heating, comments, setup or shutdown. Zero means the whole layer.
+fn sequence_total(d:Desk) -> u64 {
+    if !trace_ready(d) {return 0}
+    let p=d.planes[d.current]
+    let c=p.counts
+    if c.travel+c.retract+c.prime+c.lift+c.wipe!=p.events.len() || p.print_feed.len()!=c.deposits {return 0}
+    c.deposits+p.events.len()
+}
+
+fn sequence_active(d:Desk) -> bool {d.sequence_mode && sequence_total(d)>0}
+
+// Event i (zero based) is preceded by i events and exactly e.after
+// extrusions. Do not store a merged copy for every layer of a large job.
+fn sequence_position(d:Desk) -> u64 {
+    if sequence_total(d)==0 {return 0}
+    let events=d.planes[d.current].events.view_of()
+    let cursor=d.cursor
+    if cursor.event>0 {
+        if cursor.event>events.len() || events[cursor.event-1].after!=cursor.number {return 0}
+        return cursor.number+cursor.event
+    }
+    if cursor.number==0 || cursor.number>deposit_count(d) {return 0}
+    let lo=0u64
+    let hi=events.len()
+    while lo<hi {
+        let i=(lo+hi)/2
+        if events[i].after<cursor.number {lo=i+1} else {hi=i}
+    }
+    cursor.number+lo
+}
+
+struct SequenceMove {position:u64=0,event:u64=0,deposit:u64=0}
+
+// Most scrubs have every path visible. Find the first event at or
+// beyond the requested position without allocating a layer mask.
+fn unfiltered_step(d:Desk,position:u64) -> SequenceMove {
+    let events=d.planes[d.current].events.view_of()
+    let lo=0u64
+    let hi=events.len()
+    while lo<hi {
+        let i=(lo+hi)/2
+        if events[i].after+i+1<position {lo=i+1} else {hi=i}
+    }
+    if lo<events.len() && events[lo].after+lo+1==position {
+        return SequenceMove{position,event:lo+1,deposit:events[lo].after}
+    }
+    SequenceMove{position,deposit:position-lo}
+}
+
+// Resolve a direct jump exactly. Arrows skip hidden commands. The thumb
+// snaps to the closest visible command without renumbering the layer.
+fn sequence_target(d:Desk,op:str,n:u64) -> SequenceMove {
+    let total=sequence_total(d)
+    if total==0 {return SequenceMove{}}
+    let back=op=="sequence-prev"
+    let forward=op=="sequence-next"
+    let wanted=n
+    if back || forward {
+        let current=sequence_position(d)
+        if back && current==1 || forward && current==total {return SequenceMove{}}
+        wanted=if forward {current+1} else if current==0 {total} else {current-1}
+    }
+    if wanted==0 || wanted>total {return SequenceMove{}}
+    let f=d.visibility
+    if d.show_travel && d.show_retract && !f.object && f.walls && f.infill && f.skin &&
+        f.bridges && f.support && f.adhesion && f.other {
+        return unfiltered_step(d,wanted)
+    }
+    let paths=motion_path_mask(d)
+    if paths.len()!=deposit_count(d)+2 {return SequenceMove{}}
+    let events=d.planes[d.current].events.view_of()
+    let i=0u64
+    let best=SequenceMove{}
+    for index in 0..total {
+        let position=index+1
+        let deposit=index-i
+        let is_event=i<events.len() && events[i].after==deposit
+        if is_event {i+=1}
+        if position<wanted && !back && op!="scrub" {continue}
+        if position>wanted && !forward && op!="scrub" {break}
+        if is_event {
+            let e=events[i-1]
+            if !event_enabled(d,e) || !event_path_visible(paths,e) {continue}
+        } else if deposit>=deposit_count(d) || !paths[deposit+1] {continue}
+        if position>wanted && best.position>0 && position-wanted>wanted-best.position {break}
+        best=SequenceMove{position,event:if is_event {i} else {0u64},deposit:if is_event {deposit} else {deposit+1}}
+        if position>=wanted {break}
+    }
+    best
+}
+
+fn select_sequence(mut d:Desk,t:SequenceMove) -> bool {
+    if t.position==0 {return false}
+    if t.event>0 {return seek_visible_event(mut d,t.event)}
+    if !seek_deposit(mut d,t.deposit) {return false}
+    if d.camera.contact_part>0 {d.camera=Camera{contact:true}}
+    true
+}
+
+fn sequence_command(mut d:Desk,op:str,n:u64) -> bool {
+    if sequence_total(d)==0 {return false}
+    if op=="sequence-on" {
+        if d.sequence_mode {return false}
+        d.sequence_mode=true
+        d.show_travel=true
+        d.show_retract=true
+        return true
+    }
+    if !d.sequence_mode {return false}
+    if op=="sequence-off" {d.sequence_mode=false;return true}
+    let t=sequence_target(d,op,n)
+    select_sequence(mut d,t)
+}
+
+fn sequence_label(d:Desk) -> str {
+    let n=sequence_position(d)
+    if n==0 {return "G-code   ·   ${sequence_total(d)} motions"}
+    let item=if d.cursor.event>0 {event_name(d.planes[d.current].events[d.cursor.event-1].kind)} else {"Move ${d.cursor.number}"}
+    "G-code   ·   $n / ${sequence_total(d)}   ·   $item"
+}
+
+fn slider_step(d:Desk,forward:bool) -> str {
+    if sequence_active(d) {return if forward {"sequence-next"} else {"sequence-prev"}}
+    if selected_event(d)>0 {return if forward {"event-next"} else {"event-prev"}}
+    if forward {"deposit-next"} else {"deposit-prev"}
+}

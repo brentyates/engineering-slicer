@@ -991,6 +991,14 @@ Turn on **Seam** in **Slicing Result** and click a ring to select the extrusion 
 
 With **Travel** or **Retract** visible you can click traced X1C motion too. If commands share a position, use **E** for a specific event. The lower stack, estimated travel, first-layer coverage diagram and multicolor planning view have no selectable move numbers. See the [mixed plate exercise](validation/everyday218/README.md#pick-a-wall-and-step-through-seams).
 
+### Step through the layer in G-code order
+
+Slice a single-spool X1C plate with the local machine profiles available. In **Preview**, click **G-code** beside the bottom slider. This turns on Travel and Retract. Drag the thumb, scroll over it, use **−** and **+**, or press **←** and **→**. Click the count to enter a step number. The line below the slider shows the motion and commanded feed.
+
+Each step is one model motion on the current layer. The slider includes extrusions, wipes, retractions, lifts, travel and primes in file order. It skips setup, heating, comments and shutdown. The step number differs from a file line number. Filtering paths keeps the original step numbers. The arrows skip hidden steps, dragging snaps to the nearest visible step and entering a hidden number leaves the selection alone.
+
+On the [400-layer mixed plate](validation/everyday218/README.md#follow-the-nozzle-between-extrusions), go to layer 100 and enter step 16 of 34. This is extrusion 8. Advance through a wipe at 17, the remaining retraction at 18, diagonal travel up to Z 20.4 mm at 19, a descent to Z 20 mm at 20 and a prime at 21. Extrusion resumes at 22. **All** shows the whole layer. Click **G-code** again to keep the current selection and return to separate extrusion and event controls.
+
 ### Inspect travel and retraction
 
 Slice a single-spool X1C project with the local machine profiles available. In **Preview**, choose **Events** beside the bottom move slider. Drag the slider, use the wheel over it or press the left and right arrows. Press **E** to enter an event number. **M** still goes to an extrusion. **All** displays the complete layer. Changing layers leaves event selection. Event numbers follow the emitted program and keep their original positions when paths are hidden.

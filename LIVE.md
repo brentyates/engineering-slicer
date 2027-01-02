@@ -601,6 +601,15 @@ Picking follows the visible portion of the active layer. To check a midpoint aga
 
 The inspection's `seams.total` counts starts on the whole layer under the current object and feature filters. `selected` is the one-based visible seam index or zero. `previous` and `next` are original extrusion numbers, with zero at a boundary. From the whole layer they point to the last and first starts. A successful jump sets `state.seams` to true and leaves the document and undo stack unchanged.
 
+## Step through Preview in G-code order
+
+Inspect the intended window and use its target and latest revision for each command. In single-spool X1C Preview, `state.sequence_total` counts all model motions on the active layer. Zero indicates that this control is unavailable. `state.sequence_position` reports the one-based step even with separate sliders. Zero means the full layer.
+
+1. Send `sequence-on` to enable both motion overlays and switch the bottom slider to G-code order. Check `state.sequence_mode`.
+2. Use `sequence-next` or `sequence-prev` to step through visible motions. From All they start at the first or last respectively. Send `sequence` with a string such as `"17"` for an exact visible position. Hidden and out-of-range targets are rejected without advancing the revision.
+3. Inspect `deposit_detail` for an extrusion or `motion_events.event` for an intervening motion. In G-code order, event 9 after extrusion 8 occupies position 17. The numbers count motions within the layer, excluding comments and setup lines.
+4. Use `full-layer` to keep the mode and clear the selection. Use `sequence-off` to keep the selection and overlays while returning to separate controls. These view changes preserve checked bytes and undo history.
+
 ## Follow motion commands
 
 Inspect the current target and revision before selecting an event. In single-spool X1C Preview, check `motion_events.ready` and read `total` for this layer. With no event selected, `selected` is zero and `event` is null. Send `event` with a one-based number. Use `event-next` or `event-prev` with the updated revision. At a boundary or on a filtered target, a rejected step preserves the selection. A change of layer, an extrusion jump or a process edit clears it.
