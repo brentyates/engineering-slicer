@@ -921,6 +921,12 @@ If the model fits but sits close to a machine limit, **Prepare → Global** and 
 
 The 2.5 mm allowance is an estimate. The warning can appear on a job that would pass. Automatic brims, supports and actual travel still need review after slicing. See the [three-coupon example](validation/everyday218/README.md#check-lift-clearance).
 
+### Inspect nozzle clearance in Preview
+
+After slicing an X1C plate, look in **Slicing result**. When the model motion exceeds a limit, **Motion blocked → Show path** takes you to the first rejected command. Red shows its XY path and gold shows the machine limit. A negative margin means the replay failed. Return to **Prepare** to adjust the plate, then slice and check again. An incomplete replay cannot enable checked export.
+
+On a complete replay, turn on **Travel** for **Nearest** and, when available, **Closest lift**. The card appears automatically below 2.5 mm. The layer and printer coordinates come from the emitted model commands. At the cutter, the margin uses an axis-aligned square around the nozzle. **Conservative arc bounds** marks a bounding corner that can lie off the arc. Startup, purging and shutdown are outside this view.
+
 ### Adjust normal support
 
 In **Prepare → Process → Global → Support**, choose **Enable support**. These controls apply to a standard single-spool X1C 0.4 mm PLA plate on SuperTack. You can edit them with support off. They take effect when enabled. Enter **0** for Auto on the threshold, top Z distance, XY distance or base spacing. For interface layers, 0 means off. For interface spacing, 0 means no nominal gap. Choose **Reset** to restore the reference value.

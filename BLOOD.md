@@ -2343,3 +2343,25 @@ For a small performance comparison, start fresh headless processes with separate
 The corrected development executable passed 100 everyday workflows in 84.43 s and an ad hoc signed copy passed them in 83.81 s. Program and archive hash fields and transfers matched Build 374 for all 100. The CLI alone passed 63 and skipped the 37 scene cases. Missing profiles made all 100 unavailable and a damaged rail caused seven expected failures with no archive hashes. All 25 offline validator tests and 31 kit checks passed. The runs overlapped other checks. They do not isolate the CPU or memory cost of recording feed decisions.
 
 The uncached native suite passed 1,981 tests in 109.18 s after the layout correction. All scenes were headless. Physical mouse interaction and nozzle motion remain unmeasured.
+
+## Build 376 Inspect the X1C nozzle path
+
+[Motion replay](x1c_audit.blood) keeps two [sites](nozzle_paths.blood) while it checks rounded printer XY commands. The linear cutter check also measures where the two signed axis distances are equal. For arcs the card labels the conservative quadrant bound used by replay. A failed motion check retains only diagnostic geometry and counts through the rejection. It supplies no complete trace, timing or export permission.
+
+Use the pinned Blood 0.0.28 toolchain, four threads and jobs, Build 367 fixtures and X1C profiles. Look for the three `Nozzle path` lines to confirm the profile-dependent case ran.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'nozzle path' -k 'lift clearance' -k 'X1C arc' -k 'motion audit' -k 'command colors' -k 'motion event' -k 'speed detail' -k 'project check' -k 'replay' -k 'checked export' -k 'layer lift'
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
+```
+
+The [headless tests](nozzle_paths_checks.blood) clicked **Show path** at 1120 × 720 and 1440 × 900, checked red path and gold boundary pixels in both render sizes and exercised all four rectangular limits, a diagonal cutter crossing, a tangent and a conservative arc rejection. Reproduce the [three-coupon setup](validation/everyday218/README.md#check-lift-clearance) in an isolated `headless-studio` home. Slice and send `nozzle-path nearest`, return to Prepare and apply `shift-lifts`. Slice and check again. Send `nozzle-path` with value `lift` through live MCP using the current target and revision.
+
+The isolated session measured −0.839 mm before the correction and +1.661 mm afterward. The CLI reached the rejected circle and MCP selected event 1119 of 1119 on layer 40 after deposit 1422. A stale repeat was rejected. The checked program digest, content revision and Undo count survived the view change.
+
+The first pass added diagnostic data to the embedded motion JSON. That changed 58 archive hashes across 100 workflows and failed five offline kit comparisons and the frozen archive test. Removing the derived field from the sidecar restored the prior bytes. A test now checks field absence and independently replays the archive to recover the same clearance report.
+
+The corrected executable passed 100 headless workflows in 84.05 s. The ad hoc signed copy passed them in 84.01 s. Both matched Build 375 for program hashes, archive hashes and transfers. The CLI alone passed 63 with 37 skipped. A missing profile directory yielded 100 unavailable cases and a corrupt rail yielded seven expected failures without archive hashes. All 25 validator tests and 31 offline kit checks passed.
+
+The signed and development runs agreed on 363 populated SHA-256 fields, including the two versioned workspace hashes. All 361 other fields matched Build 375. A separate three-plate assembly comparison found only the three embedded build numbers and the resulting file checksum differed. The final uncached native run passed 1,983 tests in 105.32 s, including the 76 focused cases. All UI checks were headless. No physical nozzle clearance, print or display was tested.

@@ -1,0 +1,127 @@
+namespace engineering_slicer
+
+fn rear_coupons() -> Workbench needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let path="examples/coupon.stl"
+    let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--copies","3",
+        "--limit-flow","true","--limit-wipes","true"])?)?}
+    let setup=r#"[{"action":"transform","value":"rotate=270,x=58,y=209"},{"action":"select","value":"3"},{"action":"transform","value":"rotate=270,x=198,y=209"},{"action":"select","value":"2"},{"action":"transform","value":"rotate=90,x=128,y=128"},{"action":"group-objects","value":"1,3:Ends"}]"#
+    let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),setup)?
+    s.d.board=move board
+    s.d.job=move job
+    s.d.plan=arrange(s.d.board.assets,s.d.board.items,s.d.job)?
+    capture_process(mut s,"Opened plate")
+    move s
+}
+
+test "nozzle path retains a rejected rear lift and finds a positive reserve after the plate shifts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=rear_coupons()?
+        assert plate_clearance(s.d).lift.can_shift
+        assert queue_slice(mut s,false) && finish_test_trial(mut s)
+        let bad=s.d.stats.x1c_motion.nozzle.clone()
+        std.sys.Stdio.eprintln("Nozzle path · before · L${bad.nearest.layer} · lift after ${bad.nearest.after} · back ${mm3dp(bad.nearest.margin_mm)} mm")
+        assert bad.circular_lifts==40 && bad.nearest.layer==40 && bad.nearest.after==1422
+        assert bad.nearest.command=="G3" && (bad.nearest.margin_mm+0.839).abs()<0.0001
+        assert s.d.planes.is_empty() && s.d.stats.x1c_motion.checked_layers==0
+        assert bad.blocked && !bad.complete && !trace_ready(s.d)
+        assert bad.nearest.edge=="back" && bad.nearest.kind=="lift" && bad.nearest.margin_mm<0.0
+        assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+        assert !s.d.project_check.checked_export_available && !s.d.project_check.passed
+        assert !focus_nozzle(mut s,"lift")
+        assert !desktop_action(mut s,LiveAction{action:"nozzle-path",value:"nearest"},true)?
+        let stale=LiveAction{action:"nozzle-path",value:"nearest",revision:s.revision}
+        let history=s.d.undo.len()
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(9381,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let card=workspace_root().child("work").child("slicing-result").child("nozzle")
+            let .Some(r)=scene.rect_of(card.child("links").child("-nozzle-path-nearest")) else {assert false;return}
+            assert r.x>=width-318.0 && r.x+r.w<=width-72.0 && r.y>0.0 && r.y+r.h<=height
+            scene.input(mut s,.Down{x:r.x+5.0,y:r.y+5.0})
+            scene.input(mut s,.Up{x:r.x+5.0,y:r.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="nozzle-path"
+            let cmd=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,cmd)
+            assert nozzle_focus(s)=="nearest" && s.d.current==39 && selected_event(s.d)==0
+            assert !s.d.show_travel && !s.d.project_check.checked_export_available && s.d.undo.len()==history
+            let moving=width==1120.0
+            let c=if moving {new_canvas(720,540)} else {new_canvas(1440,1080)}
+            nozzle_marker(mut c,s,moving)
+            let red=0u64
+            let gold=0u64
+            for pixel in c.pixels {
+                if pixel==0xcc163c {red+=1}
+                if pixel==0xffc54d {gold+=1}
+            }
+            assert red>100 && gold>100
+        }
+        assert !desktop_action(mut s,stale,true)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert desktop_action(mut s,LiveAction{action:"shift-lifts",revision:s.revision},true)?
+        assert !has_nozzle_paths(s.d) && nozzle_focus(s).is_empty()
+        assert queue_slice(mut s,false) && finish_test_trial(mut s)
+        let good=s.d.stats.x1c_motion.nozzle.clone()
+        std.sys.Stdio.eprintln("Nozzle path · after · L${good.nearest.layer} · lift after ${good.nearest.after} · back ${mm3dp(good.nearest.margin_mm)} mm")
+        assert good.circular_lifts==40 && good.lift.layer==40 && good.lift.after==1422
+        assert (good.lift.margin_mm-1.661).abs()<0.0001 && good.lift.point_mm.x==bad.nearest.point_mm.x
+        assert good.complete && !good.blocked && good.nearest.margin_mm>=0.0 && good.lift.layer>0
+        assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+        assert s.d.project_check.checked_export_available && has_nozzle_paths(s.d)
+        let digest=s.d.project_check.program_sha256.clone()
+        let bytes=checked_download(s.d,digest,"supertack")?
+        let archive=zip.Archive.from_bytes_with(bytes,plate_zip_options())?
+        let side=std.text.from_utf8(archive.bytes("Metadata/engineering-slicer-motion.json",zip.Options.default())?)?
+        assert !side.contains("\"nozzle\"")
+        let code=archive_plate(archive)?
+        let replay=read_x1c(move bytes,x1c_scripts()?,false,"")?
+        assert std.json.encode(replay.x1c_audit.motion.nozzle)==std.json.encode(good)
+        let undo=s.d.undo.len()
+        let request=std.json.Value.parse(r#"{"action":"nozzle-path","value":"lift"}"#)?
+        let a=parse_live_step(request,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,a,true)?
+        s.connected=true
+        assert desktop_action(mut s,a,true)?
+        assert !desktop_action(mut s,a,true)?
+        let n=selected_event(s.d)
+        std.sys.Stdio.eprintln("Nozzle path · lift event $n of ${event_total(s.d)}")
+        assert n>0 && nozzle_event(s.d.planes[39].events[n-1],good.lift) && nozzle_focus(s)=="lift"
+        assert s.d.undo.len()==undo && s.d.project_check.program_sha256==digest
+        assert checked_plate(checked_download(s.d,digest,"supertack")?)?==code
+    }
+}
+
+test "nozzle path measures all four edges, diagonal crossings and conservative cutter arc bounds" {
+    provide {std.sys.Host} {
+        let m=NozzleMove{layer:2,after:3,code:1,kind:1,from:XY{x:17.0,y:28.5},to:XY{x:18.5,y:27.0},offset:XY{x:0.0,y:0.0}}
+        for (edge,p) in [("left",XY{x:4.25,y:40.0}),("right",XY{x:249.75,y:40.0}),
+                         ("front",XY{x:90.0,y:20.25}),("back",XY{x:90.0,y:246.75})] {
+            let r=NozzlePaths{}
+            nozzle_point(mut r,m,p)
+            assert r.nearest.margin_mm==0.25 && r.nearest.edge==edge
+        }
+        let r=NozzlePaths{}
+        nozzle_point(mut r,m,m.from)
+        nozzle_point(mut r,m,m.to)
+        assert r.nearest.margin_mm==0.5
+        check_segment(m.from,m.to,m,mut r) catch {std.Malformed{at}=>{let _=at}}
+        assert r.blocked && r.nearest.edge=="cutter" && r.nearest.margin_mm== -0.25
+        assert r.nearest.point_mm.x==17.75 && r.nearest.point_mm.y==27.75 && !r.nearest.corner_box
+        m.from.y=29.0
+        m.to.x=19.0
+        let tangent=NozzlePaths{}
+        check_segment(m.from,m.to,m,mut tangent)?
+        assert !tangent.blocked && tangent.nearest.margin_mm==0.0
+        m.kind=5
+        m.code=3
+        let arc=NozzlePaths{}
+        nozzle_quadrant(mut arc,m,m.from,m.to) catch {std.Malformed{at}=>{let _=at}}
+        assert arc.blocked && arc.nearest.corner_box && arc.nearest.margin_mm== -1.0 && arc.lift.edge=="cutter"
+    }
+}

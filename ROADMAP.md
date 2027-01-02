@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 375
+## Evidence at Build 376
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Inspect nozzle clearance](nozzle_paths_checks.blood) in Preview. A rejected layer 40 lift on three coupons crossed the rear boundary by 0.839 mm. After moving the plate forward 2.5 mm, the same lift cleared by 1.661 mm. | Compare the model replay with actual machine clearances. Verify marker readability on the Mac display. |
 | [Explain the selected extrusion speed](speed_detail_checks.blood) and open its Process field. The CLI and MCP followed the checked ramp to layer 52, move 13. The native card distinguished overhang and bridge settings even with equal targets. | Compare measured nozzle speed and layer cooling against the plan. Two-slot commands remain outside this inspection. |
 | [Inspect isolated spans](wall_browser_checks.blood) from the native results card and through live commands. The headless tests reached all 12 spans across two rails, switched from layer 16 to 21 after scaling one rail, and verified unchanged checked G-code on the equal pair. | Check visual readability with a physical mouse, assess large plates at the trace limit and compare predictions with printed sag. |
 | [Add recovered plates](recovery_add_checks.blood) to an edited workspace. Retain both sides of moves and reuse prior checks. The CLI and MCP reproduced three program hashes after saving. [An interrupted save](recovery_staging_checks.blood) yielded a linked housing with 48 retained history steps alongside another edited project. | Measure memory while adding multiple different large meshes. Confirm the prompt and history controls with a physical mouse. |

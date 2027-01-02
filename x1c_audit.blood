@@ -5,6 +5,7 @@ namespace engineering_slicer
 // envelope. Coordinates here already include the printer Y offset.
 @derive(std.Json)
 struct MotionAudit {
+    nozzle:NozzlePaths=NozzlePaths{}
     acceleration:AccelerationAudit=AccelerationAudit{}
     travel_feed:u64=0, speeds:CommandSpeeds=CommandSpeeds{}
     support_feed:SupportFeedAudit=SupportFeedAudit{}
@@ -15,8 +16,10 @@ struct MotionAudit {
     min_x:f64=0.0, max_x:f64=0.0, min_y:f64=0.0, max_y:f64=0.0
 }
 
-fn check_nozzle(mut audit:MotionAudit,p:XY) needs {std.sys.Stdio} fails {std.Malformed} {
+fn check_nozzle(mut audit:MotionAudit,p:XY,m:NozzleMove) needs {std.sys.Stdio} fails {std.Malformed} {
+    nozzle_point(mut audit.nozzle,m,p)
     if !(p.x>=4.0 && p.x<=250.0 && p.y>=20.0 && p.y<=247.0 && (p.x>=18.0 || p.y>=28.0)) {
+        audit.nozzle.blocked=true
         reject("X1C model motion exceeds the plate or enters the cutter zone at X${p.x} Y${p.y}")?
     }
     if audit.min_x==0.0 {
@@ -31,13 +34,14 @@ fn check_nozzle(mut audit:MotionAudit,p:XY) needs {std.sys.Stdio} fails {std.Mal
 
 // The cutter occupies a corner of the machine rectangle. A diagonal can
 // cross it even if both endpoints are legal.
-fn check_segment(a:XY,b:XY) needs {std.sys.Stdio} fails {std.Malformed} {
+fn check_segment(a:XY,b:XY,m:NozzleMove,mut report:NozzlePaths) needs {std.sys.Stdio} fails {std.Malformed} {
+    nozzle_diagonal(mut report,m)
     if a.x.min(b.x)>=18.0 || a.y.min(b.y)>=28.0 {return}
     let t=(18.0-a.x)/(b.x-a.x)
-    if a.y+t*(b.y-a.y)<28.0 { reject("X1C travel crosses the cutter zone")? }
+    if a.y+t*(b.y-a.y)<28.0 {report.blocked=true;reject("X1C travel crosses the cutter zone")? }
 }
 
-fn check_bend(mut audit:MotionAudit,mut first_layer:FirstFootprint,deposit:bool,a:XY,b:XY,w:MotionWords,clockwise:bool) -> (f64,f64) needs {std.sys.Stdio} fails {std.Malformed} {
+fn check_bend(mut audit:MotionAudit,mut first_layer:FirstFootprint,deposit:bool,a:XY,b:XY,w:MotionWords,clockwise:bool,m:NozzleMove) -> (f64,f64) needs {std.sys.Stdio} fails {std.Malformed} {
     let c=XY{x:a.x+w.i.to_f64(),y:a.y+w.j.to_f64()}
     let radius=dist(a,c)
     if !(radius>0.0 && (dist(b,c)-radius).abs()<=0.025) {reject("Invalid X1C arc radius")?}
@@ -55,12 +59,12 @@ fn check_bend(mut audit:MotionAudit,mut first_layer:FirstFootprint,deposit:bool,
         if sign*(angle-from)>=sweep {break}
         let (s,cosine)=std.f64.sin_cos(angle)
         let p=XY{x:c.x+radius*cosine,y:c.y+radius*s}
-        check_nozzle(mut audit,p)?
+        check_nozzle(mut audit,p,m)?
         if deposit {include_first(mut first_layer,p)}
-        if prev.x.min(p.x)<18.0 && prev.y.min(p.y)<28.0 {reject("Arc near X1C cutter")?}
+        nozzle_quadrant(mut audit.nozzle,m,prev,p)?
         prev=p
     }
-    if prev.x.min(b.x)<18.0 && prev.y.min(b.y)<28.0 {reject("Arc near X1C cutter")?}
+    nozzle_quadrant(mut audit.nozzle,m,prev,b)?
     // XY and I/J round to microns. For fitted model arcs (radius at
     // least 0.5 mm), budget both endpoint direction errors plus the
     // radius error times the sweep. Never use chord length for flow.
@@ -94,6 +98,14 @@ fn replay_filament_grid(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:M
 }
 
 fn replay_schedule(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64,axis:FinishAxis,mut footprint:FirstFootprint,mut state:FilamentState,band:MixedGrid) -> MotionAudit needs {std.sys.Stdio} fails {std.Malformed} {
+    let audit=MotionAudit{}
+    replay_model_motion(body,layers,scheduled,strokes,scripts,limit,step,axis,mut footprint,mut state,band,mut audit)?
+    move audit
+}
+
+// Keep the offending command available for Preview on a rejected replay.
+// Partial motion statistics are never eligible for a completed estimate.
+fn replay_model_motion(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:MachineScripts,limit:WallLimit,step:f64,axis:FinishAxis,mut footprint:FirstFootprint,mut state:FilamentState,band:MixedGrid,mut audit:MotionAudit) needs {std.sys.Stdio} fails {std.Malformed} {
     let center_finish=XY{x:0.0,y:0.0}
     let strict=!scripts.change.is_empty()
     let tagged=step!=0.20 || band.blocks>0
@@ -108,7 +120,6 @@ fn replay_schedule(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:Machin
     let sparse=false
     let top_interface=false
     let seq=Sequence{step,band}
-    let audit=MotionAudit{}
     let at=0u64
     let previous=0u64
     let p=XY{x:0.0,y:0.0}
@@ -177,17 +188,23 @@ fn replay_schedule(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:Machin
         let arc=row[1]==50 || row[1]==51
         if !w.has_e && (w.has_x || w.has_y || w.has_z) {note_acceleration(mut audit.acceleration,audit.checked_layers,feature,true,audit.deposited_moves-previous)}
         if !w.has_x && !w.has_y && !arc {continue}
-        check_nozzle(mut audit,next)?
+        let kind=if p.x==0.0 {6u8} else if w.e>0.0 {0u8} else if w.e<0.0 {3u8}
+            else if arc && w.has_z {5u8} else {1u8}
+        let m=NozzleMove{layer:audit.checked_layers,after:audit.deposited_moves-previous,
+            kind,code:row[1]-48,from:if p.x==0.0 {next} else {p},to:next,
+            offset:XY{x:w.i.to_f64(),y:w.j.to_f64()}}
+        if kind==5 {audit.nozzle.circular_lifts+=1;nozzle_point(mut audit.nozzle,m,p)}
+        check_nozzle(mut audit,next,m)?
         let path=0.0f64
         // Two rounded XY endpoints contribute up to sqrt(2) microns
         // along a line, plus the error of parsing plate values as f32.
         let slack=0.00144f64
         if arc {
             let first_deposit=audit.checked_layers==1 && w.e>0.0
-            let (length,allowance)=check_bend(mut audit,mut footprint,first_deposit,p,next,w,row[1]==50)?
+            let (length,allowance)=check_bend(mut audit,mut footprint,first_deposit,p,next,w,row[1]==50,m)?
             path=length
             slack=allowance
-        } else if p.x!=0.0 {check_segment(p,next)?}
+        } else if p.x!=0.0 {check_segment(p,next,m,mut audit.nozzle)?}
         if !w.has_e && !arc && p.x!=0.0 && (p.x!=next.x || p.y!=next.y) {
             note_speed(mut audit.speeds.travel,audit.checked_layers,audit.deposited_moves-previous,feed)
         }
@@ -232,5 +249,5 @@ fn replay_schedule(body:[u8],layers:u64,scheduled:u64,strokes:u64,scripts:Machin
     }
     if strict {audit.travel_feed=seq.travel_feed.to_u64()}
     audit.spiral_transfers=seq.transfers
-    move audit
+    audit.nozzle.complete=true
 }

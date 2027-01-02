@@ -1,0 +1,149 @@
+namespace engineering_slicer
+
+fn has_nozzle_paths(d:Desk) -> bool {
+    let audit=d.stats.x1c_motion
+    let report=audit.nozzle
+    if !d.preview || d.job.machine!="x1c" || d.plan.tools.preview_only || d.layers.is_empty() {return false}
+    if report.nearest.layer==0 || report.nearest.layer>d.layers.len() {return false}
+    if report.blocked {return !report.complete && !d.project_check.checked_export_available}
+    report.complete && audit.checked_layers==d.layers.len() && audit.deposited_moves==d.stats.strokes && trace_ready(d)
+}
+
+fn nozzle_target(d:Desk,key:str) -> Option<NozzleSite> {
+    if !has_nozzle_paths(d) {return .None}
+    let report=d.stats.x1c_motion.nozzle
+    if key=="nearest" {return .Some(report.nearest.clone())}
+    if key=="lift" && report.complete && report.lift.layer>0 && report.lift.layer<=d.layers.len() {
+        return .Some(report.lift.clone())
+    }
+    .None
+}
+
+fn nozzle_focus(s:Workbench) -> str {
+    if !s.review_id.starts_with("nozzle-") {return ""}
+    let key=s.review_id[7..]
+    let .Some(row)=nozzle_target(s.d,key) else {return ""}
+    if row.layer!=s.d.current+1 {return ""}
+    key.clone()
+}
+
+// The preview event stream has its own indices. A lift at a new layer
+// may precede the first deposit. Match its geometry and ordinal together.
+fn nozzle_event(e:ProgramEvent,row:NozzleSite) -> bool {
+    e.known && event_kind(e.kind)==row.kind && e.after==row.after && "G${e.code}"==row.command &&
+        e.a.x.to_f64()==row.from_mm.x && e.a.y.to_f64()==row.from_mm.y &&
+        e.b.x.to_f64()==row.to_mm.x && e.b.y.to_f64()==row.to_mm.y &&
+        e.i.to_f64()==row.offset_mm.x && e.j.to_f64()==row.offset_mm.y
+}
+
+fn focus_nozzle(mut s:Workbench,key:str) -> bool {
+    if slice_active(s) || document_draft(s) || jumping(s) || s.layer_grab.active {return false}
+    let .Some(row)=nozzle_target(s.d,key) else {return false}
+    s.d.current=row.layer-1
+    s.d.range_view=LayerRange{floor:if row.layer>1 {row.layer-1} else {1u64},single:false}
+    s.d.cursor=PreviewCursor{}
+    s.d.visibility=PathVisibility{}
+    s.d.show_reference=false
+    s.d.show_seams=false
+    s.d.show_travel=trace_ready(s.d)
+    s.d.show_retract=row.kind=="wipe"
+    s.d.shading="type"
+    if trace_ready(s.d) {
+        if row.kind=="deposit" {
+            if seek_deposit(mut s.d,row.after+1) {
+                let obj=s.d.layers[s.d.current].objects[s.d.cursor.object_index]
+                let p=printed_point(obj.lines[s.d.cursor.line_index].b,2.0)
+                if p.x.to_f32().to_f64()!=row.to_mm.x || p.y.to_f32().to_f64()!=row.to_mm.y {s.d.cursor=PreviewCursor{}}
+                else {s.d.active=obj.part}
+            }
+        } else {
+            let n=0u64
+            for k in 0..event_total(s.d) {
+                if nozzle_event(s.d.planes[s.d.current].events[k],row) {
+                    if n>0 {n=0;break}
+                    n=k+1
+                }
+            }
+            if n>0 {let _=step_event(mut s.d,"event",n)}
+        }
+    }
+    let p=row.point_mm
+    let frame=CameraFrame{center:V{x:p.x,y:p.y+2.0,z:layer_z(s.d.plan,s.d.current)},span:V{x:28.0,y:24.0,z:1.0}}
+    s.d.camera=Camera{frame:.Some(frame),orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}
+    s.review_id="nozzle-$key"
+    s.group.clear()
+    s.openings=OpeningBrowser{}
+    s.hide_results=false
+    s.notice="L${row.layer} · ${row.kind} · ${row.edge} margin ${mm3dp(row.margin_mm)} mm"
+    true
+}
+
+fn prominent_nozzle(s:Workbench) -> bool {
+    let report=s.d.stats.x1c_motion.nozzle
+    report.blocked || report.nearest.margin_mm<LIFT_MARGIN_MM || !nozzle_focus(s).is_empty()
+}
+
+fn nozzle_panel(mut v:ui.View<WindowAction>,s:Workbench) {
+    if !has_nozzle_paths(s.d) || slice_active(s) {return}
+    let report=s.d.stats.x1c_motion.nozzle
+    let focus=nozzle_focus(s)
+    let site=if focus=="lift" {report.lift.clone()} else {report.nearest.clone()}
+    let ink=if report.blocked {0xa52626u32} else {0x32393c}
+    v.col("nozzle",ui.Box{gap:4.0}) {mut v =>
+        let label=if report.blocked {"Motion blocked"} else if focus=="lift" {"Closest lift"} else {"Nozzle margin"}
+        caption(mut v,"title","$label   ·   ${site.edge}",13.0,ink)
+        caption(mut v,"at","L${site.layer}   ·   ${site.kind}   ·   ${mm3dp(site.margin_mm)} mm",12.0,ink)
+        if site.corner_box {caption(mut v,"box","Conservative arc bounds",11.5,0x874406)}
+        if !focus.is_empty() {
+            caption(mut v,"point","Printer X ${mm3dp(site.point_mm.x)}   Y ${mm3dp(site.point_mm.y)}",11.5,0x435750)
+            caption(mut v,"mark","Red path   ·   Gold limit",11.5,0x435750)
+        }
+        v.row("links",ui.Box{gap:5.0}) {mut v =>
+            action_button(mut v,"nozzle-path",if report.blocked {"Show path"} else {"Nearest"},focus=="nearest","nearest")
+            if report.complete && report.lift.layer>0 {
+                action_button(mut v,"nozzle-path","Closest lift",focus=="lift","lift")
+            }
+            if report.blocked {action_button(mut v,"prepare","Prepare")}
+        }
+    }
+}
+
+fn nozzle_boundary(mut c:Canvas,cam:Viewport,a:XY,b:XY,z:f64,unit:f64) {
+    let p=event_point(cam,a,z)
+    let q=event_point(cam,b,z)
+    stroke(mut c,p,q,9.0*unit,0x403317)
+    stroke(mut c,p,q,5.0*unit,0xffc54d)
+}
+
+// Project the XY envelope into the selected plane, even for a rejected
+// lift. A partial audit has no complete event trace or timing to display.
+fn nozzle_marker(mut c:Canvas,s:Workbench,moving:bool) {
+    let key=nozzle_focus(s)
+    if key.is_empty() {return}
+    let .Some(site)=nozzle_target(s.d,key) else {return}
+    let unit=if moving {0.5f64} else {1.0}
+    let cam=camera_projection(s.d)
+    cam.cx*=unit
+    cam.cy*=unit
+    cam.scale*=unit
+    let z=layer_z(s.d.plan,s.d.current)
+    if site.edge=="cutter" {
+        nozzle_boundary(mut c,cam,XY{x:4.0,y:28.0},XY{x:18.0,y:28.0},z,unit)
+        nozzle_boundary(mut c,cam,XY{x:18.0,y:28.0},XY{x:18.0,y:20.0},z,unit)
+    } else if site.edge=="back" || site.edge=="front" {
+        let y=if site.edge=="back" {247.0f64} else {20.0}
+        nozzle_boundary(mut c,cam,XY{x:if y==20.0 {18.0f64} else {4.0},y},XY{x:250.0,y},z,unit)
+    } else {
+        let x=if site.edge=="left" {4.0f64} else {250.0}
+        nozzle_boundary(mut c,cam,XY{x,y:if x==4.0 {28.0f64} else {20.0}},XY{x,y:247.0},z,unit)
+    }
+    let e=ProgramEvent{code:if site.command=="G2" {2u64} else if site.command=="G3" {3u64} else {1u64},
+        a:TravelVector{x:site.from_mm.x.to_f32(),y:site.from_mm.y.to_f32(),z:z.to_f32()},
+        b:TravelVector{x:site.to_mm.x.to_f32(),y:site.to_mm.y.to_f32(),z:z.to_f32()},
+        i:site.offset_mm.x.to_f32(),j:site.offset_mm.y.to_f32()}
+    event_path(mut c,cam,e,11.0*unit,0xffffff)
+    event_path(mut c,cam,e,6.0*unit,0xcc163c)
+    let at=event_point(cam,site.point_mm,z)
+    stroke(mut c,at,at,22.0*unit,0xffffff)
+    stroke(mut c,at,at,15.0*unit,0xcc163c)
+}
