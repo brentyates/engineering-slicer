@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v126`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-three fixture cases. With `--headless`, thirty-seven additional cases run for a total of 101.
+The runner reports one JSON record with corpus version `everyday218/v127`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-three fixture cases. With `--headless`, thirty-seven additional cases run for a total of 101.
 
 | Case | Pass condition |
 |---|---|
@@ -1219,16 +1219,28 @@ out=$(mktemp -d)
 setup='[{"action":"transform","value":"rotate=270,x=58,y=209"},{"action":"select","value":"3"},{"action":"transform","value":"rotate=270,x=198,y=209"},{"action":"select","value":"2"},{"action":"transform","value":"rotate=90,x=128,y=128"},{"action":"group-objects","value":"1,3:Ends"}]'
 "$app" export examples/coupon.stl --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 3 --plate-actions "$setup" -o "$out/rear.3mf"
 "$app" plan "$out/rear.3mf" | jq '.clearance'
-if "$app" check-project "$out/rear.3mf" --plate supertack
+if "$app" check-project "$out/rear.3mf" --plate supertack > "$out/held.json"
 then
     echo "Unexpected motion approval"
     exit 1
+else
+    test "$?" = 1 || exit 1
 fi
+jq -e '.stage=="motion" and .nozzle_block.layer==40 and .nozzle_block.after==1422 and .review.findings[0].id=="nozzle-nearest" and .checked_export_available==false' "$out/held.json"
 "$app" export "$out/rear.3mf" --plate-actions '[{"action":"shift-lifts"}]' -o "$out/moved.3mf"
 "$app" check-project "$out/moved.3mf" --plate supertack
+"$app" assemble-workspace "$out/rear.3mf" --add "$out/moved.3mf" --active-plate 2 -o "$out/pair.esplates"
+if "$app" check-workspace "$out/pair.esplates" > "$out/both.json"
+then
+    exit 1
+else
+    test "$?" = 1 || exit 1
+fi
+jq -e '.failed==1 and .checked==1 and .plates[0].issues[0].id=="nozzle-nearest" and .plates[1].export_available' "$out/both.json"
+"$app" check-workspace "$out/pair.esplates" --plates 2
 ```
 
-Expect `inside` and `lift.attention` on the first plan. After the move, centers should be (58, 206.5), (128, 125.5) and (198, 206.5) mm. The linked copies retain their rotations and the two ends stay grouped. Inspect `cases[63].lifts` for the checked program and archive hashes, CLI and MCP equality, and the isolated headless scene's replay and undo check.
+Expect `inside` and `lift.attention` on the first plan. The CLI and MCP project checks should both identify the back limit at −0.839 mm on a G3 lift. The headless scene selects the review finding, checks that it cannot be reused with a stale revision and returns to Prepare before moving the parts. After the move, centers should be (58, 206.5), (128, 125.5) and (198, 206.5) mm. The linked copies retain their rotations and the two ends stay grouped. Inspect `cases[63].lifts` for the checked program and archive hashes, CLI and MCP equality, and the isolated headless scene's replay and undo check.
 
 ### Verify individual triangle paint
 

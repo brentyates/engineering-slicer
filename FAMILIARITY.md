@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 378 coverage
+## Build 379 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -43,6 +43,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | [Arrange / Keep named groups](README.md#arrange-without-separating-a-group) in Objects | Move groups together, permit quarter turns or keep current rotations. A pin or lock holds the whole group. | [Contour nesting](validation/everyday218/README.md#nest-two-named-mounts) on single-spool SuperTack with Auto or no brim, no supports or skirts. The toolbar Arrange still moves members independently. | Persistent assembly constraints and contour nesting with skirts or supports |
 | Prepare → Global or Objects → Nozzle lift | See which edge or cutter corner needs room. Move all parts together, then Undo or Redo. | An advisory for inside single-spool X1C plates. Honors pins and locks. [Headless clicks](lift_clearance_checks.blood) at 1120 and 1440 pt. | Physical screen and hardware confirmation |
 | Preview → Slicing result → Motion blocked or Travel | **Show path** marks the rejected XY motion in red against a gold machine limit. **Nearest** and **Closest lift** inspect a completed X1C replay. | [Headless tests](nozzle_paths_checks.blood) cover rear lift rejection at both sizes, cutter bounds and exact event selection after a correction. | Model commands only. The arc check can conservatively reject a cutter corner. Physical clearances remain unverified. |
+| Preview → Check project → Export held → Nozzle clearance | Choose **Show** to locate the blocked layer and command. Return to Prepare to move the parts. | The [rear-edge case](validation/everyday218/lifts.blood) checks the same margin in CLI, MCP and the isolated native scene. | A rejected move has no verified playback event. Position changes still require a new slice and check. |
 | Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected lock or pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
 | Lock in Objects | Lock object, Unlock object and selection variants in the sidebar and right-click menu. Locked parts can serve as alignment references. | Standard single-spool X1C. Global process changes still apply. | Independent protection for individual properties |
 | Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | Pin by axis |
@@ -314,7 +315,7 @@ Build 262 exercised the [import report](README.md#review-a-studio-import) in the
 
 ## Inspect a nozzle lift
 
-1. Open the [rear-edge coupons](validation/everyday218/README.md#check-lift-clearance) and slice with SuperTack. In **Motion blocked**, choose **Show path**. Expect a red circle crossing the gold rear limit by 0.839 mm on layer 40. Checked export stays unavailable.
+1. Open the [rear-edge coupons](validation/everyday218/README.md#check-lift-clearance) and slice with SuperTack. Choose **Check project** and find **Nozzle clearance** under **Export held**. Choose **Show**. The **Motion blocked → Show path** shortcut leads to the same place. Expect a red circle crossing the gold rear limit by 0.839 mm on layer 40. Checked export stays unavailable.
 2. Choose **Prepare → Nozzle lift → Move all**. The objects move 2.5 mm toward the front. Slice and check the project again.
 3. Choose **Closest lift**. Expect layer 40, event 1119 after deposit 1422, with 1.661 mm to spare. The previous approval and Undo history should survive inspection.
 

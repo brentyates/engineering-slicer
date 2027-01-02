@@ -936,6 +936,8 @@ The 2.5 mm allowance is an estimate. The warning can appear on a job that would 
 
 After slicing an X1C plate, look in **Slicing result**. When the model motion exceeds a limit, **Motion blocked → Show path** takes you to the first rejected command. Red shows its XY path and gold shows the machine limit. A negative margin means the replay failed. Return to **Prepare** to adjust the plate, then slice and check again. An incomplete replay cannot enable checked export.
 
+Choose **Check project** to add the rejection to the review list. Under **Export held → Nozzle clearance**, choose **Show** to see the same path. On the [rear-edge coupons](validation/everyday218/README.md#check-lift-clearance), the layer 40 lift exceeds the back limit by 0.839 mm. Use **Prepare → Nozzle lift → Move all** to move the group forward 2.5 mm and check it again. The margin should now read 1.661 mm.
+
 On a complete replay, turn on **Travel** for **Nearest** and, when available, **Closest lift**. The card appears automatically below 2.5 mm. The layer and printer coordinates come from the emitted model commands. At the cutter, the margin uses an axis-aligned square around the nozzle. **Conservative arc bounds** marks a bounding corner that can lie off the arc. Startup, purging and shutdown are outside this view.
 
 ### Adjust normal support

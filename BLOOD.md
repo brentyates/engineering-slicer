@@ -2409,3 +2409,23 @@ The [headless tests](guide_search_checks.blood) measured the layout of all 121 r
 In a temporary home, open `examples/PanelStrip.obj` with `headless-studio`, Z up, SuperTack and both motion limits. Compare [live feature search](LIVE.md#respect-the-feature-guide-and-device) through CLI and MCP for tree support, Multiply, wall loops and Rotate. Set wall loops to 5 and repeat the wall search. Lock the first object and search for Rotate again. Slice and check, then search for nozzle path, closest lift and Rotate. All nine pairs agreed. The stale query was rejected. The final lookups preserved the checked digest, revision and Undo depth. A second session with 64 copies of Post accepted nine lookups and rejected a blank query and a 97-byte query without changing the document.
 
 The 49 focused tests passed in 17.21 s. All 1,996 uncached native tests passed in 147.76 s. The 101 headless workflows took 85.18 s for the development executable and 84.97 s for the ad hoc signed copy. All 365 populated digest fields agreed between builds. All 363 non-workspace fields matched Build 377. The CLI ran 64 cases and skipped 37. Missing profiles resulted in 101 unavailable cases. A broken rail produced seven expected failures with no archive hashes. All 25 validator tests and 31 kit checks passed. The headless scenes cannot establish physical keyboard behavior, VoiceOver output or display contrast. No print was attempted.
+
+## Build 379 Locate a rejected nozzle move from the review list
+
+The [project check](project_check.blood) retains a small diagnostic from a failed model replay. It records the command, edge, signed margin and layer position. Only the current Preview holds the path coordinates. [Review focus](nozzle_review.blood) matches the failed command to that Preview before offering the overlay. This keeps the rejected move out of the verified playback stream.
+
+During development Blood rejected an inline empty progress handle on the failure path because a linear value needed an owner. A scoped handle with deferred cleanup covers success and early returns. The initial focused run also exposed a test dependency on the checkout executable for headless recovery. Build it before running the tests.
+
+Use Blood 0.0.28 with four threads and jobs, the Build 367 fixtures and matching X1C profiles. Set `ENGINEERING_SLICER_TEST_EXECUTABLE` to the absolute path of this build. Repeat the [rear-edge CLI and workspace checks](validation/everyday218/README.md#check-lift-clearance) and run the following from the checkout.
+
+```sh
+blood build --release --frozen -o build/engineering-slicer
+(cd validation/everyday218 && blood build --release --frozen -o ../../build/everyday-acceptance)
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'nozzle path' -k 'lift clearance' -k 'X1C arc' -k 'motion audit' -k 'command colors' -k 'motion event' -k 'speed detail' -k 'project check' -k 'replay' -k 'checked export' -k 'layer lift' -k 'review focus' -k 'review queue' -k 'workspace check' -k 'project replay'
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
+```
+
+The blocked G3 lift after 1,422 layer 40 deposits had a rear margin of −0.839 mm. Both CLI and MCP returned a blocked finding. A checked package request using the corrected plate's program digest still failed and wrote no file. In a private headless session, focus selected the rejected path with no deposit cursor. After moving the plate forward 2.5 mm, live MCP located event 1,119 with a margin of 1.661 mm and rejected a stale revision. A two-tab workspace held the first plate and returned the same program digest for the corrected second plate when checked together and separately.
+
+The release built in 29.75 s. All 83 focused tests passed in 18.55 s and all 1,997 uncached native tests passed in 164.26 s. The 101 headless v127 workflows took 85.76 s on the development build and 84.67 s on the ad hoc signed copy. These runs overlapped other checks. All 365 digest fields matched across the two copies and 363 non-workspace digest fields matched Build 378. The offline validator passed 25 tests and the local kit passed 31 checks. CLI alone passed 64 cases with 37 skipped. Removing the profile path marked all 101 cases unavailable. A damaged rail fixture failed seven cases as expected. These runs used no visible app, printer connection or physical print.

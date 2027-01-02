@@ -28,6 +28,23 @@ fn lift_positions(rows:std.json.Value,live:bool) -> bool {
     true
 }
 
+fn lift_hold(r:std.json.Value) -> bool {
+    let q=field(r,"review")
+    let rows=field(q,"findings")
+    let f=rows.at(0) ?? .Null
+    text(q,"status")=="blocked" && count(q,"blocked")==1 && rows.len()==1 &&
+        text(f,"id")=="nozzle-nearest" && text(f,"source")=="motion" && text(f,"feature")=="lift" &&
+        count(f,"layer")==40 && count(f,"deposit")==0 && (measure(f,"measured")+0.839).abs()<0.0001
+}
+
+fn rejected_lift(r:std.json.Value) -> bool {
+    let p=field(r,"nozzle_block")
+    text(r,"stage")=="motion" && field(r,"passed").as_bool()==.Some(false) &&
+        !yes(r,"replay_checked") && !yes(r,"checked_export_available") && text(r,"program_sha256").is_empty() &&
+        count(p,"layer")==40 && count(p,"after")==1422 && text(p,"command")=="G3" &&
+        text(p,"edge")=="back" && (measure(p,"margin_mm")+0.839).abs()<0.0001 && lift_hold(r)
+}
+
 fn check_lifts(app:str,dir:str,native:bool,mut outcome:Case)
     needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
     outcome.status="failed"
@@ -45,7 +62,10 @@ fn check_lifts(app:str,dir:str,native:bool,mut outcome:Case)
     outcome.reason="The back edge should pass the model check, warn about lifts and fail motion replay."
     let original=run(app,["plan",start.clone()])?
     let fail_check=run(app,["check-project",start.clone(),"--plate","supertack"])?
-    if !ready(original) || !lift_advice(original.value,false) || fail_check.code==0 || fail_check.code>=254 {return}
+    if !ready(original) || !lift_advice(original.value,false) || fail_check.code!=1 || !rejected_lift(fail_check.value) {return}
+    outcome.reason="MCP did not return the same blocked rear lift as the CLI."
+    let held=plate_tool(app,dir,r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"check_project","arguments":{"model":"rear.3mf","plate":"supertack"}}}"#,true)?
+    if !rejected_lift(held) {return}
     outcome.reason="Lift correction changed the spacing, orientation, named group or CLI and MCP agreement."
     let dest=std.path.join(dir,"moved.3mf")
     let remote=std.path.join(dir,"moved-remote.3mf")
@@ -70,7 +90,18 @@ fn live_lifts(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
     let .Some(result)=outcome.lifts.clone() else {return}
     outcome.reason="The reopened plate lost its lift warning or the correction did not make one revision."
     if !lift_advice(edit(peer,initial,"inspect","1"),false) {return}
-    let changed=process_edit(peer,initial,"shift-lifts","",0)
+    outcome.reason="The blocked rear lift did not focus the same unverified path in Preview."
+    let held=replay_layers(peer,initial,40,mut outcome)
+    if !yes(held,"ok") || yes(held,"check_passed") || yes(held,"checked_export_available") {return}
+    let focused=edit(peer,held,"review-focus","nozzle-nearest")
+    let path=edit(peer,focused,"inspect","1")
+    if !yes(focused,"ok") || text(focused,"review_focus")!="nozzle-nearest" || count(focused,"layer")!=40 ||
+        count(focused,"undo")!=count(initial,"undo") || count(focused,"content_revision")!=count(initial,"content_revision") ||
+        !lift_hold(path) || text(path,"nozzle_focus")!="nearest" || !yes(field(path,"nozzle_paths"),"blocked") ||
+        yes(focused,"checked_export_available") || yes(edit(peer,held,"review-focus","nozzle-nearest"),"ok") {return}
+    outcome.reason="Could not return to Prepare and make one lift correction."
+    let prepared=edit(peer,focused,"prepare")
+    let changed=process_edit(peer,prepared,"shift-lifts","",0)
     if !yes(changed,"ok") {return}
     outcome.reason="Corrected live centers, margins or replay differ from the checked file."
     let page=edit(peer,changed,"inspect","1")

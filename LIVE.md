@@ -89,6 +89,10 @@ After the check completes, read `review_status`, `review_count` and `review_focu
 
 Inspection, CLI `check-project` and headless MCP `check_project` return `review.findings`. Each entry gives its ID, source, severity, feature, description, count and available measurements. The layer, part and deposit are one-based. Zero indicates that the check did not establish that location. A missing limit is distinct from a zero threshold.
 
+A rejected X1C model move returns `stage="motion"` and `nozzle_block` with the command, kind, layer, number of prior deposits on that layer (`after`), edge, signed margin in mm and conservative corner flag. CLI exits 1 with JSON. MCP sets `isError` and retains the report in `structuredContent`. The matching workspace row carries the finding in `issues`. Keep export held.
+
+For the current Preview, send `review-focus` with value `nozzle-nearest` from the blocked finding. Confirm `state.review_focus`, `nozzle_focus="nearest"` and `nozzle_paths.blocked`. Inspect `nozzle_paths.nearest` for the XY path. A zero finding deposit leaves the playback cursor unset. After a placement change, slice and check again.
+
 For a `walls` finding, send `review-focus` with value `walls`. Read `walls.opening_step` in live inspection or `check-project`. A non-null value identifies a wider opening below the longest isolated span. Match `walls.part` and `opening_step.axis` to the bore zones. The fields `below_mm` and `above_mm` are minimum clear diameters over those two runs. A null value leaves the cause unresolved. The checked trace stays in the desktop scene. Focusing preserves approval and history. Flipping one or more parts changes the document and requires a fresh slice and check.
 
 For a missing final section, search for `missing tip` or use `{"action":"set","value":"thin-tips=on"}` in Prepare on a [supported plate](README.md#check-a-missing-tip-without-rotating-the-part). Slice and check again. Read `thin_tips` in inspection or a full project check. Require `verified`, nonzero `lines` and equal `checked_lines` before reporting recovered strokes. Review `min_coverage` as a fraction, `max_gap_mm` and `uncovered_mm2`. `review-focus thin-tips` selects the first verified deposit with its backing layer. `review-setting thin-tips` opens Quality. Undo or set `thin-tips=off` to return to ordinary walls.
@@ -315,7 +319,7 @@ A processed request does not imply that project checks passed.
 | slice-cancel | Request cooperative cancellation of the active slice. |
 | interface-layer | Frame the next occupied top interface in Preview. No value required. |
 | wall-span | Inspect one isolated wall span by its one-based number. Requires the latest revision. |
-| review-focus | Select an ID from the current review with a verified layer. Requires the latest revision. |
+| review-focus | Select a locatable finding ID from the current review. Use `nozzle-nearest` for a rejected path. Requires the latest revision. |
 | review-setting | Reveal the related Process settings for a current finding ID. |
 | motion-limit | In Prepare set one flow or wipe limit on or off. |
 | check-start | Queue replay of the current preview. |
