@@ -333,7 +333,11 @@ This compares placed triangles on a 0.001 mm grid. A new tessellation can change
 
 Use **Review mesh…**, **Review all…** or **Reload from disk** for a painted part. In the left panel, switch from **Changes** to **Support** or **Seams**. Compare **Before** and **After**. Green enforces support, red blocks it, cyan prefers a seam and orange avoids one. Each copy keeps its own rules. Counts include both tools and every affected copy.
 
-A mark follows a triangle only when its three source coordinates and winding match uniquely in both meshes. Face numbering and which vertex comes first can change. The matcher uses the decoded coordinates before bed placement, at higher precision than the 0.001 mm Changes view. Remeshing a flat face, changing the CAD origin or reversing a face can prevent a match. A larger connected surface does not automatically inherit paint on new triangles.
+A mark follows a triangle when its three source coordinates and winding match uniquely in both meshes. Face numbering and which vertex comes first can change. The matcher uses decoded coordinates before bed placement, at higher precision than the 0.001 mm Changes view.
+
+If CAD redraws the triangles inside a flat wall or underside, **Same flat area** shows how many old marks became how many new marks. For example, an underside split into four triangles can keep its two original support marks as four enforcers. The kept counts refer to the original marks. Each tool on each copy must cover the entire changed patch with one rule. Unpainted neighbors and holes stay outside the patch.
+
+This extra check covers planes parallel to XY, YZ or XZ in the source file. The boundary edges must match exactly, including their direction. A changed origin, a subdivided boundary or a tilted surface can leave marks unmatched. Above 200,000 triangles across both meshes the review checks exact triangle matches only. A patch that would exceed the 8,192 marks per tool per object or 24,576 marks per plate stays unmatched.
 
 Pink in **Before** identifies unmatched marks. **Apply** is unavailable until you choose **Allow removing … unmatched marks**. Cancel to keep everything. If you apply the revision, repaint changed areas and inspect a new slice. **Enforcers only** stays enabled on each affected copy. If no enforcers remain, the object gets no support until you add enforcers or restore automatic detection. Undo restores the original geometry and paint together.
 

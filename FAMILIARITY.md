@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 332 coverage
+## Build 333 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -90,7 +90,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Widen a selection | Select the linked posts → Scale (S) → Independent | Type X 108, leave Y untouched, drag Z to 8 with Shift. Confirm 108 × 20 × 8 mm overall, unchanged bridge, one undo and linked posts after reopen. |
 | Separate a linked copy | Right-click a part → Make independent | Check each source count, settings, names and center. Undo and redo. Reopen and replace only the other linked copies. |
 | Reconnect a moved file | Prepare → Process → Objects → Relink source… or the object’s right-click menu | Reopen a project, select the original file under a new name and press ⌘R. Check for “Source unchanged”. Try a revised mesh and confirm that the link stays unchanged. |
-| Reload a CAD export | Prepare → Process → Objects → Reload from disk (⌘R) or Reload all | Save to the same file in CAD, check the revised diameter and inspect both sides. Cancel and retry. Apply once, then undo. For painted parts, check Support and Seams on both versions. A pink face should hold Apply until you explicitly accept removing its mark. |
+| Reload a CAD export | Prepare → Process → Objects → Reload from disk (⌘R) or Reload all | Save to the same file in CAD, check the revised diameter and inspect both sides. Cancel and retry. Apply once, then undo. For painted parts, check Support and Seams on both versions. Change the diagonal of a flat underside or add a center vertex. Check the Same flat area counts and the paint on each copy. A pink face should hold Apply until you explicitly accept removing its mark. |
 | Check a CAD revision | Prepare → Process → Objects → select one → Review mesh or Review all | Compare Before and After on a revised bore. Cancel, repeat and apply. Confirm both placements, check the slice and undo once. |
 | Name a copy | Prepare → Process → Objects → select one → Rename | Confirm the other name survives. Reopen, check names and try Undo before a mesh replacement. |
 | Give one copy different walls | Objects → select a part → Edit part | Verify hierarchy, selection sync, context menus and override indicators with an assembly |

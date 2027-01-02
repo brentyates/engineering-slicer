@@ -6,6 +6,7 @@ namespace engineering_slicer
 struct PaintTransfer {
     objects:u64=0,manual:u64=0,manual_without_enforcers:u64=0,support_kept:u64=0,seam_kept:u64=0
     support_lost:u64=0,seam_lost:u64=0,renumbered:u64=0
+    remeshed_from:u64=0,remeshed_to:u64=0,limited:bool=false
 }
 
 struct PaintTarget {original:u64,prior:u64=0,matches:u64=0,face:u64=0}
@@ -47,13 +48,48 @@ fn scan_paint_targets(mesh:Mesh,after:bool,vertices:Map<Key,u64>,wanted:Map<Face
     }
 }
 
-fn transferred_marks(marks:Vec<PaintMark>,numbers:Map<u64,u64>,mut summary:PaintTransfer) -> Vec<PaintMark> {
+struct MissedPaint {support:Vec<u64>=[],seam:Vec<u64>=[]}
+struct PaintVote {count:u64,block:bool,uniform:bool=true,kept:bool=false}
+
+// Votes are per instance and per tool. A partial selection or mixed rules
+// on the same region cannot be represented faithfully after retriangulation.
+fn transferred_marks(marks:Vec<PaintMark>,numbers:Map<u64,u64>,mapping:PaintMapping,
+    mut missed:Vec<u64>,mut summary:PaintTransfer,mut plate_count:u64) -> Vec<PaintMark> {
     let kept=Vec.new<PaintMark>()
+    let votes=Map.new<u64,PaintVote>()
+    let count=marks.len()
     for mark in marks {
-        let face=numbers.lookup(mark.face) ?? 0
-        if face==0 {continue}
-        if face!=mark.face {summary.renumbered+=1}
-        kept.push(PaintMark{face,block:mark.block})
+        if numbers.lookup(mark.face) is .Some(face) {
+            if face!=mark.face {summary.renumbered+=1}
+            kept.push(PaintMark{face,block:mark.block})
+            continue
+        }
+        let .Some(id)=mapping.group.lookup(mark.face) else {continue}
+        let vote=votes.lookup(id) ?? PaintVote{count:0,block:mark.block}
+        vote.count+=1
+        if mark.block!=vote.block {vote.uniform=false}
+        let patch=mapping.patches[id]
+        if vote.uniform && vote.count==patch.before {
+            let size=patch.after.len()
+            if count-patch.before+size>MAX_PAINT_FACES || plate_count-patch.before+size>24576 {
+                summary.limited=true
+            } else {
+                vote.kept=true
+                count=count-patch.before+size
+                plate_count=plate_count-patch.before+size
+                summary.remeshed_from+=patch.before
+                summary.remeshed_to+=size
+                for face in patch.after {kept.push(PaintMark{face,block:mark.block})}
+            }
+        }
+        votes.insert(id,vote)
+    }
+    for mark in marks {
+        if numbers.contains(mark.face) {continue}
+        if mapping.group.lookup(mark.face) is .Some(id) {
+            if votes.lookup(id) is .Some(vote) {if vote.kept {continue}}
+        }
+        missed.push(mark.face)
     }
     kept.sort_by {a,b=>a.face.cmp(b.face)}
     move kept
@@ -104,19 +140,24 @@ fn transfer_paint(old:Mesh,next:Mesh,mut items:Vec<Piece>,active:u64,linked:bool
     scan_paint_targets(old,false,vertices,wanted,mut targets,signal)?
     scan_paint_targets(next,true,vertices,wanted,mut targets,signal)?
     let numbers=Map.new<u64,u64>()
+    let missing=Set.new<u64>()
     for t in targets {
         if t.prior==1 && t.matches==1 && t.face>0 {numbers.insert(t.original,t.face)}
-        else {result.unmatched.push(t.original)}
+        else {let _=missing.insert(t.original)}
     }
-    result.unmatched.sort()
+    let mapping=map_paint_regions(old,next,missing,mut summary,signal)?
+    let plate_count=paint_mark_count(items)
+    for _ in 0..items.len() {result.unmatched.push(MissedPaint{})}
     for i in selected {
         check_worker_cancel(signal)?
-        let support=transferred_marks(items[i].support_paint,numbers,mut summary)
-        let seams=transferred_marks(items[i].seam_paint,numbers,mut summary)
-        summary.support_kept+=support.len()
-        summary.seam_kept+=seams.len()
-        summary.support_lost+=items[i].support_paint.len()-support.len()
-        summary.seam_lost+=items[i].seam_paint.len()-seams.len()
+        let misses=MissedPaint{}
+        let support=transferred_marks(items[i].support_paint,numbers,mapping,mut misses.support,mut summary,mut plate_count)
+        let seams=transferred_marks(items[i].seam_paint,numbers,mapping,mut misses.seam,mut summary,mut plate_count)
+        summary.support_kept+=items[i].support_paint.len()-misses.support.len()
+        summary.seam_kept+=items[i].seam_paint.len()-misses.seam.len()
+        summary.support_lost+=misses.support.len()
+        summary.seam_lost+=misses.seam.len()
+        result.unmatched[i]=move misses
         let empty=manual_without_paint(items[i])
         items[i].support_paint=move support
         if !empty && manual_without_paint(items[i]) {summary.manual_without_enforcers+=1}
