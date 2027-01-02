@@ -1780,3 +1780,20 @@ Repeat the mixed and paired package benchmarks in 340, 341, 341, 340 order with 
 |---|---:|---:|---:|---:|
 | Mixed | 32.63 | 32.60 | 33.12 | 32.99 |
 | Pair | 143.60 | 143.58 | 144.80 | 155.84 |
+
+## Build 342 · Save and Save As in an open document
+
+The [native save command](save_document.blood) remembers file identity only after a verified, durable project save in this session. Editing, opening a file, selecting a plate and exporting a copy do not grant a new destination. A repeated Save checks the regular file, link count, mode, identity and length before the existing digest, staged readback and replacement checks. A conflict returns the next save to the panel. A file could still change between the final filesystem check and atomic rename. Saving a large project still occupies the UI thread.
+
+Run the [six focused tests](save_document_checks.blood) with `blood test --engine native --frozen -k 'document save'` and the local X1C profiles. They use native light scenes at 1120, 1250, 1390 and 1440 pt in Prepare and Preview. The memory dialog provider accepts, redirects or cancels paths. Disk checks use temporary files, including replacements with identical contents, a missing destination, a symlink, workspace edits on a parked plate and a failed Save & close. A successful direct save also preserves a checked preview and clears the recovery file. The physical Mac file panel and Finder locks remain untested in this build.
+
+[Case 95](validation/everyday218/save_permissions.blood) opened two linked rails and edited Wall loops through the live socket. Five attempted save or discard operations left the file, edited input, revision, target and history intact. One Undo restored the original input. The case took 187.8 ms in development and 195.4 ms in the ad hoc signed bundle, including launch and IPC.
+
+With four workers all 1,830 uncached native tests passed. Both executables passed all 95 headless workflows in everyday218/v104. The prior 94 program and archive hash fields matched Build 341. The offline validator passed 25 tests and 31 kit checks. CLI alone passed 59 and skipped 36. Missing profiles made all 95 unavailable. A damaged rail failed seven checks without recording an archive hash. Across 42 saved projects, 153 objects and 2,098,530 deposits every check report field except elapsed time matched, including one existing hold. The retained geometry test completed 100 replacements in 17,730 ms with 3,999,380 retained faces.
+
+Run the mixed and paired package benchmarks in 341, 342, 342, 341 order with nine runs per batch. Each sample matched its warmup program and archive. Values are medians and nearest-rank p95 in ms for 18 samples per version. These measure packaging only. No printer was contacted.
+
+| Plate | 341 median | 342 median | 341 p95 | 342 p95 |
+|---|---:|---:|---:|---:|
+| Mixed | 32.78 | 32.62 | 36.19 | 32.94 |
+| Pair | 142.98 | 143.54 | 144.28 | 144.55 |

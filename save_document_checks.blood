@@ -1,0 +1,224 @@
+namespace engineering_slicer
+
+test "document save binds only a verified choice and Save As transfers it after confirmation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("save-current")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Équerre 1.3mf"
+        let next="$root/Équerre 2.3mf"
+        let s=proposal_test_plate()?
+        assert !can_save_in_place(s) && !live_summary(s).save_in_place
+        assert move_fixture(mut s,"set","walls=4")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+        window_command(mut s,LiveAction{action:"save"})
+        assert can_save_in_place(s) && !s.dirty && s.saved_step==1 && live_summary(s).save_in_place
+        let first=std.sys.Fs.read(path)?
+        let stamp=save_destination(path)?
+        let revision=s.revision
+        window_command(mut s,LiveAction{action:"save"})
+        assert s.revision==revision && save_destination(path)?==stamp && s.notice.contains("No unsaved")
+        assert move_fixture(mut s,"set","walls=5")?
+        let changed=input_identity(s.d)
+        let before=s.revision
+        window_command(mut s,LiveAction{action:"save"})
+        assert s.revision==before+1 && !s.dirty && s.saved_step==2 && can_save_in_place(s)
+        let second=std.sys.Fs.read(path)?
+        assert second!=first && second==model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert input_identity(s.d)==changed && ui.desktop.MemoryDesktopCtrl.save_calls().len()==1
+        assert move_fixture(mut s,"undo")? && s.dirty
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,LiveAction{action:"save-as"})
+        assert s.dirty && s.saved_step==2 && s.project_path==path && can_save_in_place(s)
+        let calls=ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len()==2 && calls[1].directory==.Some(root.clone()) && calls[1].default_name==.Some("Équerre 1")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(next.clone()))
+        window_command(mut s,LiveAction{action:"save-as"})
+        assert !s.dirty && s.saved_step==1 && s.project_path==next && std.sys.Fs.read(next)?==first
+        assert move_fixture(mut s,"redo")? && s.dirty
+        window_command(mut s,LiveAction{action:"save"})
+        assert std.sys.Fs.read(next)?==second && std.sys.Fs.read(path)?==second && !s.dirty
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len()==3
+        assert move_fixture(mut s,"set","walls=6")?
+        window_command(mut s,LiveAction{action:"request-close"})
+        window_command(mut s,LiveAction{action:"save-close"})
+        assert s.d.quit && !s.dirty && std.sys.Fs.read(path)?==second && std.sys.Fs.read(next)?!=second
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len()==3
+    }
+}
+
+test "document save never inherits a project path on open or grants an agent permission to save" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("save-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let file="$dir/Original.3mf"
+        let s=proposal_test_plate()?
+        save_window_file(mut s,"save",file)?
+        let original=std.sys.Fs.read(file)?
+        assert can_save_in_place(s) && queue_import(mut s,[file.clone()],"open",true)
+        assert finish_test_trial(mut s) && s.project_path==file && !can_save_in_place(s)
+        assert move_fixture(mut s,"set","walls=4")?
+        for op in ["save","save-as","save-close"] {
+            assert !among(live_actions(),op)
+            assert !move_fixture(mut s,op)?
+        }
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,LiveAction{action:"save"})
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len()==1 && s.dirty && !can_save_in_place(s)
+        assert std.sys.Fs.read(file)?==original
+        let dest="$dir/Private destination.3mf"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(dest.clone()))
+        window_command(mut s,LiveAction{action:"save"})
+        assert s.project_path==dest && can_save_in_place(s)
+        assert move_fixture(mut s,"set","walls=5")?
+        assert !move_fixture(mut s,"save")? && s.dirty
+        assert !inspect_live(s,1).contains(dir)
+        assert std.sys.Fs.read(file)?==original
+    }
+}
+
+test "document save protects replaced, missing and linked files and keeps Save and close pending" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("save-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let other="$dir/External.3mf"
+        std.sys.Fs.write_atomic(other,"other project")?
+        for kind in ["different","identical","missing","symlink"] {
+            let path="$dir/$kind.3mf"
+            let s=proposal_test_plate()?
+            save_window_file(mut s,"save",path)?
+            let original=std.sys.Fs.read(path)?
+            let saved=s.saved_step
+            assert move_fixture(mut s,"set","walls=5")?
+            if kind=="different" {std.sys.Fs.write_atomic(path,"edited elsewhere")?}
+            else if kind=="identical" {std.sys.Fs.write_atomic(path,original)?}
+            else {
+                std.sys.Fs.remove(path)?
+                if kind=="symlink" {std.sys.Fs.symlink(other,path)?}
+            }
+            let calls=ui.desktop.MemoryDesktopCtrl.save_calls().len()
+            window_command(mut s,LiveAction{action:"request-close"})
+            window_command(mut s,LiveAction{action:"save-close"})
+            assert s.dirty && !s.d.quit && s.confirm=="close" && !can_save_in_place(s) && s.saved_step==saved
+            assert ui.desktop.MemoryDesktopCtrl.save_calls().len()==calls && s.notice.contains("changed on disk")
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+            window_command(mut s,LiveAction{action:"save-close"})
+            assert s.dirty && !s.d.quit && ui.desktop.MemoryDesktopCtrl.save_calls().len()==calls+1
+            let copy="$dir/$kind-copy.3mf"
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(copy.clone()))
+            window_command(mut s,LiveAction{action:"save-close"})
+            assert s.d.quit && !s.dirty && s.project_path==copy && std.sys.Fs.read(copy)?!=original
+            if kind=="different" {assert std.sys.Fs.read_text(path)?=="edited elsewhere"}
+            if kind=="identical" {assert std.sys.Fs.read(path)?==original}
+            if kind=="missing" {assert save_destination(path)?.is_none()}
+            if kind=="symlink" {assert std.sys.Fs.read_text(other)?=="other project"}
+        }
+    }
+}
+
+test "document save switches from single plate to workspace and protects the previous plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("save-workspace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Single.3mf"
+        let file="$root/Assembly.esplates"
+        let s=proposal_test_plate()?
+        save_window_file(mut s,"save",path)?
+        let old=std.sys.Fs.read(path)?
+        assert can_save_in_place(s) && move_fixture(mut s,"plate-copy")?
+        assert !can_save_in_place(s) && workspace_open(s)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        window_command(mut s,LiveAction{action:"save"})
+        assert can_save_in_place(s) && !s.dirty && s.project_path==file
+        assert move_fixture(mut s,"set","walls=4")? && move_fixture(mut s,"plate-select","1")?
+        assert s.dirty && plate_changed(s,2)
+        save_window_file(mut s,"plate-save","$root/One copy.3mf")?
+        assert s.dirty && s.project_path==file && can_save_in_place(s)
+        window_command(mut s,LiveAction{action:"save"})
+        assert !s.dirty && !plate_changed(s,2) && ui.desktop.MemoryDesktopCtrl.save_calls().len()==1
+        let (plates,digest)=open_plates_file(file)?
+        assert plates.desks.len()==2 && plates.desks[1].job.walls==4 && plates.desks[0].job.walls==2
+        assert s.project_sha256==digest && std.sys.Fs.read(path)?==old
+        assert move_fixture(mut s,"plate-rename","Updated")?
+        std.sys.Fs.write_atomic(file,"another workspace")?
+        window_command(mut s,LiveAction{action:"save"})
+        assert s.dirty && !can_save_in_place(s) && std.sys.Fs.read_text(file)?=="another workspace"
+    }
+}
+
+test "document save toolbar and keyboard stay available on narrow and wide screens including multi plate Preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("save-toolbar")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let s=proposal_test_plate()?
+        for multi in [false,true] {
+            if multi {assert move_fixture(mut s,"plate-copy")?}
+            let path=if multi {"$root/Both.esplates"} else {"$root/One.3mf"}
+            save_window_file(mut s,"save",path)?
+            for preview in [false,true] {
+                if preview {assert desktop_action(mut s,LiveAction{action:"slice"},false)?}
+                let identity=input_identity(s.d)
+                for width in [1120.0f32,1250.0f32,1390.0f32,1440.0f32] {
+                    let sh=ui.Window.headless(.Light)
+                    let scene=ui.Scene.open<WindowAction>(942,width,720.0)
+                    defer scene.close()
+                    scene.prefer(.Instant)
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                    let nav=workspace_root().child("navigation")
+                    let .Some(save)=scene.rect_of(nav.child("nav-save-")) else {assert false;return}
+                    let .Some(choose)=scene.rect_of(nav.child("nav-save-as-")) else {assert false;return}
+                    let .Some(last)=scene.rect_of(nav.child(if preview {"nav-check-project-"} else {"nav-slice-plate"})) else {assert false;return}
+                    if last.x+last.w>width {
+                        std.sys.Stdio.write_out("Width $width multi $multi preview $preview reaches ${last.x+last.w}\n")?
+                    }
+                    assert save.x>=72.0 && save.w>=24.0 && choose.x>=save.x+save.w && choose.x+choose.w<last.x && last.x+last.w<=width
+                    scene.input(mut s,.Down{x:choose.x+5.0,y:choose.y+4.0})
+                    scene.input(mut s,.Up{x:choose.x+5.0,y:choose.y+4.0})
+                    scene.input(mut s,.Key{key:.Char{ch:'s'},mods:ui.Mods{cmd:true}})
+                    scene.input(mut s,.Key{key:.Char{ch:'s'},mods:ui.Mods{cmd:true,shift:true}})
+                    assert s.events.len()==3 && s.events[0].action=="save-as" && s.events[1].action=="save" && s.events[2].action=="save-as"
+                    let command=s.events[0].clone()
+                    s.events.clear()
+                    ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+                    window_command(mut s,command)
+                    assert can_save_in_place(s) && s.d.preview==preview && !s.dirty && input_identity(s.d)==identity
+                }
+            }
+            assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        }
+    }
+}
+
+test "document save leaves the checked toolpaths and review ready and clears recovery only on durable success" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("save-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Checked.3mf"
+        let dir="$root/Recovery"
+        let s=proposal_test_plate()?
+        save_window_file(mut s,"save",path)?
+        start_recovery(mut s,dir)
+        assert move_fixture(mut s,"set","walls=4")?
+        let pending=poll_recovery(mut s,.None)
+        assert pending.is_some()
+        close_recovery(move pending)
+        assert !read_recovery(dir)?.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let checked=s.d.project_check.program_sha256.clone()
+        assert s.d.project_check.passed && checked.len()==64
+        let old=s.d.current
+        let state=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"save"})
+        assert s.d.preview && s.d.current==old && s.d.project_check.passed
+        assert s.d.project_check.program_sha256==checked && input_identity(s.d)==state && !s.dirty
+        close_recovery(poll_recovery(mut s,.None))
+        assert read_recovery(dir)?.is_empty() && ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+    }
+}
