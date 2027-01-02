@@ -1,0 +1,209 @@
+namespace engineering_slicer
+
+test "speed detail separates equal bridge and overhang requests and opens the exact controls headlessly" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/SpeedRamp.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"set",value:"overhang-full=50"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert command_trace_ready(s.d)
+        let input=input_identity(s.d)
+        let undo=s.d.undo.len()
+        let found=Set.new<str>()
+        let best=0u64
+        let layer=0u64
+        for i in 0..s.d.layers.len() {
+            let number=0u64
+            for obj in s.d.layers[i].objects {
+                for line in obj.lines {
+                    if line.dry {continue}
+                    number+=1
+                    if line.kind!=.Overhang {continue}
+                    let key=slope_speed_key(line.slope_source)
+                    if !found.insert(key.clone()) {continue}
+                    if key=="overhang-full" {best=number;layer=i}
+                }
+            }
+        }
+        assert found.contains("overhang-full") && found.contains("bridge-speed") && best>0
+        s.d.current=layer
+        assert seek_deposit(mut s.d,best)
+        let .Some(info)=selected_speed_detail(s.d) else {assert false;return}
+        assert info.setting=="overhang-full" && info.target_mm_s==50.0 && info.command_mm_s==50.0 && info.cooling_exempt
+        assert info.adjustment=="none" && info.flow_mm_s==0.0 && info.target_label=="Full overhang"
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(9355,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            for mode in ["speed","gcode-speed","flow","slowdown"] {
+                s.d.shading=mode.clone()
+                s.page=2
+                s.reveal_key=""
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let card=workspace_root().child("work").child("slicing-result").child("speed-detail")
+                for key in ["title","target","fixed","result","-speed-setting-"] {
+                    let .Some(r)=scene.rect_of(card.child(key)) else {assert false;return}
+                    assert r.x>=width-318.0 && r.x+r.w<=width-72.0 && r.y>0.0 && r.y+r.h<=height
+                    if key=="-speed-setting-" {
+                        scene.input(mut s,.Down{x:r.x+5.0,y:r.y+5.0})
+                        scene.input(mut s,.Up{x:r.x+5.0,y:r.y+5.0})
+                    }
+                }
+                assert s.events.len()==1 && s.events[0].action=="speed-setting"
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                assert s.d.current==layer && s.d.cursor.number==best && s.d.shading==mode
+                assert s.page==0 && s.process_tab==2 && s.reveal_key=="overhang-full"
+            }
+        }
+        assert input_identity(s.d)==input && s.d.undo.len()==undo
+        std.sys.Stdio.eprintln("Speed detail · ramp · full overhang L${layer+1} move $best · 50 mm/s · 8 setting clicks")
+        assert desktop_action(mut s,LiveAction{action:"set",value:"overhang-full=9"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        for slow in [true,false] {
+            assert show_speed_peak(mut s.d,"overhang",slow)
+            let .Some(rate)=selected_speed_detail(s.d) else {assert false;return}
+            assert rate.setting==if slow {"overhang-full"} else {"bridge-speed"}
+            assert rate.target_mm_s==if slow {9.0} else {50.0}
+            assert rate.command_mm_s==rate.target_mm_s && rate.command_mm_s==traced_speed(s.d)
+        }
+    }
+}
+
+test "speed detail counts final flow overrides and guards live navigation without changing the checked coupon" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert queue_slice(mut s,false) && finish_test_trial(mut s)
+        assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+        let before=live_summary(s)
+        let job=checked_plate(checked_download(s.d,before.program_sha256,"supertack")?)?
+        assert selected_speed_detail(s.d).is_none()
+        let count=0u64
+        let total=0u64
+        for i in 0..s.d.planes.len() {
+            let size=s.d.planes[i].feed_reasons.len()
+            assert size==s.d.layers[i].deposits
+            total+=size
+            for k in 0..size {
+                if s.d.planes[i].feed_reasons[k]!=1 {continue}
+                count+=1
+                s.d.current=i
+                assert seek_deposit(mut s.d,k+1)
+                let .Some(info)=selected_speed_detail(s.d) else {assert false;return}
+                assert info.adjustment=="flow" && info.setting=="motion-limits" && info.layer==i+1 && info.deposit==k+1
+                assert info.command_mm_s==traced_speed(s.d) && info.command_mm_s<=info.planned_mm_s
+            }
+        }
+        assert count==2 && count==s.d.stats.flow_limited_moves && total==s.d.stats.strokes
+        std.sys.Stdio.eprintln("Speed detail · coupon · $total deposits · $count G-code flow adjustments")
+        assert inspect_live(s,1).contains("\"adjustment\":\"flow\"") && find_live("speed-setting").contains("speed_detail")
+        let step=std.json.Value.parse(r#"{"action":"speed-setting"}"#)?
+        let a=parse_live_step(step,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,a,true)?
+        s.connected=true
+        assert !desktop_action(mut s,LiveAction{action:"speed-setting"},true)?
+        assert desktop_action(mut s,a,true)? && !desktop_action(mut s,a,true)?
+        assert s.reveal_key=="motion-limits" && s.process_tab==2
+        let after=live_summary(s)
+        assert after.content_revision==before.content_revision && before.undo==after.undo && before.dirty==after.dirty
+        assert after.checked_export_available && after.program_sha256==before.program_sha256
+        assert std.bytes.eq(job,checked_plate(checked_download(s.d,before.program_sha256,"supertack")?)?)
+        let i=s.d.current
+        s.d.planes[i].feed_reasons.clear()
+        let .Some(unverified)=selected_speed_detail(s.d) else {assert false;return}
+        assert unverified.adjustment=="unknown" && unverified.command_mm_s>0.0
+        s.d.planes[i].print_feed.clear()
+        let .Some(plan)=selected_speed_detail(s.d) else {assert false;return}
+        assert plan.adjustment=="unknown" && plan.command_mm_s==0.0 && plan.planned_mm_s>0.0
+        s.d.cursor.event=1
+        assert selected_speed_detail(s.d).is_none() && !reveal_speed_setting(mut s)
+        s.d.cursor=PreviewCursor{}
+        assert selected_speed_detail(s.d).is_none()
+    }
+}
+
+test "speed detail separates minimum layer time from a volumetric limit with no machine trace" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        slice_plate(mut d)?
+        d.current=d.layers.len()/2
+        assert peak_move(mut d,"slowdown")
+        let .Some(info)=selected_speed_detail(d) else {assert false;return}
+        let r=path_metrics(d).selected
+        assert info.cooling_mm_s==r.speed_mm_s && info.cooling_mm_s<r.before_cooling_mm_s
+        assert !info.cooling_exempt && info.command_mm_s==0.0 && info.adjustment=="unknown"
+        assert info.setting=="cooling-seconds" && info.planned_mm_s==r.speed_mm_s
+        std.sys.Stdio.eprintln("Speed detail · post · ${mm3dp(r.before_cooling_mm_s)} to ${mm3dp(info.cooling_mm_s)} mm/s after cooling")
+        d.layers[d.current].cooling_feed=0
+        let .Some(fast)=selected_speed_detail(d) else {assert false;return}
+        assert fast.cooling_mm_s==0.0 && fast.planned_mm_s==r.before_cooling_mm_s
+        assert fast.flow_mm_s>0.0 && fast.flow_mm_s<fast.target_mm_s
+        assert (fast.flow_mm_s-fast.planned_mm_s).abs()<=1.0/60.0
+        d.visibility.walls=false
+        d.visibility.infill=false
+        d.visibility.skin=false
+        assert selected_speed_detail(d).is_none()
+        d.visibility=PathVisibility{}
+        d.plan.tools.preview_only=true
+        assert selected_speed_detail(d).is_none()
+    }
+}
+
+test "speed detail requires aligned layer counts before assigning any command causes" {
+    let code="G90\nM83\n; CHANGE_LAYER\nM204 S1000\nG0 X10 Y20 Z.2 F9000\nG1 X15 E.1 F900\n; CHANGE_LAYER\nG1 Z.4 F12000\nG1 X18 E.1 F3900\nG1 E-.8 F1800\n"
+    let schedule=predict_tools(code,false,false,true)
+    assert schedule.planes.len()==2
+    let notes=FeedNotes{capture:true,codes:[1,3],ends:[1,1]}
+    attach_feed_notes(mut schedule,notes)
+    assert schedule.planes[0].feed_reasons.is_empty() && schedule.planes[1].feed_reasons.is_empty()
+    notes.ends=[1,2]
+    attach_feed_notes(mut schedule,notes)
+    assert schedule.planes[0].feed_reasons[0]==1 && schedule.planes[1].feed_reasons[0]==3
+}
+
+test "speed detail matches support and local finish caps in the final X1C program" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for support in [true,false] {
+            let path=if support {"examples/ledge.obj"} else {"examples/coupon.stl"}
+            let args:Vec<str>=["studio",path.clone(),"--plate","supertack","--experimental","--orientation","z"]
+            let options:Vec<str>=if support {["--support","--support-route","short","--limit-wipes","true","--support-cap","30"]}
+                else {["--finish-speed","30","--finish-x","108","--finish-y","126","--finish-radius","6","--limit-flow","true"]}
+            for word in options {args.push(word.clone())}
+            let d=workspace_for(path,arguments(args)?)?
+            slice_for_review(mut d)?
+            let reason=if support {"support"} else {"finish"}
+            let count=0u64
+            for i in 0..d.planes.len() {
+                let size=d.planes[i].feed_reasons.len()
+                for k in 0..size {
+                    if command_adjustment(d.planes[i].feed_reasons[k])!=reason {continue}
+                    assert d.planes[i].print_feed[k]==1800.0
+                    if count==0 {
+                        d.current=i
+                        assert seek_deposit(mut d,k+1)
+                        let .Some(info)=selected_speed_detail(d) else {assert false;return}
+                        assert info.adjustment==reason && info.command_mm_s==30.0 && info.planned_mm_s>=30.0
+                        assert info.setting.is_empty()
+                    }
+                    count+=1
+                }
+            }
+            assert count>0
+            if support {assert count==d.stats.support_limited_moves}
+            else {assert count<=d.stats.x1c_motion.walls.selected_moves}
+            std.sys.Stdio.eprintln("Speed detail · $reason · $count deposits at 30 mm/s")
+        }
+    }
+}

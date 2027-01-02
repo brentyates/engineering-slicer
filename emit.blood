@@ -128,7 +128,11 @@ fn stroke_width(job: Job, kind: Kind, i: u64,layers:u64,solid_width:f64) -> f64 
 }
 
 @derive(Copy)
-struct Rate { area: f64, feed: u64, nominal: f64 }
+struct Rate {
+    area:f64,feed:u64,nominal:f64
+    // mm/s before finish, volumetric and local path limits, respectively.
+    requested:f64,feature:f64,before_path:f64
+}
 
 fn extrusion_rate(job: Job,kind: Kind,i: u64,h: f64,layers: u64,solid_width:f64) -> Rate {
     let width = stroke_width(job,kind,i,layers,solid_width)
@@ -156,6 +160,7 @@ fn extrusion_rate(job: Job,kind: Kind,i: u64,h: f64,layers: u64,solid_width:f64)
         else { job.speed }
     // Studio's Flow stores the cross section in single precision before
     // applying the volumetric speed cap. Keep full precision for E.
+    let requested=target
     if job.finish.radius_mm==0 && in_finish_band(job.finish,i+1) && finish_kind(kind) {target=target.min(job.finish.speed.to_f64())}
     let speed = target.min(job.flow/area)
     if job.machine=="x1c" {
@@ -163,7 +168,7 @@ fn extrusion_rate(job: Job,kind: Kind,i: u64,h: f64,layers: u64,solid_width:f64)
         speed = speed.min(job.flow/section)
     }
     let f = (speed*60.0).floor().max(1.0).to_u64()
-    Rate { area,feed:f, nominal:speed*60.0 }
+    Rate { area,feed:f, nominal:speed*60.0,requested,feature:target,before_path:speed }
 }
 
 fn emit(mut b: std.bytes.Bytes, mut stats: Stats, mut pos: XY, plate: PlateLayer, i: u64, job: Job, plan: Plan, scripts: MachineScripts) {
@@ -171,6 +176,11 @@ fn emit(mut b: std.bytes.Bytes, mut stats: Stats, mut pos: XY, plate: PlateLayer
 }
 
 fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLayer,i:u64,job:Job,plan:Plan,scripts:MachineScripts,transfer:Transfer,print_index:[u64]=[]) {
+    let notes=FeedNotes{}
+    emit_with_notes(mut b,mut stats,mut pos,plate,i,job,plan,scripts,transfer,print_index,mut notes)
+}
+
+fn emit_with_notes(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLayer,i:u64,job:Job,plan:Plan,scripts:MachineScripts,transfer:Transfer,print_index:[u64],mut notes:FeedNotes) {
     if i==0 {
         for f in job.intent.features {stats.effects.push(Effect{name:f.name.clone(),role:f.role.clone()})}
         for path in job.intent.paths {stats.effects.push(Effect{name:"${path.from} → ${path.to}",role:"load_path"})}
@@ -447,26 +457,35 @@ fn emit_transfer(mut b:std.bytes.Bytes,mut stats:Stats,mut pos:XY,plate:PlateLay
                 selected=circle_intersects(job.finish,center_finish,a,q,true,bend.sweep<0.0,bend.offset.x,bend.offset.y)
             }
         }
+        let reason=0u8
         let reduced=0u64
         if packaged && job.limit_flow {
             let a=printed_point(start,offset_y)
             let q=printed_point(line.b,offset_y)
             let path=if line.arc==0 {dist(a,q)} else {printed_arc_length(a,q,layer.arcs[line.arc.to_u64()-1])}
             reduced=limited_feed(path,filament,held_feed)
-            if reduced>0 {stats.flow_limited_moves+=1}
+            if reduced>0 {stats.flow_limited_moves+=1;reason=1}
         }
         // Keep the original modal speed for wipes and the next deposit.
         if selected && job.finish.radius_mm>0 {
             let ceiling=job.finish.speed*60
             if !packaged {f=std.num.min(f,ceiling)}
-            else if (held_feed*1000.0).round()>ceiling.to_f64()*1000.0 && (reduced==0 || reduced>ceiling) {reduced=ceiling}
+            else if (held_feed*1000.0).round()>ceiling.to_f64()*1000.0 && (reduced==0 || reduced>ceiling) {reduced=ceiling;reason=2}
         }
         if packaged && line.crossing_cap>0 {
             let cap=line.crossing_cap.to_u64()*60
             if held_feed>cap.to_f64() && (reduced==0 || cap<reduced) {
                 reduced=cap
+                reason=if line.kind==.Support {3u8} else {4u8}
                 if line.kind==.Support {stats.support_limited_moves+=1}
             }
+        }
+        if notes.capture {
+            if reason==0 && !set_speed {
+                let nominal=if bridge_shell || line.fixed_speed || plate.cooling_feed==0 || plate.cooling_feed>rate.feed {rate.nominal} else {f.to_f64()}
+                if (held_feed*1000.0).round()!=(nominal*1000.0).round() {reason=5}
+            }
+            notes.codes.push(reason)
         }
         if reduced>0 {
             b.push_str("G1 F")

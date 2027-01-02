@@ -2319,3 +2319,27 @@ Two equal Z-up rails produced 12 spans with 960 trace segments. Span 9 was the l
 The 72 focused tests passed in 18.14 s. All 100 everyday workflows passed in 83.90 s on the development executable and 83.80 s on the ad hoc signed copy. Program and archive hash fields and transfer results matched Build 373. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 and skipped 37 scene cases. Missing profiles made all 100 unavailable. A corrupt rail produced the seven expected failures and no archive hashes for those cases. Timings include concurrent checks and do not measure per-click latency.
 
 The uncached native suite passed 1,976 tests in 160.83 s. All scene checks were headless. Physical gestures and printed wall quality remain untested.
+
+## Build 375 Explain speed on a selected extrusion
+
+[Speed detail](speed_detail.blood) uses the input, finish and flow values from the same rate calculation as the G-code writer. Path planning records the source of an overhang target through clipping, smoothing and arc fitting. A ramp or a fit that combined multiple sources links to the general control. This avoids inferring a setting by matching a speed. A single-spool estimate retains one byte per deposit for the final feed decision, plus vector overhead. A temporary byte vector and layer endpoints are also live when attaching the data. Only matching layer and deposit counts qualify. The reader supplies the commanded speed independently. Missing evidence leaves the adjustment unknown.
+
+Use pinned Blood 0.0.28, four threads and jobs, the Build 367 fixtures and X1C profiles. Check for all five `Speed detail` messages because some cases require profiles.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'speed detail' -k 'command colors' -k 'overhang' -k 'cooling' -k 'speed ' -k 'flow ' -k 'finish circle' -k 'support feed' -k 'wall limit' -k 'motion trace' -k 'live inspection' -k 'acceleration' -k 'preview legend'
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
+```
+
+The [native tests](speed_detail_checks.blood) clicked the setting link in four color schemes at 1120 × 720 and 1440 × 900 using headless light windows. A ramp with Full overhang and Bridge both set to 50 mm/s retained distinct sources. The coupon had 7,096 deposits and two final flow reductions. The post slowed from 159.117 to 27.967 mm/s for cooling. Separate experimental cases identified 3,972 support deposits and 81 local finish deposits capped at 30 mm/s.
+
+An isolated `headless-studio` process opened `examples/SpeedRamp.obj` with Z up, SuperTack and both motion limits enabled in a dedicated test home. The CLI set `overhang-full=9`, sliced, checked the project and selected `speed-low overhang`. Live inspection reported 9 mm/s on layer 52, move 13. MCP `slicer_live` opened the field with `speed-setting` and rejected a repeated request at the old revision. MCP `slicer_inspect` returned the same speed detail, undo depth, content revision and approval. The checked program hash was `AD52BDEBFA2BDE1B5BF3DB2A6DA48463B5A4437D930903CD5A9AFD16C91D52CC`.
+
+The first full run exposed a layout regression. The new breakdown pushed the stock acceleration button below the clickable area in the tapered-tip case. Moving the warning above the detail put **Enforce at defaults** at Y 572 and the detail at Y 605. The [updated test](acceleration_review_checks.blood) checks bounds and clicks the button at both window sizes. The 90 focused tests passed in 18.39 s after the fix.
+
+For a small performance comparison, start fresh headless processes with separate test homes, four Blood threads, and `examples/bolt-rail.obj --copies 12 --orientation z --plate supertack --limit-flow true --limit-wipes true`. Alternate the build order for five pairs beginning with 374. Run live Slice and record `slice_job.elapsed_ms` and `ps -o rss=` for the child 250 ms after the response. Both builds used the same input hash and 40 layers. Build 374 took 106–119 ms with a median of 112 ms. Build 375 took 108–113 ms with a median of 111 ms. Median resident snapshots were 120.28 and 118.13 MiB respectively. These are concurrent-load observations of the entire process. The overlapping ranges do not establish a performance change or peak memory usage.
+
+The corrected development executable passed 100 everyday workflows in 84.43 s and an ad hoc signed copy passed them in 83.81 s. Program and archive hash fields and transfers matched Build 374 for all 100. The CLI alone passed 63 and skipped the 37 scene cases. Missing profiles made all 100 unavailable and a damaged rail caused seven expected failures with no archive hashes. All 25 offline validator tests and 31 kit checks passed. The runs overlapped other checks. They do not isolate the CPU or memory cost of recording feed decisions.
+
+The uncached native suite passed 1,981 tests in 109.18 s after the layout correction. All scenes were headless. Physical mouse interaction and nozzle motion remain unmeasured.

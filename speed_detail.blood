@@ -1,0 +1,169 @@
+namespace engineering_slicer
+
+// One byte per deposit while estimating the interactive preview. Pair only
+// after the final program reader agrees on all layer boundaries and counts.
+struct FeedNotes {capture:bool=false,codes:Vec<u8>=[],ends:Vec<u64>=[]}
+
+fn attach_feed_notes(mut schedule:Schedule,notes:FeedNotes) {
+    if !notes.capture || schedule.planes.len()!=notes.ends.len() {return}
+    let start=0u64
+    for i in 0..notes.ends.len() {
+        let end=notes.ends[i]
+        if end<start || end>notes.codes.len() || end-start!=schedule.planes[i].print_feed.len() ||
+            end-start!=schedule.planes[i].counts.deposits {return}
+        start=end
+    }
+    if start!=notes.codes.len() {return}
+    start=0
+    for i in 0..notes.ends.len() {
+        let codes=Vec.with_capacity<u8>(notes.ends[i]-start)
+        for j in start..notes.ends[i] {codes.push(notes.codes[j])}
+        schedule.planes[i].feed_reasons=move codes
+        start=notes.ends[i]
+    }
+}
+
+fn command_adjustment(code:u8) -> str {
+    match code {
+        0=>"none"
+        1=>"flow"
+        2=>"finish"
+        3=>"support"
+        4=>"crossing"
+        5=>"modal"
+        _=>"unknown"
+    }
+}
+
+@derive(std.Json)
+struct SpeedDetail {
+    layer:u64,deposit:u64,part:u64,feature:str
+    target_label:str,target_mm_s:f64,finish_mm_s:f64=0.0,flow_mm_s:f64=0.0,path_mm_s:f64=0.0
+    flow_limit_mm3_s:f64,path_limit:str="",cooling_exempt:bool=false,cooling_mm_s:f64=0.0,planned_mm_s:f64
+    command_mm_s:f64=0.0,adjustment:str="unknown",setting:str="",setting_label:str=""
+}
+
+fn slope_speed_key(source:u8) -> str {
+    match source {
+        1=>"overhang-10"
+        2=>"overhang-25"
+        3=>"overhang-50"
+        4=>"overhang-75"
+        5=>"overhang-full"
+        6=>"bridge-speed"
+        _=>"overhang-slowdown"
+    }
+}
+
+fn feature_speed_key(j:Job,line:Stroke,i:u64,layers:u64) -> str {
+    let k=line.kind
+    if k==.Tip {return "thin-tips"}
+    if i==0 {return if k==.Skin || k==.Core {"first-fill"} else {"first-speed"}}
+    if k==.Support {
+        if line.top_interface && j.support_interface_speed>0.0 {return "support-interface-speed"}
+        if j.support_base_speed>0.0 {return "support-base-speed"}
+        return "speed-limit"
+    }
+    if k==.Wall {return "outer-speed"}
+    if k==.Inner {return "inner-speed"}
+    if k==.Core {return "speed-limit"}
+    if k==.Bridge {return "bridge-speed"}
+    if k==.Gap {return "gap-speed"}
+    if k==.Top || (k==.Skin && i+1==layers) {return "top-speed"}
+    if k==.Skin {return "solid-speed"}
+    if k==.Overhang {return "overhang-slowdown"}
+    ""
+}
+
+// Keep the last effective limit at each stage. Do not infer a G-code
+// adjustment from a difference between decimal and whole mm/min feeds.
+fn selected_speed_detail(d:Desk) -> Option<SpeedDetail> {
+    let c=d.cursor
+    if c.event!=0 || c.number==0 || d.plan.tools.preview_only || d.job.machine!="x1c" ||
+        c.number>deposit_count(d) || !visible_cursor(d) {return .None}
+    let i=d.current
+    let obj=d.layers[i].objects[c.object_index]
+    let line=obj.lines[c.line_index]
+    let layers=d.plan.parts[obj.part].layers
+    let rate=wall_rate(d.job,line,i,layer_h(d.plan,i),layers,obj.solid_width)
+    let reading=path_reading(d,obj,line)
+    let out=SpeedDetail{layer:i+1,deposit:c.number,part:obj.part+1,feature:stroke_label(line),
+        flow_limit_mm3_s:d.job.flow,target_label:stroke_label(line),target_mm_s:rate.requested,planned_mm_s:reading.speed_mm_s,
+        cooling_exempt:line.fixed_speed || locked_roof(line,d.job)}
+    let key=feature_speed_key(d.job,line,i,layers)
+    if !key.is_empty() && key!="thin-tips" && key!="overhang-slowdown" {
+        out.target_label=process_number(key).label.clone()
+    }
+    if line.kind==.Gap && i>0 && d.job.gap_speed==0.0 {out.target_label="Auto gap fill"}
+    if rate.feature<rate.requested {out.finish_mm_s=rate.feature}
+    if rate.before_path<rate.feature {out.flow_mm_s=rate.before_path}
+    if line.kind==.Overhang && (line.slope_source==5 || line.slope_source==6) {
+        // This branch uses an internal 600 mm/s ceiling. The requested
+        // speed comes from the free span or the bridge fallback.
+        key=slope_speed_key(line.slope_source)
+        out.target_label=if line.slope_source==6 {"Bridge speed"} else {"Full overhang"}
+        out.target_mm_s=if line.slope_source==6 {d.job.bridge_speed} else {d.job.overhang_totally_speed}
+        if out.finish_mm_s>=out.target_mm_s {out.finish_mm_s=0.0}
+        if out.flow_mm_s>=out.target_mm_s {out.flow_mm_s=0.0}
+    } else if rate.nominal+1e-7<rate.before_path*60.0 {
+        out.path_mm_s=rate.nominal/60.0
+        if line.kind==.Wall || line.kind==.Inner || line.kind==.Overhang {
+            key=slope_speed_key(line.slope_source)
+            out.path_limit=if line.slope_source==8 {"Overhang ramp"} else if line.slope_source>=1 && line.slope_source<=4 {process_number(key).label.clone()} else {"Overhang path"}
+        } else if line.kind==.Floating {
+            out.path_limit=if line.fixed_speed {"Bridge roof"} else {"Vertical shell"}
+            if line.fixed_speed {key="bridge-speed"}
+        } else {out.path_limit="Local path"}
+    }
+    if reading.slowdown_percent>0.0 {out.cooling_mm_s=reading.speed_mm_s;key="cooling-seconds"}
+    if command_trace_ready(d) {
+        let p=d.planes[i]
+        out.command_mm_s=p.print_feed[c.number-1].to_f64()/60.0
+        if p.feed_reasons.len()==p.print_feed.len() {out.adjustment=command_adjustment(p.feed_reasons[c.number-1])}
+        if out.adjustment=="flow" {key="motion-limits"}
+        if out.adjustment=="finish" || out.adjustment=="support" || out.adjustment=="crossing" {key=""}
+    }
+    if !key.is_empty() && process_hit(d.job,key) is .Some(hit) {
+        out.setting=key.clone()
+        out.setting_label=hit.label.clone()
+    }
+    .Some(move out)
+}
+
+fn speed_detail_panel(mut v:ui.View<WindowAction>,s:Workbench) {
+    if !among(["speed","gcode-speed","flow","slowdown"],s.d.shading) || coverage_part(s.d)>0 {return}
+    let .Some(info)=selected_speed_detail(s.d) else {return}
+    v.col("speed-detail",ui.Box{gap:3.0}) {mut v =>
+        caption(mut v,"title","Speed   ·   Move ${info.deposit}   ·   mm/s",12.0,0x16633f)
+        caption(mut v,"target","${info.target_label}   ·   ${mm3dp(info.target_mm_s)}",12.0,0x32393c)
+        if info.finish_mm_s>0.0 {caption(mut v,"finish","Finish limit   ·   ${mm3dp(info.finish_mm_s)}",12.0,0x874406)}
+        if info.flow_mm_s>0.0 {caption(mut v,"flow","Flow at ${mm3dp(info.flow_limit_mm3_s)} mm³/s   ·   ${mm3dp(info.flow_mm_s)}",12.0,0x874406)}
+        if info.path_mm_s>0.0 {caption(mut v,"path","${info.path_limit}   ·   ${mm3dp(info.path_mm_s)}",12.0,0x874406)}
+        if info.cooling_mm_s>0.0 {caption(mut v,"cooling","Layer cooling   ·   ${mm3dp(info.cooling_mm_s)}",12.0,0x874406)}
+        else if info.cooling_exempt {caption(mut v,"fixed","Fixed speed   ·   No cooling cut",11.5,0x435750)}
+        let why=match info.adjustment {
+            "flow"=>"G-code at ≤12 mm³/s"
+            "finish"=>"Local finish limit"
+            "crossing"=>"Crossing limit"
+            "support"=>"Support limit"
+            "modal"=>"Previous feed"
+            "none"=>"G-code"
+            _=>"G-code (unverified cause)"
+        }
+        if info.command_mm_s>0.0 {
+            caption(mut v,"result","$why   ·   ${mm3dp(info.command_mm_s)}",12.0,0x16633f)
+        } else {caption(mut v,"planned","Plan only   ·   ${mm3dp(info.planned_mm_s)}",12.0,0x435750)}
+        if !info.setting.is_empty() && !slice_active(s) {
+            action_button(mut v,"speed-setting","Show ${info.setting_label}")
+        }
+    }
+}
+
+fn reveal_speed_setting(mut s:Workbench) -> bool {
+    if slice_active(s) || !s.busy.is_empty() || jumping(s) || s.layer_grab.active || document_draft(s) {return false}
+    let .Some(info)=selected_speed_detail(s.d) else {return false}
+    if info.setting.is_empty() {return false}
+    s.setup_panel=""
+    search_process_command(mut s,LiveAction{action:"process-pick",value:info.setting.clone()})
+    true
+}

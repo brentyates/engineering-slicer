@@ -1103,6 +1103,16 @@ After slicing, use **Preview → Slicing Result → Color scheme**.
 
 On the [mixed plate](validation/everyday218/README.md#compare-cooling-on-the-post), try raising the speed floor to 37.5 mm/s. Slice and check again, inspect the shortfall and undo the edit. Both fan commands stay unchanged. Actual print quality and cooling need hardware tests.
 
+### Why a move slowed down
+
+In **Preview → Slicing Result**, choose **Speed**, **G-code speed**, **Flow** or **Slowdown**. Click a printed path or select **Low** or **Peak** in the G-code speeds table. The speed breakdown follows the selected extrusion as you move the bottom slider. All speeds in the breakdown are in mm/s.
+
+Read from the requested speed down through any limits that reduced it. A wide bead can reach the volumetric limit before the wall reaches its target. The slicer can then slow down for an overhang, smooth the transition to a neighboring wall, or give the layer more time to cool. A fixed-speed path skips the cooling adjustment. The last line shows the G-code command when the single-spool X1C trace is available. A final flow correction acts on the rounded printer move. Small differences can also come from the plan using whole mm/min and the command using decimal feed values.
+
+Choose **Show** followed by a setting name to jump to the related Process field. The selection and checked output stay intact until you edit the process. On [SpeedRamp.obj](examples/SpeedRamp.obj) with Z up and Full overhang set to 9 mm/s, **Overhang wall → Low** takes you to layer 52, move 13. **Show Full overhang** opens that setting. **Peak** on the same row locates a bridge-speed span. Blended grades and ramps link to the general overhang controls.
+
+Hidden moves, travel events and two-slot Preview have no extrusion breakdown. Without a command trace the card shows the plan only. These speeds do not predict how fast the nozzle actually moves.
+
 ### Read the Preview colors
 
 In **Preview → Slicing Result → Color scheme**, choose **Width**, **Height**, **Layer time** or **Object** alongside Line Type, Speed, Flow and Filament. The upper slider chooses the measured layer. In an angled view, lower layers show a sample of earlier paths for context. Use **Single** to remove that context.
