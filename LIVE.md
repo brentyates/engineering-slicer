@@ -331,6 +331,7 @@ A processed request does not imply that project checks passed.
 | slice-plates, slice-plates-start | Check one or more tabs in a multi-plate workspace. Use a comma-separated value such as `1,3`. Cancel with `slice-cancel`. |
 | slice-all, slice-all-start | Slice and replay every supported plate, reusing unchanged successful checks. Follow one job ID. Cancel with `slice-cancel`. |
 | object-visibility | Prepare only. Send `hide:2,1` or `only:2,1` in the exact order of `selected_parts`. Use `show:1,3` or `all` to reveal. Hiding never excludes an instance from the slice. |
+| fit-plan, fit-copies | Preview or add copies on this plate with `3:1` or `3:1:rotate`. The latter allows quarter turns. Match the current target, revision and ordered selection. |
 | plate-plan | Read-only. Preview `3:2,1` for three sets or `3,8:2,1` for three of #2 and eight of #1. Supply the current target, revision and exact ordered selection. |
 | plate-multiply | Apply the same request with the same target and revision. The source stays in place. Read the new target and marked plates before slicing. |
 | plate-from-selection | In Prepare, copy the exact ordered selection to a new independent plate with `2,1`. Read the new target before the next edit. |
@@ -783,6 +784,10 @@ CLI and headless MCP `plate_actions` accept `group-objects` and `ungroup-objects
 Status includes sorted, one-based `hidden_parts`. In inspection each object reports `hidden_in_prepare` and `included_in_slice`. Only `included_in_slice` controls print participation. Hiding and excluding are independent. The Prepare mask has no effect on the checked program, dirty state or Undo and is absent from saved documents. A changed mask advances the window revision. A no-op, the wrong selection order or hiding the last visible object fails. Selecting a hidden instance reveals it in Prepare. Hidden items drop out of the selection, so inspect it again after hiding.
 
 For [Multiply on this plate](README.md#multiply-on-this-plate), select the source objects and read `selected_parts`, `target` and `revision`. With #1 selected, use `live fit-plan '6:1' "$revision" "$target"`. Check `ok`, `originals`, `locked`, `remaining` and the proposed centers in `positions`. Only a successful plan has positions. Use `fit-copies` with the same arguments to add all six in one undo step. A stale target or revision, a different selection order or a shortfall leaves the plate unchanged. With #2 and #1 selected in that order, `2:2,1` repeats the rigid pair twice and `3,2:2,1` requests separate quantities. Complete named groups require a single quantity.
+
+Append `:rotate` to the **same value for preview and apply** to let new copies turn about Z. For example, `fit-plan` and `fit-copies` accept `3:1:rotate`. On the current plate, the search can turn a set by 90°, 180° or 270°. On new plates, `plate-plan` and `plate-multiply` accept `4:1:rotate` to try 90° turns. The original orientation stays the default. A repeated group turns as a unit.
+
+In the plan, `rotate` reports permission and `rotated_objects` counts individual new objects that turned. Read `positions` on successful current-plate plans and successful new-plate plans with rotation enabled. Each entry gives the one-based destination `plate`, destination `part`, source `original`, center `x_mm` and `y_mm`, and `turn_degrees` relative to the source. No positions are committed on a shortfall.
 
 The same actions work with `slicer_live`. To let the user review a single-source addition, propose a group with the step `{"action":"fit-copies","value":"6:1"}`. Offline CLI `--plate-actions` and MCP `plate_actions` use explicit object numbers. For a two-post input, try `[{"action":"object-lock","value":"on:1,2"},{"action":"fit-copies","value":"6:1"}]`.
 

@@ -2365,3 +2365,29 @@ The first pass added diagnostic data to the embedded motion JSON. That changed 5
 The corrected executable passed 100 headless workflows in 84.05 s. The ad hoc signed copy passed them in 84.01 s. Both matched Build 375 for program hashes, archive hashes and transfers. The CLI alone passed 63 with 37 skipped. A missing profile directory yielded 100 unavailable cases and a corrupt rail yielded seven expected failures without archive hashes. All 25 validator tests and 31 offline kit checks passed.
 
 The signed and development runs agreed on 363 populated SHA-256 fields, including the two versioned workspace hashes. All 361 other fields matched Build 375. A separate three-plate assembly comparison found only the three embedded build numbers and the resulting file checksum differed. The final uncached native run passed 1,983 tests in 105.32 s, including the 76 focused cases. All UI checks were headless. No physical nozzle clearance, print or display was tested.
+
+## Build 377 Allow rotation when multiplying copies
+
+The [active plate search](fit_copies.blood) keeps originals fixed. For each set it first tries the current orientation, then the three other quarter turns if permitted. Each attempt uses the existing rectangle and eligible projected mesh checks. A second pass can try 90° first when earlier placements blocked a later copy. The [new plate planner](multiply_layout.blood) compares a fixed layout with a second packing pass that can turn rectangular bounds by 90°. Each set keeps its internal layout. The planner favors a complete fit and then fewer tabs. A complete fixed layout wins a tie. These are bounded searches and can miss a better packing.
+
+Use the pinned Blood 0.0.28 toolchain, four threads and jobs, Build 367 fixtures and X1C profiles. Run the [everyday suite](validation/everyday218/README.md) from the root with the Build 377 executable.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'fit copies' -k 'multiply' -k 'rotating copies' -k 'pack ' -k 'rigid' -k 'nesting' -k 'transfer'
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
+```
+
+The [headless light windows](copy_rotation_checks.blood) at 1120 × 720 and 1440 × 900 exercised the rotation control, preview invalidation, Add and Undo. A locked elbow beside a post initially could not accept another copy. The search fit two at 180° and 270° with at least 2 mm of mesh clearance. The test checks preservation of seam paint, wall and infill overrides and the original lock. An asymmetric named pair kept its relative placement through a 90° turn.
+
+For a batch check, start a private headless session with [PanelStrip.obj](examples/PanelStrip.obj) opened Z up, SuperTack and both motion limits. On the original one-tab workspace, call `live plate-plan` with the same target and revision and the three values below. Each elapsed time is one CLI round trip with the server already running. Includes client launch and JSON. Other tests were running concurrently.
+
+| Request | Objects placed in the preview | Free tabs used | Shortfall | Elapsed |
+|---|---:|---:|---:|---:|
+| `44:1` | 33 | 11 | 11 | 23 ms |
+| `44:1:rotate` | 44 | 11 | 0 | 16 ms |
+| `45:1:rotate` | 44 | 11 | 1 | 22 ms |
+
+Neither shortfall exposed an applicable layout. The calls left the target, revision and Undo count unchanged. In another isolated session the CLI and live MCP returned identical plans for `fit-plan 3:1:rotate` around a locked panel at X 90, Y 128 mm and `plate-plan 4:1:rotate` after Undo. MCP applied each change and rejected stale repeats. The four-panel program matched [case 101](validation/everyday218/fit_copies.blood) with six layers and 16,994 moves. The case also verifies that both offline tools refuse infeasible requests without creating files and produce the same editable project bytes for a complete fit.
+
+All 62 focused tests passed in 13.46 s and all 1,989 uncached native tests passed in 167.07 s. The 101 headless workflows took 85.50 s in the development executable and 84.79 s in an ad hoc signed copy. Both returned the same 365 populated digest fields. The previous 100 cases retained all 361 non-workspace digest fields from Build 376. The CLI passed 64 cases and skipped the 37 headless cases. Missing profiles produced 101 unavailable results. A corrupted rail produced seven expected failures without archive hashes. All 25 offline validator tests and 31 kit checks passed. No on-screen gestures, physical prints or material strength were evaluated.

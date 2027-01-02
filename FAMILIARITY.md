@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 376 coverage
+## Build 377 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -37,8 +37,8 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. Drag a visible name to another plate or [reorder rows](README.md#reorder-objects) above or below another name. Dragging a selected member moves the whole selection. Hold near the top or bottom edge to scroll. The list reveals the active selection once. | Trackpad feel and multicolor reordering |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
 | [Clone and delete selection](README.md#clone-or-delete-a-selection) | ⌘D, multi-selection actions in Objects, Clone on the wide toolbar and right-click actions. Copies keep their relative positions and stay selected. | Standard single-spool X1C. Interlocking shapes can fit with supports and skirts off and Auto or no brim. | Automatic overflow while cloning |
-| [Multiply on this plate](README.md#multiply-on-this-plate) | Prepare → Objects or right-click → Multiply… → This plate. Preview additional copies around locked originals, apply together and undo. | Select a whole named group for rigid copies. Unplaced counts block Apply. | Rotation search and mixed materials |
-| [Multiply across plates](README.md#multiply-across-plates) | Prepare → Objects or right-click. Enter one quantity for a set or a list in selection order, preview each tab, add all, Slice selected and undo together. | Choose New plates. Fixed orientations and unplaced counts. | Mixed materials and combining free space on several existing tabs |
+| [Multiply on this plate](README.md#multiply-on-this-plate) | Prepare → Objects or right-click → Multiply… → This plate. Preview additional copies around locked originals, apply together and undo. | Allow rotation tries 90° steps and turns whole groups together. Unplaced counts block Apply. | Mixed materials and arbitrary angles |
+| [Multiply across plates](README.md#multiply-across-plates) | Prepare → Objects or right-click. Enter one quantity for a set or a list in selection order, preview each tab, add all, Slice selected and undo together. | Choose New plates. Allow rotation tries 90° turns to reduce tab count. See the number of rotated copies before applying. | Mixed materials and combining free space on several existing tabs |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups |
 | [Arrange / Keep named groups](README.md#arrange-without-separating-a-group) in Objects | Move groups together, permit quarter turns or keep current rotations. A pin or lock holds the whole group. | [Contour nesting](validation/everyday218/README.md#nest-two-named-mounts) on single-spool SuperTack with Auto or no brim, no supports or skirts. The toolbar Arrange still moves members independently. | Persistent assembly constraints and contour nesting with skirts or supports |
 | Prepare → Global or Objects → Nozzle lift | See which edge or cutter corner needs room. Move all parts together, then Undo or Redo. | An advisory for inside single-spool X1C plates. Honors pins and locks. [Headless clicks](lift_clearance_checks.blood) at 1120 and 1440 pt. | Physical screen and hardware confirmation |
@@ -297,6 +297,13 @@ Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio
 Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.
 
 Build 262 exercised the [import report](README.md#review-a-studio-import) in the native 1440 × 900 pt Mac window using simulated clicks. One 12-plate source had five conflicting volumes across plates 7 and 8. Plate 7 offered no conversion. Plate 9 opened separately with one item from slot 4, now in PLA slot 1. The native check and independent CLI conversion agreed on all 50 layers' program bytes and the warning about four skipped wall loops starting at layer 40. Cancel on a separate file with paint, a modifier and a disabled item preserved the original input. [Headless checks](studio_report_checks.blood) cover compact and wide layouts. Human review and actual mouse and trackpad use remain open.
+
+## Fit copies by turning a panel
+
+1. Open [PanelStrip.obj](examples/PanelStrip.obj) with Z up on SuperTack. Move it to X 90, Y 128 mm and lock it.
+2. Choose **Objects → Multiply… → This plate**. Preview three additional copies. Expect one unplaced and no Add button.
+3. Enable **Allow rotation**, preview again and look for one rotated copy on the right. Choose **Add copies** and Undo. Verify that the original stayed locked and in place.
+4. Choose **Multiply… → New plates**. Preview four copies with rotation off, then on. Expect the preview to change from two new tabs to one. Add the plate and choose **Undo plate change**.
 
 ## Inspect a nozzle lift
 

@@ -2,7 +2,7 @@ namespace engineering_slicer
 
 @derive(std.Json)
 struct FitPosition {
-    part:u64,original:u64,x_mm:f64,y_mm:f64
+    part:u64,original:u64,x_mm:f64,y_mm:f64,plate:u64=0,turn_degrees:u64=0
 }
 
 fn fit_ready(s:Workbench) -> bool {
@@ -12,6 +12,7 @@ fn fit_ready(s:Workbench) -> bool {
 fn fit_failure(move result:MultiplyPlan,message:str) -> MultiplyPlan {
     result.info.error=message.clone()
     result.info.positions.clear()
+    result.info.rotated_objects=0
     move result
 }
 
@@ -19,6 +20,16 @@ fn fit_failure(move result:MultiplyPlan,message:str) -> MultiplyPlan {
 // obstacles, including hidden and excluded rows. The appended rows borrow
 // immutable source meshes and keep paint, modifiers and process overrides.
 fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.sys.Stdio} {
+    let plan=fit_attempt(d,value,selection,false)
+    if !plan.info.rotate || plan.info.ok || plan.info.objects==0 || copies_left(plan.info.remaining)==0 {return move plan}
+    // A locally valid first placement can use the only slot for a later
+    // copy. Retry from the untouched plate with quarter turns first.
+    let retry=fit_attempt(d,value,selection,true)
+    if retry.info.ok || retry.info.objects>plan.info.objects {return move retry}
+    move plan
+}
+
+fn fit_attempt(d:Desk,value:str,selection:Vec<u64>,turned_first:bool) -> MultiplyPlan needs {std.sys.Stdio} {
     let count=d.board.items.len()
     let result=MultiplyPlan{info:CopySummary{current:true,originals:count,locked:locked_count(d.board.items)}}
     if d.preview || cut_preview_visible(d) || !ordinary_grid_job(d.job) || !transfer_ready(d) {
@@ -32,6 +43,7 @@ fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.s
     }
     let together=req.counts.len()==1
     result.info.together=together
+    result.info.rotate=req.rotate
     result.info.available=64-count
     result.info.requested=req.counts.clone()
     result.info.remaining=req.counts.clone()
@@ -66,6 +78,8 @@ fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.s
             unit_faces+=d.board.assets[item.source].faces.len()
             unit_marks+=item.seam_paint.len()+item.support_paint.len()
         }
+        let box=copy_unit(d,ids).bounds
+        let pivot=XY{x:(box.left+box.right)*0.5,y:(box.front+box.back)*0.5}
         for _ in 0..req.counts[j] {
             let base=parts.len()
             if base+ids.len()>64 {
@@ -87,7 +101,29 @@ fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.s
                 state.items.push(move item)
                 parts.push(move p)
             }
-            let .Some(delta)=transfer_offset(d.board.assets,parts,base,d.job) else {
+            let order=if turned_first {[1u64,0,3,2]} else {[0u64,1,2,3]}
+            let picked=0u64
+            let shift:Option<XY>=.None
+            for turns in order {
+                if turns!=0 && !req.rotate {break}
+                if turns!=0 || turned_first {
+                    for k in 0..ids.len() {
+                        let original=d.plan.parts[ids[k]-1]
+                        let p=nest_orient(original,turns)
+                        let x=original.center_x-pivot.x
+                        let y=original.center_y-pivot.y
+                        for _ in 0..turns {let tmp=x;x= -y;y=tmp}
+                        p.center_x=pivot.x+x
+                        p.center_y=pivot.y+y
+                        state.items[base+k].turns=p.item.turns
+                        p.item=state.items[base+k].clone()
+                        parts[base+k]=move p
+                    }
+                }
+                shift=transfer_offset(d.board.assets,parts,base,d.job)
+                if shift.is_some() {picked=turns;break}
+            }
+            let .Some(delta)=shift else {
                 let placed=result.info.objects
                 return fit_failure(move result,"No space found for the next copy of #${ids[0]} after placing $placed objects. Try fewer copies or new plates.")
             }
@@ -97,7 +133,8 @@ fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.s
                 parts[i].center_y+=delta.y
                 parts[i].translation.x+=delta.x
                 parts[i].translation.y+=delta.y
-                result.info.positions.push(FitPosition{part:i+1,original:ids[k],x_mm:parts[i].center_x,y_mm:parts[i].center_y})
+                if picked>0 {result.info.rotated_objects+=1}
+                result.info.positions.push(FitPosition{part:i+1,original:ids[k],x_mm:parts[i].center_x,y_mm:parts[i].center_y,turn_degrees:picked*90})
             }
             result.info.remaining[j]-=1
             result.info.objects+=ids.len()
@@ -121,6 +158,7 @@ fn fit_preview(s:Workbench,value:str) -> MultiplyPlan needs {std.sys.Stdio} {
     result.info.target=live_target(s)
     result.info.revision=s.revision
     result.info.source=current_plate(s)
+    for i in 0..result.info.positions.len() {result.info.positions[i].plate=result.info.source}
     move result
 }
 

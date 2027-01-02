@@ -275,7 +275,11 @@ In **Prepare → Objects**, select the parts in priority order. Choose **Multipl
 
 For example, start with two [posts](examples/Post.obj) on a standard X1C SuperTack plate. Lock both, select just the first and enter `6`. The preview should show eight posts. The six new ones share the original mesh and start unlocked and unpinned. For multiple parts, a single quantity repeats the set with fixed relative positions. Use `3,2` to request three of the first and two of the second independently. Use one quantity for a complete named group.
 
-The search tries fixed orientations in selection order. It can miss a tighter packing. If any part cannot fit, review the unplaced counts and reduce the request or switch to **New plates**. Changing destination clears the preview. No partial result is applied.
+**Allow rotation** starts off. Turn it on and choose **Preview copies** again to try 90°, 180° and 270° about the bed normal when an addition will not fit. Each repeated set turns together. Existing parts stay fixed. Check the rotated count and the preview before applying, especially when orientation matters for strength or surface finish.
+
+Try [PanelStrip.obj](examples/PanelStrip.obj) with Z up. Move it to X 90, Y 128 mm, lock it and request three more on this plate. With rotation off, one remains unplaced. With rotation on, two copies stay parallel to the original and the third turns 90° into the space on the right.
+
+The search follows selection order and can miss a tighter packing. If any part cannot fit, reduce the request or switch to **New plates**. Changing the destination, rotation option or quantities clears the preview. No partial result is applied.
 
 ### Multiply across plates
 
@@ -286,7 +290,9 @@ Choose **Multiply… → New plates** to distribute additional copies across fre
 - Choose **Preview plates**. Select each proposed tab to check the layout. If the request won't fit, read the unplaced counts and reduce the quantities. **Cancel** or Escape leaves the workspace unchanged.
 - Choose **Add plates**. Only the new tabs are marked for **Slice selected**. **Undo plate change** removes the whole addition and restores the earlier marks. Do this before editing a generated tab or saving the workspace. Save an editable `.esplates` workspace to keep the layouts.
 
-Try `3` with [NestingElbow.obj](examples/NestingElbow.obj) opened Z up. Expect one elbow on each of three new tabs. This planner keeps orientations fixed and uses bounding boxes, so interlocking shapes may fit more densely with **Clone**. It checks bed margins and adhesion clearance, with a minimum gap of 2 mm between copies. It uses free tabs only, up to 12 total plates with 64 objects each. Copies retain object settings and start unlocked and unpinned. This workflow covers standard single-spool X1C PLA on SuperTack with a 0.4 mm nozzle.
+Try `3` with [NestingElbow.obj](examples/NestingElbow.obj) opened Z up. Expect one elbow on each of three new tabs. The new-plate planner uses bounding boxes, so interlocking shapes may fit more densely with **Clone**. It checks bed margins and adhesion clearance, with a minimum gap of 2 mm between copies. It uses free tabs only, up to 12 total plates with 64 objects each. Copies retain object settings and start unlocked and unpinned. This workflow covers standard single-spool X1C PLA on SuperTack with a 0.4 mm nozzle.
+
+Turn on **Allow rotation** to try 90° turns when they can reduce the number of new tabs or complete a request that would otherwise fall short. For example, four copies of [PanelStrip.obj](examples/PanelStrip.obj) use two new tabs with fixed orientations and one with rotation enabled. A complete fixed layout wins ties.
 
 ### Clone or delete a selection
 

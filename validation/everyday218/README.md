@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 364 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 377 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v125`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v126`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-three fixture cases. With `--headless`, thirty-seven additional cases run for a total of 101.
 
 | Case | Pass condition |
 |---|---|
+| [Rotated panels](fit_copies.blood) | Case 101 locks a [panel](../../examples/PanelStrip.obj) at X 90, Y 128 mm. Both CLI and MCP must reject three fixed additions and five with rotation without writing a file. With `3:1:rotate` they must produce identical projects with only the last copy turned. Reopen all four positions, check the project and independently verify the archive. |
 | [Multiply on this plate](fit_copies.blood) | Case 100 locks two Z-up posts, rejects 63 additions without a file and adds six. Compare CLI and MCP project bytes. Reopen all eight placements and verify locks, source links and checked output. |
 | [Keep layout](obj_layout.blood) | Case 99 preserves the three centers and the common translation on import and reopen. Reject mismatched base Z, inadequate spacing and an oversized assembly via MCP without creating a file. CLI and MCP editable exports must match. The packaged program must match a separate explicit-offset control. |
 | [Clamp assembly](obj_sections.blood) | Case 98 separates [three groups](../../examples/ClampPair.obj) in first-face order, rejects overlapping membership, changes walls on only the right foot and checks the dimensions and object names after reopening. CLI and MCP must save identical editable bytes. Verify the checked program and archive readback. |
@@ -1161,7 +1162,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 100 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 101 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

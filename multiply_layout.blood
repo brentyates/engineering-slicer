@@ -2,12 +2,13 @@ namespace engineering_slicer
 
 // A single quantity repeats the selection as a rigid set. A list assigns
 // independent quantities in selection order, which also determines priority.
-struct MultiplyRequest {ids:Vec<u64>,counts:Vec<u64>}
+struct MultiplyRequest {ids:Vec<u64>,counts:Vec<u64>,rotate:bool=false}
 struct CopyUnit {members:Vec<u64>,bounds:PackRect}
 struct CopyBin {units:Vec<u64>=[],items:u64=0,layout:PackResult=PackResult{}}
 struct CopySheet {state:Revision,plan:Plan}
 @derive(std.Json)
 struct CopySummary {
+    rotate:bool=false,rotated_objects:u64=0
     current:bool=false,originals:u64=0,locked:u64=0,positions:Vec<FitPosition>=[]
     ok:bool=false,error:str="",target:str="",revision:u64=0,source:u64=0,available:u64=0
     together:bool=false,ids:Vec<u64>=[],requested:Vec<u64>=[],remaining:Vec<u64>=[]
@@ -15,6 +16,7 @@ struct CopySummary {
 }
 struct MultiplyPlan {info:CopySummary=CopySummary{},sheets:Vec<CopySheet>=[]}
 struct MultiplyForm {
+    rotate:bool=false
     current:bool=false
     open:bool=false,target:str="",revision:u64=0,ids:str="",text:str="2",index:u64=0
     preview:MultiplyPlan=MultiplyPlan{}
@@ -23,7 +25,8 @@ struct MultiplyForm {
 fn parse_multiply(value:str,count:u64) -> MultiplyRequest fails {std.Malformed} {
     if value.len()>448 {fail std.Malformed{at:0}}
     let fields=value.split(":")
-    if fields.len()!=2 || fields[0].is_empty() || fields[0].starts_with(",") || fields[0].ends_with(",") ||
+    let rotate=fields.len()==3 && fields[2]=="rotate"
+    if (!rotate && fields.len()!=2) || fields[0].is_empty() || fields[0].starts_with(",") || fields[0].ends_with(",") ||
         fields[0].contains(",,") || fields[1]=="all" {fail std.Malformed{at:0}}
     let ids=parse_group(fields[1],count)?
     let counts=Vec.new<u64>()
@@ -33,7 +36,7 @@ fn parse_multiply(value:str,count:u64) -> MultiplyRequest fails {std.Malformed} 
         counts.push(n)
     }
     if counts.len()!=1 && counts.len()!=ids.len() {fail std.Malformed{at:0}}
-    MultiplyRequest{ids:move ids,counts:move counts}
+    MultiplyRequest{ids:move ids,counts:move counts,rotate}
 }
 
 fn free_copy_tabs(s:Workbench) -> bool {
@@ -53,10 +56,9 @@ fn copy_unit(d:Desk,ids:Vec<u64>) -> CopyUnit {
     CopyUnit{members:ids.clone(),bounds:span}
 }
 
-// Try the longest feasible prefix for this priority before advancing.
-// Both fixed-orientation passes place earlier boxes without lookahead.
-// A lower priority box may fill gaps on any of the earlier plates.
-fn fill_copy_bin(mut bin:CopyBin,units:Vec<CopyUnit>,index:u64,requested:u64,bed:PackBed) -> u64 {
+// Find the longest feasible prefix for this priority. A lower priority
+// box can still fill gaps on one of the earlier plates.
+fn fill_copy_bin(mut bin:CopyBin,units:Vec<CopyUnit>,index:u64,requested:u64,bed:PackBed,rotate:bool) -> u64 {
     let size=units[index].members.len()
     let high=std.num.min(requested,(64-bin.items)/size)
     if high==0 {return 0}
@@ -72,6 +74,14 @@ fn fill_copy_bin(mut bin:CopyBin,units:Vec<CopyUnit>,index:u64,requested:u64,bed
         let fit=pack_trial(order,bed,false,false,false)
         let tight=pack_trial(order,bed,false,false,true)
         if tight.score<fit.score {fit=move tight}
+        if rotate && fit.spots.is_empty() {
+            for first in [false,true] {
+                for compact in [false,true] {
+                    let trial=pack_trial(order,bed,true,first,compact)
+                    if trial.score<fit.score {fit=move trial}
+                }
+            }
+        }
         if fit.spots.len()!=order.len() {high=mid-1;continue}
         low=mid
         bin.layout=move fit
@@ -92,8 +102,11 @@ fn copy_sheet(d:Desk,bin:CopyBin,units:Vec<CopyUnit>) -> CopySheet needs {std.sy
     for i in 0..bin.units.len() {
         let unit=units[bin.units[i]]
         let pos=bin.layout.spots[i].box
-        let dx=pos.left-unit.bounds.left
-        let dy=pos.front-unit.bounds.front
+        let turns=bin.layout.spots[i].turns
+        // Rotating (x,y) to (-y,x) maps the back left corner to
+        // the front left of the new bounds, even for asymmetric sets.
+        let dx=pos.left-(if turns==1 { -unit.bounds.back} else {unit.bounds.left})
+        let dy=pos.front-(if turns==1 {unit.bounds.left} else {unit.bounds.front})
         let names=transfer_group_names(d.board.items,state.items,unit.members)
         for n in unit.members {
             let item=d.board.items[n-1].clone()
@@ -103,7 +116,8 @@ fn copy_sheet(d:Desk,bin:CopyBin,units:Vec<CopyUnit>) -> CopySheet needs {std.sy
                 let name=names.get(item.selection_group) ?? item.selection_group.clone()
                 item.selection_group=move name
             }
-            let p=d.plan.parts[n-1].clone()
+            let p=nest_unit_pose(d.plan.parts[n-1],turns)
+            item.turns=p.item.turns
             p.item=item.clone()
             p.center_x+=dx
             p.center_y+=dy
@@ -114,6 +128,31 @@ fn copy_sheet(d:Desk,bin:CopyBin,units:Vec<CopyUnit>) -> CopySheet needs {std.sy
     if paint_mark_count(state.items)>163840 {fail std.Malformed{at:0}}
     let plan=transfer_layout(d,mut state,parts)?
     CopySheet{state:move state,plan:move plan}
+}
+
+fn copies_left(remaining:Vec<u64>) -> u64 {
+    let total=0u64
+    for count in remaining {total+=count}
+    total
+}
+
+fn copy_bins(units:Vec<CopyUnit>,req:MultiplyRequest,available:u64,bed:PackBed,rotate:bool,mut remaining:Vec<u64>) -> Vec<CopyBin> {
+    let bins=Vec.new<CopyBin>()
+    for i in 0..units.len() {
+        let left=req.counts[i]
+        for j in 0..available {
+            if left==0 {break}
+            if j==bins.len() {bins.push(CopyBin{})}
+            let placed=fill_copy_bin(mut bins[j],units,i,left,bed,rotate)
+            if bins[j].items==0 {
+                bins.truncate(j)
+                break
+            }
+            left-=placed
+        }
+        remaining[i]=left
+    }
+    move bins
 }
 
 fn multiply_plan(s:Workbench,value:str) -> MultiplyPlan needs {std.sys.Stdio} {
@@ -157,20 +196,17 @@ fn multiply_plan(s:Workbench,value:str) -> MultiplyPlan needs {std.sys.Stdio} {
     if together {units.push(copy_unit(s.d,req.ids))}
     let bed=pack_bed(s.d,2.0)
     result.info.gap_mm=bed.gap
-    let bins=Vec.new<CopyBin>()
-    for i in 0..units.len() {
-        let left=req.counts[i]
-        for j in 0..available {
-            if left==0 {break}
-            if j==bins.len() {bins.push(CopyBin{})}
-            let placed=fill_copy_bin(mut bins[j],units,i,left,bed)
-            if bins[j].items==0 {
-                bins.truncate(j)
-                break
-            }
-            left-=placed
+    result.info.rotate=req.rotate
+    let bins=copy_bins(units,req,available,bed,false,mut result.info.remaining)
+    if req.rotate && (bins.len()>1 || copies_left(result.info.remaining)>0) {
+        let remaining=req.counts.clone()
+        let rotated=copy_bins(units,req,available,bed,true,mut remaining)
+        let pending=copies_left(remaining)
+        let fixed=copies_left(result.info.remaining)
+        if pending<fixed || (pending==0 && fixed==0 && rotated.len()<bins.len()) {
+            bins=move rotated
+            result.info.remaining=move remaining
         }
-        result.info.remaining[i]=left
     }
     for bin in bins {
         let row=Vec.filled<u64>(units.len(),0u64)
@@ -196,6 +232,22 @@ fn multiply_plan(s:Workbench,value:str) -> MultiplyPlan needs {std.sys.Stdio} {
         result.info.error="These plates exceed the workspace storage limits."
         result.sheets.clear()
         return move result
+    }
+    if req.rotate {
+        for j in 0..bins.len() {
+            let bin=bins[j]
+            let k=0u64
+            for i in 0..bin.units.len() {
+                let turns=bin.layout.spots[i].turns
+                for n in units[bin.units[i]].members {
+                    let p=result.sheets[j].plan.parts[k]
+                    if turns>0 {result.info.rotated_objects+=1}
+                    result.info.positions.push(FitPosition{plate:plate_count(s)+j+1,part:k+1,original:n,
+                        x_mm:p.center_x,y_mm:p.center_y,turn_degrees:turns*90})
+                    k+=1
+                }
+            }
+        }
     }
     result.info.ok= !result.sheets.is_empty()
     move result
