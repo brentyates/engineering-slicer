@@ -994,6 +994,42 @@ Slice the plate and select **Preview → Slicing Result → Color scheme → Spe
 
 Select **Low** or **Peak** to switch to the first layer and move at that rate. The [skirted rail](validation/everyday218/README.md#compare-first-layer-speeds) uses 29.125 mm/s for the skirt, brim and walls and 55.25 mm/s for fill. Travel selects a motion event. Use **All** to restore the full layer. A commanded feed is a requested rate. Short moves and acceleration can prevent the printer from reaching it. Check minimum layer time when comparing estimates.
 
+#### Set acceleration limits
+
+On a standard single-spool X1C 0.4 mm PLA SuperTack plate, open **Prepare → Process → Speed → Acceleration** below Travel speed. Enter a whole number in mm/s². Slice, then choose **Preview → Slicing Result → Speed** and read **Peak M204**. Each row shows the highest acceleration command in effect for those moves. The printer may reach a lower acceleration. Time and material are estimates.
+
+| Setting | CLI and live key | Default and maximum in mm/s² |
+|---|---|---:|
+| Normal printing | `normal-acceleration` | 10000 |
+| Travel | `travel-acceleration` | 10000 |
+| Initial layer travel | `first-travel-acceleration` | 6000 |
+| Initial layer | `first-acceleration` | 500 |
+| Outer wall | `outer-acceleration` | 5000 |
+| Inner wall | `inner-acceleration` | 10000 |
+| Top surface | `top-acceleration` | 2000 |
+| Sparse infill | `sparse-acceleration` | 10000 |
+| Internal solid infill | `solid-acceleration` | 10000 |
+
+The minimum is 1. Initial layer governs all first-layer deposition. After layer 1, Normal printing limits all deposition including supports and bridges. Outer wall also covers overhang walls and thin tips. The lower of the normal, feature and existing modal limits wins. Travel includes model hops, lifts and dry links, with a separate limit on layer 1. Short moves keep any lower limit. Wipes, purge, scan and machine scripts are outside these controls.
+
+Try the [rail](examples/bolt-rail.obj) in a fresh directory from the source root.
+
+```sh
+dir=$(mktemp -d)
+app=build/engineering-slicer
+"$app" export examples/bolt-rail.obj --machine x1c --orientation z \
+  --plate supertack --limit-flow true --limit-wipes true \
+  --normal-acceleration 3000 --travel-acceleration 3200 \
+  --first-travel-acceleration 1800 --first-acceleration 300 \
+  --outer-acceleration 1200 --inner-acceleration 2400 \
+  --top-acceleration 800 --sparse-acceleration 2200 \
+  --solid-acceleration 1600 -o "$dir/rail.3mf"
+"$app" check-project "$dir/rail.3mf" --plate supertack |
+  jq '{exact, acceleration, seconds:.usage.total.seconds}'
+```
+
+[Case 91](validation/everyday218/acceleration.blood) checks the CLI and MCP project bytes, checked packaging and archive readback. Use numeric underscore keys in MCP. The [live editor](LIVE.md#acceleration-limits) uses hyphens. Only customized plates require editable project format 10. Keep these plate settings separate from portable process presets, raw motion-only `slice`, two-filament previews and Studio comparisons. With all defaults the existing emission path stays active.
+
 #### Adjust overhang speeds
 
 Choose **Speed → Overhang speed** or search for **overhang speed**. The percentages describe the fraction of the extrusion width that extends past the previous layer. For example, set **Overhang 50%** to 18 mm/s for a wall with half its width unsupported. The planner interpolates between adjacent targets through 75%. A fully unsupported wall can use **Full overhang**. Spans classified as bridges keep the **Bridge** target. Wall, flow and cooling limits can lower commanded speeds. **Slow down for overhangs** lets you switch off the graded targets without losing your numbers.

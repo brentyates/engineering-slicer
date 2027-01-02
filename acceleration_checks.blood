@@ -1,0 +1,98 @@
+namespace engineering_slicer
+
+test "acceleration settings support native search, an atomic live edit, undo and reset" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/bolt-rail.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let old=live_summary(s).input_sha256
+        assert process_results(s.d.job,"acceleration").len()==9
+        let other=s.d.job.clone()
+        other.build_plate="textured-pei"
+        for key in acceleration_keys() {
+            let .Some(hit)=process_hit(s.d.job,key) else {assert false;return}
+            assert hit.tab==2 && hit.unit=="mm/s²"
+            assert process_hit(s.d.job,key,true).is_none() && process_hit(other,key).is_none()
+            assert !number_error(key,"1.5").is_empty() && !number_error(key,"0").is_empty()
+            assert !number_error(key,"${process_number(key).hi.to_u64()+1}").is_empty()
+        }
+        let group=atomic_test_request(s,r#"[{"action":"set","value":"normal-acceleration=3000"},{"action":"set","value":"travel-acceleration=3200"},{"action":"set","value":"first-travel-acceleration=1800"},{"action":"set","value":"first-acceleration=300"},{"action":"set","value":"outer-acceleration=1200"},{"action":"set","value":"inner-acceleration=2400"},{"action":"set","value":"top-acceleration=800"},{"action":"set","value":"sparse-acceleration=2200"},{"action":"set","value":"solid-acceleration=1600"}]"#)
+        s.connected=true
+        assert live_ok(atomic_reply(mut s,group))
+        assert !live_ok(atomic_reply(mut s,group))
+        assert s.d.undo.len()==1 && changed_numbers(s).len()==9 && global_change_count(s)==9
+        assert project_version(s.d.board.items,s.d.job)==10 && live_summary(s).input_sha256!=old
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert !custom_acceleration(s.d.job) && live_summary(s).input_sha256==old
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)?
+        for key in acceleration_keys() {
+            assert desktop_action(mut s,LiveAction{action:"reset-setting",value:key.clone(),revision:s.revision},true)?
+        }
+        assert !custom_acceleration(s.d.job) && live_summary(s).input_sha256==old
+    }
+}
+
+test "acceleration settings preserve paths and feeds and reject changed modal words" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let args:Vec<str>=["studio",path.clone(),"--orientation","z","--plate","supertack","--limit-flow","true","--limit-wipes","true"]
+        let plain=workspace_for(path,arguments(args)?)?
+        for arg in ["--normal-acceleration","3000","--travel-acceleration","3200","--first-travel-acceleration","1800","--first-acceleration","300","--outer-acceleration","1200","--inner-acceleration","2400","--top-acceleration","800","--sparse-acceleration","2200","--solid-acceleration","1600"] {args.push(arg.clone())}
+        let slow=workspace_for(path,arguments(args)?)?
+        slice_plate(mut plain)?
+        slice_plate(mut slow)?
+        let scripts=replay_fixture()
+        let x=Stats{}
+        let y=Stats{}
+        let initial=preview_body(plain,scripts,mut x)?.to_str()?
+        let changed=preview_body(slow,scripts,mut y)?.to_str()?
+        let moves=Vec.new<str>()
+        for row in initial.split("\n") {if row.starts_with("G") {moves.push(row.clone())}}
+        let n=0u64
+        for row in changed.split("\n") {
+            if row.starts_with("G") {assert moves[n]==row;n+=1}
+        }
+        assert n==moves.len() && n>8000 && x.strokes==y.strokes
+        let (before,_,_,_,_)=preview_estimate(plain,scripts)?
+        let (after,_,motion,_,_)=preview_estimate(slow,scripts)?
+        assert after.total>before.total && motion.acceleration.missing==0
+        let a=motion.acceleration
+        assert a.deposits==y.strokes && a.travels>4000
+        assert a.normal==3000 && a.travel==3200 && a.first_travel==1800 && a.first==300 && a.outer==1200 && a.inner==2400 && a.top==800 && a.sparse==2200 && a.solid==1600
+        for limit in ["300","1800","1200","3200","800","2400","1600","2200","3000"] {
+            let bad=changed.replace("M204 S$limit\n","M204 S10001\n")
+            assert bad!=changed
+            let read=replay_spool(bad,slow.plan.layers,slow.plan.layers,y.strokes,scripts)?
+            let accepted=try {verify_acceleration(slow.job,read)?;true} catch {_=>false}
+            assert !accepted
+        }
+    }
+}
+
+test "acceleration settings isolate references, honor inherited limits and use the first layer separately" {
+    provide {std.sys.Host} {
+        let o=arguments(["plan","examples/ledge.obj","--plate","supertack","--normal-acceleration","950","--outer-acceleration","1200"])?
+        let j=to_job(o,"plan","balanced")?
+        let wall=Stroke{a:XY{x:20.0,y:10.0},b:XY{x:24.0,y:10.0},kind:.Wall}
+        assert print_ceiling(j,wall,0,5)==500 && print_ceiling(j,wall,1,5)==950
+        let b=std.bytes.Bytes.new()
+        let modal=AccelerationState{stock:250,active:250}
+        cap_motion(mut b,mut modal,j.travel_acceleration)
+        assert b.len()==0 && modal.active==250
+        cap_motion(mut b,mut modal,135)
+        cap_motion(mut b,mut modal,135)
+        cap_motion(mut b,mut modal,3000)
+        assert b.to_str()?=="M204 S135\nM204 S250\n"
+        let reference:Option<Job>=try to_job(o,"compare","balanced")
+        assert reference.is_none()
+        for bad in ["0","-1","5001","50.1"] {
+            o.data.insert("outer_acceleration",bad.clone())
+            let result:Option<Job>=try to_job(o,"plan","balanced")
+            assert result.is_none()
+        }
+        o.data.insert("outer_acceleration","4000")
+        o.data.insert("plate","textured-pei")
+        let other:Option<Job>=try to_job(o,"plan","balanced")
+        assert other.is_none()
+    }
+}

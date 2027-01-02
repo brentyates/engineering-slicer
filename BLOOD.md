@@ -1709,3 +1709,20 @@ For each dual plate, run `plan` in four batches of ten fresh processes in 336, 3
 | Ledge, rail and skirt | 15.01 | 16.61 | 16.18 | 16.79 |
 
 The new checks increased median dual planning time by 1.60–3.87 ms on these examples. The base section pass also runs in Prepare on eligible two-slot plates. Large assembly input latency remains unmeasured. Across 42 saved single-spool projects, all fields except elapsed time matched Build 336, covering 2,098,530 deposits. In two nine-run batches per version in the same order, median single-spool benchmark time changed from 32.06 to 32.33 ms on the mixed plate and 141.22 to 142.72 ms on the pair. All benchmark programs and archives matched. No visible window or printer was used.
+
+## Build 338 · Model acceleration in the native Speed tab
+
+Reproduce with the [rail example](README.md#set-acceleration-limits), then omit all nine acceleration flags for the control. The customized project uses version 10. The control still uses version 1. Both recovered the same 4,364 deposits, 4,277 travels and 4.326 g. The estimated time rose from 1,168.46 to 1,410.54 seconds. In the fixture spool every G command matched. The focused tests altered each of the nine M204 values separately and required rejection. The pinned scripts, negative-E wipes and physical acceleration are outside the measured limits.
+
+Blood's derived JSON initially added the peak report to reviewed archive bytes. The frozen archive test caught that regression. Recomputing peaks on readback and omitting them from the saved motion sidecar restored the hashes. The process baseline now covers 49 numeric fields. A live batch changes all nine ceilings in one revision with undo and per-field reset. The headless light-layout test covers the order and bounds of their inputs at 1120 and 1440 pt. Portable preset fields, observed window interaction and X1C timing and quality still need separate work.
+
+With four workers, the three focused tests and all 1,811 native tests passed uncached. Both release and ad hoc signed executables passed all 91 cases of everyday218/v100 headlessly. Every program and archive hash field in the prior 90 cases matched Build 337. CLI alone passed 57 and skipped 34. Missing profiles left all 91 unavailable. A damaged rail failed seven CLI cases without an archive hash. The offline validator passed 25 tests and 31 kit checks. Across 42 saved projects and 153 objects, the 2,098,530 deposits had no missing M204 value. Excluding elapsed time and the new acceleration report, all fields were unchanged, including one existing hold.
+
+For the same mixed plate and paired parts used in the preceding runs, invoke `benchmark PROJECT.3mf --plate supertack --runs 9` in 337, 338, 338, 337 order with four workers. All 18 package runs per build and input matched their warmups. Median and nearest-rank p95 in ms follow.
+
+| Plate | 337 median | 338 median | 337 p95 | 338 p95 |
+|---|---:|---:|---:|---:|
+| Mixed | 32.51 | 32.46 | 32.89 | 32.83 |
+| Pair | 143.11 | 143.34 | 143.96 | 143.75 |
+
+The median differences on these stock projects were under 0.3 ms. This does not establish throughput for customized acceleration on large assemblies. All tests ran offline without opening a desktop window or sending a printer job.

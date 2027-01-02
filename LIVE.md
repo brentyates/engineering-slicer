@@ -1002,3 +1002,15 @@ On standard X1C SuperTack plates with overhang detection active, search `process
 Each field accepts 5–300 mm/s or 0 for Auto. For partial overhangs Auto follows the wall target. For full overhangs it follows Bridge. Use `set overhang-slowdown=off` to retain these values without applying the graded slowdown. Restore with `on`. A fresh slice and check lets you locate the extremes with `speed-low overhang` and `speed-peak overhang`. Inspect `outer` and `inner` too, since partially supported sections can remain ordinary wall moves.
 
 Offline CLI flags are `--enable-overhang-speed`, `--overhang-1-4-speed`, `--overhang-2-4-speed`, `--overhang-3-4-speed`, `--overhang-4-4-speed` and `--overhang-totally-speed`. MCP uses underscores and a Boolean switch. Version 8 [presets](examples/Ramp-overhangs.esprocess) carry the switch and all five targets in `overhangs`. Omit those separate arguments when using this group. A null `speeds` leaves the five general speeds untouched.
+
+## Acceleration limits
+
+Inspect the active target and revision, then use the [Speed panel keys](README.md#set-acceleration-limits) with `set`. For example, submit these actions together for one undo step on a standard X1C PLA SuperTack plate.
+
+```json
+[{"action":"set","value":"outer-acceleration=1200"},
+ {"action":"set","value":"first-acceleration=300"},
+ {"action":"set","value":"travel-acceleration=3200"}]
+```
+
+Refresh the revision and slice. When the X1C estimate is ready, inspect `acceleration`. Values are peaks in mm/s² read from model commands. `normal` covers every deposit after the first layer. `first` covers first-layer deposits. `first_travel` and `travel` separate first and later positioning moves. Zero means no peak was measured. Check `missing` is zero and `deposits` matches the move count. A pre-slice response has zero counts. Use `reset-setting` with the key to restore a single field to the opened value. Undo restores the whole group.
