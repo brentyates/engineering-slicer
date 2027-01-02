@@ -69,7 +69,7 @@ Open [ClampPair.obj](examples/ClampPair.obj) and choose **Centimeters**. The rev
 | By object | Clamp feet and Clamp bar | Keep the spacing between the two feet and move the bar independently. |
 | By group | Left, Right and Bridge | Change the walls on just the right foot or print a single replacement. |
 
-Each separate object must be a closed solid or a set of closed solids. The app arranges the pieces independently and drops source links, materials and colors. Save an editable 3MF to retain placement and individual settings. **Add** with several files creates one Undo step. Replacing an existing mesh still takes one object.
+Each separate object must be a closed solid or a set of closed solids. The default **Arrange separately** lets the app place each piece independently. Both layout modes drop source links, materials and colors. Save an editable 3MF to retain placement and individual settings. **Add** with several files creates one Undo step. Replacing an existing mesh still takes one object.
 
 The choices count sections with faces. Each `o` declaration starts an object. A `g` name can recur within an object. Each face goes into exactly one group, with ungrouped faces kept together inside their object. Empty declarations are skipped. If a face belongs to several groups or the group name exceeds 256 bytes, group separation is unavailable. Invalid display names get numbered labels. A plate holds up to 64 objects. If a group describes an open surface, try **One object** or **By object**.
 
@@ -81,6 +81,17 @@ engineering-slicer export examples/ClampPair.obj --model-units cm --obj-parts gr
   --plate-actions '[{"action":"select","value":"2"},{"action":"object-process","value":"walls=4,infill=25"}]' \
   -o Clamp.3mf
 ```
+
+### Keep an OBJ layout
+
+After choosing **By group** or **By object**, select **Keep layout** to retain relative positions while making individual pieces editable. Use this for a CAD export of several parts laid out for printing on a common plane.
+
+* The app keeps Z up, lowers the common base to the bed and centers the assembly. With the clamp example in centimeters, **By group** puts the centers at X 98, 118 and 148 mm, all at Y 128 mm.
+* With **Add**, the app looks for a shared shift around existing objects. Existing positions stay fixed for the whole batch. Files are placed in selection order. You can choose a layout and units for each file. One Undo removes the batch. Opening a set of tabs applies the choices independently to each plate.
+* A different base Z, insufficient clearance or a failed fit stops the import. No automatic fallback changes your design. The placement search is bounded. If a crowded plate fails, try an empty plate first. Choose **Arrange separately** only if moving the pieces relative to each other is acceptable.
+* The positions are initial placements. Later edits and Arrange can move individual objects. Pin them for Arrange to keep those positions. A saved editable 3MF retains their positions.
+
+For the standard single-spool X1C, add `--obj-layout keep` to the export above or set `"obj_layout":"keep"` with `obj_parts` in offline MCP. Each `--copies` instance gets a separate placement as a set. Extra `--add` files use the remaining space. Leave orientation at Z up and apply later moves with `plate_actions`. Keep layout excludes legacy `--edits` and compact placement.
 
 ### Revise a part exported in other units
 

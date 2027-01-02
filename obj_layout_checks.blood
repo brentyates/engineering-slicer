@@ -1,0 +1,174 @@
+namespace engineering_slicer
+
+fn layout_clamp(plan:Plan,start:u64) -> bool {
+    if plan.parts.len()<start+3 {return false}
+    let base=plan.parts[start]
+    let offsets:Vec<f64>=[0.0,20.0,50.0]
+    for i in 0..3 {
+        let p=plan.parts[start+i]
+        if p.axis!=0 || (p.center_x-base.center_x-offsets[i]).abs()>1e-7 ||
+            (p.center_y-base.center_y).abs()>1e-7 || length(sub(p.translation,base.translation))>1e-7 {return false}
+    }
+    true
+}
+
+fn layout_choice(mut s:Workbench) {
+    choose_import(mut s,"import-unit","cm")
+    choose_import(mut s,"import-parts","groups")
+    choose_import(mut s,"import-layout","keep")
+}
+
+test "mesh units layout headless controls keep source positions and separate edits after reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("obj-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        for width in [1120.0f32,1440.0f32] {
+            let s=blank_test_plate()?
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let scene=ui.Scene.open<WindowAction>(953,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+            window_command(mut s,LiveAction{action:"open"})
+            assert !finish_test_trial(mut s) && s.confirm=="import-units"
+            let root=ui.Id.root().child("units")
+            choose_import(mut s,"import-layout","keep")
+            assert !s.slice_job.files[0].keep_layout
+            choose_import(mut s,"import-unit","cm")
+            choose_import(mut s,"import-parts","groups")
+            for choice in ["keep","arrange","keep","apply"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if choice=="apply" {root.child("buttons").child("-import-apply-")}
+                    else {root.child("layout").child("-import-layout-$choice")}
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=0.0 && button.x+button.w<=width && button.y>0.0 && button.y+button.h<=720.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1 && s.events[0].revision==s.revision
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                if choice!="apply" {assert s.slice_job.files[0].keep_layout==(choice=="keep")}
+            }
+            assert finish_test_trial(mut s) && s.slice_job.files[0].keep_layout
+            assert layout_clamp(s.d.plan,0) && s.d.plan.parts[0].center_x==98.0 && s.d.plan.parts[0].center_y==128.0
+            assert move_fixture(mut s,"select","2")? && move_fixture(mut s,"object-process","walls=4,infill=25")?
+            let project=std.path.join(tmp.path(),"Keep.3mf")
+            save_window_file(mut s,"save",project)?
+            let reopened=workspace_for(project,arguments(["studio",project.clone()])?)?
+            assert layout_clamp(reopened.plan,0) && input_identity(s.d)==input_identity(reopened)
+            assert reopened.board.items[0].walls==0 && reopened.board.items[1].walls==4
+        }
+    }
+}
+
+test "mesh units layout adds a mixed batch around locked rails and undoes once" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert set_object_lock(mut s.d,"on:1")?
+        let before=input_identity(s.d)
+        let prior=s.d.plan.parts.clone()
+        let undo=s.d.undo.len()
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        assert queue_import(mut s,[post.clone(),path.clone(),path.clone()],"add-many",true) && !finish_test_trial(mut s)
+        choose_import(mut s,"import-next")
+        choose_import(mut s,"import-parts","groups")
+        let remote=LiveAction{action:"import-layout",value:"keep",revision:s.revision,target:live_target(s)}
+        assert live_refusal(s,remote).contains("person at the window") && !desktop_action(mut s,remote,true)?
+        assert !s.slice_job.files[1].keep_layout
+        layout_choice(mut s)
+        choose_import(mut s,"import-next")
+        assert !s.slice_job.files[2].keep_layout
+        layout_choice(mut s)
+        choose_import(mut s,"import-back")
+        assert s.slice_job.files[1].keep_layout
+        choose_import(mut s,"import-next")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && s.d.board.items.len()==9 && s.d.undo.len()==undo+1
+        assert layout_clamp(s.d.plan,3) && layout_clamp(s.d.plan,6)
+        for i in 0..2 {
+            assert prior[i].center_x==s.d.plan.parts[i].center_x && prior[i].center_y==s.d.plan.parts[i].center_y
+        }
+        assert same_locked_object(prior[0],s.d.plan.parts[0])
+        assert s.d.board.assets[s.d.board.items[2].source].disk.path==post
+        let after=input_identity(s.d)
+        assert after!=before && move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after && layout_clamp(s.d.plan,6)
+    }
+}
+
+test "mesh units layout rejects floating, crowded and oversized assemblies without rearrangement" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("obj-no-fit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Clamp.obj")
+        let body=std.sys.Fs.read_text("examples/ClampPair.obj")?
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        for variant in ["base Z","clearance","free space"] {
+            let draft=if variant=="base Z" {body.replace("v 2 0 0","v 2 0 -1")}
+                else if variant=="clearance" {body.replace("v 2 ","v 1.1 ")}
+                else {body.replace("v 7 ","v 28 ")}
+            std.sys.Fs.write_atomic(path,draft)?
+            assert queue_import(mut s,[path.clone()],"open",false) && !finish_test_trial(mut s)
+            layout_choice(mut s)
+            choose_import(mut s,"import-apply")
+            assert !finish_test_trial(mut s) && s.slice_job.phase=="failed"
+            assert s.notice.contains(variant) && s.notice.contains("Arrange separately")
+            assert input_identity(s.d)==before && s.d.undo.is_empty()
+        }
+        std.sys.Fs.write_atomic(path,body)?
+        assert queue_import(mut s,[path.clone()],"add",false) && !finish_test_trial(mut s)
+        layout_choice(mut s)
+        choose_import(mut s,"import-parts","combined")
+        assert !s.slice_job.files[0].keep_layout
+        layout_choice(mut s)
+        std.sys.Fs.write_atomic(path,"${body}# changed\n")?
+        choose_import(mut s,"import-apply")
+        assert !finish_test_trial(mut s) && s.notice.contains("changed after review") && input_identity(s.d)==before
+    }
+}
+
+test "mesh units layout per tab survives workspace reopen and rejects stale choices" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=blank_test_plate()?
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        assert queue_import(mut s,[path.clone(),path.clone()],"plate-add-many",false) && !finish_test_trial(mut s)
+        let rev=s.revision
+        layout_choice(mut s)
+        units_command(mut s,LiveAction{action:"import-layout",value:"arrange",revision:rev})
+        assert s.slice_job.files[0].keep_layout
+        choose_import(mut s,"import-next")
+        choose_import(mut s,"import-unit","cm")
+        choose_import(mut s,"import-parts","groups")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && plate_count(s)==2
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let reopened=decode_plates(encode_plates(copy)?)?
+        assert layout_clamp(reopened.desks[0].plan,0) && !layout_clamp(reopened.desks[1].plan,0)
+        assert reopened.desks[1].board.items[2].name=="Bridge"
+    }
+}
+
+test "mesh units layout startup copies preserve gaps and reject conflicting flags" {
+    provide {std.sys.Host} {
+        let input="examples/ClampPair.obj"
+        let o=arguments(["studio",input.clone(),"--obj-parts","groups","--obj-layout","keep","--model-units","cm","--copies","2","--add","examples/Post.obj"])?
+        let d=workspace_for(input,o)?
+        assert d.board.items.len()==7 && d.board.assets.len()==4 && layout_clamp(d.plan,0) && layout_clamp(d.plan,3)
+        assert d.plan.parts[0].center_y!=d.plan.parts[3].center_y && d.board.items[3].source==0
+        let invalid:Vec<Vec<str>>=[["plan",input.clone(),"--obj-layout","keep"],
+            ["plan",input.clone(),"--obj-parts","objects","--obj-layout","auto"],
+            ["plan",input.clone(),"--obj-parts","objects","--obj-layout","keep","--orientation","x"],
+            ["plan",input.clone(),"--obj-parts","objects","--obj-layout=arrange","--obj_layout","keep"],
+            ["plan",input.clone(),"--obj-parts","objects","--obj-layout","keep","--edits","[]"]]
+        for args in invalid {
+            let fail_opts:Option<Options>=try arguments(args)
+            assert fail_opts.is_none()
+        }
+    }
+}

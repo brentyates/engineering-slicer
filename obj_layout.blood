@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+// A count greater than one describes a single incoming OBJ assembly.
+// Other files in the same Add batch can still be arranged individually.
+fn obj_blocks(rows:Vec<ImportFacts>) -> Vec<u64> {
+    let blocks=Vec.new<u64>()
+    let keep=false
+    for row in rows {
+        let n=section_count(row)
+        if row.keep_layout && n>1 {
+            blocks.push(n)
+            keep=true
+        } else {for _ in 0..n {blocks.push(1)}}
+    }
+    if keep {move blocks} else {[]}
+}
+
+fn layout_error(mut fault:MeshFault,reason:str) needs {std.sys.Stdio} fails {std.Malformed} {
+    fault.message="$reason Try Arrange separately."
+    reject_input(fault.message)?
+}
+
+// Start each assembly at the center of the bed, regardless of how far
+// the source CAD origin was from its geometry. translate all members by
+// the same vector. A different bottom Z would require a floating part.
+fn obj_positions(assets:Vec<Mesh>,mut items:Vec<Piece>,job:Job,mut placed:Vec<Placement>,count:u64,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut fault:MeshFault) needs {std.sys.Stdio} fails {std.Malformed} {
+    let start=placed.len()
+    if count==0 || start+count>items.len() {fail std.Malformed{at:start}}
+    if count==1 {
+        let one=arrange(assets,[items[start].clone()],job)?
+        placed.push(one.parts[0].clone())
+    } else {
+        let base=assets[items[start].source].lo.z
+        let box=PackRect{}
+        for i in start..start+count {
+            let m=assets[items[i].source]
+            if m.lo.z!=base {layout_error(mut fault,"To keep the layout, all parts need the same base Z.")?}
+            let r=PackRect{left:m.lo.x,front:m.lo.y,right:m.hi.x,back:m.hi.y}
+            box=if i==start {r} else {packed_span(box,r)}
+        }
+        let dx=(job.bed-box.left-box.right)*0.5
+        let dy=(job.bed-box.front-box.back)*0.5
+        for i in start..start+count {
+            check_worker_cancel(signal)?
+            let m=assets[items[i].source]
+            items[i].axis=0
+            let p=Placement{item:items[i].clone(),label_id:i+1,axis:0,angle:0.0,size:sub(m.hi,m.lo),
+                center_x:(m.lo.x+m.hi.x)*0.5+dx,center_y:(m.lo.y+m.hi.y)*0.5+dy,
+                translation:V{x:dx,y:dy,z: -base}}
+            if p.size.z>job.height || p.size.z<0.08 {
+                layout_error(mut fault,"An upright part does not fit the build height.")?
+            }
+            for k in start..i {
+                if placement_conflict(assets,job,p,placed[k],p.center_x,p.center_y,true) {
+                    layout_error(mut fault,"Parts ${k+1} and ${i+1} need more clearance.")?
+                }
+            }
+            placed.push(move p)
+        }
+    }
+    check_worker_cancel(signal)?
+    let .Some(delta)=transfer_offset(assets,placed,start,job) else {
+        layout_error(mut fault,"No free space for this layout on the plate.")?
+        fail std.Malformed{at:start}
+    }
+    for i in start..placed.len() {
+        placed[i].center_x+=delta.x
+        placed[i].center_y+=delta.y
+        placed[i].translation.x+=delta.x
+        placed[i].translation.y+=delta.y
+    }
+}
+
+// The same placement and final print-area checks apply to fresh documents,
+// mixed additions, new workspace tabs and offline commands.
+fn place_obj_blocks(assets:Vec<Mesh>,mut items:Vec<Piece>,job:Job,prior:Vec<Placement>,blocks:Vec<u64>,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut fault:MeshFault)
+    -> Plan needs {std.sys.Stdio} fails {std.Malformed} {
+    if items.len()>64 || !exclusion_supported(job,items) || job.bed!=256.0 || job.height!=250.0 {
+        layout_error(mut fault,"Keep layout needs a standard single-spool X1C plate.")?
+    }
+    let placed=prior.clone()
+    for n in blocks {obj_positions(assets,mut items,job,mut placed,n,signal,mut fault)?}
+    check_worker_cancel(signal)?
+    rebase_asset_centers(assets,mut items,placed,job)?
+    let plan=arrange(assets,items,job)?
+    if !inspect_print_area(plan,job,false).inside {layout_error(mut fault,"The layout exceeds the printable area.")?}
+    for i in 0..placed.len() {
+        let a=placed[i]
+        let b=plan.parts[i]
+        if a.axis!=b.axis || (a.center_x-b.center_x).abs().max((a.center_y-b.center_y).abs())>1e-7 {
+            layout_error(mut fault,"Could not preserve every part position.")?
+        }
+    }
+    check_worker_cancel(signal)?
+    move plan
+}
+
+fn obj_command_layout(mut board:Board,job:Job,o:Options) needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+    if opt(o,"obj_layout","arrange")!="keep" {return}
+    let extra=std.json.decode<Vec<str>>(opt(o,"add","[]"))?
+    let copies=integer(o,"copies",1,1,64)?
+    if board.assets.len()<extra.len()+2 {fail std.Malformed{at:0}}
+    let blocks=Vec.filled<u64>(copies,board.assets.len()-extra.len())
+    for _ in extra {blocks.push(1)}
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let fault=MeshFault{}
+    let _=place_obj_blocks(board.assets,mut board.items,job,[],blocks,signal,mut fault)?
+}

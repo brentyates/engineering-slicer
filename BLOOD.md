@@ -1899,3 +1899,22 @@ Packaging in 346, 347, 347, 346 order with nine iterations per batch matched all
 |---|---:|---:|---:|---:|
 | Mixed | 32.65 | 32.87 | 34.11 | 34.43 |
 | Pair | 143.56 | 143.17 | 147.49 | 143.87 |
+
+## Build 348 preserve OBJ layout
+
+[Keep layout](obj_layout.blood) translates upright parts with a common base as a set. It reuses the plate transfer search, including its bounded projected-footprint fallback. [Offset rebasing](part_transform.blood) now accepts the asset pool directly, so a worker can use the same arithmetic before creating a document. A final plan checks the printable area, orientations and every center. The search processes files in order and can miss solutions that require moving earlier arrivals. No fallback silently rearranges a rejected assembly.
+
+Run the Build 347 mesh units filter with installed profiles. All 22 checks passed. [Five tests](obj_layout_checks.blood) cover clicks in simulated 1120 and 1440 pt windows, independent per-tab choices, mixed additions beside a locked rail, Undo and Redo, copies, stale approvals, geometry failures and conflicting options. While writing the tests, the compiler required an explicit f64 vector type for the three reference offsets. The new approval action also joined the seven live refusal checks.
+
+[Case 99](validation/everyday218/obj_layout.blood) took 197.7 ms in development and 165.6 ms in the signed build under concurrent load. Both runs checked the source layout against an independent placement using offsets (−21, 9), (−19, 9) and (20, −9) mm on the automatic rows. All three centers had Y 128 with X 98, 118 and 148 mm. The two methods produced the same 50-layer program with 4,380 moves. CLI and offline MCP exported identical editable projects. A two-tab workspace reopened with distinct checked programs for Keep layout and Arrange separately.
+
+Repeat the 81,632-triangle Build 347 assembly after translating the housing by (1000, −1200, 32) mm and the post by (1038, −1188, 32) mm before import. Add `--obj-layout keep` to the grouped export. Each part received the same translation of (−888, 1325, −32) mm. The saved project retained both centers and translations. Exact offline replay took 847 ms in one run with 400 layers and 31,345 moves.
+
+The uncached suite passed 1,864 tests in 134.25 s. The 100-replacement test retained 3,999,380 faces in 17,882 ms. Both headless builds passed 99 workflows with unchanged program and archive hash fields for the first 98. CLI alone passed 62 and skipped 37. Missing profiles made all 99 unavailable. A damaged rail failed seven cases without archive hashes. All 25 validator tests and 31 kit checks passed. The same 42 saved-project reports matched Build 347 after excluding elapsed time, including one hold and six stock warnings.
+
+The saved-plate packaging test in 347, 348, 348, 347 order matched all 72 warmup program and archive comparisons over four nine-run batches per plate. The median changes were below 0.21 ms. This benchmark excludes import. No physical prints or on-screen interaction were tested.
+
+| Plate | 347 median ms | 348 median ms | 347 p95 ms | 348 p95 ms |
+|---|---:|---:|---:|---:|
+| Mixed | 32.75 | 32.54 | 35.11 | 33.23 |
+| Pair | 143.04 | 143.21 | 143.47 | 144.32 |
