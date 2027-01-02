@@ -1,0 +1,185 @@
+namespace engineering_slicer
+
+fn spaced_coupons() -> Desk needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let path="examples/coupon.stl"
+    let d=workspace_for(path,arguments(["studio",path.clone(),"--copies","3","--plate","supertack","--orientation","z"])?)?
+    let parts=d.plan.parts.clone()
+    for i in 0..3u64 {
+        parts[i].center_x=128.0
+        parts[i].center_y=58.0+i.to_f64()*70.0
+    }
+    parts[1]=nest_orient(d.plan.parts[1],1)
+    parts[1].center_x=128.0
+    parts[1].center_y=128.0
+    d.board.items[1].turns=1
+    rebase_for_job(d,mut d.board.items,parts,d.job)?
+    d.plan=arrange(d.board.assets,d.board.items,d.job)?
+    move d
+}
+
+test "grouped arrange rotates both members around a stationary pin and saves the exact slot" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=spaced_coupons()?
+        assert !pack_plate(mut d,"4,rotate,groups")?
+        assert set_arrange_pin(mut d,"on:2")?
+        assert name_selection(mut d,"3,1:Ends")?
+        let old=std.json.encode(d.board.items)
+        // The upright center coupon leaves only 40 mm on each side
+        // inside the rotated pair. No horizontal solution exists.
+        assert !pack_plate(mut d,"40,fixed,groups")?
+        assert !pack_plate(mut d,"40.01,rotate,groups")?
+        assert d.undo.len()==2 && std.json.encode(d.board.items)==old
+        assert pack_plate(mut d,"40,rotate,groups")?
+        assert d.undo.len()==3 && d.board.assets.len()==1 && plate_clearance(d).inside
+        let file=model_archive(d.board,d.plan,d.job)?
+        let board=checked_board("ends.3mf",file,false)?
+        let plan=arrange(board.assets,board.items,d.job)?
+        for i in 0..3u64 {
+            let p=plan.parts[i]
+            assert p.center_x==198.0-i.to_f64()*70.0 && p.center_y==128.0
+            assert p.item.arrange_fixed==(i==1) && p.item.turns==1 && p.item.source==0
+            assert p.item.selection_group==(if i==1 {""} else {"Ends"})
+        }
+        history(mut d,true)?
+        assert std.json.encode(d.board.items)==old && d.redo.len()==1
+        assert !pack_plate(mut d,"40.01,rotate,groups")? && d.redo.len()==1
+        history(mut d,false)?
+        assert model_archive(d.board,d.plan,d.job)?==file
+    }
+}
+
+test "grouped arrange holds a whole named group for either pin or lock and rejects an internal gap violation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for lock in [true,false] {
+            let d=spaced_coupons()?
+            assert name_selection(mut d,"1,2:Fixture")?
+            if lock {assert set_object_lock(mut d,"on:1")?} else {assert set_arrange_pin(mut d,"on:2")?}
+            let old=std.json.encode(d.board.items)
+            assert !pack_plate(mut d,"15.01,rotate,groups")?
+            assert std.json.encode(d.board.items)==old && d.undo.len()==2
+            assert pack_plate(mut d,"4,fixed,groups")?
+            for i in 0..2u64 {
+                let p=d.plan.parts[i]
+                assert p.center_x==128.0 && p.center_y==58.0+70.0*i.to_f64() && p.item.turns==i
+                assert p.item.edit_locked==(lock && i==0) && p.item.arrange_fixed==(!lock && i==1)
+            }
+            assert d.plan.parts[2].center_y==105.5 && (d.plan.parts[2].center_x-128.0).abs()==59.0
+            assert d.undo.len()==3
+        }
+        for value in ["4,rotate,","4,groups","4,rotate,group","2,fixed,groups,","1,fixed,groups"] {
+            assert !valid_pack_value(value)
+        }
+    }
+}
+
+test "grouped arrange keeps multiple names independent and respects the native selection and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        for width in [1120.0f32,1440.0] {
+            let s=proposal_test_plate()?
+            let path="examples/Post.obj"
+            s.d=workspace_for(path,arguments(["studio",path.clone(),"--copies","4","--plate","supertack","--orientation","z"])?)?
+            let parts=s.d.plan.parts.clone()
+            for i in 0..4u64 {
+                parts[i].center_x=if i<2 {50.0} else {100.0}
+                parts[i].center_y=if i%2==0 {70.0} else {190.0}
+            }
+            rebase_for_job(s.d,mut s.d.board.items,parts,s.d.job)?
+            s.d.plan=arrange(s.d.board.assets,s.d.board.items,s.d.job)?
+            assert name_selection(mut s.d,"1,3:Front")? && name_selection(mut s.d,"4,2:Back")?
+            assert desktop_action(mut s,LiveAction{action:"select-parts",value:"4,2"},false)?
+            let before=input_identity(s.d)
+            let scene=ui.Scene.open<WindowAction>(935,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let amount=mm3dp(pack_bed(s.d,2.0).gap)
+            let id=workspace_root().child("work").child("settings").child("rigid-fixed").child("-auto-arrange-$amount,fixed,groups")
+            let .Some(first)=scene.rect_of(id) else {assert false;return}
+            for _ in 0..120u64 {
+                if scene.rect_of(id) is .Some(hit) && hit.y+hit.h<660.0 {break}
+                scene.input(mut s,.Wheel{x:first.x+4.0,y:520.0,dy:28.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(hit)=scene.rect_of(id) else {assert false;return}
+            assert hit.x>=0.0 && hit.x+hit.w<360.0 && hit.y>50.0 && hit.y+hit.h<660.0
+            scene.input(mut s,.Down{x:hit.x+4.0,y:hit.y+4.0})
+            scene.input(mut s,.Up{x:hit.x+4.0,y:hit.y+4.0})
+            assert s.events.len()==1 && s.events[0].value=="$amount,fixed,groups"
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+            assert s.d.undo.len()==3 && shell_object_ids(s)=="4,2" && plate_clearance(s.d).inside
+            for i in 0..2u64 {
+                let a=s.d.plan.parts[i]
+                let b=s.d.plan.parts[i+2]
+                assert b.center_x-a.center_x==50.0 && b.center_y==a.center_y
+                assert a.item.selection_group==(if i==0 {"Front"} else {"Back"})
+            }
+            assert (s.d.plan.parts[0].center_y-s.d.plan.parts[1].center_y).abs()==16.0+pack_bed(s.d,2.0).gap
+            window_command(mut s,LiveAction{action:"undo"})
+            assert input_identity(s.d)==before
+        }
+    }
+}
+
+test "grouped arrange packs 32 pairs deterministically across 64 linked instances" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z","--copies","64"])?)?
+        let parts=d.plan.parts.clone()
+        for i in 0..64u64 {
+            d.board.items[i].selection_group="Pair ${i/2}"
+            parts[i].center_x=38.0+25.0*(i%8).to_f64()
+            parts[i].center_y=42.0+25.0*(i/8).to_f64()
+        }
+        rebase_for_job(d,mut d.board.items,parts,d.job)?
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        let before=input_identity(d)
+        let timer=std.time.Timer.start()
+        assert pack_plate(mut d,"4,rotate,groups")?
+        let elapsed=timer.elapsed_ns().to_f64()/1e6
+        std.sys.Stdio.write_out("Grouped arrange   64 posts   32 pairs   $elapsed ms including replay\n")?
+        let packed=input_identity(d)
+        assert plate_clearance(d).inside && before!=packed
+        for i in 0..32u64 {
+            let a=d.plan.parts[2*i]
+            let b=d.plan.parts[2*i+1]
+            assert a.item.turns==b.item.turns && a.item.selection_group=="Pair $i" && b.item.selection_group=="Pair $i"
+            let x=b.center_x-a.center_x
+            let y=b.center_y-a.center_y
+            for _ in 0..a.item.turns {let t=x;x=y;y= -t}
+            assert x==25.0 && y==0.0
+        }
+        history(mut d,true)?
+        assert input_identity(d)==before && pack_plate(mut d,"4,rotate,groups")?
+        assert input_identity(d)==packed
+    }
+}
+
+test "grouped arrange honors mixed skirt and brim clearance after a coupon moves" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--add","examples/Post.obj","--add","examples/coupon.stl",
+            "--brim-type","outer_only","--brim-width","8","--skirts","2","--skirt-distance","6"])?)?
+        assert name_selection(mut d,"1,2:Mounts")?
+        assert move_center(mut d,2,XY{x:145.0,y:185.0})?
+        let bed=pack_bed(d,4.0)
+        assert (bed.gap-32.4).abs()<1e-8
+        let before=input_identity(d)
+        for value in ["4,fixed,groups","4,rotate,groups"] {
+            assert pack_plate(mut d,value)?
+            assert plate_clearance(d).inside
+            let a=d.plan.parts[0]
+            let b=d.plan.parts[1]
+            let c=d.plan.parts[2]
+            assert (b.center_x-a.center_x-67.4).abs()<1e-7 && (a.center_y-b.center_y).abs()<1e-7
+            assert a.item.turns==0 && b.item.turns==0 && c.item.turns==0
+            assert (c.center_y-a.center_y-24.0-bed.gap).abs()<1e-7
+            assert !pack_plate(mut d,value)?
+            history(mut d,true)?
+            assert input_identity(d)==before
+        }
+    }
+}

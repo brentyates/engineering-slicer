@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 357
+## Evidence at Build 358
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Keep named groups](grouped_pack_checks.blood) preserves 32 pairs on a 64-part plate. [Case 43](validation/everyday218/named_group.blood) fits a linked post between group members and checks the changed program against the saved file. | Explicit action for a single spool. Verify on-screen use and extend beyond rectangular footprints. |
 | [G-code listing](command_window_checks.blood) follows the current selection in Preview and Device. The mixed plate matches all 40,782 motion commands against the stored program. | Motion commands only. Verify the interaction on a physical display. |
 | [G-code slider](motion_sequence_checks.blood) follows extrusions and intervening motion in file order. [Case 57](validation/everyday218/motion_events.blood) checks all 34 motions on a mixed layer against the saved program. | Test physical scrolling and extend the timeline to material changes. |
 | [Motion warnings](motion_findings_checks.blood) link the checked peak to Speed. [Case 93](validation/everyday218/default_limits.blood) reduces outer-wall acceleration on the wedge and restores the original program. The [coupon](validation/everyday218/motion.blood) independently checks the selected wipe rate. | Unmatched wipes stop at layer resolution. Commands have no measured hardware feedback. |

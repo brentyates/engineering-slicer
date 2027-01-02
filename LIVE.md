@@ -303,7 +303,7 @@ A processed request does not imply that project checks passed.
 | history-jump | Restore a retained step using its number from `timeline.steps` and the current window revision. Step 0 is the original plate when retained. View changes do not create steps. |
 | object-lock | In Prepare send `on:1` or `off:2,1` with the current target and revision. Match `selected_parts` in order. Inspect `objects[].edit_locked`. Unlock before editing that instance or changing its linked source. Locks protect against unintended edits. Anyone with edit access can explicitly unlock. Each change enters history and clears the previous check. |
 | arrange-pin | In Prepare send `on:1` or `off:2,1` with the current target and revision. The explicit list must equal `selected_parts` in order. Read `objects[].arrange_fixed` afterward. A pin holds an instance through automatic Arrange, Add, Copy + fit and first-layer fit. Explicit movement still works. A pin-only edit changes input identity and clears the previous check. |
-| auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Rotation permits multiples of 90°. Only free objects can turn. The requested gap applies to all pairs, including pins, for this operation. Skirts or brims can require larger gaps. |
+| auto-arrange | In Prepare, use `8,fixed` or `4,rotate` for minimum gap in mm and rotation policy. Accepts 2–250 mm. Rotation permits multiples of 90°. Only free objects can turn. The requested gap applies to all pairs, including pins, for this operation. Skirts or brims can require larger gaps. Add `,groups` to keep all named groups together. |
 | adhesion | Apply first-layer settings, holding positions fixed. Example `brim=outer,width=4,gap=0.15,skirts=1,distance=3,first-speed=35,first-fill=50,supports=off`. Use only the fields you want to change. Inspect `adhesion`. |
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
 | line-width, layer-height, layer-time, object-color | Choose a Preview color scheme. Requires the current target and revision. Time needs a complete X1C estimate. |
@@ -710,6 +710,8 @@ Inspect the target and revision before each edit. In Prepare, send `select-parts
 Headless plate actions take explicit one-based numbers independent of the live selection. The first listed object anchors the merged row. Split inserts the solids there in first-face order. For example, use `[{"action":"merge-objects","value":"1,2"},{"action":"split-objects","value":"1"}]` on the [linked posts](validation/everyday218/README.md#merge-and-split-disconnected-objects). Check each plate again after editing.
 
 ## Recall a named group
+
+On a plate with at least one named pair, `auto-arrange` with `4,fixed,groups` preserves member offsets and orientations. Use `4,rotate,groups` to allow each free group to turn about Z in quarter turns. Supply the current target and revision. CLI and offline MCP accept the same values in `plate_actions`. Pinning or locking one member holds the entire group during that operation. The gap applies inside groups as well. Check the membership, centers and turns in the response to `inspect` and slice again before export.
 
 Inspect `objects[].selection_group` in the running window. An empty string means the object is ungrouped. Use the current target and revision on every step.
 

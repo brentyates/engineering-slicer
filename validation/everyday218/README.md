@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v117`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v118`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -352,6 +352,16 @@ With `--headless`, inspect `cases[43].native_print_selection`. Frame the two sel
 The [named group case](named_group.blood) starts with two linked posts and their independent bridge. Group Locator and the bridge with `group-objects` and `2,3:Locator set`. Save, reopen and rename both members to `Brücke & post`. Renaming only one member alongside the ungrouped post must fail without a partial file. Read `cases[42].named_group` for agreement between a single MCP sequence and the two CLI saves, dissolution via member 2 and the original and grouped program digests. The checked archive must reproduce the original 30 layers.
 
 With `--headless`, read `cases[42].native_group`. The app must reject reversed selection order and an overlapping group. Undo rename and creation separately, then open the CLI project. Select the bridge and use `select-group` with `3`. The bridge stays first in the selection, followed by Locator. A 1 mm X nudge must move these two members to X = 129 and 159 mm, respectively, leaving the other linked post at 98 mm. Undo, dissolve via Locator and undo again. Preview must show the original membership and match the checked CLI result.
+
+The group also has to survive a whole-plate arrangement. The runner rejects a 40 mm gap inside the group. With a 4 mm gap it checks that the loose post fits inside the group's open space and the three centers become (128, 128), (146, 108) and (116, 153) mm. It compares CLI and MCP editable bytes, checks the changed program, reads back its archive and checks the live selection, program and single Undo. See `arranged_program_sha256` in both group records.
+
+After creating [turn-start.3mf](#turn-two-linked-posts-together), reproduce the grouped layout with the same shell variables.
+
+```sh
+steps='[{"action":"group-objects","value":"2,3:Brücke & post"},{"action":"auto-arrange","value":"4,fixed,groups"}]'
+"$app" export "$out/turn-start.3mf" --plate-actions "$steps" -o "$out/rigid.3mf"
+"$app" check-project "$out/rigid.3mf" --plate supertack
+```
 
 ## Hide objects and copy a selection
 

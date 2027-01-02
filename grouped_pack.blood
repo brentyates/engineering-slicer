@@ -1,0 +1,182 @@
+namespace engineering_slicer
+
+struct PackUnit {
+    members:Vec<u64>=[], held:bool=false, span:PackRect=PackRect{}
+}
+
+fn has_pack_group(items:[Piece]) -> bool {
+    for i in 0..items.len() {
+        if items[i].selection_group.is_empty() {continue}
+        for j in 0..i {if items[j].selection_group==items[i].selection_group {return true}}
+    }
+    false
+}
+
+fn grouped_pack_problem() -> str {
+    "No change. Check group spacing, fixed members and available space. Try a smaller gap."
+}
+
+fn pack_units(parts:Vec<Placement>) -> Vec<PackUnit> {
+    let units=Vec.new<PackUnit>()
+    for i in 0..parts.len() {
+        let p=parts[i]
+        let index=units.len()
+        if !p.item.selection_group.is_empty() {
+            for j in 0..units.len() {
+                if parts[units[j].members[0]].item.selection_group==p.item.selection_group {index=j;break}
+            }
+        }
+        if index==units.len() {units.push(PackUnit{})}
+        units[index].members.push(i)
+        if layout_fixed(p.item) {units[index].held=true}
+        units[index].span=packed_span(units[index].span,nest_box(p,p.center_x,p.center_y,0.0))
+    }
+    move units
+}
+
+// Rotate each actual footprint about the same origin. An empty space
+// between two members remains usable by a third object or the cutter.
+fn unit_boxes(parts:Vec<Placement>,unit:PackUnit,turns:u64) -> Vec<PackRect> {
+    let boxes=Vec.new<PackRect>()
+    for i in unit.members {
+        let p=parts[i]
+        let b=nest_box(p,p.center_x,p.center_y,0.0)
+        for _ in 0..turns {b=PackRect{left: -b.back,right: -b.front,front:b.left,back:b.right}}
+        boxes.push(b)
+    }
+    move boxes
+}
+
+@derive(Copy)
+struct UnitMove {x:f64=0.0,y:f64=0.0,turns:u64=0,score:f64=1e20}
+
+fn shift_pack_box(b:PackRect,x:f64,y:f64) -> PackRect {
+    PackRect{left:b.left+x,right:b.right+x,front:b.front+y,back:b.back+y}
+}
+
+// Each moving/stationary pair forbids an open rectangle of translations.
+// At every X contact, sweep the sorted Y intervals. Keep equality legal,
+// including a single point between two obstacles at exactly the gap.
+fn unit_slot(boxes:Vec<PackRect>,placed:Vec<PackRect>,span:PackRect,bed:PackBed,turns:u64,
+    mut best:UnitMove,mut remaining:u64) {
+    let bounds=PackRect{}
+    for b in boxes {bounds=packed_span(bounds,b)}
+    let xmin=bed.box.left-bounds.left
+    let xmax=bed.box.right-bounds.right
+    let ymin=bed.box.front-bounds.front
+    let ymax=bed.box.back-bounds.back
+    if xmax<xmin || ymax<ymin {return}
+    let cx=if placed.is_empty() {xmin} else {((span.left+span.right-bounds.left-bounds.right)*0.5).clamp(xmin,xmax)}
+    let cy=if placed.is_empty() {ymax} else {((span.front+span.back-bounds.front-bounds.back)*0.5).clamp(ymin,ymax)}
+    let xs:Vec<f64>=[cx,xmin,xmax]
+    let cuts=Vec.new<PackRect>()
+    for b in boxes {
+        let x=bed.cut.x-b.left
+        let y=bed.cut.y-b.front
+        if x>xmin && y>ymin {
+            cuts.push(PackRect{left:xmin-1.0,right:x,front:ymin-1.0,back:y})
+            if x<xmax {xs.push(x)}
+        }
+        for q in placed {
+            let r=PackRect{left:q.left-bed.gap-b.right,right:q.right+bed.gap-b.left,
+                front:q.front-bed.gap-b.back,back:q.back+bed.gap-b.front}
+            if r.right<=xmin || r.left>=xmax || r.back<=ymin || r.front>=ymax {continue}
+            cuts.push(r)
+            if r.left>xmin {xs.push(r.left)}
+            if r.right<xmax {xs.push(r.right)}
+        }
+    }
+    cuts.sort_by {a,b=>a.front.cmp(b.front)}
+    xs.sort()
+    let last=xmin-1.0
+    for x in xs {
+        if x==last {continue}
+        last=x
+        if remaining<cuts.len()+1 {remaining=0;return}
+        remaining-=cuts.len()+1
+        let low=ymin
+        for k in 0..(cuts.len()+1) {
+            let high=ymax
+            if k<cuts.len() {
+                let r=cuts[k]
+                if x<=r.left || x>=r.right || r.back<=low {continue}
+                high=r.front.min(ymax)
+            }
+            if high>=low {
+                let y=cy.clamp(low,high)
+                let total=packed_span(span,shift_pack_box(bounds,x,y))
+                let score=packed_cost(total,0.0)+0.000001*((x-cx).abs()+(y-cy).abs())
+                if score<best.score-1e-8 {best=UnitMove{x,y,turns,score}}
+            }
+            if k==cuts.len() {break}
+            low=cuts[k].back
+            if low>ymax {break}
+        }
+    }
+}
+
+fn unit_trial(parts:Vec<Placement>,units:Vec<PackUnit>,order:Vec<PackEntry>,bed:PackBed,rotate:bool,
+    first:u64,mut remaining:u64) -> PackResult {
+    let result=PackResult{spots:Vec.filled<PackSpot>(parts.len(),PackSpot{})}
+    let placed=Vec.new<PackRect>()
+    let span=PackRect{}
+    let held=false
+    for entry in order {
+        let unit=units[entry.index]
+        let step=UnitMove{}
+        if unit.held {held=true}
+        else {
+            for turn in [0u64,1,2,3] {
+                if !rotate && turn>0 {break}
+                if turn>=2 && unit.members.len()==1 {break}
+                if placed.is_empty() && turn!=first {continue}
+                unit_slot(unit_boxes(parts,unit,turn),placed,span,bed,turn,mut step,mut remaining)
+            }
+            if step.score>=1e20 {return PackResult{}}
+        }
+        let boxes=unit_boxes(parts,unit,step.turns)
+        for j in 0..boxes.len() {
+            let b=shift_pack_box(boxes[j],step.x,step.y)
+            // Translating back from a contact can round past a decimal
+            // boundary. Use pack_trial's tolerance here. place_packed
+            // independently checks the rebased plan before any edit.
+            if b.left<bed.box.left-1e-8 || b.front<bed.box.front-1e-8 ||
+                b.right>bed.box.right+1e-8 || b.back>bed.box.back+1e-8 ||
+                (b.left<bed.cut.x-1e-8 && b.front<bed.cut.y-1e-8) {return PackResult{}}
+            placed.push(b)
+            span=packed_span(span,b)
+            result.spots[unit.members[j]]=PackSpot{box:b,turns:step.turns}
+            if step.turns>0 {result.turned+=1}
+        }
+    }
+    result.score=packed_cost(span,0.0)
+    if held {return move result}
+    let raw=bed
+    raw.gap=0.0
+    center_pack(move result,span,raw)
+}
+
+fn grouped_layout(parts:Vec<Placement>,bed:PackBed,rotate:bool) -> PackResult {
+    let units=pack_units(parts)
+    let best=PackResult{}
+    let remaining=8000000u64
+    for area in [true,false] {
+        let order=Vec.new<PackEntry>()
+        for i in 0..units.len() {
+            let b=units[i].span
+            let w=b.right-b.left
+            let h=b.back-b.front
+            let key=if units[i].held {1e12f64} else if area {w*h} else {w.max(h)}
+            order.push(PackEntry{index:i,w,h,key})
+        }
+        order.sort_by {a,b=>if a.key==b.key {a.index.cmp(b.index)} else {b.key.cmp(a.key)}}
+        let seed=units[order[0].index]
+        let count=if seed.held || !rotate {1u64} else if seed.members.len()==1 {2u64} else {4u64}
+        for first in 0..count {
+            let r=unit_trial(parts,units,order,bed,rotate,first,mut remaining)
+            if r.score<best.score-1e-7 || ((r.score-best.score).abs()<1e-7 && r.turned<best.turned) {best=move r}
+            if remaining==0 {return move best}
+        }
+    }
+    move best
+}

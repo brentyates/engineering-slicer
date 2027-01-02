@@ -384,7 +384,7 @@ For a linked copy choose **Make independent** from the menu or the Objects panel
 
 In **Prepare → Process → Objects**, select at least two ungrouped objects. Choose **Name group…** (⌘G), enter a name and press Return. Group names appear below the object rows. Saving an editable project keeps the membership. Each part retains its own mesh links and process overrides.
 
-Click one member and choose **Select group**. That member becomes the anchor. Hidden members reappear. You can now move the selection, align it, isolate it or copy it to another plate. Selecting a single part still lets you edit just that part. Arrange can reposition members independently.
+Click one member and choose **Select group**. That member becomes the anchor. Hidden members reappear. You can now move the selection, align it, isolate it or copy it to another plate. Selecting a single part still lets you edit just that part. The toolbar Arrange action can reposition members independently. To preserve their spacing, use [Keep named groups](#arrange-without-separating-a-group).
 
 To rename, select the whole group and press ⌘G. To clear membership, choose **Ungroup** on a member. Undo restores the group. To change members, ungroup and select the new set. Each part can belong to one group per plate. Names are case-sensitive. A new individual duplicate starts ungrouped. When moving or copying between plates, an incoming group with a conflicting name gets a suffix such as “(2)”.
 
@@ -795,6 +795,14 @@ Select one part and press **S**. **Uniform** keeps the proportions. Choose **Ind
 Check **Current** against **Preview**. **Reset sizes** restores the starting dimensions. **Apply sizes** changes only this copy, holds its XY center and seats its base on the plate. One Undo also restores the original copy links. The part retains its uniform scale setting on the resized mesh. The independent controls use the committed pose. Apply any orientation change first.
 
 **Check holes and fit.** Changing one axis stretches every feature along it. A circular opening can become oval and drop out of the round-hole report. Re-slice and inspect the actual walls. The [linked elbow example](validation/everyday218/README.md#resize-one-linked-elbow) shows how to change the width and height while keeping the depth.
+
+### Arrange without separating a group
+
+In **Prepare → Process → Objects**, select two or more parts and press **⌘G** to name them. Look for **Arrange / Keep named groups** below the selection controls. Choose a minimum gap under **Keep rotations** or **Allow 90° group turns**. This arranges the entire plate. Every named group moves as a unit. Unnamed parts can move independently, including into open space between members. Pin or lock any member to keep its whole group stationary for this operation.
+
+The gap also applies inside each group. If the spacing is already too tight, try a smaller gap. A layout that would require separating members is refused. Undo restores the previous plate in one step. The option applies only to this edit. The ordinary Arrange commands and later manual edits can still move individual parts.
+
+The search uses a rectangle for each part and can miss an interlocking arrangement. Check the actual paths after slicing. [Reproduce the linked posts and bridge](validation/everyday218/README.md#recall-a-named-selection).
 
 ### Mirror and arrange
 
