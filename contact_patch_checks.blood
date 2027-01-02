@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+test "contact patches merge source overlaps and use actual strips for cutter distance" {
+    let rows=SweepRows{complete:true,rows:Vec.filled<SweepRow>(702,SweepRow{})}
+    // Two legs beyond X=18 join across the Y=28 boundary. The bounding
+    // box hits the cutter but the nearest strip is exactly 0.04 mm away.
+    let legs:Vec<XY>=[XY{x:20.0,y:21.0},XY{x:22.0,y:25.0}]
+    rows.rows[699]=SweepRow{model:legs.clone(),source:[XY{x:20.5,y:24.0}]}
+    rows.rows[700]=SweepRow{model:move legs,source:[XY{x:21.0,y:23.0}]}
+    rows.rows[701]=SweepRow{model:[XY{x:13.0,y:25.0}],source:[XY{x:15.0,y:19.0},XY{x:20.0,y:21.0}]}
+    let m=measure_contact_rows(rows,1)
+    assert m.details.len()==1 && m.report.patch_details.len()==1
+    let p=m.details[0]
+    assert p.rank==1 && p.bounds.xmin==13.0 && p.bounds.ymin<28.0
+    assert (p.cutter_gap_mm-0.04).abs()<1e-9
+    assert (p.area_mm2-20.0*CONTACT_PITCH).abs()<1e-9
+    assert (p.covered_mm2-8.5*CONTACT_PITCH).abs()<1e-9
+    assert (p.excess_mm2-11.5*CONTACT_PITCH).abs()<1e-9
+    assert (p.covered_mm2-m.report.covered_mm2).abs()<1e-9
+    assert (p.excess_mm2-m.report.excess_mm2).abs()<1e-9
+    rows.rows[701]=SweepRow{model:[XY{x:13.0,y:25.0}]}
+    rows.rows[700]=SweepRow{model:[XY{x:17.0,y:25.0}]}
+    assert measure_contact_rows(rows,1).details[0].cutter_gap_mm<1e-10
+    rows.rows[699]=SweepRow{model:[XY{x:17.0,y:25.0}]}
+    assert measure_contact_rows(rows,1).details[0].cutter_gap_mm==0.0
+}
+
+test "contact patches keep exact totals past report and viewport limits and sort equal areas by discovery" {
+    let row=SweepRow{}
+    for i in 0..CONTACT_VIEW_LIMIT+1 {
+        let x=i.to_f64()/32.0
+        row.model.push(XY{x,y:x+if i==CONTACT_VIEW_LIMIT {0.0078125} else {0.015625}})
+    }
+    let m=measure_contact_rows(SweepRows{complete:true,rows:[move row]},1)
+    assert m.report.patches==CONTACT_VIEW_LIMIT+1 && m.report.complete
+    assert m.details.len()==CONTACT_VIEW_LIMIT && m.report.navigable_patches==CONTACT_VIEW_LIMIT
+    assert m.report.patch_details.len()==CONTACT_REPORT_LIMIT
+    assert m.details[0].bounds.xmin==128.0 && m.details[1].bounds.xmin==0.0
+    assert m.details[0].area_mm2==m.report.smallest_mm2
+    assert m.details[0].cutter_gap_mm==110.0
+    for i in 1..m.details.len() {
+        assert m.details[i].rank==i+1 && m.details[i].bounds.xmin==(i-1).to_f64()/32.0
+    }
+    assert (m.report.model_mm2-(64.0+0.0078125)*CONTACT_PITCH).abs()<1e-9
+}
+
+test "contact patches reject malformed addresses and preserve legacy part-only commands" {
+    assert parse_contact_patch("2")==.Some((2u64,1u64))
+    assert parse_contact_patch("7,9")==.Some((7u64,9u64))
+    for value in ["","0","1,0","0,1","1,","1,2,3","1,-1","1,2.0","1,02","1,4097","3,18446744073709551616"] {
+        assert parse_contact_patch(value).is_none()
+    }
+}
+
+test "contact patches navigate and wrap in a light preview and reject stale or out-of-range focus" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/aligned-x.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let spool=s.d.spool.clone()
+        let depth=s.d.undo.len()
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1322,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("slicing-result").child("contact-report")
+            let step=parse_live_step(std.json.Value.parse(r#"{"action":"contact-patch","value":"1,2"}"#)?,s.revision)?
+            assert desktop_action(mut s,step,true)?
+            assert !desktop_action(mut s,step,true)?
+            assert !focus_coverage(mut s.d,1,true,3)
+            for i in 0..3u64 {
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(p)=focused_patch(s.d) else {assert false;return}
+                let rank=if i==1 {1u64} else {2u64}
+                assert p.rank==rank && (p.at.x-116.0-8.0*rank.to_f64()).abs()<1e-6
+                let cam=camera_projection(s.d)
+                let a=screen_point(cam,p.bounds.xmin,p.bounds.ymin)
+                let b=screen_point(cam,p.bounds.xmax,p.bounds.ymax)
+                assert a.x>0.0 && a.y<1080.0 && b.x<1440.0 && b.y>0.0
+                assert ((a.x+b.x)*0.5-720.0).abs()<1e-5
+                let id=if i==2 {root.child("zoom-contact-map-1")} else {
+                    root.child("patch-nav").child(if i==0 {"next-contact-patch-1,1"} else {"prev-contact-patch-1,2"})
+                }
+                let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..160u64 {
+                    if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<height-55.0 {break}
+                    scene.input(mut s,.Wheel{x:initial.x+4.0,y:height-170.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=width-380.0 && button.x+button.w<=width
+                assert button.y>=60.0 && button.y+button.h<height-40.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                scene.invalidate()
+            }
+            assert focused_patch(s.d).is_none() && coverage_part(s.d)==1
+            assert s.d.undo.len()==depth && std.bytes.eq(s.d.spool.view_of(),spool.view_of())
+        }
+    }
+}
+
+test "contact patches expose every comb foot to live inspection beyond the compact report" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/ContactComb.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let r=s.d.stats.outline.contacts[0].clone()
+        assert r.complete && r.patches==12 && r.navigable_patches==12 && r.patch_details.len()==8
+        assert (r.source_mm2-816.0).abs()<1e-6
+        // Foot widths in source order deliberately jump up and down.
+        let centers=[112.0f64,159.5,182.0,76.5,137.0,191.5,103.0,65.5,149.0,170.5,89.0,123.5]
+        let total=0.0f64
+        for i in 0..12u64 {
+            let a=LiveAction{action:"contact-patch",value:"1,${i+1}",revision:s.revision}
+            assert desktop_action(mut s,a,true)?
+            let .Some(p)=focused_patch(s.d) else {assert false;return}
+            let page=std.json.Value.parse(inspect_live(s,1))?
+            assert page.get("focused_patch")?.encode()==std.json.encode(p)
+            assert p.rank==i+1 && (p.at.x-centers[i]).abs()<1e-5
+            assert (p.bounds.xmax-p.bounds.xmin-(2.7+i.to_f64())).abs()<1e-5
+            total+=p.area_mm2
+        }
+        assert (total-r.model_mm2).abs()<1e-6
+    }
+}

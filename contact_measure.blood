@@ -1,7 +1,19 @@
 namespace engineering_slicer
 
 // A sampled footprint of the planned model beads. Keep the difference
-// bands private to Preview. Reports and live summaries carry only totals.
+// bands private to Preview. Bound report size independently of the map.
+const CONTACT_REPORT_LIMIT:u64=8
+const CONTACT_VIEW_LIMIT:u64=4096
+
+@derive(Copy,std.Json)
+struct PatchMeasure {
+    rank:u64, area_mm2:f64, covered_mm2:f64, excess_mm2:f64
+    bounds:TowerBox, at:XY, cutter_gap_mm:f64
+}
+
+@derive(Copy)
+struct PatchOrder {label:u64,area:f64}
+
 @derive(std.Json)
 struct ContactMeasure {
     part:u64, complete:bool=false, pitch_mm:f64=CONTACT_PITCH
@@ -9,12 +21,13 @@ struct ContactMeasure {
     missing_mm2:f64=0.0, excess_mm2:f64=0.0
     patches:u64=0, smallest_mm2:f64=0.0, smallest_at:Option<XY>=.None
     smallest_bounds:Option<TowerBox>=.None, map_ready:bool=false
+    patch_details:Vec<PatchMeasure>=[], navigable_patches:u64=0
 }
 
 @derive(Copy)
 struct ContactBand { y:f64, x0:f64, x1:f64, excess:bool }
 
-struct ContactMap { report:ContactMeasure=ContactMeasure{part:0}, bands:Vec<ContactBand>=[] }
+struct ContactMap { report:ContactMeasure=ContactMeasure{part:0}, bands:Vec<ContactBand>=[], details:Vec<PatchMeasure>=[] }
 
 fn contact_difference_band(mut m:ContactMap,y:f64,x0:f64,x1:f64,excess:bool) {
     let area=(x1-x0)*CONTACT_PITCH
@@ -47,7 +60,7 @@ fn contact_difference(mut m:ContactMap,a:Vec<XY>,b:Vec<XY>,y:f64,excess:bool) {
 }
 
 @derive(Copy)
-struct ContactPatch { bounds:TowerBox=TowerBox{}, area:f64=0.0, widest:f64=0.0, at:XY }
+struct ContactPatch { bounds:TowerBox=TowerBox{}, area:f64=0.0, widest:f64=0.0, at:XY, covered:f64=0.0, gap_squared:f64=1e9 }
 
 struct ContactLabels {
     parents:Vec<u64>=[], patches:Vec<ContactPatch>=[], prior:Vec<u64>=[]
@@ -56,9 +69,10 @@ struct ContactLabels {
 // Each new interval joins every label it overlaps in the preceding row.
 // Split branches can therefore rejoin without counting either branch twice.
 // Touching at just one corner contributes no common width.
-fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,y:f64) {
+fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,source:Vec<XY>,y:f64) {
     let ids=Vec.with_capacity<u64>(now.len())
     let j=0u64
+    let s=0u64
     for p in now {
         while j<prev.len() && prev[j].y<=p.x {j+=1}
         let id=labels.parents.len()
@@ -72,6 +86,8 @@ fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,y:f64) {
                 labels.parents[old]=id
                 let joined=labels.patches[old]
                 labels.patches[id].area+=joined.area
+                labels.patches[id].covered+=joined.covered
+                labels.patches[id].gap_squared=labels.patches[id].gap_squared.min(joined.gap_squared)
                 tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmin,y:joined.bounds.ymin},0.0)
                 tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmax,y:joined.bounds.ymax},0.0)
                 if joined.widest>labels.patches[id].widest {
@@ -90,6 +106,19 @@ fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,y:f64) {
         tower_include(mut labels.patches[id].bounds,XY{x:p.x,y:y-CONTACT_PITCH*0.5},0.0)
         tower_include(mut labels.patches[id].bounds,XY{x:p.y,y:y+CONTACT_PITCH*0.5},0.0)
         labels.patches[id].area+=width*CONTACT_PITCH
+        // Intersect just this model span with the sorted source runs.
+        // Keep the last source run if it continues into the next patch.
+        while s<source.len() && source[s].y<=p.x {s+=1}
+        while s<source.len() && source[s].x<p.y {
+            labels.patches[id].covered+=(source[s].y.min(p.y)-source[s].x.max(p.x))*CONTACT_PITCH
+            if source[s].y>=p.y {break}
+            s+=1
+        }
+        // Nearest sampled strip to the editor's 18 × 28 mm cutter corner.
+        // An L-shaped patch can clear it even if the bounds cross it.
+        let dx=(p.x-18.0).max(0.0)
+        let dy=(y-CONTACT_PITCH*0.5-28.0).max(0.0)
+        labels.patches[id].gap_squared=labels.patches[id].gap_squared.min(dx*dx+dy*dy)
         // The midpoint of a real interval stays on the patch even for a ring.
         if width>labels.patches[id].widest {
             labels.patches[id].widest=width
@@ -111,18 +140,30 @@ fn measure_contact_rows(rows:SweepRows,part:u64) -> ContactMap {
         contact_difference(mut m,row.source,row.model,y,false)
         contact_difference(mut m,row.model,row.source,y,true)
         if row.model.is_empty() {labels.prior.clear()}
-        else if i==0 {contact_patches(mut labels,[],row.model,y)}
-        else {contact_patches(mut labels,rows.rows[i-1].model,row.model,y)}
+        else if i==0 {contact_patches(mut labels,[],row.model,row.source,y)}
+        else {contact_patches(mut labels,rows.rows[i-1].model,row.model,row.source,y)}
     }
+    let order=Vec.new<PatchOrder>()
     for i in 0..labels.parents.len() {
         if labels.parents[i]!=i {continue}
         let p=labels.patches[i]
-        if m.report.patches==0 || p.area<m.report.smallest_mm2 {
+        order.push(PatchOrder{label:i,area:p.area})
+    }
+    // Original row order breaks exact ties and preserves the legacy pin.
+    order.sort_by {a,b=>if a.area==b.area {a.label.cmp(b.label)} else {a.area.cmp(b.area)}}
+    m.report.patches=order.len()
+    m.report.navigable_patches=std.num.min(CONTACT_VIEW_LIMIT,order.len())
+    for i in 0..m.report.navigable_patches {
+        let p=labels.patches[order[i].label]
+        let row=PatchMeasure{rank:i+1,area_mm2:p.area,covered_mm2:p.covered.min(p.area),
+            excess_mm2:(p.area-p.covered).max(0.0),bounds:p.bounds,at:p.at,cutter_gap_mm:p.gap_squared.sqrt()}
+        if i==0 {
             m.report.smallest_mm2=p.area
             m.report.smallest_at=.Some(p.at)
             m.report.smallest_bounds=.Some(p.bounds)
         }
-        m.report.patches+=1
+        if i<CONTACT_REPORT_LIMIT {m.report.patch_details.push(row)}
+        m.details.push(row)
     }
     m.report.source_mm2=m.report.covered_mm2+m.report.missing_mm2
     m.report.model_mm2=m.report.covered_mm2+m.report.excess_mm2

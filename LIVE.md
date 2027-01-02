@@ -272,7 +272,7 @@ A processed request does not imply that project checks passed.
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
 | contact-map | Show estimated coverage for one part using its one-based number from outline.contacts. |
-| contact-patch | Fit the smallest measured contact patch for a numbered part. |
+| contact-patch | Fit the smallest measured patch with `part` or a specific one with `part,rank`. |
 | first-island | Focus a numbered missing first-layer contour and switch to layer one in Preview. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
 | difference-layer | Show the first differing deposit layer in top view when comparison.can_focus is true. Mark the corresponding preview move when comparison.can_mark is true. |
@@ -380,6 +380,10 @@ After a wall comparison, inspect `wall_reference.extent_layer` and `extent_refer
 ### Estimate first-layer coverage
 
 After slicing a standard single-spool X1C plate, read `outline.contacts` in live inspection or in the CLI and headless MCP project check. A complete row reports `source_mm2`, `model_mm2`, their intersection `covered_mm2`, and the two differences `missing_mm2` and `excess_mm2`. Divide the intersection by a positive source area for coverage. `patches` counts connected model deposits in the sampled footprint. The smallest has an area, a point on a sampled interval and bounds in plate coordinates. Patches belong to individual objects. No partial scan contributes a total.
+
+Read `patch_details` for the first eight footprints in order of increasing area. Exact ties follow the first sampled row and then X. Each has a one-based `rank`, an `at` point on a model interval, `bounds`, `area_mm2`, `covered_mm2`, `excess_mm2` and `cutter_gap_mm`. The gap uses sampled strips and the 18 × 28 mm Prepare exclusion, without nozzle offsets or adhesion paths. A zero gap includes contact and overlap. Full totals include all patches even when the compact list ends.
+
+To inspect rank 9 on part 1 of [ContactComb.obj](examples/ContactComb.obj), send `contact-patch` with value `"1,9"`. Read `focused_patch` from the next live inspection. It is null outside patch focus. Ranks run through `navigable_patches` (up to 4096 per part). Fetch them again after slicing. A rank only identifies a footprint in that slice.
 
 Send `contact-map` with value `"2"` for the second part. Check `contact_part` and `contact_patch`. Use `contact-patch` with the same number to fit the smallest patch. Pan and zoom stay in this view. Switching layers, selecting a move or choosing a path color scheme exits the map. The controls preserve the program, check, dirty state and undo history. `complete=false` means measurements are unavailable. `map_ready=false` leaves model paths alone in the viewport. The full report can still be available when the overlay exceeds its storage limit. After two comparable checked steps, compare the plate sums in `review_delta.before.contact` and `review_delta.after_contact` when present. Changing orientation can change the source itself.
 
