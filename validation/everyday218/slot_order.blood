@@ -1,0 +1,88 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ScheduleRun {
+    deposits:u64,studio_changes:u64,auto_changes:u64,studio_flush_mm3:f64,auto_flush_mm3:f64
+    studio_last_layer:u64,auto_last_layer:u64,auto_first_deposit:u64
+    live_jump:bool,matched:bool,preview_only:bool
+}
+
+fn schedule_export(app:str,editable:str) -> Reply needs {std.sys.Process} fails {std.sys.IoError} {
+    let steps=r#"[{"action":"filaments","value":"add"},{"action":"filaments","value":"assign,2,2"},{"action":"filaments","value":"flush,120,300"}]"#
+    run(app,["export","examples/bolt-rail.obj","--add","examples/Post.obj","--orientation","z","--plate","supertack",
+        "--plate-actions",steps,"-o",editable.clone()])?
+}
+
+fn valid_schedule(v:std.json.Value,auto:bool) -> bool {
+    let plan=field(v,"plan")
+    let tools=field(plan,"tools")
+    let stats=field(v,"stats")
+    let audit=field(stats,"slot_review")
+    let review=field(audit,"summary")
+    let rows=field(audit,"timeline")
+    let materials=field(review,"materials")
+    let n=if auto {40u64} else {41u64}
+    let first=if auto {2u64} else {1u64}
+    if !yes(tools,"preview_only") || !yes(review,"matched") || rows.len()!=n || materials.len()!=2 ||
+        count(review,"first_slot")!=first || count(review,"final_slot")!=2 || count(review,"deposits")!=13410 ||
+        count(stats,"strokes")!=13410 || measure(tools,"requested_mm3")!=(if auto {8400.0} else {8520.0}) {return false}
+    let tower=field(field(tools,"tower"),"material_by_slot")
+    for k in 0..2u64 {
+        let row=materials.at(k) ?? .Null
+        let expected=if k==0 {6000.0} else if auto {2400.0} else {2520.0}
+        let object=field(stats,"objects").at(k) ?? .Null
+        let amount=(tower.at(k) ?? .Null).as_f64() ?? -1.0
+        if amount<=0.0 || count(row,"slot")!=k+1 || measure(row,"tower_mm3")!=amount ||
+            measure(row,"flush_mm3")!=expected || measure(row,"model_mm3")!=measure(object,"model_mm3") ||
+            (measure(row,"non_model_mm3")-expected-amount).abs()>0.00001 {return false}
+    }
+    for i in 0..n {
+        let step=rows.at(i) ?? .Null
+        let from=if i%2==0 {first} else {3-first}
+        if count(step,"change")!=i+1 || count(step,"layer")!=i+1 || count(step,"part")!=3-from ||
+            count(step,"previous")!=from || count(step,"next")!=3-from || count(step,"deposit")==0 {return false}
+    }
+    count(rows.at(0) ?? .Null,"deposit")==if auto {90} else {297} &&
+        count(rows.at(n-1) ?? .Null,"deposit")==if auto {313} else {1}
+}
+
+fn review_schedule(app:str,dir:str,editable:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The rail and tall post lost a slot, change, deposit or material amount."
+    let studio=run(app,["plan",editable.clone()])?
+    if !ready(studio) || !valid_schedule(studio.value,false) {return}
+    outcome.reason="Offline MCP Auto order did not match the expected 40 changes."
+    let msg=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"Order.3mf","ams_order":"auto"}}}"#
+    let auto=plate_tool(app,dir,msg)?
+    if !valid_schedule(auto,true) {return}
+    outcome.reason="The live order edit lost assignments, changed the wrong input or could not be undone."
+    let choice=edit(peer,initial,"filaments","order,auto")
+    let undo=edit(peer,choice,"undo")
+    let redo=edit(peer,undo,"redo")
+    if !yes(redo,"ok") || text(undo,"input_sha256")!=text(initial,"input_sha256") ||
+        text(choice,"input_sha256")!=text(redo,"input_sha256") || count(redo,"undo")!=1 {return}
+    let target=text(initial,"target")
+    let started=edit(peer,redo,"slice-start")
+    let sliced=wait_job(peer,target,count(job(started),"id"))
+    if text(sliced,"mode")!="preview" || yes(sliced,"checked_export_available") {return}
+    outcome.reason="The live MCP timeline did not select the first incoming path on PLA 1."
+    let jump=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"filament-change","value":"1","target":"TARGET","revision":REV}}}"#
+    let moved=plate_tool(app,dir,jump.replace("TARGET",target).replace("REV","${count(sliced,"revision")}"),false,true)?
+    if !yes(moved,"ok") || count(moved,"layer")!=1 || count(moved,"deposit")!=90 || count(moved,"selected")!=1 {return}
+    let page=edit(peer,moved,"inspect","1")
+    let info=field(field(page,"setup"),"filaments")
+    let deposit=field(page,"deposit_detail")
+    if count(deposit,"filament")!=1 || count(deposit,"part")!=1 || field(info,"assignments").encode()!="[1,2]" ||
+        field(info,"nearby").len()!=5 || text(info,"policy")!="auto" ||
+        field(info,"paths").encode()!=field(field(field(auto,"stats"),"slot_review"),"summary").encode() {return}
+    outcome.reason="The last change, past-end refusal or preview-only export guard failed."
+    let last=edit(peer,moved,"filament-change","40")
+    if count(last,"layer")!=40 || count(last,"deposit")!=313 || count(last,"selected")!=2 ||
+        count(last,"undo")!=1 || yes(last,"checked_export_available") || !text(last,"program_sha256").is_empty() ||
+        yes(edit(peer,last,"filament-change","41"),"ok") || yes(edit(peer,last,"event","1"),"ok") {return}
+    outcome.schedule=.Some(ScheduleRun{deposits:13410,studio_changes:41,auto_changes:40,studio_flush_mm3:8520.0,
+        auto_flush_mm3:8400.0,studio_last_layer:41,auto_last_layer:40,auto_first_deposit:90,
+        live_jump:true,matched:true,preview_only:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

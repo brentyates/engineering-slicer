@@ -326,6 +326,7 @@ A processed request does not imply that project checks passed.
 | setup-view | printer, filament or close in Prepare. Read setup and setup_panel from inspection. |
 | build-plate | supertack or textured-pei. Changes the bed and its temperature together while keeping the process. |
 | x1c-preset | supertack or textured-pei. Replaces global settings with X1 Carbon, 0.4 mm, Generic PLA and 0.20 mm Standard. |
+| filament-change | Select the incoming object move for a change number in a matched two-slot preview. |
 | filaments | Edit [two project PLA slots](#edit-project-filaments) in Prepare with a fresh revision. Slot 2 is preview only. |
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
 | filament | No value. Show the sliced paths by filament in Preview. |
@@ -753,10 +754,15 @@ Send `filaments` with one value per action. Use the current revision and target 
 | `color,2,CF3746` | Set the display RGB for slot 2. Review the flush amounts after a color change. |
 | `flush,120,300` | Set 1 → 2 and 2 → 1 in mm³ per change, respectively. Each accepts 0–10,000. |
 | `clear-flush` | Remove both estimates. |
+| `order,studio` or `order,auto` | Use the original slot 1 start or minimize planned changes and then requested flushing. Requires printable objects on both slots. |
 | `swap` | Reorder slots while keeping every part’s color and reversing the matrix. |
 | `remove` | Remove unused slot 2 and clear the matrix. |
 
-The same steps work in offline MCP `plan` and `export` through `plate_actions` or the [CLI example](README.md#preview-two-pla-colors). Start from a standard plate without external slot assignments. An `atomic` edit starting on a single-spool plate can set up both slots in one undo step. Comparison proposals stay single-spool. After slicing, use `layer` for a planned change. Preview does not authorize output or map hardware trays.
+The same steps work in offline MCP `plan` and `export` through `plate_actions` or the [CLI example](README.md#preview-two-pla-colors). Start from a standard plate without external slot assignments. An `atomic` edit starting on a single-spool plate can set up both slots in one undo step. Comparison proposals stay single-spool. The CLI flag `--ams-order auto` and offline MCP field `ams_order` also select the experiment. Keep Studio reference comparisons on `studio`.
+
+Inspect `setup.filaments.order` to compare `studio` with `alternate`. Read the active `policy`, the selected and recommended starting slots and the reason. Only use requested volumes when `priced` is true. After slicing, check `setup.filaments.paths.matched`. On a mismatch, inspect `issue`, `issue_layer`, `issue_part` and `issue_deposit`. Zero means no individual location is available.
+
+Use `filament-change` with the one-based change number and a fresh revision and target. Read `deposit_detail.filament`, `part` and `number`. Inspection returns up to five surrounding rows in `setup.filaments.nearby`. A row identifies the first incoming object deposition on that layer. The list covers object, support and adhesion paths and excludes tower courses. `layer` selects a complete layer. `deposit` moves within one. Offline CLI and MCP `plan` return the complete list in `stats.slot_review.timeline` and the same totals in `stats.slot_review.summary`. The per-slot `non_model_mm3` includes support, adhesion, tower and directed flushing. Unknown components keep it null. The check compares planned paths against the schedule. It does not verify printer commands, physical waste or hardware trays.
 
 Use `spool-color` on ordinary editable single-spool projects. For a two-slot project use `filaments` instead. Protected imports keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
 

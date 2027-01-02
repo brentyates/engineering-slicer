@@ -137,7 +137,7 @@ Object overrides appear separately below the global changes. Select an object to
 1. Open a standard X1C 0.4 mm Generic PLA plate with two objects. In **Prepare → Project Filaments**, choose **+ Add PLA**. The new slot starts unused. If the button is missing, open **Generic PLA** to see the reason. Flow and wipe limiting, face painting and height ranges require a single spool.
 2. Select the object or group on the bed. Open a numbered swatch, then assign **PLA 1** or **PLA 2**. You can also assign the selection from **Process → Objects**. Choose the colors for each slot. **Swap slots** moves the colors, object assignments and both flushing directions together. Unlock objects before changing their assignments.
 3. Open **Flushing volumes…**. Enter the requested mm³ per change from 1 to 2 and from 2 to 1. **Apply** commits both together. **Clear** returns to unknown amounts. Review these values when changing colors.
-4. Choose **Slice plate → Preview → Filament**. Use **Previous** and **Next change** to follow the planned swaps by layer. The requested total covers the directed flush amounts. The tower, startup and actual waste require separate accounting.
+4. Choose **Slice plate → Preview → Filament**. Use **Previous** and **Next change** to follow the planned swaps by layer. The requested total covers the directed flush amounts. Select any row in the change list to jump to the incoming object path. The volume table separates the tower and flushing from the part.
 5. Save an editable 3MF. A shared mesh assigned to different slots reopens as one resource per filament. To return to a single spool, assign every object to PLA 1, then choose **Remove 2**. Undo restores assignments and flushing settings.
 
 **Slot 2 is for preview only.** The project slots describe intended colors. They have no hardware tray binding. Engineering Slicer withholds checked printer output while slot 2 is in use.
@@ -152,6 +152,26 @@ build/development/engineering-slicer plan two-rails.3mf
 ```
 
 Expect 40 changes in `plan.tools.changes`. Twenty changes in each direction give a requested 8,400 mm³.
+
+### Compare two filament schedules
+
+With an object on each PLA slot, open **Prepare → Project Filaments**. Under **Print order**, compare the number of changes and requested flushing for each starting slot. **Studio** keeps the slot 1 start. **Auto** is an opt-in experiment. It minimizes changes first, then uses the smaller requested flushing volume when both amounts are known. Ties keep slot 1. The choice travels with the editable 3MF. Changing order preserves object colors. **Swap slots** separately renumbers the slots.
+
+After **Slice plate**, choose **Preview → Filament**. Use the vertical rail or **First** and **Last** to move through the schedule. The list follows the current layer. Each row gives the change number, layer, direction, incoming object and move number. Click one to select that part, isolate the layer and position the bottom slider on its first incoming extrusion. Step backward to inspect the previous color on a shared layer. **All paths** restores the layer. The move rail counts object paths, including their support and adhesion. Tower courses and purging have separate accounting. The tower appears once the incoming path is reached.
+
+The table shows mm³ by slot. **Non-model** adds support, adhesion, tower material and the requested flush into that slot. A dash means the amount is unknown. These are estimates that exclude startup, finish and measured printer waste. An inconsistent change or deposit count disables the two-slot move rail and reports the first discrepancy. Travel, retraction and machine-command inspection still require a single-spool trace.
+
+For a short rail beside a tall post, reuse `steps` from the [two-rail example](#preview-two-pla-colors).
+
+```sh
+app=build/development/engineering-slicer
+"$app" export examples/bolt-rail.obj --add examples/Post.obj --orientation z --plate supertack \
+  --plate-actions "$steps" -o rail-post.3mf
+"$app" plan rail-post.3mf --ams-order studio
+"$app" plan rail-post.3mf --ams-order auto
+```
+
+On these models, starting with PLA 2 leaves it loaded when the rail finishes. This removes a change on layer 41. The two plans request 8,520 and 8,400 mm³ respectively. Neither plan is qualified for printing.
 
 ### Multiply across plates
 

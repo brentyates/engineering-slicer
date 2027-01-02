@@ -1,0 +1,200 @@
+namespace engineering_slicer
+
+fn schedule_plate() -> Workbench needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Random} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let path="examples/bolt-rail.obj"
+    let d=workspace_for(path,arguments(["studio",path.clone(),"--add","examples/Post.obj","--orientation","z","--plate","supertack"])?)?
+    assert edit_filaments(mut d,"add")? && edit_filaments(mut d,"assign,2,2")? && edit_filaments(mut d,"flush,120,300")?
+    Workbench{session_id:new_session_id()?,d:move d,setup_panel:"filament"}
+}
+
+fn equal_slot_paths(a:Layer,b:Layer) -> bool {
+    if a.part!=b.part || a.lines.len()!=b.lines.len() || a.arcs.len()!=b.arcs.len() {return false}
+    for i in 0..a.lines.len() {
+        let s=a.lines[i]
+        let t=b.lines[i]
+        if s.a.x!=t.a.x || s.a.y!=t.a.y || s.b.x!=t.b.x || s.b.y!=t.b.y || s.kind!=t.kind ||
+            s.dry!=t.dry || s.width!=t.width || s.arc!=t.arc || s.seam!=t.seam {return false}
+    }
+    for i in 0..a.arcs.len() {
+        let s=a.arcs[i]
+        let t=b.arcs[i]
+        if s.offset.x!=t.offset.x || s.offset.y!=t.offset.y || s.radius!=t.radius || s.sweep!=t.sweep {return false}
+    }
+    true
+}
+
+test "slot schedule Auto keeps every object path while dropping the last boundary change on the tall post" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let base=schedule_plate()?
+        assert desktop_action(mut base,LiveAction{action:"slice"},false)?
+        let .Some(prior)=base.d.stats.slot_review else {assert false;return}
+        assert prior.summary.matched && prior.summary.deposits==13410 && prior.timeline.len()==41
+        let end=prior.timeline[40]
+        assert end.layer==41 && end.deposit==1 && end.previous==1 && end.next==2
+        assert base.d.plan.tools.requested_mm3==8520.0
+        let s=schedule_plate()?
+        let initial=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"filaments",value:"order,auto",revision:s.revision},true)?
+        assert s.d.plan.tools.first_slot[0]==2 && s.d.plan.tools.requested_mm3==8400.0
+        assert s.d.job.palette.colours==base.d.job.palette.colours && s.d.job.palette.matrix==base.d.job.palette.matrix
+        let automated=input_identity(s.d)
+        assert automated!=initial && s.d.undo.len()==4
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(bytes,.Some(save_plate(s.d)))?
+        let opts=Options{data:Map.new<str,str>()}
+        assert restore_process(mut opts,zip.Archive.from_bytes(bytes)?)? && ams_order_option(opts)?=="auto"
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==initial
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==automated
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(chosen)=s.d.stats.slot_review else {assert false;return}
+        assert chosen.summary.matched && chosen.summary.first_slot==2 && chosen.summary.final_slot==2
+        assert chosen.timeline.len()==40 && chosen.summary.deposits==prior.summary.deposits
+        assert chosen.summary.materials[0].last_layer==40 && chosen.summary.materials[1].last_layer==400
+        assert chosen.summary.materials[0].flush_mm3==.Some(6000.0) && chosen.summary.materials[1].flush_mm3==.Some(2400.0)
+        for k in 0..2u64 {
+            let row=chosen.summary.materials[k]
+            assert row.deposits==prior.summary.materials[k].deposits && row.model_mm3==prior.summary.materials[k].model_mm3
+            assert row.tower_mm3==.Some(s.d.plan.tools.tower.material_by_slot[k])
+            assert s.d.plan.parts[k].item.filament==base.d.plan.parts[k].item.filament
+        }
+        for i in 0..s.d.layers.len() {
+            let a=base.d.layers[i]
+            let b=s.d.layers[i]
+            assert a.objects.len()==b.objects.len()
+            for obj in a.objects {
+                let found=false
+                for other in b.objects {
+                    if other.part==obj.part {assert equal_slot_paths(obj,other);found=true}
+                }
+                assert found
+            }
+        }
+        assert !trace_ready(s.d) && !live_summary(s).checked_export_available
+    }
+}
+
+test "slot schedule incoming deposits match all forty one changes with scrubbing, picking and live inspection" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let identity=input_identity(s.d)
+        let rev=s.revision
+        for n in 1..=41u64 {
+            let change=s.d.plan.tools.changes[n-1]
+            assert desktop_action(mut s,LiveAction{action:"filament-change",revision:s.revision,value:"$n"},true)?
+            let .Some(hit)=deposit_info(s.d) else {assert false;return}
+            assert s.d.current+1==change.layer && hit.part==change.next && hit.filament==change.next
+            assert tower_visible_at_cursor(s.d) && s.d.range_view.single && s.d.active+1==hit.part
+            let view=project_filaments(s.d)
+            assert view.nearby.len()==5 && view.nearby[0].change<=n && view.nearby[4].change>=n
+            if n<=40 {
+                assert hit.number>1 && step_deposit(mut s.d,"deposit-prev",0)
+                let .Some(prev)=deposit_info(s.d) else {assert false;return}
+                assert prev.filament==change.previous && !tower_visible_at_cursor(s.d)
+            } else {assert hit.number==1}
+        }
+        assert input_identity(s.d)==identity && s.d.undo.len()==3
+        assert !desktop_action(mut s,LiveAction{action:"filament-change",revision:rev,value:"1"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"filament-change",value:"42"},false)?
+        assert desktop_action(mut s,LiveAction{action:"filament-change",value:"1"},false)?
+        let .Some(point)=pick_anchor(s.d) else {assert false;return}
+        let hit=preview_pick(s.d,point.x,point.y)
+        assert hit.number>0 && hit.object_index==1
+        assert !desktop_action(mut s,LiveAction{action:"event",value:"1"},false)?
+    }
+}
+
+test "slot schedule flags missing, inverted, unbacked and mispriced changes independently of plan totals" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        for fault in ["slot","purge","direction","extra","missing","empty","ordinal","duplicate","tail"] {
+            let plan=s.d.plan.clone()
+            if fault=="slot" {plan.tools.first_slot[0]=2}
+            if fault=="purge" {plan.tools.changes[0].volume_mm3+=1.0}
+            if fault=="direction" {plan.tools.changes[0].next=1}
+            if fault=="extra" {plan.tools.changes.push(plan.tools.changes[40].clone())}
+            if fault=="missing" {plan.tools.changes.truncate(40)}
+            if fault=="tail" {plan.tools.changes[40].layer=42}
+            let audit=SlotReview{}
+            let first=s.d.layers[0].clone()
+            if fault=="empty" {
+                for object in mut first.objects {object.lines.clear()}
+                first.deposits=0
+            }
+            if fault=="ordinal" {first.deposits+=1}
+            if fault=="duplicate" {first.objects[1].part=0}
+            observe_slot_layer(mut audit,plan,first,0)
+            for i in 1..s.d.layers.len() {observe_slot_layer(mut audit,plan,s.d.layers[i],i)}
+            finish_slot_review(mut audit,plan,s.d.job,s.d.stats)
+            assert !audit.summary.matched && !audit.summary.issue.is_empty()
+            if fault=="empty" {assert audit.summary.empty_layers==1}
+            if fault=="tail" || fault=="missing" || fault=="extra" {assert audit.summary.issue_layer==41}
+            else {assert audit.summary.issue_layer==1}
+        }
+    }
+}
+
+test "slot schedule unknown purge remains distinct from zero and unsupported towers keep a partial estimate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        assert edit_filaments(mut s.d,"clear-flush")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(a)=s.d.stats.slot_review else {assert false;return}
+        assert a.summary.matched && a.summary.materials[0].non_model_mm3.is_none() && a.summary.materials[1].flush_mm3.is_none()
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert edit_filaments(mut s.d,"flush,0,0")?
+        let state=snapshot(s.d)
+        state.job.palette.tower.supported=false
+        apply_change(mut s.d,move state,"Unsupported tower",false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(b)=s.d.stats.slot_review else {assert false;return}
+        assert b.summary.matched && b.summary.materials[0].flush_mm3==.Some(0.0)
+        assert b.summary.materials[0].tower_mm3.is_none() && b.summary.materials[0].non_model_mm3.is_none()
+    }
+}
+
+test "slot schedule native order selector and timeline move both rails at compact and wide widths" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=schedule_plate()?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(939,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let work=workspace_root().child("work")
+            let setup=work.child("settings")
+            let result=work.child("slicing-result")
+            let order=setup.child("order-choice").child("-filaments-order,auto")
+            let jump=result.child("step-0").child("-filament-change-1")
+            for id in [order,jump] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(initial)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..40u64 {
+                    if scene.rect_of(id) is .Some(box) && box.y+box.h<681.0 {break}
+                    scene.input(mut s,.Wheel{x:initial.x+5.0,y:520.0,dy: -1.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.y>0.0 && button.y+button.h<681.0 && button.x+button.w<width
+                scene.input(mut s,.Down{x:button.x+5.0,y:button.y+5.0})
+                scene.input(mut s,.Up{x:button.x+5.0,y:button.y+5.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                if !s.d.preview {
+                    assert s.d.job.ams_order=="auto" && s.d.undo.len()==4
+                    assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+                    assert desktop_action(mut s,LiveAction{action:"layer",value:"2"},false)?
+                }
+            }
+            assert s.d.current==0 && s.d.cursor.number==90 && s.d.range_view.single
+            assert s.d.active==0 && s.d.undo.len()==4
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert scene.rect_of(result.child("extra-vol")).is_some()
+        }
+    }
+}

@@ -1,0 +1,132 @@
+namespace engineering_slicer
+
+fn start_label(slot:u64) -> str {"PLA $slot"}
+
+fn order_comparison(d:Desk,mut v:ui.View<WindowAction>) {
+    let o=d.plan.tools.order
+    if !o.available {return}
+    let auto=d.job.ams_order=="auto"
+    v.row("order-choice",ui.Box{gap:5.0,align:.Center}) {mut v =>
+        caption(mut v,"label","Print order",12.0)
+        v.spacer("space",.Fill,.Hug)
+        action_button(mut v,"filaments","Studio",!auto,"order,studio")
+        action_button(mut v,"filaments","Auto",auto,"order,auto")
+    }
+    for cost in [o.studio,o.alternate] {
+        let volume=if o.priced {"${short_num(cost.requested_mm3)} mm³"} else {"Purge unset"}
+        let chosen=cost.slot==o.selected_slot
+        v.row("start-${cost.slot}",ui.Box{gap:6.0,align:.Center}) {mut v =>
+            let fill=surface(mut v,spool_tint(d,cost.slot) ?? 0x335bec)
+            v.rect("chip",ui.Box{style:fill,w:.Fixed{pt:10.0},h:.Fixed{pt:10.0}})
+            let ink=if chosen {0x006937u32} else {0x435750u32}
+            caption(mut v,"slot","Start ${start_label(cost.slot)}   ·   ${cost.switches} changes",12.0,ink)
+            v.spacer("space",.Fill,.Hug)
+            caption(mut v,"volume",volume,12.0,ink)
+        }
+    }
+    let diff=if o.reason=="fewer_switches" {"fewer changes"}
+        else if o.reason=="less_flush" {"less flushing"} else if o.reason=="flush_unknown" {"purge unknown"} else {"equal totals"}
+    caption(mut v,"pick","Auto starts with ${start_label(o.recommended_slot)}   ·   $diff",12.0,0x435750)
+    if auto {caption(mut v,"experiment","Experimental order   ·   Colors stay assigned",12.0,0x914807)}
+}
+
+fn slot_change(mut d:Desk,n:u64) -> bool {
+    if !d.preview || !d.plan.tools.preview_only || n==0 || n>d.plan.tools.changes.len() {return false}
+    let .Some(review)=d.stats.slot_review else {return false}
+    if !review.summary.matched || n>review.timeline.len() {return false}
+    let step=review.timeline[n-1]
+    if step.layer==0 || step.layer>d.layers.len() || step.deposit==0 || step.deposit>d.layers[step.layer-1].deposits {return false}
+    let old=d.current
+    let prior=d.cursor
+    d.current=step.layer-1
+    if !seek_deposit(mut d,step.deposit) || d.layers[d.current].objects[d.cursor.object_index].part+1!=step.part {
+        d.current=old
+        d.cursor=prior
+        return false
+    }
+    d.active=step.part-1
+    d.range_view=LayerRange{single:true,floor:step.layer}
+    d.shading="filament"
+    d.visibility=PathVisibility{}
+    d.visibility.infill=true
+    if d.camera.tower || d.camera.contact || d.camera.bore>0 {d.camera=Camera{orbit:true,whole:true}}
+    true
+}
+
+fn slot_amount(volume:Option<f64>) -> str {
+    if volume is .Some(n) {return short_num(n)}
+    "—"
+}
+
+fn material_pair(mut v:ui.View<WindowAction>,key:str,label:str,a:str,b:str) {
+    v.row(key,ui.Box{gap:4.0,align:.Center}) {mut v =>
+        caption(mut v,"label",label,11.5)
+        v.spacer("gap",.Fill,.Hug)
+        for k in 0..2u64 {
+            v.row("cell$k",ui.Box{w:.Fixed{pt:65.0},justify:.End}) {mut v =>
+                caption(mut v,"value",if k==0 {a.clone()} else {b.clone()},11.5)
+            }
+        }
+    }
+}
+
+fn slot_materials(d:Desk,summary:SlotSummary,mut v:ui.View<WindowAction>) {
+    if summary.materials.len()!=2 {return}
+    let a=summary.materials[0]
+    let b=summary.materials[1]
+    separator(mut v,"slot-materials")
+    material_pair(mut v,"volume","Volume (mm³)","PLA 1","PLA 2")
+    material_pair(mut v,"body","Model",short_num(a.model_mm3),short_num(b.model_mm3))
+    material_pair(mut v,"support-vol","Support",short_num(a.support_mm3),short_num(b.support_mm3))
+    material_pair(mut v,"adhesion-vol","Adhesion",short_num(a.adhesion_mm3),short_num(b.adhesion_mm3))
+    material_pair(mut v,"tower-vol","Tower",slot_amount(a.tower_mm3),slot_amount(b.tower_mm3))
+    material_pair(mut v,"purge-vol","Flush request",slot_amount(a.flush_mm3),slot_amount(b.flush_mm3))
+    material_pair(mut v,"extra-vol","Non-model",slot_amount(a.non_model_mm3),slot_amount(b.non_model_mm3))
+    caption(mut v,"excludes","Estimates exclude startup and finish.",11.5,0x435750)
+    if d.plan.tools.tower.status!="preview" {
+        caption(mut v,"tower-state","Tower   ·   ${d.plan.tools.tower.status}",12.0,0x974711)
+    }
+}
+
+fn slot_timeline(d:Desk,mut v:ui.View<WindowAction>) {
+    let .Some(review)=d.stats.slot_review else {return}
+    let summary=review.summary
+    if !summary.matched {
+        caption(mut v,"slot-alert","Review paths   ·   Layer ${summary.issue_layer}",12.0,0x974711)
+        caption(mut v,"slot-issue",summary.issue,12.0,0x974711)
+        return
+    }
+    let rows=review.timeline
+    if !rows.is_empty() {
+        separator(mut v,"slot-timeline")
+        caption(mut v,"window","Changes   ·   First path after each switch",12.0)
+        let start=slot_window(rows,d.current+1)
+        for i in start..std.num.min(start+5,rows.len()) {
+            let step=rows[i]
+            let selected=d.current+1==step.layer && d.cursor.number==step.deposit
+            v.row("step-$i",ui.Box{gap:5.0,align:.Center}) {mut v =>
+                action_button(mut v,"filament-change","#${i+1}   L${step.layer}   ${step.previous} → ${step.next}",selected,"${i+1}")
+                caption(mut v,"move","Part ${step.part}   ·   ${step.deposit}",11.5)
+            }
+        }
+        if rows.len()>5 {
+            v.row("timeline-scroll",ui.Box{gap:4.0}) {mut v =>
+                if start>0 {action_button(mut v,"filament-change","First",false,"1","first")}
+                if start+5<rows.len() {action_button(mut v,"filament-change","Last",false,"${rows.len()}","last")}
+                if d.cursor.number>0 {action_button(mut v,"full-layer","All paths")}
+            }
+        }
+    }
+    caption(mut v,"path-count","${summary.deposits} part moves   ·   Ends PLA ${summary.final_slot}",12.0,0x435750)
+    slot_materials(d,summary,mut v)
+}
+
+// When the path rail is clipped to object moves, hide the current tower
+// course and its return until the first incoming deposit has been reached.
+fn tower_visible_at_cursor(d:Desk) -> bool {
+    if !d.preview || d.cursor.number==0 {return true}
+    let .Some(review)=d.stats.slot_review else {return false}
+    if !review.summary.matched || d.current>=review.timeline.len() {return false}
+    let step=review.timeline[d.current]
+    step.layer==d.current+1 && step.deposit<=d.cursor.number
+}

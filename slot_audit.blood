@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+// The preview omits machine T commands. Walk the actual non-travel
+// strokes in emission order, independent of the planner's height formula.
+// Record the first object-path deposit after each observed slot transition.
+@derive(Copy,std.Json)
+struct SlotStep {
+    change:u64,layer:u64,part:u64,deposit:u64,previous:u64,next:u64
+}
+
+@derive(std.Json)
+struct SlotMaterial {
+    slot:u64,deposits:u64=0,last_layer:u64=0
+    model_mm3:f64=0.0,support_mm3:f64=0.0,adhesion_mm3:f64=0.0
+    tower_mm3:Option<f64>=.None,flush_mm3:Option<f64>=.None,non_model_mm3:Option<f64>=.None
+}
+
+@derive(std.Json)
+struct SlotSummary {
+    matched:bool=false,issue:str="",issue_layer:u64=0,issue_part:u64=0,issue_deposit:u64=0
+    first_slot:u64=0,final_slot:u64=0,empty_layers:u64=0,deposits:u64=0
+    materials:Vec<SlotMaterial>=[]
+}
+
+@derive(std.Json)
+struct SlotReview {summary:SlotSummary=SlotSummary{},timeline:Vec<SlotStep>=[]}
+
+fn slot_issue(mut r:SlotSummary,reason:str,layer:u64,part:u64=0,deposit:u64=0) {
+    if !r.issue.is_empty() {return}
+    r.issue=reason.clone()
+    r.issue_layer=layer
+    r.issue_part=part
+    r.issue_deposit=deposit
+}
+
+fn observe_slot_layer(mut review:SlotReview,plan:Plan,plate:PlateLayer,index:u64) {
+    let layer=index+1
+    if review.summary.materials.is_empty() {
+        review.summary.materials=[SlotMaterial{slot:1},SlotMaterial{slot:2}]
+    }
+    let count=0u64
+    let seen=0u64
+    for obj in plate.objects {
+        let part=obj.part+1
+        if obj.part>=plan.parts.len() || obj.part>=64 {
+            slot_issue(mut review.summary,"Unknown object",layer,part)
+            continue
+        }
+        let bit=1u64<<obj.part
+        if (seen & bit)!=0 || plan.parts[obj.part].layers<layer {
+            slot_issue(mut review.summary,"Unexpected object visit",layer,part)
+        }
+        seen|=bit
+        let slot=plan.parts[obj.part].item.filament
+        if slot<1 || slot>2 {slot_issue(mut review.summary,"Invalid PLA slot",layer,part);continue}
+        let moves=0u64
+        for line in obj.lines {if !line.dry {moves+=1}}
+        if moves==0 {continue}
+        let ordinal=count+1
+        if count==0 && (index>=plan.tools.first_slot.len() || plan.tools.first_slot[index]!=slot) {
+            slot_issue(mut review.summary,"First path uses a different slot",layer,part,ordinal)
+        }
+        if review.summary.first_slot==0 {
+            review.summary.first_slot=slot
+            if plan.tools.order.available && slot!=plan.tools.order.selected_slot {
+                slot_issue(mut review.summary,"Incorrect starting slot",layer,part,ordinal)
+            }
+        }
+        let previous=review.summary.final_slot
+        if previous>0 && previous!=slot {
+            let k=review.timeline.len()
+            if k>=plan.tools.changes.len() {
+                slot_issue(mut review.summary,"Unplanned filament change",layer,part,ordinal)
+            } else {
+                let expected=plan.tools.changes[k]
+                if expected.layer!=layer || expected.previous!=previous || expected.next!=slot {
+                    slot_issue(mut review.summary,"Different layer or direction",layer,part,ordinal)
+                }
+            }
+            review.timeline.push(SlotStep{change:k+1,layer,part,deposit:ordinal,previous,next:slot})
+        }
+        review.summary.final_slot=slot
+        review.summary.materials[slot-1].deposits+=moves
+        review.summary.materials[slot-1].last_layer=layer
+        count+=moves
+    }
+    if count==0 {review.summary.empty_layers+=1}
+    if plate.deposits!=count {slot_issue(mut review.summary,"Deposit count differs",layer)}
+    for k in 0..plan.parts.len() {
+        if plan.parts[k].layers>=layer && (seen & (1u64<<k))==0 {
+            slot_issue(mut review.summary,"Missing object visit",layer,k+1)
+        }
+    }
+    let cursor=review.timeline.len()
+    if cursor<plan.tools.changes.len() && plan.tools.changes[cursor].layer<=layer {
+        slot_issue(mut review.summary,"Change has no incoming path",layer)
+    }
+    review.summary.deposits+=count
+}
+
+fn finish_slot_review(mut review:SlotReview,plan:Plan,job:Job,stats:Stats) {
+    let tools=plan.tools
+    if review.summary.materials.len()!=2 || stats.objects.len()!=plan.parts.len() ||
+        stats.model_mm3_by_slot.len()!=2 || tools.first_slot.len()!=plan.layers ||
+        stats.strokes==0 || stats.strokes!=review.summary.deposits || review.timeline.len()!=tools.changes.len() {
+        slot_issue(mut review.summary,"Incomplete two-slot paths",plan.layers)
+        return
+    }
+    let flush=[0.0f64,0.0f64]
+    for change in tools.changes {
+        if change.next<1 || change.next>2 || change.previous!=3-change.next {
+            slot_issue(mut review.summary,"Invalid change direction",change.layer)
+            return
+        }
+        if tools.priced {
+            let n=job.palette.colours.len()
+            if n<2 || job.palette.matrix.len()!=n*n {slot_issue(mut review.summary,"Missing flushing matrix",change.layer);return}
+            let requested=job.palette.matrix[(change.previous-1)*n+change.next-1].to_f32()
+            let volume=(requested.to_f64()*job.palette.multiplier).to_f32().to_f64()
+            if volume!=change.volume_mm3 {slot_issue(mut review.summary,"Incorrect flushing volume",change.layer)}
+            flush[change.next-1]+=volume
+        }
+    }
+    if tools.priced && (flush[0]+flush[1]-tools.requested_mm3).abs()>0.00001 {
+        slot_issue(mut review.summary,"Flushing total differs",plan.layers)
+    }
+    for k in 0..2u64 {
+        let row=review.summary.materials[k]
+        for i in 0..stats.objects.len() {
+            if plan.parts[i].item.filament!=k+1 {continue}
+            let amounts=stats.objects[i]
+            row.model_mm3+=amounts.model_mm3
+            row.support_mm3+=amounts.support_mm3
+            row.adhesion_mm3+=amounts.adhesion_mm3
+        }
+        let extra=row.support_mm3+row.adhesion_mm3
+        if (row.model_mm3+extra-stats.model_mm3_by_slot[k]).abs()>0.00001 {
+            slot_issue(mut review.summary,"Object volume differs",plan.layers)
+        }
+        if tools.tower.status=="preview" && tools.tower.material_by_slot.len()==2 {
+            row.tower_mm3=.Some(tools.tower.material_by_slot[k])
+        } else if tools.tower.status=="unused" || tools.tower.status=="disabled" {row.tower_mm3=.Some(0.0)}
+        if tools.priced || tools.changes.is_empty() {row.flush_mm3=.Some(flush[k])}
+        if row.tower_mm3 is .Some(tower) {
+            if row.flush_mm3 is .Some(purge) {row.non_model_mm3=.Some(extra+tower+purge)}
+        }
+        review.summary.materials[k]=move row
+    }
+    review.summary.matched=review.summary.issue.is_empty()
+}
+
+// Keep a centered five-row window, including the last change on a tall tail.
+fn slot_window(rows:Vec<SlotStep>,layer:u64) -> u64 {
+    if rows.len()<=5 {return 0}
+    let low=0u64
+    let high=rows.len()
+    while low<high {
+        let mid=(low+high)/2
+        if rows[mid].layer<layer {low=mid+1} else {high=mid}
+    }
+    std.num.min(rows.len()-5,std.num.max(low,2u64)-2)
+}
+
+fn slot_paths_ready(d:Desk) -> bool {
+    if !d.plan.tools.preview_only {return true}
+    if d.stats.slot_review is .Some(review) {return review.summary.matched}
+    false
+}
