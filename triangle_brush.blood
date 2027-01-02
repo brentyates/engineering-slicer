@@ -1,0 +1,218 @@
+namespace engineering_slicer
+
+// A comma after the mode means connected fill. An @ addresses only
+// the listed triangles. Both forms use the original one-based mesh IDs.
+fn brush_ids(value:str,seam:bool) -> Vec<u64> {
+    if value.len()>65544 || value.ends_with(",") {return []}
+    let pair=value.split("@")
+    if pair.len()!=2 || pair[1].is_empty() || value.ends_with("@") {return []}
+    if pair[0]!="erase" && !(if seam {among(["prefer","avoid"],pair[0])} else {among(["block","enforce"],pair[0])}) {return []}
+    let result=Vec.new<u64>()
+    let last=0u64
+    for field in pair[1].split(",") {
+        let n=std.num.parse_u64(field) ?? 0
+        if n<=last || n>4000000 || field!="$n" || result.len()>=MAX_PAINT_FACES {return []}
+        result.push(n)
+        last=n
+    }
+    move result
+}
+
+fn brush_target(t:Tri,p:Placement,seam:bool,erase:bool) -> bool {
+    if erase {return true}
+    if seam {
+        let a=locate(t.a,p)
+        let b=locate(t.b,p)
+        let c=locate(t.c,p)
+        return a.z.max(b.z).max(c.z)-a.z.min(b.z).min(c.z)>=1e-7
+    }
+    let n=rotate(cross(sub(t.b,t.a),sub(t.c,t.a)),p.axis)
+    n.z< -1e-9*length(n)
+}
+
+fn brush_edit(mut marks:Vec<PaintMark>,mesh:Mesh,p:Placement,value:str,seam:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let ids=brush_ids(value,seam)
+    if ids.is_empty() {reject("Choose a sorted list of source triangle numbers")?}
+    let erase=value.starts_with("erase@")
+    for n in ids {
+        if n>mesh.faces.len() || !brush_target(mesh.faces[n-1],p,seam,erase) {
+            reject("Triangle $n cannot be painted in this orientation")?
+        }
+    }
+    replace_face_marks(mut marks,ids,erase,value.starts_with("avoid@") || value.starts_with("block@"))?
+}
+
+fn brush_label(value:str) -> str {
+    if !value.contains("@") {return value.clone()}
+    let words=value.split("@")
+    let n=words[1].split(",").len()
+    if n==1 {"${words[0]} · Triangle ${words[1]}"} else {"${words[0]} · $n triangles"}
+}
+
+const BRUSH_DRAG:i64=6
+
+// A depth-tested ID buffer is immutable for the duration of the drag.
+// Ineligible faces and other visible instances write zero, still occluding
+// triangles behind them. Hidden objects have no effect on picking.
+struct PaintStroke {
+    revision:u64=0
+    ids:Vec<u32>=[]
+    seen:Vec<u8>=[]
+    faces:Vec<u64>=[]
+    overflow:bool=false
+}
+
+fn brush_map(d:Desk,seam:bool,erase:bool) -> Vec<u32> {
+    let cam=camera_projection(d)
+    let c=Canvas{width:1440,height:1080,pixels:Vec.filled<u32>(1555200,0),depth:Vec.filled<f64>(1555200,-1e30)}
+    for i in 0..d.plan.parts.len() {
+        if prepare_hidden(d,i) {continue}
+        let p=d.plan.parts[i]
+        let mesh=d.board.assets[p.item.source]
+        for j in 0..mesh.faces.len() {
+            let t=mesh.faces[j]
+            let id=if i==d.active && brush_target(t,p,seam,erase) {(j+1).to_u32()} else {0u32}
+            facet(mut c,screen(cam,locate(t.a,p)),screen(cam,locate(t.b,p)),screen(cam,locate(t.c,p)),id)
+        }
+    }
+    move c.pixels
+}
+
+// Sweep a capsule between input samples so faster drags do not skip
+// narrow triangles. Clip each scanline to the swept circle's reach.
+fn brush_segment(mut b:PaintStroke,a:XY,z:XY,r:f64) {
+    if b.overflow || b.ids.is_empty() {return}
+    let dx=z.x-a.x
+    let dy=z.y-a.y
+    let len2=(dx*dx+dy*dy).max(1e-12)
+    let ymin=(a.y.min(z.y)-r).ceil().max(0.0).to_u64()
+    let ymax=(a.y.max(z.y)+r).floor().min(1079.0)
+    if ymax<0.0 {return}
+    for y in ymin..=ymax.to_u64() {
+        let fy=y.to_f64()-a.y
+        let left=a.x.min(z.x)-r
+        let right=a.x.max(z.x)+r
+        if dy.abs()>1.0 {
+            let center=a.x+fy*dx/dy
+            let reach=r*(1.0+(dx/dy).abs())
+            left=left.max(center-reach)
+            right=right.min(center+reach)
+        }
+        if right<0.0 || left>1439.0 {continue}
+        for x in left.max(0.0).ceil().to_u64()..=right.min(1439.0).floor().to_u64() {
+            let id=b.ids[y*1440+x].to_u64()
+            if id==0 || b.seen[id]!=0 {continue}
+            let fx=x.to_f64()-a.x
+            let t=((fx*dx+fy*dy)/len2).clamp(0.0,1.0)
+            let ux=fx-t*dx
+            let uy=fy-t*dy
+            if ux*ux+uy*uy<=r*r {
+                b.seen[id]=1
+                if b.faces.len()>=MAX_PAINT_FACES {b.overflow=true;return}
+                b.faces.push(id)
+            }
+        }
+    }
+}
+
+fn brush_motion(mut s:Workbench,x:f64,y:f64) {
+    if s.stroke.revision!=s.revision || !painting_support(s) {return}
+    brush_segment(mut s.stroke,XY{x:s.x+720.0,y:s.y+540.0},XY{x:x+720.0,y:y+540.0},s.faces.radius.to_f64())
+    s.x=x;s.y=y
+}
+
+fn brush_end(mut s:Workbench,x:f64,y:f64,cancel:bool) {
+    if !cancel && s.stroke.revision==s.revision && painting_support(s) && paint_ready(s) && s.faces.part==s.d.active+1 {
+        brush_motion(mut s,x,y)
+        if s.stroke.overflow {s.notice="Stroke too large · Use a smaller brush"}
+        else if s.stroke.faces.is_empty() {s.notice="No eligible triangles touched on part ${s.faces.part}"}
+        else {
+            s.stroke.faces.sort()
+            let value="${s.faces.paint}@${selection_ids(s.stroke.faces)}"
+            s.events.push(LiveAction{action:if s.faces.seam_brush {"paint-seam"} else {"paint-support"},value:move value,revision:s.revision})
+        }
+    }
+    s.stroke=PaintStroke{}
+    s.button=0
+    s.events.push(LiveAction{action:"drag-end"})
+}
+
+fn brush_preview(mut c:Canvas,s:Workbench) {
+    if s.button!=BRUSH_DRAG || !painting_support(s) || s.stroke.revision!=s.revision || s.stroke.ids.is_empty() {return}
+    let k=1440/c.width.to_u64()
+    let ink=match s.faces.paint {
+        "block"=>0xf44942u32
+        "enforce"=>0x00cd82u32
+        "avoid"=>0xff941eu32
+        "prefer"=>0x00caf4u32
+        _=>0xffffffu32
+    }
+    for y in 0..c.height.to_u64() {
+        let row=y*k*1440
+        for x in 0..c.width.to_u64() {
+            let id=s.stroke.ids[row+x*k].to_u64()
+            if id==0 || s.stroke.seen[id]==0 {continue}
+            let i=y*c.width.to_u64()+x
+            c.pixels[i]=blend(c.pixels[i],ink,195)
+        }
+    }
+    let r=s.faces.radius.to_f64()/k.to_f64()
+    let x=(s.x+720.0)/k.to_f64()
+    let y=(s.y+540.0)/k.to_f64()
+    let a=XY{x:x+r,y}
+    for i in 1..=32u64 {
+        let angle=std.f64.PI*i.to_f64()/16.0
+        let (sn,cs)=std.f64.sin_cos(angle)
+        let q=XY{x:x+r*cs,y:y+r*sn}
+        stroke(mut c,a,q,3.0,0x152529)
+        stroke(mut c,a,q,1.0,0xffffff)
+        a=q
+    }
+}
+
+fn brush_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    v.row("brush-size",ui.Box{gap:5.0,align:.Center}) {mut v =>
+        action_button(mut v,"brush-size","Fill",s.faces.radius==0,"0")
+        action_button(mut v,"brush-size","Fine",s.faces.radius==3,"3")
+        action_button(mut v,"brush-size","Medium",s.faces.radius==10,"10")
+        action_button(mut v,"brush-size","Wide",s.faces.radius==24,"24")
+    }
+    if s.faces.radius>0 {
+        caption(mut v,"target","Drag on visible triangles. Each mark covers a triangle.",12.0,0x364a46)
+        caption(mut v,"extent","Drag empty space to orbit. Undo removes one stroke.",12.0,0x364a46)
+    } else {
+        caption(mut v,"target",if s.faces.seam_brush {"Click a side wall to fill its connected flat face."} else {"Click a downward-facing surface to paint it."},12.0,0x364a46)
+        caption(mut v,"extent","Drag to orbit. Undo reverses the last click.",12.0,0x364a46)
+    }
+}
+
+// Prepare ID picking and the interaction image while the brush is at
+// rest. A drag changes only the highlight. Never reproject the entire
+// mesh for every pointer sample or reuse a view across revisions.
+struct BrushView {
+    revision:u64=0
+    ids:Vec<u32>=[]
+    pixels:Vec<u32>=[]
+}
+
+fn brush_frame(mut s:Workbench,moving:bool) -> Canvas {
+    if s.brush_view.revision!=s.revision || !painting_support(s) || s.faces.radius==0 {
+        s.brush_view=BrushView{}
+    }
+    if s.button==BRUSH_DRAG && s.stroke.revision==s.revision && s.brush_view.pixels.len()==720*540 {
+        let c=Canvas{width:720,height:540,pixels:s.brush_view.pixels.clone(),depth:[]}
+        brush_preview(mut c,s)
+        return move c
+    }
+    let frame=desktop_frame(s,moving)
+    if !moving && s.button==0 && s.faces.radius>0 && painting_support(s) && paint_ready(s) &&
+       s.brush_view.ids.is_empty() && frame.width==1440 && frame.height==1080 {
+        let pixels=Vec.with_capacity<u32>(720*540)
+        for y in 0..540u64 {
+            for x in 0..720u64 {pixels.push(frame.pixels[y*2880+x*2])}
+        }
+        s.brush_view=BrushView{revision:s.revision,pixels:move pixels,
+            ids:brush_map(s.d,s.faces.seam_brush,s.faces.paint=="erase")}
+    }
+    move frame
+}

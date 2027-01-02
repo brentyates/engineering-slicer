@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 351 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 361 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v120`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v121`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -1218,3 +1218,24 @@ fi
 ```
 
 Expect `inside` and `lift.attention` on the first plan. After the move, centers should be (58, 206.5), (128, 125.5) and (198, 206.5) mm. The linked copies retain their rotations and the two ends stay grouped. Inspect `cases[63].lifts` for the checked program and archive hashes, CLI and MCP equality, and the isolated headless scene's replay and undo check.
+
+### Verify individual triangle paint
+
+[Case 71](brush.blood) also paints just one triangle at a time. These are offline inspection examples. The half-ledge projects deliberately leave part of the overhang unsupported.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+for face in 13 14 13,14
+do
+  "$app" export examples/ledge.obj --machine x1c --orientation z --plate supertack \
+    --limit-flow true --limit-wipes true --support \
+    --support-paint "1:manual;1:enforce@$face" -o "$out/ledge-$face.3mf"
+  "$app" check-project "$out/ledge-$face.3mf" --plate supertack
+done
+"$app" export examples/Post.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true --seam-paint '1:prefer@5' -o "$out/post.3mf"
+"$app" check-project "$out/post.3mf" --plate supertack
+```
+
+Read `cases[70].brush`. The checker tests both endpoints of every depositing support line against the diagonal joining (115, 114) and (151, 138) mm. Triangle 13 has 3,653 moves above it and triangle 14 has 3,654 below it. Either stroke must undo cleanly in the isolated shared document. For the Post, painting only triangle 5 gives 14 front-left and 386 front-right outside wall starts. Filling the connected face gives 400 front-left starts. The CLI and offline MCP exports must match byte for byte.

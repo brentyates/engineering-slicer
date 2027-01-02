@@ -2077,3 +2077,18 @@ The Global panel skips the projected pair count. The new check walks each placem
 Moving all three centers by Y −2.5 mm produced a byte-identical editable project to positioning each part individually. Checked replay and archive readback agreed on 40 layers, 21,282 moves and 1,257 arcs. Both CLI and MCP produced the same project. The isolated shared document restored the warning after Undo and reproduced the corrected input after Redo.
 
 Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output -k 'lift clearance'` for four [headless checks](lift_clearance_checks.blood). With four threads the uncached suite passed 1,914 tests in 138.00 s. Development and ad hoc signed builds passed all 100 headless workflows in 78.99 and 78.20 s under concurrent load. The top-level program and archive hash fields matched Build 359 in every case. These are single wall-clock runs. Neither a physical display nor a printer was tested.
+
+## Build 361 support and seam strokes
+
+The [native brush](triangle_brush.blood) rasterizes source IDs at 1440 × 1080 using the viewport depth test. Hidden objects are skipped. Wrong-facing triangles and other instances occlude the selected copy. Each pointer segment sweeps a disk across the visible IDs, and the highlight shows the whole affected triangles. The sorted set becomes one edit at release. Escape and stale gestures discard it. [Case 71](validation/everyday218/README.md#verify-individual-triangle-paint) measures seam starts and tests support endpoints on either side of a diagonal independently of the viewport.
+
+The first implementation rebuilt the ID buffer on mouse down. In a focused run on the 81,620-face housing this took 272.30 ms. The current implementation prepares it when the view settles, retains a 720 × 540 interaction image and checks the revision before reuse. The retained ID and interaction buffers occupy 7,776,000 bytes together. The temporary depth buffer adds 12,441,600 bytes while building the map. A byte per source triangle tracks the active stroke. These figures exclude the main framebuffer, history, renderer and allocator overhead.
+
+```sh
+build/everyday-acceptance --history-obj > build/recovery-housing.obj
+ENGINEERING_SLICER_HISTORY_OBJ="$PWD/build/recovery-housing.obj" BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output -k 'triangle brush'
+```
+
+The [seven checks](triangle_brush_checks.blood) measured 265.12 ms for the housing map and 0.304 ms for 120 segments touching 443 triangles in one run. On the smaller Post a cached press took 0.021 ms and a brush redraw took 1.28 ms. These measurements exclude input delivery and presentation. A cold view can still delay the first stroke. A camera change or committed edit requires a fresh map. Painting stays at source triangle resolution and can miss subpixel faces.
+
+With four threads the uncached suite passed 1,921 tests in 157.80 s. The development and ad hoc signed executables passed 100 headless workflows in 79.66 and 79.19 s under concurrent load. All previous top-level program and archive hash fields matched Build 360. Six additional checked archives matched independent readback. Naming both triangles on the Post or ledge produced identical editable bytes to the corresponding connected fill. Physical display and printer behavior remain unverified.

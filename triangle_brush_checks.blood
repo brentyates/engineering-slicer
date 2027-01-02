@@ -1,0 +1,210 @@
+namespace engineering_slicer
+
+fn brush_input(mut s:Workbench,move kind:ui.InputKind,point:V) {
+    context_test_input(mut s,move kind,point.x.to_f32()*0.5,point.y.to_f32()*0.5)
+}
+
+fn flush_brush(mut s:Workbench) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,ui.desktop.Host} {
+    let ops=move s.events
+    s.events=[]
+    for op in ops {window_command(mut s,op)}
+}
+
+test "triangle brush paints only visible underside triangles with one undo per continuous stroke" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0] {
+            let path="examples/ledge.obj"
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support"])?)?}
+            capture_process(mut s,"Opened plate")
+            window_command(mut s,LiveAction{action:"paint-tool",value:"block"})
+            window_command(mut s,LiveAction{action:"bottom"})
+            let scene=ui.Scene.open<WindowAction>(984,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let id=workspace_root().child("work").child("face-settings").child("brush-size").child("-brush-size-3")
+            let .Some(hit)=scene.rect_of(id) else {assert false;return}
+            assert hit.x>=0.0 && hit.x+hit.w<366.0 && hit.y>0.0 && hit.y+hit.h<720.0
+            scene.input(mut s,.Down{x:hit.x+4.0,y:hit.y+4.0})
+            scene.input(mut s,.Up{x:hit.x+4.0,y:hit.y+4.0})
+            flush_brush(mut s)
+            assert s.faces.radius==3
+            let p=s.d.plan.parts[0]
+            let cam=camera_projection(s.d)
+            let a=screen(cam,locate(V{x:18.0,y:18.0,z:32.0},p))
+            let z=screen(cam,locate(V{x:38.0,y:6.0,z:32.0},p))
+            assert face_at(s.d,a.x,a.y).face==13 && face_at(s.d,z.x,z.y).face==14
+            let i=a.y.round().to_u64()*1440+a.x.round().to_u64()
+            let before=desktop_frame(s,false).pixels[i]
+            let timer=std.time.Timer.start()
+            brush_input(mut s,.Down{button:.Left,clicks:1},a)
+            let elapsed=timer.elapsed_ns().to_f64()/1e6
+            std.sys.Stdio.write_out("Triangle brush ledge pick   $elapsed ms\n")?
+            assert s.button==BRUSH_DRAG && s.stroke.faces==[13] && s.d.undo.is_empty()
+            assert desktop_frame(s,false).pixels[i]!=before && !desktop_frame(s,true).pixels.is_empty()
+            brush_input(mut s,.Up{button:.Left},a)
+            flush_brush(mut s)
+            assert s.d.undo.len()==1 && s.stroke.ids.is_empty() && s.button==0
+            assert s.d.board.items[0].support_paint==[PaintMark{face:13,block:true}]
+            let prior=input_identity(s.d)
+            window_command(mut s,LiveAction{action:"paint-tool",value:"enforce"})
+            assert s.faces.radius==3
+            brush_input(mut s,.Down{button:.Left,clicks:2},z)
+            brush_input(mut s,.Move,a)
+            assert s.stroke.faces.len()==2 && input_identity(s.d)==prior
+            brush_input(mut s,.Up{button:.Left},a)
+            flush_brush(mut s)
+            assert s.d.undo.len()==2 && s.d.board.items[0].support_paint==[PaintMark{face:13,block:false},PaintMark{face:14,block:false}]
+            window_command(mut s,LiveAction{action:"undo"})
+            assert input_identity(s.d)==prior && s.d.redo.len()==1
+        }
+    }
+}
+
+test "triangle brush handles seam erase, Escape, pointer cancellation, stale releases and an orbit off the mesh" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        window_command(mut s,LiveAction{action:"seam-tool",value:"prefer"})
+        window_command(mut s,LiveAction{action:"brush-size",value:"10"})
+        window_command(mut s,LiveAction{action:"front"})
+        let p=s.d.plan.parts[0]
+        let cam=camera_projection(s.d)
+        let a=screen(cam,locate(V{x:12.0,y:0.0,z:10.0},p))
+        let z=screen(cam,locate(V{x:4.0,y:0.0,z:65.0},p))
+        for mode in ["cancel","escape","stale"] {
+            brush_input(mut s,.Down{button:.Left,clicks:1},a)
+            assert s.button==BRUSH_DRAG && s.stroke.faces==[5]
+            if mode=="escape" {window_command(mut s,LiveAction{action:"paint-tool",value:"done"})}
+            if mode=="stale" {s.revision+=1}
+            if mode=="cancel" {brush_input(mut s,.Cancel,z)} else {brush_input(mut s,.Up{button:.Left},z)}
+            flush_brush(mut s)
+            assert s.d.undo.is_empty() && s.stroke.ids.is_empty() && s.faces.seam_brush
+        }
+        brush_input(mut s,.Down{button:.Left,clicks:1},z)
+        brush_input(mut s,.Up{button:.Left},a)
+        flush_brush(mut s)
+        assert s.d.undo.len()==1 && s.d.board.items[0].seam_paint==[PaintMark{face:5,block:false},PaintMark{face:6,block:false}]
+        window_command(mut s,LiveAction{action:"seam-tool",value:"erase"})
+        brush_input(mut s,.Down{button:.Left,clicks:1},z)
+        brush_input(mut s,.Up{button:.Left},z)
+        flush_brush(mut s)
+        assert s.d.undo.len()==2 && s.d.board.items[0].seam_paint==[PaintMark{face:5,block:false}]
+        begin_pointer(mut s, -650.0, -450.0,true)
+        pointer_motion(mut s, -610.0, -420.0)
+        end_pointer(mut s, -610.0, -420.0,false)
+        assert s.events.len()==1 && s.events[0].action=="orbit"
+    }
+}
+
+test "triangle brush occlusion includes other instances but skips hidden ones" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--copies","2"])?)?}
+        assert move_center(mut s.d,0,XY{x:128.0,y:80.0})?
+        assert move_center(mut s.d,1,XY{x:128.0,y:160.0})?
+        s.d.active=1
+        s.d.camera=standard_camera("front")
+        let q=screen(camera_projection(s.d),locate(V{x:12.0,y:0.0,z:10.0},s.d.plan.parts[1]))
+        let i=q.y.round().to_u64()*1440+q.x.round().to_u64()
+        assert face_at(s.d,q.x,q.y).part==1 && brush_map(s.d,true,false)[i]==0
+        s.d.hidden=[1]
+        assert face_at(s.d,q.x,q.y).part==2 && brush_map(s.d,true,false)[i]==5
+        assert brush_map(s.d,false,false)[i]==0
+    }
+}
+
+test "triangle brush checks canonical exact face lists and refuses mixed invalid strokes atomically" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--copies","2","--support"])?)?}
+        for bad in ["block@","block@0","block@01","block@13,","block@13,13","block@14,13","block@1,,2","block@@13","avoid@13","block@4000001","block@13@"] {
+            assert !valid_paint_command(bad)
+        }
+        let old=input_identity(s.d)
+        for bad in ["block@13,17","enforce@13,32"] {
+            let failed:Option<bool>=try paint_support(mut s.d,bad)
+            assert failed.is_none() && s.d.undo.is_empty() && input_identity(s.d)==old
+        }
+        let a=parse_live_step(std.json.Value.parse(r#"{"action":"paint-support","value":"block@13"}"#)?,s.revision)?
+        assert desktop_action(mut s,a,true)? && !desktop_action(mut s,a,true)?
+        assert s.d.board.items[0].support_paint==[PaintMark{face:13,block:true}] && !has_support_paint(s.d.board.items[1])
+        let b=parse_live_step(std.json.Value.parse(r#"{"action":"paint-seam","value":"avoid@1,2"}"#)?,s.revision)?
+        assert desktop_action(mut s,b,true)? && s.d.board.items[0].seam_paint.len()==2
+        assert !valid_seam_command("enforce@13") && !valid_seam_command("avoid@1,1")
+    }
+}
+
+test "triangle brush sweeps skipped pixels, clips outside the canvas and rejects oversize strokes" {
+    provide {std.sys.Host} {
+        let b=PaintStroke{ids:Vec.filled<u32>(1555200,0),seen:Vec.filled<u8>(10001,0)}
+        for i in 0..1440u64 {b.ids[540*1440+i]=(i+1).to_u32()}
+        brush_segment(mut b,XY{x:1500.0,y:540.0},XY{x: -40.0,y:540.0},3.0)
+        assert b.faces.len()==1440
+        for i in 0..10000u64 {b.ids[i]=(i+1).to_u32()}
+        brush_segment(mut b,XY{x:0.0,y:0.0},XY{x:1440.0,y:0.0},10.0)
+        assert b.overflow && b.faces.len()==8192
+    }
+}
+
+test "triangle brush maps the curved housing once and follows an entire stroke" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(path)=std.sys.Env.var("ENGINEERING_SLICER_HISTORY_OBJ") else {return}
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?
+        assert d.board.assets[0].faces.len()==81620
+        d.camera=standard_camera("front")
+        let clock=std.time.Timer.start()
+        let b=PaintStroke{ids:brush_map(d,true,false),seen:Vec.filled<u8>(81621,0)}
+        let setup=clock.elapsed_ns().to_f64()/1e6
+        let timer=std.time.Timer.start()
+        for i in 0..120u64 {
+            let x=i.to_f64()*12.0
+            brush_segment(mut b,XY{x,y:540.0},XY{x:x+12.0,y:540.0},10.0)
+        }
+        let elapsed=timer.elapsed_ns().to_f64()/1e6
+        std.sys.Stdio.write_out("Triangle brush housing   $setup ms map   $elapsed ms sweep   ${b.faces.len()} triangles\n")?
+        assert b.faces.len()>1 && !b.overflow
+        b.faces.sort()
+        let request="prefer@${selection_ids(b.faces)}"
+        assert paint_seam(mut d,request)? && d.undo.len()==1
+        assert d.board.items[0].seam_paint.len()==b.faces.len()
+        history(mut d,true)?
+        assert d.board.items[0].seam_paint.is_empty()
+    }
+}
+
+test "triangle brush reuses only the current camera map and repaints a cached frame during a drag" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        window_command(mut s,LiveAction{action:"seam-tool",value:"prefer"})
+        window_command(mut s,LiveAction{action:"brush-size",value:"10"})
+        window_command(mut s,LiveAction{action:"rear"})
+        let _=brush_frame(mut s,false)
+        assert s.brush_view.ids.len()==1555200
+        let old=s.brush_view.revision
+        window_command(mut s,LiveAction{action:"front"})
+        assert old!=s.revision
+        let _=brush_frame(mut s,true)
+        assert s.brush_view.ids.is_empty() && s.brush_view.pixels.is_empty()
+        let _=brush_frame(mut s,false)
+        let a=screen(camera_projection(s.d),locate(V{x:12.0,y:0.0,z:10.0},s.d.plan.parts[0]))
+        let timer=std.time.Timer.start()
+        brush_input(mut s,.Down{button:.Left,clicks:1},a)
+        let start=timer.elapsed_ns().to_f64()/1e6
+        assert s.brush_view.ids.is_empty() && s.stroke.faces==[5]
+        let draw=std.time.Timer.start()
+        let frame=brush_frame(mut s,true)
+        let elapsed=draw.elapsed_ns().to_f64()/1e6
+        std.sys.Stdio.write_out("Triangle brush cached press   $start ms   redraw $elapsed ms\n")?
+        assert frame.width==720 && frame.depth.is_empty() && frame.pixels!=s.brush_view.pixels
+        brush_input(mut s,.Up{button:.Left},a)
+        flush_brush(mut s)
+        let _=brush_frame(mut s,false)
+        assert s.brush_view.revision==s.revision && s.d.undo.len()==1
+        window_command(mut s,LiveAction{action:"paint-tool",value:"done"})
+        let _=brush_frame(mut s,false)
+        assert s.brush_view.ids.is_empty() && s.brush_view.pixels.is_empty()
+    }
+}

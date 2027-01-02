@@ -656,6 +656,12 @@ For the [post example](README.md#reinforce-a-height-range), send this array as t
 
 The second row entered becomes range 1. The entire group fails if the ranges overlap. After slicing at 0.20 mm, use `layer-view` with `range=21,40` to inspect the extra walls, then `range=20,21` to inspect the transition. Recheck warnings. Keep modified projects separate from Studio reference comparisons.
 
+## Paint individual triangles
+
+For `paint-seam` and `paint-support`, use a comma for a connected flat patch or `@` for exact triangles. For example, `prefer,5` fills a side of the Post and `prefer@5` marks just its fifth source triangle. `enforce@13,14` paints two triangles of the ledge as one edit. `erase@13` removes one. Supply one-based source IDs in strictly increasing order. Inspect the current object and pass the latest target and revision. Each live paint value can use up to 8,192 bytes. Every face must qualify for the chosen mode. An invalid face rejects the whole edit.
+
+The equivalent CLI and offline MCP forms include the object number, as in `1:manual;1:enforce@13`. The [headless example](validation/everyday218/README.md#verify-individual-triangle-paint) checks the paths in machine coordinates. These commands address explicit IDs independently of the camera. The [native brush](README.md#brush-individual-triangles) collects IDs from visible pixels. A manual painting session blocks agent edits.
+
 ## Paint exterior seams
 
 Inspect the selected part and its source faces, then bind the target and revision. Use `paint-seam` through live CLI or `slicer_live`. A connected flat side can span several triangles. For example, with [Post.obj](examples/Post.obj) Z up, this click prefers source faces 5 and 6.

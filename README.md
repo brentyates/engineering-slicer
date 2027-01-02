@@ -897,9 +897,17 @@ Use **On build plate only** to avoid starting support on the model. Slice and ch
 
 Explicit spacing aligns the grid through the wider first layer, where the clear space may be smaller. Auto preserves the original layer-specific pitch. Compare the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) and [45° ramp](examples/SupportRamp.obj). On the ramp, compare thresholds of 30° and 60°. Inspect support paths and wall contact separately in Preview. Larger gaps can leave a roof unsupported. No setting guarantees physical removal or fit.
 
+### Brush individual triangles
+
+Open **Seam painting** under Quality or **Support painting** under Support. Choose **Fill** to keep the original connected surface picker, or **Fine**, **Medium** or **Wide** to drag across visible triangles on the selected copy. The highlight shows which entire triangles will change. Zoom in to pick smaller features. On a coarse model even a tiny click can cover half a wall.
+
+Start on a side wall for seams or an underside for support. Drag from empty space to orbit. Release to commit one stroke. Escape during a stroke cancels it and leaves the tool open. Undo after a stroke restores the prior marks and exits painting. **Erase** uses the same brush size. Other visible objects shield the active one. Hide an obstructing part in Prepare before starting the tool.
+
+Try [ledge.obj](examples/ledge.obj) with Z up and support enabled. Choose **Bottom view → Enforcers only → Fine**. Click inside one triangle of the long underside. After **Done**, slice and inspect the first support layer. Compare it with the other half in the [archive walkthrough](validation/everyday218/README.md#verify-individual-triangle-paint). For this comparison the unused half is deliberately unsupported. Keep it for preview only.
+
 ### Paint a seam on one part
 
-Select one unlocked, printable part in **Prepare → Process → Global → Quality → Seam → Seam painting**. Drag to orbit. Click a side face to mark its whole connected flat surface. **Prefer** colors it cyan and **Avoid** colors it orange. Use **Erase** for one patch, **Clear seam painting** for the current copy, or **Undo** for the last click. Choose **Done** or press Escape to leave the brush. Slice the plate, turn on **Seam** under **Slicing Result**, and use Shift → to visit starts in print order.
+Select one unlocked, printable part in **Prepare → Process → Global → Quality → Seam → Seam painting**. With **Fill**, drag to orbit. Click a side face to mark its whole connected flat surface. **Prefer** colors it cyan and **Avoid** colors it orange. Use **Erase** for one patch, **Clear seam painting** for the current copy, or **Undo** for the last click. Choose **Done** to leave the brush. For a smaller area, [paint individual triangles](#brush-individual-triangles). Slice the plate, turn on **Seam** under **Slicing Result**, and use Shift → to visit starts in print order.
 
 Try [Post.obj](examples/Post.obj) with Z up. Choose **Front** and paint that side with **Prefer**. On layer 100 the fifth deposit should start the outer wall on the front left. The [archive check](validation/everyday218/README.md#verify-painted-seam-starts) follows all 400 layers. To compare two linked copies with opposite preferences, open the editable project produced by
 
@@ -915,13 +923,13 @@ Seam paint is per instance on standard single-spool 0.4 mm X1C PLA SuperTack pla
 
 ### Paint support on a part
 
-In **Prepare**, select one object, turn on **Process → Global → Support → Enable support** and click **Support painting**. The button also appears above the plate when there is room. Drag to look underneath the part. Use **Block** (red) on a bore ceiling, **Enforce** (green) on an overhang or **Erase** to remove a mark. A click fills the connected flat surface under the pointer. A curved surface can require several clicks. Use **Done** or Escape to leave painting, then slice and check the Support paths in Preview.
+In **Prepare**, select one object, turn on **Process → Global → Support → Enable support** and click **Support painting**. The button also appears above the plate when there is room. Drag to look underneath the part. Use **Block** (red) on a bore ceiling, **Enforce** (green) on an overhang or **Erase** to remove a mark. **Fill** marks the connected flat surface under the pointer. [Drag a brush](#brush-individual-triangles) across a curve or pick a single triangle. Use **Done** or Escape to leave painting, then slice and check the Support paths in Preview.
 
 **Automatic** uses the threshold plus the painted changes. **Enforcers only** requests support exclusively under green surfaces on this copy. Without green marks, this setting removes all support for that part. **Clear paint and restore automatic** resets both. Turning global support off makes marks inactive and retains them. A mark requests or blocks support at a roof. It does not carve a hole through every column below it. Enforcers still respect model clearance, top distance and build-plate-only placement. A request can produce no paths.
 
 [Try the bracket](validation/everyday218/README.md#keep-a-bore-clear). In a front view, tilt the part until you can see the ceiling of the opening. Block the flat center of that ceiling. Check layers 48–49 for an empty bore and 78–79 for the ledge interface. Blocking a surface leaves bridging to the model toolpaths. Inspect the unsupported span before using it.
 
-Marks are local to the instance and stay with its source triangles through placement and ordinary transforms. A triangle that turns upward no longer requests support. Use [reviewed replacement](#keep-support-and-seam-painting-on-a-cad-revision) to keep matching marks. Clear them before cutting, splitting or merging. Save the editable 3MF to retain marks in Engineering Slicer. Painted projects require Build 279 or later. Studio support annotations, freehand brush radii and tree supports are outside this tool.
+Marks are local to the instance and stay with its source triangles through placement and ordinary transforms. A triangle that turns upward no longer requests support. Use [reviewed replacement](#keep-support-and-seam-painting-on-a-cad-revision) to keep matching marks. Clear them before cutting, splitting or merging. Save the editable 3MF to retain marks in Engineering Slicer. Painted projects require Build 279 or later. Studio support annotations, subtriangle painting and tree supports are outside this tool.
 
 **Others → Bed adhesion** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary X1C plates with a 0.20 mm first layer. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
 
