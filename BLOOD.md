@@ -1765,3 +1765,18 @@ Repeat the preceding mixed and paired package benchmarks in 339, 340, 340, 339 o
 |---|---:|---:|---:|---:|
 | Mixed | 31.75 | 31.85 | 32.67 | 32.99 |
 | Pair | 142.25 | 142.32 | 145.72 | 143.18 |
+
+## Build 341 · Object identity in History
+
+[Case 94](validation/everyday218/history_rows.blood) starts with two linked rails. A group removes the first rail, renames and edits the second, duplicates it and names the copy. Counting objects or comparing mesh indices would pair the wrong rails. [History](history_rows.blood) composes previous row numbers through the trial steps, then retains the final list on the undo edge. The map for this group is [2, 0]. It costs one u64 per resulting object in a changed list, up to 64 entries on an ordinary plate. No triangle data is copied into the map. History and MCP agree about the survivor's name and wall override. Undo keeps the redo comparison available. Redo restores the same input. This isolated case took 146.7 ms in development and 153.1 ms in the ad hoc signed bundle, including startup and IPC.
+
+Two regressions surfaced during development. Three linked copies revealed stale visibility when an AI group removed and added objects with the same mesh. The [focused checks](history_rows_checks.blood) cover that edit and jumps over multiple steps. Blood's derived JSON writer included an empty array even when every row stayed in place. This changed the legacy checkpoint digest. Omitting empty maps in [checkpoint metadata](recovery_archive.blood) restored the original [Build 263 bytes](pinned_storage_checks.blood). The [Build 237 recovery copy](history_fixture_checks.blood) also passed. Older grouped removals without a row map show separate lists. A map only relates adjacent states of one plate.
+
+With four workers, 1,824 uncached native tests passed including four focused history row checks. The [retained geometry test](validation/history238/README.md) completed 100 replacements in 18,037 ms with 3,999,380 retained faces during the integrated run. Both development and signed executables passed all 94 headless workflows in everyday218/v103. All 93 earlier cases preserved their program and archive hash fields. CLI alone passed 59 and skipped 35. Missing profiles made all 94 unavailable. A damaged rail failed seven checks without reporting an archive digest. The offline validator passed 25 tests and 31 kit checks. On 42 local projects covering 153 objects and 2,098,530 deposits, every report field except elapsed time matched Build 340, including one existing hold.
+
+Repeat the mixed and paired package benchmarks in 340, 341, 341, 340 order with nine runs per batch. Each batch matched its own warmup program and archive. The medians were similar. The slowest paired sample rose by 11.04 ms. With 18 samples per version the nearest-rank p95 is the maximum. These package measurements exclude History UI interaction. No physical print or on-screen interaction was tested.
+
+| Plate | 340 median ms | 341 median ms | 340 p95 ms | 341 p95 ms |
+|---|---:|---:|---:|---:|
+| Mixed | 32.63 | 32.60 | 33.12 | 32.99 |
+| Pair | 143.60 | 143.58 | 144.80 | 155.84 |

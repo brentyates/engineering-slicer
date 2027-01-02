@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+fn row_edit_steps() -> str {
+    r#"[{"action":"select","value":"1"},{"action":"remove"},{"action":"rename-object","value":"Retained rail"},{"action":"object-process","value":"walls=4"},{"action":"duplicate"},{"action":"rename-object","value":"New rail"}]"#
+}
+
+test "history rows follow linked copies through removal, edits, insertion, undo, recovery and branching" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let start=input_identity(s.d)
+        let req=atomic_test_request(s,row_edit_steps())
+        assert live_ok(atomic_reply(mut s,req))
+        assert s.d.board.items.len()==2 && s.d.board.items[0].source==s.d.board.items[1].source
+        let .Some(t)=retained_detail(s.d,1) else {assert false;return}
+        assert t.inventory && t.from_rows==[2u64,0u64]
+        assert t.fields[0].object==1 && t.fields[0].key=="removed" && t.fields[0].before=="bolt-rail.obj"
+        assert t.fields[1].key=="row" && t.fields[1].before=="#2" && t.fields[1].after=="#1"
+        assert step_value(t,2,"added")=="New rail" && step_value(t,1,"name")=="Retained rail"
+        assert step_value(t,1,"walls")=="4" && step_value(t,2,"walls").is_empty() && step_value(t,2,"name").is_empty()
+        assert edits(s).changes[1].summary.contains("1 removed, 1 added")
+        let expected=std.json.encode(t)
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==start
+        assert edits(s).changes[1].summary.contains("1 removed, 1 added")
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        s.d=decode_checkpoint(encode_checkpoint(copy)?)?
+        let .Some(redo)=retained_detail(s.d,1) else {assert false;return}
+        assert std.json.encode(redo)==expected && move_fixture(mut s,"redo")?
+        assert move_fixture(mut s,"set","walls=5")?
+        assert s.d.mark.from_rows.is_empty()
+        let .Some(old)=retained_detail(s.d,1) else {assert false;return}
+        assert std.json.encode(old)==expected
+        assert move_fixture(mut s,"history-jump","0")? && move_fixture(mut s,"duplicate")?
+        assert retained_detail(s.d,1).is_none() && s.d.mark.from_rows==[1u64,2u64,0u64]
+    }
+}
+
+test "history rows stay private until a proposal is accepted and show in the native changes panel" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let req=proposal_test_request(s)
+        req.value=r#"{"label":"Replace one rail","steps":STEPS}"#.replace("STEPS",row_edit_steps())
+        assert live_ok(atomic_reply(mut s,req)) && s.d.mark.from_rows.is_empty()
+        assert s.d.undo.is_empty() && retained_detail(s.d,1).is_none()
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.d.mark.from_rows==[2u64,0u64] && s.d.undo.len()==1
+        let initial=input_identity(s.d)
+        let rev=s.revision
+        let scene=ui.Scene.open<WindowAction>(991,1120.0,720.0)
+        defer scene.close()
+        let sh=ui.Window.headless(.Light)
+        scene.prefer(.Instant)
+        let panel=workspace_root().child("work").child("history-settings")
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(button)=scene.rect_of(panel.child("-step-details-1")) else {assert false;return}
+        scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+        scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+        assert s.events.len()==1 && s.events[0].action=="step-details"
+        let a=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,a)
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        for i in 0..3u64 {
+            let .Some(label)=scene.rect_of(panel.child("detail-label-$i")) else {assert false;return}
+            assert label.x>=0.0 && label.x+label.w<=366.0 && label.y>0.0 && label.y+label.h<=695.0
+        }
+        assert s.revision==rev && input_identity(s.d)==initial && s.d.undo.len()==1
+    }
+}
+
+test "history rows reject damaged checkpoint maps in either direction and keep legacy inventory honest" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let req=atomic_test_request(s,row_edit_steps())
+        assert live_ok(atomic_reply(mut s,req))
+        for back in [true,false] {
+            if !back {history(mut s.d,true)?}
+            let invalid:Vec<Vec<u64>>=[[1],[1,1],[2,1],[3,0],[0,65]]
+            for bad in invalid {
+                let .Some(c)=recovery_copy(s.d) else {assert false;return}
+                if back {c.header.current.mark.from_rows=bad.clone()} else {c.header.redo[0].mark.from_rows=bad.clone()}
+                let encoded=encode_checkpoint(c)?
+                let rejected:Option<Desk>=try decode_checkpoint(encoded)
+                assert rejected.is_none()
+            }
+        }
+        s.d.redo[0].mark.from_rows.clear()
+        let .Some(legacy)=retained_detail(s.d,1) else {assert false;return}
+        assert legacy.inventory && legacy.from_rows.is_empty() && legacy.fields.len()==5
+        assert legacy.fields[1].key=="prior-row" && legacy.fields[3].key=="next-row"
+        assert edits(s).changes[1].summary.contains("Compare lists")
+    }
+}
+
+test "history rows never transfer hidden status to a different linked copy across a group or jump" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"row-visibility",value:"hide:2"},false)? && prepare_hidden(s.d,1)
+        let req=atomic_test_request(s,row_edit_steps())
+        assert live_ok(atomic_reply(mut s,req))
+        assert s.d.hidden.is_empty()
+        assert move_fixture(mut s,"set","walls=5")?
+        assert desktop_action(mut s,LiveAction{action:"row-visibility",value:"hide:2"},false)? && prepare_hidden(s.d,1)
+        assert move_fixture(mut s,"history-jump","0")?
+        assert s.d.hidden.is_empty() && s.d.redo.len()==2
+        assert desktop_action(mut s,LiveAction{action:"row-visibility",value:"hide:2"},false)?
+        assert move_fixture(mut s,"history-jump","2")?
+        assert s.d.hidden.is_empty() && s.d.undo.len()==2
+        assert desktop_action(mut s,LiveAction{action:"row-visibility",value:"hide:2"},false)?
+        assert move_fixture(mut s,"undo")? && prepare_hidden(s.d,1)
+        assert move_fixture(mut s,"undo")? && s.d.hidden.is_empty()
+    }
+}

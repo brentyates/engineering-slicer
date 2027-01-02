@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 340 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 341 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v102`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-four additional cases run for a total of 93.
+The runner reports one JSON record with corpus version `everyday218/v103`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-five additional cases run for a total of 94.
 
 | Case | Pass condition |
 |---|---|
+| [History after changing the list](history_rows.blood) | Case 94 removes one of two linked rails, renames the survivor, changes its walls, duplicates it and renames the new copy. Verify the old second row became #1, only it receives the wall comparison, and #2 is new. Compare the live and MCP responses. Undo restores the original input, reading the redo step preserves direction and Redo restores the edited input. Requires a headless or native session. |
 | [Enforce at defaults](default_limits.blood) | Case 93 checks stock wedge bytes, identical CLI and MCP projects with enforcement enabled, matching feed rates and a 5,000 mm/s² outer-wall peak. Headless mode seeks the 10,000 mm/s² move on layer 40, enables the switch, reslices and restores the stock program with Undo. |
 | [Studio acceleration](studio_limits.blood) | Case 92 lists seven fields, skips four ambiguous or invalid values, rejects an invalid combination atomically and selects two of three valid changes. CLI and MCP must produce the same linked plate. Verify Normal at 3,000, Outer at 1,300 and unchanged first layer and travel in the checked program. |
 | [Acceleration limits](acceleration.blood) | Case 91 repeats the [rail example](../../README.md#set-acceleration-limits) via CLI and MCP. Compare manual settings with [the file](../../examples/Rail-acceleration.esprocess) and inline preset, refuse conflicting overrides, check both archive digests, inspect the model and verify peaks for nine settings across 4,364 deposits and 4,277 travel moves. Headless mode also applies all nine limits in a single live batch, selects each of the nine peaks and restores the stock program with one undo. |
@@ -1072,7 +1073,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 93 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 94 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
