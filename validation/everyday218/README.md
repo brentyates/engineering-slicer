@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 363 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 364 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v122`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v123`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -588,6 +588,10 @@ Expect `missing_planes` to remain zero because the two piers set the overall bou
 ### Measure planned first-layer contact
 
 The [contact checks](contacts.blood) compare the CLI, headless MCP `check_project` and live `inspect`. Both projects must retain their Build 246 program digests under the pinned machine templates. Each entry in `outline.contacts` must have complete measurements at 0.04 mm row spacing and a map available. The source area must equal the covered area plus the missing area. The planned model footprint must equal the covered area plus the excess area. Brim, skirt and support deposits do not count toward this geometric estimate.
+
+Run the [tapered feet commands](#inspect-two-missing-contacts) and inspect `outline.contacts[0].region_details`. Expect four source regions and two planned patches. The first two regions have 1.60 mm² each and no covered area. The widest missed spans run 0.20 mm along X with midpoints at X 123 and 133. The other two regions each cover 48 mm² of source. Repeat the export with `--foot-compensation 0` and a new destination. The model overlap should rise from 87.42 to 95.78 mm². Both tapered feet still have zero overlap.
+
+The runner sums source, covered and missing areas across each fixture and reconciles them with the part. Compare the minimum shifted edge and cutter gaps across patches to the model role in Bed paths. For each nearest point subtract 2 mm from Y before measuring to the cutter. In the live cases, step through the source ranks, check focus against the matching row, reject stale and out-of-range edits, then switch back to the patch list. Check `cases[9]` and `cases[10]` against the isolated scenes in `cases[22]` and `cases[23]`.
 
 Each patch's covered and excess areas must add up to its footprint. Summing them must reproduce the object totals on these fixtures. Check the cutter gap against distances from the nearest box corner and the sampled point. Live `contact-patch` must select the same ranked row as the CLI report. A stale request or a rank beyond the end must preserve focus and revision. Switching back to a part or a layer clears the focused row.
 

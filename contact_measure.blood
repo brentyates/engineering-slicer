@@ -8,7 +8,7 @@ const CONTACT_VIEW_LIMIT:u64=4096
 @derive(Copy,std.Json)
 struct PatchMeasure {
     rank:u64, area_mm2:f64, covered_mm2:f64, excess_mm2:f64
-    bounds:TowerBox, at:XY, cutter_gap_mm:f64
+    bounds:TowerBox, at:XY, cutter_gap_mm:f64, machine:Option<PatchClearance>=.None
 }
 
 @derive(Copy)
@@ -22,13 +22,14 @@ struct ContactMeasure {
     patches:u64=0, smallest_mm2:f64=0.0, smallest_at:Option<XY>=.None
     smallest_bounds:Option<TowerBox>=.None, map_ready:bool=false
     bed_paths:Option<BedFootprints>=.None
+    source_regions:u64=0, missed_regions:u64=0, navigable_regions:u64=0, region_details:Vec<ContactRegion>=[]
     patch_details:Vec<PatchMeasure>=[], navigable_patches:u64=0
 }
 
 @derive(Copy)
 struct ContactBand { y:f64, x0:f64, x1:f64, excess:bool }
 
-struct ContactMap { report:ContactMeasure=ContactMeasure{part:0}, bands:Vec<ContactBand>=[], details:Vec<PatchMeasure>=[] }
+struct ContactMap { report:ContactMeasure=ContactMeasure{part:0}, bands:Vec<ContactBand>=[], details:Vec<PatchMeasure>=[], regions:Vec<ContactRegion>=[] }
 
 fn contact_difference_band(mut m:ContactMap,y:f64,x0:f64,x1:f64,excess:bool) {
     let area=(x1-x0)*CONTACT_PITCH
@@ -61,7 +62,7 @@ fn contact_difference(mut m:ContactMap,a:Vec<XY>,b:Vec<XY>,y:f64,excess:bool) {
 }
 
 @derive(Copy)
-struct ContactPatch { bounds:TowerBox=TowerBox{}, area:f64=0.0, widest:f64=0.0, at:XY, covered:f64=0.0, gap_squared:f64=1e9 }
+struct ContactPatch { bounds:TowerBox=TowerBox{}, area:f64=0.0, widest:f64=0.0, at:XY, covered:f64=0.0, gap_squared:f64=1e9, machine_squared:f64=1e9, nearest:XY=XY{x:0.0,y:0.0} }
 
 struct ContactLabels {
     parents:Vec<u64>=[], patches:Vec<ContactPatch>=[], prior:Vec<u64>=[]
@@ -70,7 +71,9 @@ struct ContactLabels {
 // Each new interval joins every label it overlaps in the preceding row.
 // Split branches can therefore rejoin without counting either branch twice.
 // Touching at just one corner contributes no common width.
-fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,source:Vec<XY>,y:f64) {
+fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,other:Vec<XY>,index:u64,by_source:bool=false) {
+    let y=(index.to_f64()+0.5)*CONTACT_PITCH
+    let low=index.to_f64()*CONTACT_PITCH
     let ids=Vec.with_capacity<u64>(now.len())
     let j=0u64
     let s=0u64
@@ -89,6 +92,10 @@ fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,source:Vec<
                 labels.patches[id].area+=joined.area
                 labels.patches[id].covered+=joined.covered
                 labels.patches[id].gap_squared=labels.patches[id].gap_squared.min(joined.gap_squared)
+                if joined.machine_squared<labels.patches[id].machine_squared {
+                    labels.patches[id].machine_squared=joined.machine_squared
+                    labels.patches[id].nearest=joined.nearest
+                }
                 tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmin,y:joined.bounds.ymin},0.0)
                 tower_include(mut labels.patches[id].bounds,XY{x:joined.bounds.xmax,y:joined.bounds.ymax},0.0)
                 if joined.widest>labels.patches[id].widest {
@@ -104,33 +111,51 @@ fn contact_patches(mut labels:ContactLabels,prev:Vec<XY>,now:Vec<XY>,source:Vec<
             labels.patches.push(ContactPatch{at:mid})
         }
         let width=p.y-p.x
-        tower_include(mut labels.patches[id].bounds,XY{x:p.x,y:y-CONTACT_PITCH*0.5},0.0)
-        tower_include(mut labels.patches[id].bounds,XY{x:p.y,y:y+CONTACT_PITCH*0.5},0.0)
+        tower_include(mut labels.patches[id].bounds,XY{x:p.x,y:low},0.0)
+        tower_include(mut labels.patches[id].bounds,XY{x:p.y,y:low+CONTACT_PITCH},0.0)
         labels.patches[id].area+=width*CONTACT_PITCH
-        // Intersect just this model span with the sorted source runs.
-        // Keep the last source run if it continues into the next patch.
-        while s<source.len() && source[s].y<=p.x {s+=1}
-        while s<source.len() && source[s].x<p.y {
-            labels.patches[id].covered+=(source[s].y.min(p.y)-source[s].x.max(p.x))*CONTACT_PITCH
-            if source[s].y>=p.y {break}
+        // The first pass labels model beads, the second labels the original
+        // section. Intersection uses the other set's sorted runs in both.
+        while s<other.len() && other[s].y<=p.x {s+=1}
+        let left=p.x
+        while s<other.len() && other[s].x<p.y {
+            if by_source {mark_uncovered(mut labels.patches[id],left,other[s].x,y)}
+            labels.patches[id].covered+=(other[s].y.min(p.y)-other[s].x.max(p.x))*CONTACT_PITCH
+            left=other[s].y
+            if left>=p.y {break}
             s+=1
         }
-        // Nearest sampled strip to the editor's 18 × 28 mm cutter corner.
-        // An L-shaped patch can clear it even if the bounds cross it.
-        let dx=(p.x-18.0).max(0.0)
-        let dy=(y-CONTACT_PITCH*0.5-28.0).max(0.0)
-        labels.patches[id].gap_squared=labels.patches[id].gap_squared.min(dx*dx+dy*dy)
-        // The midpoint of a real interval stays on the patch even for a ring.
-        if width>labels.patches[id].widest {
-            labels.patches[id].widest=width
-            labels.patches[id].at=mid
+        if by_source {
+            mark_uncovered(mut labels.patches[id],left,p.y,y)
+        } else {
+            // Both cutter distances use actual strips. Bounding boxes can
+            // intersect a reserved corner even when an L-shaped part clears it.
+            let dx=(p.x-18.0).max(0.0)
+            let dy=(low-28.0).max(0.0)
+            labels.patches[id].gap_squared=labels.patches[id].gap_squared.min(dx*dx+dy*dy)
+            let machine=cutter_distance_squared(p.x,low)
+            if machine<labels.patches[id].machine_squared {
+                labels.patches[id].machine_squared=machine
+                labels.patches[id].nearest=XY{x:p.x,y:low}
+            }
+            if width>labels.patches[id].widest {
+                labels.patches[id].widest=width
+                labels.patches[id].at=mid
+            }
         }
         ids.push(id)
     }
     labels.prior=move ids
 }
 
-fn measure_contact_rows(rows:SweepRows,part:u64) -> ContactMap {
+fn measure_contact_rows(rows:SweepRows,part:u64,x1c:bool=false) -> ContactMap {
+    // Drop the model label table before allocating the source table.
+    let map=measure_model_rows(rows,part,x1c)
+    if map.report.complete {measure_source_regions(mut map,rows)}
+    move map
+}
+
+fn measure_model_rows(rows:SweepRows,part:u64,x1c:bool) -> ContactMap {
     let m=ContactMap{report:ContactMeasure{part}}
     if !rows.complete {return move m}
     m.report.map_ready=true
@@ -141,8 +166,8 @@ fn measure_contact_rows(rows:SweepRows,part:u64) -> ContactMap {
         contact_difference(mut m,row.source,row.model,y,false)
         contact_difference(mut m,row.model,row.source,y,true)
         if row.model.is_empty() {labels.prior.clear()}
-        else if i==0 {contact_patches(mut labels,[],row.model,row.source,y)}
-        else {contact_patches(mut labels,rows.rows[i-1].model,row.model,row.source,y)}
+        else if i==0 {contact_patches(mut labels,[],row.model,row.source,i)}
+        else {contact_patches(mut labels,rows.rows[i-1].model,row.model,row.source,i)}
     }
     let order=Vec.new<PatchOrder>()
     for i in 0..labels.parents.len() {
@@ -158,6 +183,10 @@ fn measure_contact_rows(rows:SweepRows,part:u64) -> ContactMap {
         let p=labels.patches[order[i].label]
         let row=PatchMeasure{rank:i+1,area_mm2:p.area,covered_mm2:p.covered.min(p.area),
             excess_mm2:(p.area-p.covered).max(0.0),bounds:p.bounds,at:p.at,cutter_gap_mm:p.gap_squared.sqrt()}
+        if x1c {
+            row.machine=.Some(PatchClearance{cutter_gap_mm:p.machine_squared.sqrt(),
+                edge_gap_mm:bed_edge_gap(p.bounds),nearest_plate_mm:p.nearest})
+        }
         if i==0 {
             m.report.smallest_mm2=p.area
             m.report.smallest_at=.Some(p.at)

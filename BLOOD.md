@@ -2118,3 +2118,26 @@ BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native
 The review rate limits how quickly the desktop advances. Drawing, polling and the cost of finding the next visible command can slow it down. With filters enabled the slider rebuilds its visibility mask when looking ahead. A whole dense layer at ten steps per second remains unmeasured. These results say nothing about monitor presentation or actual printer timing.
 
 The uncached native suite passed 1,929 tests in 150.50 s. All 100 headless workflows passed in 82.07 s for the development build and 81.41 s for the signed bundle under concurrent load. Program and archive hash fields matched Build 362 for every case. The CLI passed 63 cases and skipped the 37 requiring an isolated scene. Missing profiles made 100 unavailable and a malformed rail failed the expected seven. The offline validator passed 25 tests and the bundle passed 31 kit checks. No visible window or printer was used.
+
+## Build 364 Source coverage and patch clearance
+
+The [first-layer sweep](contact_measure.blood) labels the model intervals and then the source intervals independently. Each pass intersects its runs with the other set in order. The second pass can find a completely missed source foot, even between two deposited piers. It reuses the same row geometry after dropping the first label table. Eight summaries of each kind go into the compact report. Preview keeps up to 4,096 of each kind per part. Coverage uses nominal beads at a pitch of 0.04 mm. The largest missed horizontal span depends on orientation. These observations cannot predict physical adhesion.
+
+[Source region tests](contact_regions_checks.blood) reconcile connectivity, overlap and marker positions against an independent flood fill for all 512 source masks on a 3 × 3 grid with 16 bead masks each. A joined shape checks shifted cutter distance from sampled strips when the enclosing rectangle would report zero. Headless light scenes at 1120 and 1440 points test native buttons, navigation past rank eight, crosshair and clearance marker pixels, checked bytes, revision guards and exit from region focus. Run the 22 focused checks on a Mac with the X1C profiles.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'contact measurement' -k 'contact coverage' -k 'contact patches' -k 'bed footprint' -k 'source regions' -k 'feature guide'
+```
+
+### Project check times
+
+On the M4 Max with Blood 0.0.28, release builds and four workers, the CLI reported these times in milliseconds. The median is sample 13 and p95 is sample 24 of 25 sorted observations. Both fixtures retained the same program digest across builds. Within each series all report fields other than elapsed time matched.
+
+| Model | Build 363 median / p95 / max | Build 364 median / p95 / max |
+|---|---:|---:|
+| Tapered feet | 11.38 / 11.62 / 11.89 | 11.49 / 11.70 / 12.51 |
+| ContactComb | 22.43 / 26.21 / 27.25 | 22.50 / 27.89 / 28.04 |
+
+Generate [feet.3mf](validation/everyday218/README.md#inspect-two-missing-contacts) at 0.15 mm compensation. Use the same export command with `examples/ContactComb.obj` and destination `comb.3mf`. Build [363](https://github.com/brentyates/engineering-slicer/tree/ca3aa34a28ced88da32a87c29430ed32e89c0c3c) and 364 separately. With `BLOOD_THREADS=4`, run each executable's `check-project FILE --plate supertack` once per file to warm caches. Then alternate which build runs first in 25 pairs of fresh processes. Record `elapsed_ms` from each report. These are whole internal project checks. A single series on small parts cannot isolate the cost of the new pass or establish a bound on large plates.
+
+On the tapered feet both builds exported byte-identical editable projects at each of 0.15 and 0 mm. Model coverage increased by 8.3638 mm² when compensation was removed, but two 1.60 mm² regions still had no overlap. The focused tests passed in 12.36 s. The uncached suite passed 1,934 tests in 157.98 s. All 100 headless workflows passed on both development and ad hoc signed binaries in 82.46 and 82.67 s under concurrent load. Program and archive hash fields matched Build 363. The CLI passed 63 cases and skipped 37. Missing profiles made 100 unavailable and a corrupt rail failed the expected seven. The offline validator passed 25 tests and the bundle passed 31 kit checks. No on-screen or printer tests ran.

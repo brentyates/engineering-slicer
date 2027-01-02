@@ -1,0 +1,207 @@
+namespace engineering_slicer
+
+test "source regions keep missed feet and rank a partial gap between separate beads ahead of full coverage" {
+    // One bead spans two separate source feet. Two other beads belong
+    // to one foot. A fourth foot has no deposited material.
+    let spans:Vec<XY>=[XY{x:0.0,y:2.0},XY{x:3.0,y:5.0},XY{x:6.0,y:10.0},XY{x:11.0,y:15.0}]
+    let paths:Vec<XY>=[XY{x:0.0,y:5.0},XY{x:6.0,y:7.0},XY{x:9.0,y:10.0}]
+    let rows=SweepRows{complete:true,rows:[SweepRow{source:spans,model:paths}]}
+    let m=measure_contact_rows(rows,1)
+    assert m.report.source_regions==4 && m.report.missed_regions==1 && m.report.patches==3
+    assert m.report.navigable_regions==4 && m.report.region_details.len()==4
+    let missed=m.regions[0]
+    let partial=m.regions[1]
+    assert missed.at.x==13.0 && missed.covered_mm2==0.0 && missed.widest_missing_x_mm==4.0
+    assert partial.at.x==8.0 && partial.widest_missing_x_mm==2.0 && partial.missing_mm2==2.0*CONTACT_PITCH
+    assert m.regions[2].bounds.xmin==0.0 && m.regions[3].bounds.xmin==3.0
+    assert m.regions[2].widest_missing_x_mm==0.0 && m.regions[3].missing_mm2==0.0
+    assert m.details[0].machine.is_none()
+    let empty=measure_contact_rows(SweepRows{},1,true)
+    assert !empty.report.complete && empty.regions.is_empty()
+}
+
+test "source regions carry the widest uncovered point across a rejoin and keep totals past both limits" {
+    let branches:Vec<XY>=[XY{x:0.0,y:1.0},XY{x:2.0,y:6.0}]
+    let bar:Vec<XY>=[XY{x:0.0,y:6.0}]
+    let m=measure_contact_rows(SweepRows{complete:true,rows:[SweepRow{source:branches,model:[XY{x:0.0,y:3.0}]},
+        SweepRow{source:bar.clone(),model:bar},SweepRow{source:[XY{x:6.0,y:7.0}]}]},2)
+    assert m.regions.len()==2 && m.report.missed_regions==1
+    let joined=m.regions[1]
+    assert joined.at.x==4.5 && joined.at.y==0.02 && joined.widest_missing_x_mm==3.0
+    assert (joined.source_mm2-11.0*CONTACT_PITCH).abs()<1e-9 && (joined.covered_mm2-8.0*CONTACT_PITCH).abs()<1e-9
+    let row=SweepRow{}
+    for i in 0..CONTACT_VIEW_LIMIT+1 {
+        let x=i.to_f64()/32.0
+        row.source.push(XY{x,y:x+0.015625})
+    }
+    let many=measure_contact_rows(SweepRows{complete:true,rows:[move row]},1)
+    assert many.report.region_details.len()==CONTACT_REPORT_LIMIT && many.regions.len()==CONTACT_VIEW_LIMIT
+    assert many.report.missed_regions==CONTACT_VIEW_LIMIT+1 && many.report.source_regions==CONTACT_VIEW_LIMIT+1
+    assert many.regions[4095].bounds.xmin==4095.0/32.0 && many.report.patches==0
+}
+
+test "source regions keep signed X1C edge gaps and an actual nearest strip on joined model patches" {
+    let rows=SweepRows{complete:true,rows:Vec.filled<SweepRow>(CONTACT_ROWS,SweepRow{})}
+    rows.rows[750].model=[XY{x:20.0,y:21.0},XY{x:23.0,y:26.0}]
+    rows.rows[751].model=[XY{x:14.0,y:27.0}]
+    let m=measure_contact_rows(rows,1,true)
+    let .Some(g)=m.details[0].machine else {assert false;return}
+    // The bounds touch the shifted cutter zone but no strip does.
+    assert (m.details[0].cutter_gap_mm-2.04).abs()<1e-8 && (g.cutter_gap_mm-0.04).abs()<1e-8
+    assert g.nearest_plate_mm.x==14.0 && (g.nearest_plate_mm.y-30.04).abs()<1e-8
+    assert (g.edge_gap_mm-8.0).abs()<1e-8
+    rows.rows[749].model=[XY{x:16.0,y:17.0},XY{x:249.0,y:251.0}]
+    let more=measure_contact_rows(rows,1,true)
+    let cutter=1e9f64
+    let edge=1e9f64
+    for p in more.details {
+        let .Some(c)=p.machine else {assert false;return}
+        cutter=cutter.min(c.cutter_gap_mm)
+        edge=edge.min(c.edge_gap_mm)
+    }
+    let .Some(all)=footprint_summary(rows,1,5) else {assert false;return}
+    assert edge== -1.0 && edge==all.machine_edge_gap_mm && cutter==0.0 && cutter==all.machine_cutter_gap_mm
+    assert edge_distance(edge)=="−1"
+}
+
+// Use a cell flood fill independent of interval connectivity and merging.
+test "source regions reconcile intersections and crosshairs with raster flood fill over 8192 mask pairs" {
+    for mask in 0..512u64 {
+        for n in 0..16u64 {
+            let model=(n*137)%512
+            let rows=SweepRows{complete:true}
+            for y in 0..3u64 {
+                let line=SweepRow{}
+                for x in 0..3u64 {
+                    let bit=1u64<<(y*3+x)
+                    let cell=XY{x:x.to_f64(),y:x.to_f64()+1.0}
+                    if mask&bit!=0 {line.source.push(cell)}
+                    if model&bit!=0 {line.model.push(cell)}
+                }
+                sweep_union(mut line.source)
+                sweep_union(mut line.model)
+                rows.rows.push(move line)
+            }
+            let m=measure_contact_rows(rows,1)
+            let left=mask
+            let previous=0.0f64
+            for p in m.regions {
+                let x=p.at.x.floor().to_u64()
+                let y=(p.at.y/CONTACT_PITCH).floor().to_u64()
+                let start=1u64<<(y*3+x)
+                assert (left&start)!=0
+                let frontier=start
+                let cells=0u64
+                let hit=0u64
+                while (frontier&left)!=0 {
+                    let bits=frontier&left
+                    left-=bits
+                    for i in 0..9u64 {
+                        if bits&(1u64<<i)==0 {continue}
+                        cells+=1
+                        if model&(1u64<<i)!=0 {hit+=1}
+                        if i%3!=0 {frontier|=1u64<<(i-1)}
+                        if i%3!=2 {frontier|=1u64<<(i+1)}
+                        if i>=3 {frontier|=1u64<<(i-3)}
+                        if i<6 {frontier|=1u64<<(i+3)}
+                    }
+                }
+                assert cells>0 && (p.source_mm2-CONTACT_PITCH*cells.to_f64()).abs()<1e-9
+                assert (p.covered_mm2-CONTACT_PITCH*hit.to_f64()).abs()<1e-9
+                assert (p.missing_mm2-CONTACT_PITCH*(cells-hit).to_f64()).abs()<1e-9
+                let share=hit.to_f64()/cells.to_f64()
+                assert share+1e-9>=previous
+                previous=share
+                if hit<cells {assert (model&start)==0 && p.widest_missing_x_mm>=1.0}
+                else {assert p.widest_missing_x_mm==0.0}
+            }
+            assert left==0
+        }
+    }
+}
+
+test "source regions navigate the comb with native clicks and live inspection without changing its checked program" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/ContactComb.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let initial=live_summary(s)
+        let spool=s.d.spool.clone()
+        let r=s.d.stats.outline.contacts[0].clone()
+        assert r.source_regions==12 && r.region_details.len()==8 && r.missed_regions==0
+        let total=0.0f64
+        let covered=0.0f64
+        let previous=0.0f64
+        for i in 1..=12u64 {
+            let step=LiveAction{action:"contact-region",value:"1,$i",revision:s.revision}
+            assert desktop_action(mut s,step,true)? && !desktop_action(mut s,step,true)?
+            let .Some(p)=focused_region(s.d) else {assert false;return}
+            assert p.rank==i && focused_patch(s.d).is_none()
+            let page=std.json.Value.parse(inspect_live(s,1))?
+            assert page.get("focused_region")?.encode()==std.json.encode(p)
+            let share=p.covered_mm2/p.source_mm2
+            assert share>=previous && share<1.0 && p.widest_missing_x_mm>0.0
+            previous=share
+            total+=p.source_mm2
+            covered+=p.covered_mm2
+        }
+        assert (total-r.source_mm2).abs()<1e-6 && (covered-r.covered_mm2).abs()<1e-6
+        let rev=s.revision
+        for raw in ["1,13","2,1","1,0","1,4097","1,1,2"] {
+            assert !desktop_action(mut s,LiveAction{action:"contact-region",value:raw.clone(),revision:rev},true)?
+        }
+        assert s.revision==rev && s.d.camera.region_rank==12
+        let request=parse_live_step(std.json.Value.parse(r#"{"action":"contact-region","value":"1"}"#)?,rev)?
+        assert desktop_action(mut s,request,true)? && s.d.camera.region_rank==1
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1364,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("slicing-result").child("contact-report")
+            assert focus_coverage(mut s.d,1,false)
+            for i in 0..4u64 {
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if i==0 {root.child("source-contact-region-1")}
+                    else if i==3 {root.child("zoom-contact-map-1")}
+                    else {root.child("region-nav").child(if i==1 {"prev-contact-region-1,12"} else {"next-contact-region-1,1"})}
+                let .Some(first)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..160u64 {
+                    if scene.rect_of(id) is .Some(q) && q.y+q.h<height-55.0 {break}
+                    scene.input(mut s,.Wheel{x:first.x+5.0,y:height-170.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>width-380.0 && b.x+b.w<width && b.y>60.0 && b.y+b.h<height-40.0
+                scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+                scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                scene.invalidate()
+                if i==3 {assert focused_region(s.d).is_none();continue}
+                let .Some(p)=focused_region(s.d) else {assert false;return}
+                assert p.rank==(if i==1 {12u64} else {1u64})
+                let cam=camera_projection(s.d)
+                let point=screen_point(cam,p.at.x,p.at.y)
+                let frame=view_canvas(s.d,false)
+                assert point.x>0.0 && point.y>0.0 && point.x<1440.0 && point.y<1080.0
+                assert frame.pixels[point.y.round().to_u64()*1440+point.x.round().to_u64()]==0xff5876
+            }
+        }
+        assert focus_coverage(mut s.d,1,true,1) && focused_region(s.d).is_none()
+        let .Some(p)=focused_patch(s.d) else {assert false;return}
+        let .Some(g)=p.machine else {assert false;return}
+        let q=screen_point(camera_projection(s.d),g.nearest_plate_mm.x,g.nearest_plate_mm.y)
+        let frame=view_canvas(s.d,false)
+        assert frame.pixels[q.y.round().to_u64()*1440+q.x.round().to_u64()]==0xffba33
+        let last=live_summary(s)
+        assert initial.check_passed && last.check_passed && last.input_sha256==initial.input_sha256
+        assert last.content_revision==initial.content_revision && last.program_sha256==initial.program_sha256
+        assert std.bytes.eq(s.d.spool.view_of(),spool.view_of()) && s.d.undo.is_empty()
+    }
+}

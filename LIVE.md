@@ -458,7 +458,13 @@ For the [bed paths](README.md#inspect-brim-support-and-skirt) view, read `outlin
 
 Send `contact-role` with `"1,all"` to fit all these paths on part 1, then inspect again and use `"1,skirt"` if the skirt row exists. Check `contact_part` and `contact_role` in live inspection. Absent roles and stale commands leave the view unchanged. Use `contact-map` to restore the model comparison. Outside the bed paths view `contact_role` is empty.
 
+For a complete row, `source_regions` counts connected areas of the original section and `missed_regions` counts those with zero model overlap. Read `region_details` for up to eight, ordered by increasing covered fraction with ties in scan order. Each has `rank`, `source_mm2`, `covered_mm2`, `missing_mm2`, `bounds`, `widest_missing_x_mm` and `at`. The point is on a sampled row, in the middle of the widest horizontal gap when one exists. Divide covered area by source area to get the fraction. Horizontal span depends on orientation. It does not measure minimum printable width.
+
+Send `contact-region` with value `"1"` to visit the least covered region of part 1, then `"1,2"` for its second region. Check `focused_region` in the next inspection. It is null outside that view. Reinspect before each edit and use ranks through `navigable_regions` (at most 4096). When there are more regions, totals include all of them. `contact-map` restores the part. `contact-patch` addresses a separate ranking of deposited footprints.
+
 Read `patch_details` for the first eight footprints in order of increasing area. Exact ties follow the first sampled row and then X. Each has a one-based `rank`, an `at` point on a model interval, `bounds`, `area_mm2`, `covered_mm2`, `excess_mm2` and `cutter_gap_mm`. The gap uses sampled strips and the 18 × 28 mm Prepare exclusion, without nozzle offsets or adhesion paths. A zero gap includes contact and overlap. Full totals include all patches even when the compact list ends.
+
+On an X1C, each model patch also includes `machine.cutter_gap_mm`, signed `machine.edge_gap_mm` and `machine.nearest_plate_mm`. The first two use the same shift as Bed paths. The nearest strip corner is reported in plate coordinates. A negative edge gap indicates nominal bead overrun. The machine record is null outside the X1C workflow. These estimates exclude nozzle travel and auxiliary paths.
 
 To inspect rank 9 on part 1 of [ContactComb.obj](examples/ContactComb.obj), send `contact-patch` with value `"1,9"`. Read `focused_patch` from the next live inspection. It is null outside patch focus. Ranks run through `navigable_patches` (up to 4096 per part). Fetch them again after slicing. A rank only identifies a footprint in that slice.
 

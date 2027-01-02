@@ -2,6 +2,8 @@ namespace everyday_acceptance
 
 @derive(std.Json)
 struct ContactSample {
+    source_regions:u64=0,missed_regions:u64=0,uncovered_x_mm:Vec<f64>=[]
+    machine_edge_gap_mm:f64=1e9,machine_cutter_gap_mm:f64=1e9
     part:u64,pitch_mm:f64,source_mm2:f64,model_mm2:f64,covered_mm2:f64,missing_mm2:f64,excess_mm2:f64
     patches:u64,smallest_mm2:f64,smallest_x_mm:f64,smallest_y_mm:f64
 }
@@ -35,6 +37,38 @@ fn sampled_contacts(v:std.json.Value,assembly:bool) -> Vec<ContactSample> {
                 s.smallest_mm2<40.0 || s.smallest_mm2>48.0 || s.smallest_mm2*2.0>s.model_mm2+1e-6 ||
                 x<10.0 || x>16.0 || (s.smallest_y_mm-128.0).abs()>4.0 {return []}
         }
+        let regions=field(r,"region_details")
+        s.source_regions=count(r,"source_regions")
+        s.missed_regions=count(r,"missed_regions")
+        if !regions.is_array() || regions.len()!=s.source_regions || s.source_regions!=count(r,"navigable_regions") ||
+            s.source_regions!=(if assembly {1u64} else {4u64}) || s.missed_regions!=(if assembly {0u64} else {2u64}) {return []}
+        let share=0.0f64
+        let source=0.0f64
+        let hit=0.0f64
+        let missing=0.0f64
+        for j in 0..regions.len() {
+            let row=regions.at(j) ?? .Null
+            let a=measure(row,"source_mm2")
+            let c=measure(row,"covered_mm2")
+            let lost=measure(row,"missing_mm2")
+            let x=measure(field(row,"at"),"x")
+            let y=measure(field(row,"at"),"y")
+            let b=field(row,"bounds")
+            let width=measure(row,"widest_missing_x_mm")
+            if count(row,"rank")!=j+1 || a<=0.0 || c<0.0 || lost<=0.0 || width<=0.0 ||
+                (c+lost-a).abs()>1e-6 || c/a<share || x-width*0.5<measure(b,"xmin")-1e-6 ||
+                x+width*0.5>measure(b,"xmax")+1e-6 || y<measure(b,"ymin") || y>measure(b,"ymax") {return []}
+            if !assembly && j<2 {
+                if c!=0.0 || (a-1.6).abs()>1e-6 || (width-0.2).abs()>1e-6 ||
+                    (x-(123.0+10.0*j.to_f64())).abs()>1e-6 || (y-128.0).abs()>4.0 {return []}
+                s.uncovered_x_mm.push(x)
+            } else if (a-(if assembly {240.0f64} else {48.0})).abs()>1e-6 || c<=0.0 {return []}
+            source+=a
+            hit+=c
+            missing+=lost
+            share=c/a
+        }
+        if (source-s.source_mm2).abs()>1e-6 || (hit-s.covered_mm2).abs()>1e-6 || (missing-s.missing_mm2).abs()>1e-6 {return []}
         let patches=field(r,"patch_details")
         if !patches.is_array() || patches.len()!=s.patches || count(r,"navigable_patches")!=s.patches {return []}
         let area=0.0f64
@@ -59,6 +93,17 @@ fn sampled_contacts(v:std.json.Value,assembly:bool) -> Vec<ContactSample> {
                 gap+1e-6<(dx*dx+dy*dy).sqrt() || gap>((x-18.0)*(x-18.0)+(y-28.0)*(y-28.0)).sqrt()+1e-6 {return []}
             if j==0 && (a!=s.smallest_mm2 || x!=s.smallest_x_mm || y!=s.smallest_y_mm) {return []}
             if j==1 && ((x-last_x).abs()-26.0).abs()>1e-6 {return []}
+            let machine=field(p,"machine")
+            let nearest=field(machine,"nearest_plate_mm")
+            let nx=measure(nearest,"x")
+            let ny=measure(nearest,"y")
+            let edge=(measure(box,"xmin")-4.0).min(250.0-measure(box,"xmax")).min(measure(box,"ymin")-22.0).min(249.0-measure(box,"ymax"))
+            let shifted=((nx-18.0)*(nx-18.0)+(ny-2.0-28.0)*(ny-2.0-28.0)).sqrt()
+            if nx<measure(box,"xmin") || nx>measure(box,"xmax") || ny<measure(box,"ymin") || ny>measure(box,"ymax") ||
+                (measure(machine,"cutter_gap_mm")-shifted).abs()>1e-6 || (measure(machine,"edge_gap_mm")-edge).abs()>1e-6 ||
+                shifted>=gap || gap-shifted>2.000001 {return []}
+            s.machine_edge_gap_mm=s.machine_edge_gap_mm.min(edge)
+            s.machine_cutter_gap_mm=s.machine_cutter_gap_mm.min(shifted)
             previous=a
             last_x=x
             area+=a
@@ -66,6 +111,9 @@ fn sampled_contacts(v:std.json.Value,assembly:bool) -> Vec<ContactSample> {
             outside+=e
         }
         if (area-s.model_mm2).abs()>1e-6 || (covered-s.covered_mm2).abs()>1e-6 || (outside-s.excess_mm2).abs()>1e-6 {return []}
+        let model=field(field(r,"bed_paths"),"roles").at(0) ?? .Null
+        if text(model,"role")!="model" || (measure(model,"machine_edge_gap_mm")-s.machine_edge_gap_mm).abs()>1e-6 ||
+            (measure(model,"machine_cutter_gap_mm")-s.machine_cutter_gap_mm).abs()>1e-6 {return []}
         samples.push(move s)
     }
     move samples
@@ -97,13 +145,13 @@ fn native_contacts(peer:NativePeer,base:std.json.Value,mut outcome:Case) -> bool
     let expected=std.json.encode(outcome.contacts)
     let assembly=outcome.contacts.len()==3
     let current=base.clone()
-    let actions=if assembly {["contact-map","contact-patch","contact-map","contact-map","contact-map","contact","layer"]}
-        else {["contact-map","contact-patch","contact-patch","contact-patch","contact","contact-map","layer"]}
-    let values=if assembly {["2","2,1","2","3","1","","2"]} else {["1","1","1,2","1,1","","1","2"]}
+    let actions:Vec<str>=if assembly {["contact-map","contact-region","contact-patch","contact-map","contact-map","contact-map","contact","layer"]}
+        else {["contact-map","contact-region","contact-region","contact-region","contact-region","contact-patch","contact-patch","contact-patch","contact","contact-map","layer"]}
+    let values:Vec<str>=if assembly {["2","2,1","2,1","2","3","1","","2"]} else {["1","1","1,2","1,3","1,4","1","1,2","1,1","","1","2"]}
     for i in 0..actions.len() {
         let op=actions[i]
         let value=values[i]
-        let part=if op=="contact-patch" {if assembly {2u64} else {1u64}}
+        let part=if op=="contact-patch" || op=="contact-region" {if assembly {2u64} else {1u64}}
             else if op=="contact-map" {std.num.parse_u64(value) ?? 0} else {0u64}
         let layer=if op=="layer" {2u64} else {1u64}
         outcome.reason="First-layer evidence, focus or checked state changed unexpectedly after $op $value."
@@ -113,20 +161,24 @@ fn native_contacts(peer:NativePeer,base:std.json.Value,mut outcome:Case) -> bool
         if !yes(page,"ok") || !same_review(base,field(page,"state"),count(next,"revision"),layer,0) ||
             field(page,"contact_part").as_u64()!=.Some(part) || field(page,"contact_patch").as_bool()!=.Some(op=="contact-patch") ||
             std.json.encode(sampled_contacts(page,assembly))!=expected {return false}
-        if op=="contact-patch" {
-            let rank=if value=="1,2" {2u64} else {1u64}
+        if op!="contact-region" && !field(page,"focused_region").is_null() {return false}
+        if op!="contact-patch" && !field(page,"focused_patch").is_null() {return false}
+        if op=="contact-patch" || op=="contact-region" {
+            let source=op=="contact-region"
+            let focus=if source {"focused_region"} else {"focused_patch"}
+            let rank=if value=="1,2" {2u64} else if value=="1,3" {3u64} else if value=="1,4" {4u64} else {1u64}
             let r=field(field(page,"outline"),"contacts").at(part-1) ?? .Null
-            let target=field(r,"patch_details").at(rank-1) ?? .Null
-            let selected=field(page,"focused_patch")
+            let target=field(r,if source {"region_details"} else {"patch_details"}).at(rank-1) ?? .Null
+            let selected=field(page,focus)
             if count(selected,"rank")!=rank || selected.encode()!=target.encode() {return false}
-            outcome.reason="A stale or out-of-range patch selection changed the checked preview."
-            let stale=edit(peer,current,"contact-patch",value)
-            let invalid=edit(peer,next,"contact-patch",if assembly {"2,2"} else {"1,3"})
+            outcome.reason="A stale or out-of-range $op selection changed the checked preview."
+            let stale=edit(peer,current,op,value)
+            let invalid=edit(peer,next,op,if assembly {"2,2"} else if source {"1,5"} else {"1,3"})
             if field(stale,"ok").as_bool()!=.Some(false) || field(invalid,"ok").as_bool()!=.Some(false) {return false}
             let after=edit(peer,next,"inspect","1")
-            if !yes(after,"ok") || field(after,"focused_patch").encode()!=target.encode() ||
+            if !yes(after,"ok") || field(after,focus).encode()!=target.encode() ||
                 !same_review(base,field(after,"state"),count(next,"revision"),layer,0) {return false}
-        } else if !field(page,"focused_patch").is_null() {return false}
+        }
         if i==0 {
             outcome.reason="An invalid contact map request was accepted or changed the selected part."
             let invalid=edit(peer,next,"contact-map",if assembly {"4"} else {"2"})
