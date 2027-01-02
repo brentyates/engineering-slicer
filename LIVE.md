@@ -36,7 +36,16 @@ build/engineering-slicer live find orientation
 
 ## Respect the feature guide and Device
 
-When `state.feature_guide` is true, status and inspect remain available. Wait for the user to return to the workspace and read the target and revision again. Saving a checked archive and verifying a transferred copy are local window actions. The live interface cannot send a job or change printer settings.
+Search the same labels as **⌘F** with `feature-search`. Read status first and verify the document. For example, run the following with its current revision and target.
+
+```sh
+build/engineering-slicer live feature-search "wall loops" "$revision" "$target"
+build/engineering-slicer live feature-search "multiply" "$revision" "$target"
+```
+
+With `slicer_live`, send the same action, the search text in `value` and both identifiers. Use a nonblank query up to 96 UTF-8 bytes. The result includes `target`, `revision` and a ranked `results` array. Each match gives the desktop `area`, `name`, `detail`, coverage `status`, local `button` label and any `blocked` reason. A supported tool can still require an unlocked object or Prepare mode. A missing feature has no button. An empty array means there was no guide match.
+
+The lookup leaves the local search, selection and plate unchanged. For actions and argument syntax, use `slicer_find_commands` or `live find`. When `state.feature_guide` is true, status, inspect and feature search remain available. Wait for the user to return to the workspace and read the target and revision again. Saving a checked archive and verifying a transferred copy are local window actions. The live interface cannot send a job or change printer settings.
 
 The active project's `handoff` record in live inspect shows the archive identity and hashes checked during project replay. An open Device file is local to the person using the window. Its path, name and pixels are excluded from live inspection. To check an archive independently, call offline MCP `inspect` with `{"model":"plate.gcode.3mf","handoff":true}` under the authorized root. Read `handoff.checked` and `x1c_audit.program_sha256`. This operation does not confer an export approval.
 

@@ -1,0 +1,241 @@
+namespace engineering_slicer
+
+test "guide search moves a visible selection across pages and opens Multiply by keyboard" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let size=if width==1120.0 {6u64} else {8u64}
+            let s=repeat_fixture("examples/PanelStrip.obj")?
+            let before=input_identity(s.d)
+            let scene=ui.Scene.open<WindowAction>(9383,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            scene.input(mut s,.Key{key:.Char{ch:'f'},mods:ui.Mods{cmd:true}})
+            assert s.events.len()==1 && s.events[0].action=="feature-guide"
+            let open=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,open)
+            let root=ui.Id.root().child("guide")
+            for i in 0..size+2 {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                focus_guide(mut s,mut scene)
+                assert !s.guide.focus && s.guide.selected==i
+                let rows=root.child("rows-${i/size}")
+                let .Some(panel)=scene.rect_of(rows) else {assert false;return}
+                let .Some(r)=scene.rect_of(rows.child("entry-$i")) else {assert false;return}
+                assert r.x>=0.0 && r.x+r.w<=width && r.y>=panel.y && r.y+r.h<=panel.y+panel.h && r.y+r.h<=height
+                scene.input(mut s,.Key{key:.Down,mods:ui.Mods{}})
+                assert s.events.len()==1 && s.events[0].action=="guide-down"
+                let next=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,next)
+            }
+            scene.input(mut s,.Key{key:.Up,mods:ui.Mods{}})
+            assert s.events.len()==1 && s.events[0].action=="guide-prev"
+            let up=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,up)
+            assert s.guide.selected==size+1
+            let letters:Vec<u32>=['m','u','l','t','i','p','l','y']
+            for ch in letters {
+                scene.input(mut s,.Key{key:.Char{ch}})
+                assert s.events.len()==1 && s.events[0].action=="guide-query"
+                let input=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,input)
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            assert s.guide.query=="multiply" && s.guide.selected==0
+            scene.input(mut s,.Key{key:.Enter,mods:ui.Mods{}})
+            assert s.events.len()==1 && s.events[0].action=="guide-enter"
+            let pick=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,pick)
+            assert s.multiply.open && !s.guide.open && s.d.undo.is_empty() && input_identity(s.d)==before
+            std.sys.Stdio.eprintln("Feature guide · width $width · ${size} rows · Multiply from keyboard")
+        }
+    }
+}
+
+test "guide search routes familiar tools to their native editors without applying edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let opened=0u64
+        for query in ["move","rotate","scale","measure","mirror","cut","lay on face","rename object","edit object settings","height range modifier","arrange copies in grid","wall loops","align and distribute"] {
+            let s=repeat_fixture("examples/Post.obj","2")?
+            if query=="align and distribute" {assert move_fixture(mut s,"select-parts","1,2")?}
+            let before=input_identity(s.d)
+            window_command(mut s,LiveAction{action:"feature-guide"})
+            window_command(mut s,LiveAction{action:"guide-query",value:query.clone()})
+            let rows=guide_results(s)
+            assert !rows.is_empty() && process_search_words(rows[0].name)==query && rows[0].blocked.is_empty()
+            window_command(mut s,LiveAction{action:"guide-enter"})
+            let shown=match query {
+                "move"=>s.place_mode
+                "rotate"=>s.turn.pending
+                "scale"=>s.transform.pending
+                "measure"=>s.measurement.is_some()
+                "mirror"=>s.mirror.pending
+                "cut"=>s.cut_form.pending
+                "lay on face"=>s.faces.part>0
+                "rename object"=>s.name_pending
+                "edit object settings"=>s.draft.pending
+                "height range modifier"=>s.draft.modifier
+                "arrange copies in grid"=>s.grid.pending
+                "wall loops"=>s.reveal_key=="walls" && s.process_tab==1
+                "align and distribute"=>s.align.pending
+                _=>false
+            }
+            if !shown {std.sys.Stdio.eprintln("Could not open $query · ${s.notice}")}
+            assert shown && !s.guide.open && !s.dirty && s.d.undo.is_empty() && before==input_identity(s.d)
+            opened+=1
+        }
+        std.sys.Stdio.eprintln("Feature guide · $opened direct destinations · no plate edits")
+    }
+}
+
+test "guide search protects empty locked and unsupported results and ignores stale choices" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let blank=blank_test_plate()?
+        window_command(mut blank,LiveAction{action:"feature-guide"})
+        window_command(mut blank,LiveAction{action:"guide-query",value:"move"})
+        assert guide_results(blank)[0].blocked.contains("model")
+        window_command(mut blank,LiveAction{action:"guide-enter"})
+        assert blank.guide.open && !blank.place_mode && empty_plate(blank)
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"object-lock","on:1")?
+        let before=input_identity(s.d)
+        let rev=s.revision
+        window_command(mut s,LiveAction{action:"feature-guide"})
+        for term in ["rotate","measure","align","tree support","layers and moves","XYZnothing"] {
+            window_command(mut s,LiveAction{action:"guide-query",value:term.clone()})
+            let rows=guide_results(s)
+            if term=="measure" {
+                assert rows[0].blocked.is_empty()
+                window_command(mut s,LiveAction{action:"guide-go",value:"tool/remove"})
+                continue
+            }
+            if term=="rotate" {assert rows[0].blocked.contains("Unlock")}
+            if term=="align" {assert rows[0].blocked.contains("two objects")}
+            if term=="tree support" {assert rows.len()==1 && rows[0].status=="Missing"}
+            if term=="XYZnothing" {assert rows.is_empty()}
+            window_command(mut s,LiveAction{action:"guide-enter"})
+            window_command(mut s,LiveAction{action:"guide-go",value:"tool/edit-rotation"})
+            assert s.guide.open && !s.d.preview && !slice_active(s) && !document_draft(s)
+        }
+        assert input_identity(s.d)==before && s.revision==rev
+    }
+}
+
+test "guide search live lookup respects pause and does not adopt private local search text" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=repeat_fixture("examples/Post.obj")?
+        window_command(mut s,LiveAction{action:"feature-guide"})
+        window_command(mut s,LiveAction{action:"guide-query",value:"private text"})
+        let request=std.json.Value.parse(r#"{"action":"feature-search","value":"wall loops"}"#)?
+        let a=parse_live_step(request,s.revision)?
+        assert !live_ok(feature_reply(s,a))
+        a.target=live_target(s)
+        assert live_read_only(a.action) && live_refusal(s,a).is_empty()
+        let raw=feature_reply(s,a)
+        assert live_ok(raw) && !raw.contains("private text") && s.guide.query=="private text"
+        let list=std.json.decode<FeatureSearch>(raw)?
+        assert list.results[0].name=="Wall loops" && list.results[0].button=="Show" && list.results[0].detail.contains("Strength")
+        assert list.revision==s.revision && list.target==live_target(s) && s.guide.open && s.d.undo.is_empty()
+        assert find_live("feature-search").contains("feature-search")
+        a.revision+=1
+        assert !live_refusal(s,a).is_empty()
+        a.revision=s.revision
+        s.connected=false
+        assert live_refusal(s,a).contains("paused")
+    }
+}
+
+test "guide search reaches the blocked nozzle path and leaves the export hold in place" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=rear_coupons()?
+        assert queue_slice(mut s,false) && finish_test_trial(mut s)
+        let before=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"feature-guide"})
+        window_command(mut s,LiveAction{action:"guide-query",value:"closest lift"})
+        assert guide_results(s)[0].blocked.contains("blocked move")
+        window_command(mut s,LiveAction{action:"guide-enter"})
+        assert s.guide.open
+        window_command(mut s,LiveAction{action:"guide-query",value:"nozzle path"})
+        window_command(mut s,LiveAction{action:"guide-enter"})
+        assert !s.guide.open && nozzle_focus(s)=="nearest" && s.d.current==39
+        assert !s.d.project_check.checked_export_available && s.d.stats.x1c_motion.nozzle.blocked
+        assert input_identity(s.d)==before
+        std.sys.Stdio.eprintln("Feature guide · blocked lift · L40 · checked export unavailable")
+    }
+}
+
+test "guide search shows why a tool is unavailable and keeps Device review reachable" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"object-lock","on:1")?
+        let scene=ui.Scene.open<WindowAction>(9384,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let root=ui.Id.root().child("guide")
+        window_command(mut s,LiveAction{action:"feature-guide"})
+        window_command(mut s,LiveAction{action:"guide-query",value:"rotate"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let entry=root.child("rows-0").child("entry-0").child("go")
+        let .Some(why)=scene.rect_of(entry.child("-guide-select-0")) else {assert false;return}
+        assert scene.rect_of(entry.child("-guide-go-tool/edit-rotation")).is_none()
+        scene.input(mut s,.Down{x:why.x+5.0,y:why.y+5.0})
+        scene.input(mut s,.Up{x:why.x+5.0,y:why.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="guide-select"
+        let a=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,a)
+        assert guide_results(s)[s.guide.selected].blocked.contains("Unlock")
+        window_command(mut s,LiveAction{action:"guide-close"})
+        slice_for_review(mut s.d)?
+        s.hide_results=true
+        window_command(mut s,LiveAction{action:"device-guide"})
+        assert s.guide.section=="Handoff"
+        window_command(mut s,LiveAction{action:"guide-go",value:"preview"})
+        assert !s.guide.open && !s.hide_results && s.d.preview
+    }
+}
+
+test "guide search lays out every feature and setting on compact and wide windows" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let size=if width==1120.0 {6u64} else {8u64}
+            let scene=ui.Scene.open<WindowAction>(9385,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let s=repeat_fixture("examples/Post.obj")?
+            window_command(mut s,LiveAction{action:"feature-guide"})
+            let rows=guide_results(s)
+            assert rows.len()>100
+            let root=ui.Id.root().child("guide")
+            let count=0u64
+            for i in 0..rows.len() {
+                if i%size==0 {
+                    window_command(mut s,LiveAction{action:"guide-page",value:"$i"})
+                    scene.invalidate()
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let id=root.child("rows-${i/size}").child("entry-$i")
+                let .Some(row)=scene.rect_of(id) else {assert false;return}
+                let .Some(detail)=scene.rect_of(id.child("content").child("detail")) else {assert false;return}
+                let .Some(label)=scene.rect_of(id.child("status").child("label")) else {assert false;return}
+                if detail.x+detail.w>label.x {std.sys.Stdio.eprintln("Wide guide detail · ${rows[i].name}")}
+                assert row.y>0.0 && row.y+row.h<=height && detail.x>=0.0 && detail.x+detail.w<=label.x && label.x+label.w<=width
+                count+=1
+            }
+            std.sys.Stdio.eprintln("Feature guide · width $width · $count entries checked")
+        }
+    }
+}

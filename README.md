@@ -38,7 +38,12 @@ If a required row is missing or changed, point the app at the matching Bambu Stu
 
 In **Prepare**, start at the top left with Printer, Plate type and Project Filaments. Click the numbered swatch to change the display color. Open **Process → Global → Presets** for the process picker or **Objects** for individual parts. Above the bed, M moves, R rotates, S scales, F picks a face and U measures. **Support setup** opens the Support tab. With support enabled, the toolbar offers painting.
 
-Use **Feature guide** or **⌘F** to search for Studio terms. Try “tree”, “AMS” or “wall loops”. Filter by location and **Available**, **Partial** or **Missing**. **Show** opens a setting. **Slice plate** explicitly starts a slice when a Preview is needed. Escape returns to your workspace. The guide holds live edits until you close it. Finish any draft or active tool first.
+Press **⌘F** or choose **Feature guide** to search for Studio terms. Use **↑** and **↓** to move through results, including across pages. **Return** opens the selected tool or shows its setting. **Esc** closes the guide. While the guide is open, AI edits are on hold.
+
+- Search for **wall loops** to see the current global value. Press Return to go straight to Strength. Exact names come first.
+- Search for **Multiply** to open the copy planner. You can preview a layout before adding anything. **Rotate**, **Measure**, **Mirror**, **Cut** and **Lay on face** also open their tools directly.
+- Filter by area or **Available**, **Partial** and **Missing** to see what the app supports. Try **tree support** or **AMS**. If an existing tool is unavailable for this selection, choose **Why?** or highlight the result to see what it needs.
+- In Preview, search for **nozzle path** to inspect a blocked move or the nearest limit. Starting a slice or returning to Prepare from the search field requires the labeled button.
 
 In **Preview**, open the **Color scheme** selector in **Slicing Result**. The legend counts visible moves by type on the active layer. Use the two handles on the right for layers and the bottom slider for moves. [Everyday coverage](FAMILIARITY.md) lists the tested limits.
 

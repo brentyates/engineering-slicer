@@ -4,13 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 377 coverage
+## Build 378 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
-| Feature guide (⌘F) | Find settings and tools by location or availability. Search “support” to compare enabled settings, limited painting and missing tree supports. | The guide describes common desktop tasks and available process fields | Full Studio inventory and profile translation |
+| [Feature guide (⌘F)](README.md#find-familiar-controls) | Filter by area or status. ↑ and ↓ select across pages. Return opens tools or settings. **Why?** explains a blocked tool. | [Headless checks](guide_search_checks.blood) cover 121 entries on the sample plate at both sizes. The live lookup shares results and current settings. | Full Studio inventory, profile translation, VoiceOver and hardware keyboard testing |
 | Device | Current plate, Slice, Check, Export, embedded thumbnail, [saved-file preview](archive_panel.blood) with a layer rail, move slider, line types, motion overlays and command readout, [Recover project](README.md#recover-an-editable-plate-from-a-sliced-file) and Save review, program comparison and whole-file verification of a local copy | Single-layer top view for our checked single-spool files. Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
 | Prepare and file controls | [New and empty bed](README.md#start-with-an-empty-plate), background Open, [Recent and Paste from Finder](README.md#open-recent-files-and-paste-from-finder), Add and Replace, Cancel import, [Save and Save As](README.md#save-the-current-project), overwrite, [save before switching or closing](README.md#save-before-switching-projects), undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Finder double-click and dropping files from Finder |
 | Process → Objects → [Check mesh](README.md#check-an-object-on-the-plate) | Right-click or use the button next to Split. Review crossing pairs, cavity depth and signed volumes. [Fix winding](README.md#fix-reversed-faces) on one object and undo it. | One loaded resource at a time, before placement. Bounded checks on closed surfaces. | Fill holes, resolve overlaps and check separate placed objects together |
@@ -297,6 +297,13 @@ Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio
 Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.
 
 Build 262 exercised the [import report](README.md#review-a-studio-import) in the native 1440 × 900 pt Mac window using simulated clicks. One 12-plate source had five conflicting volumes across plates 7 and 8. Plate 7 offered no conversion. Plate 9 opened separately with one item from slot 4, now in PLA slot 1. The native check and independent CLI conversion agreed on all 50 layers' program bytes and the warning about four skipped wall loops starting at layer 40. Cancel on a separate file with paint, a modifier and a disabled item preserved the original input. [Headless checks](studio_report_checks.blood) cover compact and wide layouts. Human review and actual mouse and trackpad use remain open.
+
+## Find a tool from the keyboard
+
+1. Open a post in Prepare. Press **⌘F**, type **wall loops** and press Return. Expect Strength to reveal the global wall count.
+2. Search for **tree support**. Check that it reads **Missing** and pressing Return leaves the guide open. Clear the search. Move down past the last visible result, then back up. The highlighted entry should stay visible.
+3. Lock the post in Objects. Search for **rotate** and check the unlock guidance. Try **multiply** with the same selection. Preview a copy, then cancel. Confirm that no copies or Undo entries were added.
+4. After slicing, search for **closest lift**. Check the highlighted layer and margin. If a path was rejected, use **nozzle path** to inspect the blocked move instead.
 
 ## Fit copies by turning a panel
 
