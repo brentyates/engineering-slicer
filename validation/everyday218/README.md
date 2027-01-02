@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 384 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 385 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v132`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-seven fixture cases. With `--headless`, thirty-seven additional cases run for a total of 105.
+The runner reports one JSON record with corpus version `everyday218/v133`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-eight fixture cases. With `--headless`, thirty-seven additional cases run for a total of 106.
 
 | Case | Pass condition |
 |---|---|
+| [Outer brims with support](brim_support.blood) | Case 106 checks three mixed plate archives, computes support clearance from deposited segments, and rechecks after a live edit and Undo. |
 | [First-layer footprint changes](trial_bed.blood) | Case 105 checks the ledge in both directions, counts first-layer support deposits in each archive, and switches between overlays with `--headless`. |
 | [First changed path](process_path.blood) | Case 104 checks the first changed deposit against two archives and tests the live overlay, apply and undo with `--headless`. |
 | [Nested skirt and outer brim](nested_adhesion.blood) | Case 103 checks an 11.4 mm model gap, identical CLI and MCP projects, checked export and first-layer extrusions on both elbows. |
@@ -102,6 +103,17 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Check outer brims with support
+
+Inspect `cases[105].brim_support` in the [headless report](brim_support.blood). Reproduce the original trial and the supported plate with a skirt.
+
+```sh
+build/engineering-slicer plan examples/ledge.obj --add examples/Post.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --brim-type outer_only --brim-width 2 --brim-object-gap 0.1 --skirts 0 --skirt-distance 2 --compare-process supports=on
+build/engineering-slicer plan examples/ledge.obj --add examples/Post.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --brim-type outer_only --brim-width 2 --brim-object-gap 0.1 --skirts 1 --skirt-distance 2 --support --measure-paths true
+```
+
+The runner checks the brim-only plate and both supported plates. MCP and CLI must save identical editable projects with the skirt. Read each first layer back from its printer archive. The ledge has 90 brim and 22 support deposits with support enabled. The post retains 106 brim deposits. The skirt adds 12 segments. For these straight 0.50 mm beads, check every pair for crossings and subtract both bead radii from the closest centerline distance. Expect at least 0.10 mm between brim and support, and approximately 2 mm between skirt and support. With `--headless`, enable support in one edit, inspect the brim and support separately and verify the original program after Undo.
 
 ## Compare first-layer footprints
 
@@ -1230,7 +1242,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 105 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 106 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

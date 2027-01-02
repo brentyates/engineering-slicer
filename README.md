@@ -814,7 +814,15 @@ In **Preview → Slicing Result → Coverage**, choose **Bed paths**. The map fi
 
 On an isolated role, the crosshair marks the point on the sampled strips nearest the X1C cutter zone. **Machine gaps** uses the exporter's 2 mm Y shift. **Cutter** measures the distance to the 18 × 28 mm machine corner. Zero includes overlap. **Edge** is the smallest signed margin to X 4–250 or Y 20–247 mm in machine coordinates. A negative margin means part of the planned bead footprint crosses the boundary. These estimates exclude travel, startup lines and command rounding. Use **Check project** to inspect the program.
 
-Try [the skirted rail](validation/everyday218/README.md#compare-first-layer-speeds) to compare model and brim, or [the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to isolate support. The normal outer brim setting requires a single convex outline without supports. A missing role means that object has no measured paths of that type. If the additional paths exceed the measurement budget, the role breakdown is unavailable and the model map stays separate.
+Try [the skirted rail](validation/everyday218/README.md#compare-first-layer-speeds) to compare model and brim, or [the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to isolate support. On SuperTack you can also [combine an outer brim with standard support](#use-an-outer-brim-with-support). A missing role means that object has no measured paths of that type. If the additional paths exceed the measurement budget, the role breakdown is unavailable and the model map stays separate.
+
+### Use an outer brim with support
+
+For a single-spool X1C plate with the 0.4 mm nozzle, Generic PLA and SuperTack, choose **Support → Enable support** and **Others → Bed adhesion → Outer**. You can turn these on in either order. Start with a 2 mm brim and 0.10 mm object gap on the [ledge](examples/ledge.obj). A skirt can surround the model and the support base together.
+
+**Slice plate** and inspect layer 1 under **Preview → Slicing Result → Coverage → Bed paths**. Select **All paths**, **Brim** or **Support**. When the support base interrupts a brim, the plate total tells you how many millimetres of brim path were removed. Use [Show footprint](#compare-first-layer-footprints) in a process trial to see the added and removed areas before applying the change.
+
+The slicer gives the support base priority. It removes short, disconnected brim fragments and keeps the full brim where no support prints on the bed. A trimmed brim can have several open runs. If the outer outline cannot be formed, the brim disappears entirely or the clearance check fails, slicing stops. Inspect the base and adjust orientation, spacing or adhesion. [Case 106](validation/everyday218/README.md#check-outer-brims-with-support) covers a ledge and a post. Complex bases with multiple islands, supported contour nesting and physical adhesion still need work.
 
 The [public example](validation/everyday218/README.md) builds a two-plate fixture. Omit the output option for an inspection without saving.
 

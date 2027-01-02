@@ -1,0 +1,101 @@
+namespace engineering_slicer
+
+test "support brim clips both crossings, preserves direction and discards isolated stubs" {
+    let square:Vec<i64>=[4,45000,48000,55000,48000,55000,52000,45000,52000]
+    let mask=gyroid_mask(square)
+    let line=Stroke{kind:.Brim,a:XY{x:40.0,y:50.0},b:XY{x:60.0,y:50.0},seam:true}
+    let lines=Vec.new<Stroke>()
+    trim_outer_brim(mut lines,[line],mask,0.5)
+    assert lines.len()==2 && lines[0].seam && lines[1].seam
+    assert lines[0].a.x==line.a.x && lines[0].a.y==line.a.y && lines[0].b.x==45.0 && lines[1].a.x==55.0 && lines[1].b.x==line.b.x && lines[1].b.y==line.b.y
+    lines.clear()
+    line.a.x=55.2
+    line.b.x=40.0
+    trim_outer_brim(mut lines,[line],mask,0.5)
+    assert lines.len()==1 && lines[0].seam && lines[0].a.x==45.0 && lines[0].b.x==40.0
+    lines.clear()
+    line.a.x=50.0
+    line.b.x=46.0
+    trim_outer_brim(mut lines,[line],mask,0.5)
+    assert lines.is_empty()
+}
+
+test "support brim rejects missing contact, arc and line crossings, near end caps and a crossed skirt" {
+    provide {std.sys.Host} {
+        let job=studio_geometry_job("brim.obj")?
+        job.first_width=0.5
+        let edge=Stroke{kind:.Brim,a:XY{x:45.0,y:50.0},b:XY{x:55.0,y:50.0},seam:true}
+        let first=Section{paths:[],valid:true,index:0,brim:[edge]}
+        let sections:Vec<Vec<Section>>=[[move first]]
+        let base=Stroke{kind:.Support,a:XY{x:50.0,y:52.0},b:XY{x:50.0,y:55.0}}
+        let layer=PlateLayer{objects:[Layer{part:0,lines:[edge,base],arcs:[],angle:0.0,lost:false}]}
+        assert verify_support_brim(layer,sections,job)?.checked
+        layer.objects[0].lines[1].a.y=49.0
+        let crossing:Option<SupportBrim>=try verify_support_brim(layer,sections,job)
+        assert crossing.is_none()
+        layer.objects[0].lines[1].a.y=50.49
+        let cap:Option<SupportBrim>=try verify_support_brim(layer,sections,job)
+        assert cap.is_none()
+        layer.objects[0].lines[1]=Stroke{kind:.Support,a:XY{x:52.0,y:52.0},b:XY{x:52.0,y:52.0},arc:1}
+        layer.objects[0].arcs.push(Bend{offset:XY{x: -2.0,y:0.0},radius:2.0,sweep:2.0*std.f64.PI,error_mm:0.0,segments:48})
+        let arc:Option<SupportBrim>=try verify_support_brim(layer,sections,job)
+        assert arc.is_none()
+        layer.objects[0].lines[1]=base
+        layer.objects[0].lines.push(Stroke{kind:.Skirt,a:XY{x:40.0,y:53.0},b:XY{x:60.0,y:53.0}})
+        let skirt:Option<SupportBrim>=try verify_support_brim(layer,sections,job)
+        assert skirt.is_none()
+        layer.objects[0].lines=[base]
+        let empty:Option<SupportBrim>=try verify_support_brim(layer,sections,job)
+        assert empty.is_none()
+    }
+}
+
+test "support brim button in Others preserves supports and a checked ledge through undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for width in [1120.0f32,1440.0] {
+            let s=repeat_fixture("examples/ledge.obj")?
+            assert set_adhesion(mut s.d,"brim=none,width=2,supports=on,skirts=1,distance=2")?
+            let before=input_identity(s.d)
+            let depth=s.d.undo.len()
+            s.process_tab=4
+            let scene=ui.Scene.open<WindowAction>(847,width,720.0)
+            defer scene.close()
+            let sh=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let target=workspace_root().child("work").child("settings").child("adh-brim").child("-adhesion-brim=outer")
+            let .Some(rect)=scene.rect_of(target) else {assert false;return}
+            assert rect.x>=0.0 && rect.x+rect.w<=366.0 && rect.y>=0.0 && rect.y+rect.h<=720.0
+            scene.input(mut s,.Down{x:rect.x+5.0,y:rect.y+5.0})
+            scene.input(mut s,.Up{x:rect.x+5.0,y:rect.y+5.0})
+            assert s.events.len()==1
+            let click=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,click)
+            assert supported_outer(s.d.job) && s.d.undo.len()==depth+1
+            assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+            assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+            let b=s.d.project_check.support_brim
+            assert s.d.project_check.checked_export_available && b.checked && b.support_moves==22 && b.trimmed_parts==1
+            assert b.removed_mm>90.0 && b.kept_mm>180.0 && b.kept_mm==s.d.stats.brim_mm
+            assert focus_contact_role(mut s.d,"1,brim") && focus_contact_role(mut s.d,"1,support") && focus_contact_role(mut s.d,"1,skirt")
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+            assert input_identity(s.d)==before && !s.d.preview && s.d.undo.len()==depth && s.d.job.support
+        }
+    }
+}
+
+test "support brim leaves all loops intact without a first-layer support base" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        for path in ["examples/Post.obj","examples/support-step.obj"] {
+            let s=repeat_fixture(path)?
+            assert set_adhesion(mut s.d,"brim=outer,width=2,supports=on")?
+            slice_plate(mut s.d)?
+            let b=s.d.stats.support_brim
+            assert b.checked && b.runs==4 && b.trimmed_parts==0 && b.support_moves==0 && b.planned_mm==b.kept_mm
+            if path=="examples/support-step.obj" {assert s.d.stats.first_support_layer>1}
+        }
+    }
+}

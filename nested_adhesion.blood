@@ -26,8 +26,8 @@ struct AdhesionTrace {
 
 fn add_adhesion_span(mut trace:AdhesionTrace,a:XY,b:XY,r:f64) needs {std.sys.Stdio} fails {std.Malformed} {
     let bounds=PackRect{left:a.x.min(b.x)-r,right:a.x.max(b.x)+r,front:a.y.min(b.y)-r,back:a.y.max(b.y)+r}
-    if !valid_brim_envelope(bounds) {reject("Nested skirt or brim reaches a machine limit. Move the parts inward.")?}
-    if trace.lines.len()>=65536 {reject("Too many skirt or brim segments to verify a nested plate.")?}
+    if !valid_brim_envelope(bounds) {reject("First-layer path reaches a machine limit. Move the parts inward.")?}
+    if trace.lines.len()>=65536 {reject("Too many first-layer segments to verify clearance.")?}
     let segment=adhesion_segment(a,b)
     trace.ids.push(trace.lines.len())
     trace.lines.push(segment)
@@ -38,6 +38,24 @@ fn add_adhesion_span(mut trace:AdhesionTrace,a:XY,b:XY,r:f64) needs {std.sys.Std
 
 // Bound the complete arc between successive points by its chord plus
 // r * theta² / 8, the endpoint discrepancy and printer rounding allowance.
+fn trace_first_bead(mut trace:AdhesionTrace,line:Stroke,arcs:Vec<Bend>,job:Job) needs {std.sys.Stdio} fails {std.Malformed} {
+    let half=job.first_width.max(line.width.to_f64())*0.5+0.004
+    if line.arc==0 {add_adhesion_span(mut trace,line.a,line.b,half)?;return}
+    if line.arc.to_u64()>arcs.len() {reject("Missing first-layer arc geometry.")?}
+    let arc=arcs[line.arc.to_u64()-1]
+    let radius=dist(arc.offset,XY{x:0.0,y:0.0})
+    let steps=(arc.sweep.abs()*(radius/0.08).sqrt()).ceil().max(1.0).to_u64()
+    if steps>4096 {reject("First-layer arc exceeds the clearance check limit.")?}
+    let theta=arc.sweep/steps.to_f64()
+    let pad=radius*theta*theta/8.0+dist(arc_point(line.a,arc,1.0),line.b)
+    let a=line.a
+    for k in 1..=steps {
+        let b=if k==steps {line.b} else {arc_point(line.a,arc,k.to_f64()/steps.to_f64())}
+        add_adhesion_span(mut trace,a,b,half+pad)?
+        a=b
+    }
+}
+
 fn adhesion_trace(first:Section,job:Job,extent:f64) -> AdhesionTrace needs {std.sys.Stdio} fails {std.Malformed} {
     let lines=Vec.new<Stroke>()
     let arcs=Vec.new<Bend>()
@@ -47,21 +65,7 @@ fn adhesion_trace(first:Section,job:Job,extent:f64) -> AdhesionTrace needs {std.
     for line in lines {
         if line.kind==.Skirt {skirt=true}
         if line.kind!=.Skirt && line.kind!=.Brim {reject("Unexpected adhesion move.")?}
-        let half=job.first_width.max(line.width.to_f64())*0.5+0.004
-        if line.arc==0 {add_adhesion_span(mut trace,line.a,line.b,half)?;continue}
-        if line.arc.to_u64()>arcs.len() {reject("Missing skirt arc geometry.")?}
-        let arc=arcs[line.arc.to_u64()-1]
-        let radius=dist(arc.offset,XY{x:0.0,y:0.0})
-        let steps=(arc.sweep.abs()*(radius/0.08).sqrt()).ceil().max(1.0).to_u64()
-        if steps>4096 {reject("Skirt arc exceeds the nesting check limit.")?}
-        let theta=arc.sweep/steps.to_f64()
-        let pad=radius*theta*theta/8.0+dist(arc_point(line.a,arc,1.0),line.b)
-        let a=line.a
-        for k in 1..=steps {
-            let b=if k==steps {line.b} else {arc_point(line.a,arc,k.to_f64()/steps.to_f64())}
-            add_adhesion_span(mut trace,a,b,half+pad)?
-            a=b
-        }
+        trace_first_bead(mut trace,line,arcs,job)?
     }
     let n=trace.lines.len()
     if (job.skirts>0 && !skirt) || ((extent>0.0 || job.brim_type=="outer_only") && first.brim.is_empty()) || n==0 {
@@ -73,9 +77,9 @@ fn adhesion_trace(first:Section,job:Job,extent:f64) -> AdhesionTrace needs {std.
 
 // A segment is a degenerate triangle. The same separating axes used by
 // the placement check handle crossings, containment and end caps.
-fn clears_adhesion(trace:AdhesionTrace,t:Tri,radius:f64,mut stack:Vec<u64>,mut visits:u64) -> bool {
+fn clears_adhesion(trace:AdhesionTrace,t:Tri,radius:f64,mut stack:Vec<u64>,mut visits:u64,margin:f64=2.0) -> bool {
     let bound=joint_box(t)
-    let broad=2.0+radius+trace.wide
+    let broad=margin+radius+trace.wide
     stack.push(trace.root)
     while !stack.is_empty() {
         if visits==0 {return false}
@@ -88,7 +92,7 @@ fn clears_adhesion(trace:AdhesionTrace,t:Tri,radius:f64,mut stack:Vec<u64>,mut v
             if visits==0 {return false}
             visits-=1
             let id=trace.ids[k]
-            let gap=2.0+radius+trace.radii[id]
+            let gap=margin+radius+trace.radii[id]
             if box_distance_sq(bound,trace.boxes[id])>=gap*gap {continue}
             if !triangle_gap_clear(t,trace.lines[id],gap*gap) {return false}
         }

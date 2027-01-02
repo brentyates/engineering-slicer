@@ -995,6 +995,12 @@ For a live example, slice and check the [post](examples/Post.obj) at 15% infill.
 
 Read `delta.first_model_mm3` for the change in first-layer model extrusion volume. For matching measured bore zones, `delta.opening` records the count and the largest absolute change with its signed delta. Check `partial` and `measured` before interpreting zero. These estimates do not establish bed adhesion or printed hole size.
 
+### Check outer brims with support
+
+For a standard single-spool X1C SuperTack plate, send `adhesion` with `brim=outer,width=2,gap=0.1,supports=on` and the current revision and target. Add `skirts=1,distance=2` if wanted. The edit checks placement. Slice and check the project for final path clearance. When comparing support on a plate that already has an outer brim, inspect `comparison_process.candidate.support_brim` before applying the trial.
+
+In live inspection or `check-project`, read `support_brim.checked` before using `planned_mm`, `kept_mm`, `removed_mm`, `trimmed_parts`, `runs` and `support_moves`. CLI and MCP `plan` with `measure_paths` expose the same fields under `stats.support_brim`. The lengths describe the whole plate and `runs` counts continuous starts, including open runs. `support_moves` counts deposits on the first layer. A clearance check alone cannot authorize export. For the [mixed example](validation/everyday218/README.md#check-outer-brims-with-support), use `contact-role` with `1,brim` and `1,support` to inspect the ledge.
+
 ### Compare first-layer footprints
 
 Run `compare-process-start` with `supports=on` on a checked [ledge](examples/ledge.obj). After completion inspect `comparison_process.delta.footprint`. Both CLI and MCP plans return this object. When `can_show_footprint` is true, `process-path footprint` selects a single first layer and frames the changed area. Check `showing_footprint` after the action. The first-deposit and footprint views replace each other. Use the latest target and revision for each request.

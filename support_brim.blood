@@ -1,0 +1,128 @@
+namespace engineering_slicer
+
+// Preserve the conventional support base. Interrupt outer brim strokes
+// before the support footprint, including empty spaces between its ribs.
+fn supported_outer(j:Job) -> bool {
+    j.brim_type=="outer_only" && j.support && ordinary_grid_job(j)
+}
+
+fn finish_brim_run(mut lines:Vec<Stroke>,start:u64,length:f64,width:f64) {
+    if start==lines.len() {return}
+    if length<width {lines.truncate(start);return}
+    lines[start].seam=true
+}
+
+fn trim_outer_brim(mut lines:Vec<Stroke>,brim:Vec<Stroke>,mask:GyroidMask,width:f64) {
+    let cuts=Vec.with_capacity<GridCut>(8)
+    let start=lines.len()
+    let length=0.0f64
+    for line in brim {
+        if line.seam {
+            finish_brim_run(mut lines,start,length,width)
+            start=lines.len()
+            length=0.0
+        }
+        let e=Edge{a:gyroid_vertex(line.a),b:gyroid_vertex(line.b)}
+        if e.a==e.b {continue}
+        gyroid_cuts(mask.boundary,e,mut cuts)
+        let dx=(e.b.x-e.a.x).to_f64()
+        let dy=(e.b.y-e.a.y).to_f64()
+        let eps=0.001/(dx*dx+dy*dy).sqrt()
+        for k in 1..cuts.len() {
+            let a=cuts[k-1]
+            let b=cuts[k]
+            if b.t<=a.t {continue}
+            let mid=(a.t+b.t)*0.5
+            let x=e.a.x.to_f64()+dx*mid
+            let y=e.a.y.to_f64()+dy*mid
+            if ray(mask.boundary,x-dy*eps,y+dx*eps)%2!=0 || ray(mask.boundary,x+dy*eps,y-dx*eps)%2!=0 {
+                finish_brim_run(mut lines,start,length,width)
+                start=lines.len()
+                length=0.0
+                continue
+            }
+            let from=if a.t==0.0 {line.a} else {wall_point(a.point)}
+            let to=if b.t==1.0 {line.b} else {wall_point(b.point)}
+            let span=dist(from,to)
+            if span<0.001 {continue}
+            lines.push(Stroke{kind:.Brim,a:from,b:to})
+            length+=span
+        }
+    }
+    finish_brim_run(mut lines,start,length,width)
+}
+
+fn supported_adhesion(mut lines:Vec<Stroke>,mut arcs:Vec<Bend>,first:Section,job:Job,extent:f64,support:Vec<i64>) {
+    // Start from the printable support perimeter. Insetting the raw mask
+    // first removes regions too narrow for a single support line. Reserve
+    // both bead radii, the gap and 0.03 mm for fitting and rounding.
+    let blocked=offset(support,job.first_width+job.brim_object_gap+0.03)
+    if blocked.is_empty() {return}
+    if job.skirts>0 {
+        let tol=if job.arc_fitting {job.arc_tolerance} else {0.0}
+        let outside=skirt_envelope(first.paths)
+        let bases=skirt_envelope(support)
+        for k in 0..job.skirts {
+            let space=job.skirt_distance+(k.to_f64()+0.5)*job.first_width
+            let open=false
+            let outline=combine_checked(offset(outside,extent+space),offset(bases,space+0.5*job.first_width+0.03),.Union,true,mut open)
+            if open || outline.is_empty() {return}
+            perimeter(mut lines,skirt_envelope(outline),.Skirt,mut arcs,tol)
+        }
+    }
+    trim_outer_brim(mut lines,first.brim,gyroid_mask(blocked),job.first_width)
+}
+
+@derive(Copy,std.Json)
+struct SupportBrim {
+    checked:bool=false,planned_mm:f64=0.0,kept_mm:f64=0.0,removed_mm:f64=0.0
+    runs:u64=0,support_moves:u64=0,trimmed_parts:u64=0
+}
+
+// Validate final strokes across the whole plate, independently of the
+// polygon clipping. Fail closed on missing paths or a depleted budget.
+fn verify_support_brim(layer:PlateLayer,sections:Vec<Vec<Section>>,job:Job) -> SupportBrim needs {std.sys.Stdio} fails {std.Malformed} {
+    let r=SupportBrim{}
+    let trim=AdhesionTrace{}
+    let bases=AdhesionTrace{}
+    for obj in layer.objects {
+        let planned=0.0f64
+        let kept=0.0f64
+        let skirt=false
+        for edge in sections[obj.part][0].brim {planned+=dist(edge.a,edge.b)}
+        for line in obj.lines {
+            if line.dry {continue}
+            if line.kind==.Support {
+                trace_first_bead(mut bases,line,obj.arcs,job)?
+                r.support_moves+=1
+            } else if line.kind==.Brim || line.kind==.Skirt {
+                trace_first_bead(mut trim,line,obj.arcs,job)?
+                if line.kind==.Brim {
+                    kept+=dist(line.a,line.b)
+                    if line.seam {r.runs+=1}
+                } else {skirt=true}
+            }
+        }
+        if planned<=0.0 || kept<job.first_width || (job.skirts>0 && !skirt) {
+            reject("Support leaves no verified outer brim or skirt. Reduce the gap, change orientation or choose None.")?
+        }
+        if planned-kept>0.001 {r.trimmed_parts+=1}
+        r.planned_mm+=planned
+        r.kept_mm+=kept
+    }
+    if trim.lines.is_empty() || r.runs==0 {reject("Missing first-layer outer brim.")?}
+    if !bases.lines.is_empty() {
+        let n=bases.lines.len()
+        bases.root=joint_tree(mut bases.nodes,mut bases.ids,bases.boxes,0,n,0)
+        let stack=Vec.new<u64>()
+        let visits=8000000u64
+        for i in 0..trim.lines.len() {
+            if !clears_adhesion(bases,trim.lines[i],trim.radii[i],mut stack,mut visits,0.0) {
+                reject("Cannot verify clearance between support and the outer brim or skirt. Increase spacing or choose None.")?
+            }
+        }
+    }
+    r.removed_mm=(r.planned_mm-r.kept_mm).max(0.0)
+    r.checked=true
+    r
+}
