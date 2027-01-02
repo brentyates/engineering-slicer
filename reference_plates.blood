@@ -1,0 +1,107 @@
+namespace engineering_slicer
+
+// Keep only canonical plate numbers in the UI and live state. The private
+// archive is held until selection so replacing a path cannot swap the input.
+struct ReferencePick {
+    ids:Vec<u64>=[],kind:str="",selected:u64=0,bytes:Vec<u8>=[]
+}
+
+fn reference_ids(a:zip.Archive) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed} {
+    let ids=Vec.new<u64>()
+    for entry in a.entries() {
+        let name=entry.path
+        if !name.ends_with(".gcode") && !name.ends_with(".GCODE") {continue}
+        let n=if name.starts_with("Metadata/plate_") && name.len()>21 {std.num.parse_u64(name[15..name.len()-6]) ?? 0} else {0u64}
+        if n==0 || n>9999 || name!="Metadata/plate_$n.gcode" || in_group(ids,n) || ids.len()>=12 {
+            reject_input("Choose a sliced 3MF with up to 12 distinct numbered plate programs.")?
+        }
+        ids.push(n)
+    }
+    if ids.is_empty() {reject_input("No plate programs in this archive.")?}
+    move ids
+}
+
+fn reference_listing(raw:Vec<u8>) -> Vec<u64> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    let a=zip.Archive.from_bytes_with(raw,plate_zip_options())?
+    reference_ids(a)?
+}
+
+fn selected_reference(raw:Vec<u8>,n:u64) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
+    let a=zip.Archive.from_bytes_with(raw,plate_zip_options())?
+    if !in_group(reference_ids(a)?,n) {reject_input("Choose a listed reference plate number.")?}
+    archive_plate(a,n)?
+}
+
+@derive(std.Json)
+struct ReferencePlates {
+    plates:Vec<u64>,source_plate:u64=0,program:Option<PlateCheck>=.None,walls:Option<WallComparison>=.None
+    scope:str="Listed plate numbers only. A comparison covers one selected program, never the entire archive or an export approval."
+}
+
+fn reference_plates_command(o:Options,root:str) -> ReferencePlates needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    for key in o.data.keys_view() {
+        if !among(["model","source_plate","candidate","compare_walls"],key) {reject_input("Unexpected reference selection option.")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    if !path.ends_with(".3mf") && !path.ends_with(".3MF") {reject_input("Choose a sliced reference 3MF.")?}
+    let raw=std.sys.Fs.read(path)?
+    let archive=zip.Archive.from_bytes_with(raw,plate_zip_options())?
+    let ids=reference_ids(archive)?
+    let report=ReferencePlates{plates:move ids}
+    if o.data.len()==1 {return move report}
+    let n=integer(o,"source_plate",0,1,9999)?
+    if n==0 || opt(o,"candidate","").is_empty() {reject_input("Supply both source_plate and candidate to compare.")?}
+    if !in_group(report.plates,n) {reject_input("Choose a listed reference plate number.")?}
+    let code=archive_plate(archive,n)?
+    let file=scoped(root,opt(o,"candidate",""))?
+    let bytes=std.sys.Fs.read(file)?
+    let candidate=wall_input(file,move bytes)?
+    let check=check_plate("Metadata/plate_$n.gcode",code.view_of(),candidate.view_of())
+    if check.status=="no_instructions" {reject_input("Expected two printer programs.")?}
+    report.source_plate=n
+    report.program=.Some(move check)
+    if flag(o,"compare_walls",false)? {
+        let w=wall_comparison(candidate.view_of(),code.view_of())?
+        w.source_plate=n
+        report.walls=.Some(move w)
+    }
+    move report
+}
+
+fn reference_difference(r:ReferencePlates) -> bool {
+    if r.program is .Some(p) {return !p.exact}
+    false
+}
+
+fn show_reference_pick(s:Workbench) -> bool {
+    s.d.preview && !s.d.reference_pick.ids.is_empty() && !slice_active(s) && s.confirm.is_empty() &&
+        !document_draft(s) && !jumping(s) && s.busy.is_empty()
+}
+
+fn choose_reference(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Clock} {
+    if !show_reference_pick(s) || (ai && (a.revision==0 || !s.connected)) {return false}
+    if a.action=="reference-dismiss" {
+        if !a.value.is_empty() {return false}
+        s.d.reference_pick=ReferencePick{}
+        s.notice="Reference selection closed   ·   Previous results kept"
+        record(mut s,ai,s.notice.clone(),true)
+        return true
+    }
+    let n=std.num.parse_u64(a.value) ?? 0
+    if n==0 || a.value!="$n" || !in_group(s.d.reference_pick.ids,n) {return false}
+    let kind=s.d.reference_pick.kind.clone()
+    queue_trial(mut s,kind,"",ai,n)
+}
+
+fn reference_bar(s:Workbench,mut v:ui.View<WindowAction>) {
+    if !show_reference_pick(s) {return}
+    let pick=s.d.reference_pick
+    let label=if pick.kind=="compare-walls" {"Wall contact"} else {"G-code"}
+    let style=surface(mut v,0xeef4f3)
+    v.row("reference-plates",ui.Box{style,h:.Fixed{pt:40.0},pad:ui.Insets.xy(12.0,0.0),align:.Center,gap:6.0}) {mut v =>
+        caption(mut v,"title","$label   ·   Choose reference plate",13.0,0x22574d)
+        for n in pick.ids {action_button(mut v,"reference-plate-start","$n",false,"$n")}
+        v.spacer("space",.Fill,.Hug)
+        action_button(mut v,"reference-dismiss","Cancel")
+    }
+}

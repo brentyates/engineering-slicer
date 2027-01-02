@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 319
+## Evidence at Build 320
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Reference plate picker](README.md#choose-a-reference-plate) compares one numbered program without changing whole-archive verification. [Case 76](validation/everyday218/reference_plates.blood) checks two nonconsecutive source IDs, byte differences and wall overlays on synthetic input. | Test a real multi-plate Studio slice, large archives and user selection on screen. |
 | [Flip trials](README.md#compare-a-flip-on-a-second-plate) keep the checked source and compare two marked plates. [Case 75](validation/everyday218/flip.blood) verifies the separate programs, two remaining warnings, time, mass, span and restoration of the original view through live MCP and headless controls. | Physical comparison, side-by-side inspection and user confirmation of the layout. |
 | [Batch plate assembly](README.md#assemble-several-files-as-plates) uses the file picker or Finder paste, supports single-step undo when appending and preserves independent settings. [Case 74](validation/everyday218/assemble.blood) compares three saved programs to CLI, MCP and isolated live results. | Finder drag and drop, combining saved workspaces with existing history and physical print checks. |
 | [Fixed infill](lattice.blood) adds Aligned Rectilinear, Triangles and Tri-hexagon. [Case 73](validation/everyday218/lattice.blood) checks every archived sparse stroke, compares CLI, MCP and live edits and restores Grid. | Measure strength and buildup at crossings, add overlap control and evaluate small pockets. |

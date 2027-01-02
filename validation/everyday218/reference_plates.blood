@@ -1,0 +1,108 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ReferenceSelection {
+    other_program:str="",whole_mismatch:bool=false,mcp_identical:bool=false
+    selected:u64=0,first_byte:u64=0,planes:u64=0,live_checked:bool=false
+}
+
+fn reference_selection_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"reference-pick")
+    std.sys.Fs.create_dir(dir)?
+    let path=std.path.join(dir,"Step.3mf")
+    let candidate=std.path.join(dir,"Step.gcode.3mf")
+    let file=std.path.join(dir,"private-control.3mf")
+    let multi=zip.Archive.new()
+    let report=ReferenceSelection{}
+    for n in [2u64,5u64] {
+        let input=if n==5 {path.clone()} else {std.path.join(dir,"Other.3mf")}
+        let sliced=if n==5 {candidate.clone()} else {std.path.join(dir,"Other.gcode.3mf")}
+        let args=options("export","examples/step.obj")
+        for v in ["--pattern",if n==5 {"gyroid"} else {"triangles"},"-o",input.clone()] {args.push(v.clone())}
+        outcome.reason="Unable to create both Step controls."
+        if !ready(run(app,move args)?) {return}
+        let sample=Case{name:"Control $n"}
+        checked(app,input,sliced,mut sample)?
+        if sample.status!="passed" {outcome.reason=sample.reason.clone();return}
+        if n==2 {report.other_program=sample.program_sha256.clone()}
+        else {
+            outcome.program_sha256=sample.program_sha256.clone()
+            outcome.archive_sha256=sample.archive_sha256.clone()
+            outcome.replay=sample.replay.clone()
+        }
+        let a=zip.Archive.from_bytes(std.sys.Fs.read(sliced)?)?
+        for suffix in [".gcode",".gcode.md5"] {
+            multi.put("Metadata/plate_$n$suffix",a.bytes("Metadata/plate_1$suffix",zip.Options.default())?,.Deflated)?
+        }
+    }
+    std.sys.Fs.write_atomic(file,multi.to_bytes())?
+    outcome.reason="Listing must preserve source numbers and never grant whole-archive equality."
+    let list=run(app,["reference-plates",file.clone()])?
+    if !ready(list) || field(list.value,"plates").encode()!="[2,5]" || field(list.value,"program").is_object() {return}
+    let whole=run(app,["verify",candidate.clone(),"--reference",file.clone()])?
+    if whole.code!=1 || yes(whole.value,"exact") || field(whole.value,"plates").len()!=3 {return}
+    report.whole_mismatch=true
+    outcome.reason="Plate 2 must differ, while plate 5 must match the checked program and all measured wall planes."
+    let other=run(app,["reference-plates",file.clone(),"--source-plate","2","--candidate",candidate.clone()])?
+    let mismatch=field(other.value,"program")
+    if other.code!=1 || text(mismatch,"status")!="different" || text(mismatch,"reference_sha256")!=report.other_program ||
+        text(mismatch,"actual_sha256")!=outcome.program_sha256 {return}
+    report.first_byte=count(mismatch,"first_byte")
+    let exact=run(app,["reference-plates",file.clone(),"--source-plate","5","--candidate",candidate.clone(),"--compare-walls","true"])?
+    let check=field(exact.value,"program")
+    let walls=field(exact.value,"walls")
+    if !ready(exact) || count(exact.value,"source_plate")!=5 || !yes(check,"exact") || text(check,"reference_sha256")!=outcome.program_sha256 ||
+        !yes(walls,"aligned") || !yes(walls,"exact") || count(walls,"source_plate")!=5 {return}
+    report.selected=5
+    report.planes=count(field(walls,"reference"),"planes")
+    if report.planes==0 {return}
+    outcome.reason="The offline MCP reference result differed from the CLI."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reference_plates","arguments":{"model":"private-control.3mf","source_plate":5,"candidate":"Step.gcode.3mf","compare_walls":true}}}"#
+    let remote=plate_tool(app,dir,request)?
+    if remote.encode()!=exact.value.encode() {return}
+    report.mcp_identical=true
+    outcome.reference_selection=.Some(move report)
+    if native {spawn_native(app,mut outcome,path,"reference-pick",file)?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_reference_pick(app:str,home:str,peer:NativePeer,initial:std.json.Value,path:str,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    let .Some(report)=outcome.reference_selection.clone() else {return}
+    let start=replay_layers(peer,initial,45,mut outcome)
+    if text(start,"program_sha256")!=outcome.program_sha256 {return}
+    let base=edit(peer,start,"review-focus","walls")
+    if count(base,"layer")!=31 || count(base,"deposit")!=23 {return}
+    for n in 1..=3u64 {
+        let id=if n==1 {2u64} else {5u64}
+        let kind=if n==3 {"compare-walls"} else {"compare-file"}
+        outcome.reason="The live $kind picker must show only reference numbers 2 and 5."
+        let listing=end_reference(peer,base,begin_reference(peer,base,kind,path))
+        let state=field(listing,"state")
+        if text(state,"reference_kind")!=kind || field(state,"reference_plates").encode()!="[2,5]" ||
+            listing.encode().contains("Metadata/plate_") || yes(edit(peer,state,"reference-plate-start","1"),"ok") {return}
+        outcome.reason="Live MCP selection of reference plate $id failed to preserve the checked review."
+        let template=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"reference-plate-start","value":"PLATE","target":"TARGET","revision":REV}}}"#
+        let msg=template.replace("TARGET",text(state,"target")).replace("REV","${count(state,"revision")}").replace("PLATE","$id")
+        let queued=plate_tool(app,home,msg,false,true)?
+        if !busy_job(queued) || yes(edit(peer,state,"reference-plate-start","5"),"ok") {return}
+        let page=end_reference(peer,state,queued)
+        let result=field(page,"comparison")
+        if n==1 {
+            if count(result,"source_plate")!=2 || text(result,"status")!="different" ||
+                count(result,"first_byte")!=report.first_byte || text(result,"reference_sha256")!=report.other_program {return}
+        } else if count(result,"source_plate")!=5 || text(result,"status")!="exact" || text(result,"reference_sha256")!=outcome.program_sha256 {return}
+        if n==3 {
+            let w=field(page,"wall_reference")
+            if count(w,"source_plate")!=5 || !yes(w,"exact") || !yes(page,"overlay_available") ||
+                text(page,"reference_pair")!="same" || count(field(w,"reference"),"planes")!=report.planes {return}
+        }
+        base=field(page,"state")
+    }
+    report.live_checked=true
+    outcome.reference_selection=.Some(move report)
+    outcome.reason=""
+    outcome.status="passed"
+}

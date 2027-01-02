@@ -735,6 +735,14 @@ In Preview, choose **Review & Compare → Compare G-code** to compare a raw prog
 
 After a successful project check, open **Review & Compare → Compare wall contact** and choose G-code or a sliced 3MF of the same part in the same pose. Choose **Inspect** beside the span change to zoom to the wall endpoint. Purple marks the reference file and gold marks the preview. Both layer numbers appear because Studio can add support-only layers. If the G-code and wall reports refer to different programs, Slicing Result flags the difference and the old overlay switches off. You can show it again with **Overlay file walls**. [Try a small island on a shoulder](validation/island215/README.md).
 
+### Choose a reference plate
+
+Choose **Compare G-code** or **Compare wall contact** and open a sliced 3MF with several programs. Select the source number in **Choose reference plate** above the bed. A file with plates 2 and 5 offers 2 and 5, even when the current workspace has only one plate. The same picker appears for a lone program numbered other than 1.
+
+The app reads a snapshot of the file. To use a newer version, cancel the picker and reopen it. The previous result stays visible until a new comparison succeeds. Use the source number beside each result to see which plate was compared. A matching program covers only that selection. **Verify saved archive** still checks the saved export separately.
+
+Supported references have up to 12 numbered programs in `Metadata/plate_N.gcode` with positive IDs up to 9999. A selected program requires its matching `.md5` sidecar. Other plates can have different checksums, settings and poses. [CLI and MCP selection](LIVE.md#choose-a-reference-plate).
+
 **Peak speed** and **Peak flow** mark the first matching maximum among visible object deposits on this layer. The legend shows planned rates after cooling. Acceleration, package adjustments and actual machine motion can differ.
 
 ## Estimate time and PLA by object

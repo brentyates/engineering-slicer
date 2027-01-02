@@ -266,6 +266,8 @@ A processed request does not imply that project checks passed.
 | plate-add-many | Local CLI only. Supply a JSON array of paths to append independent tabs. See [workspace assembly](#assemble-independent-files). |
 | add-many | Local CLI only. Supply a JSON array of model paths and the revision. Rearranges the whole plate. All files succeed or none are added. |
 | compare-file, compare-file-start | Local CLI only. Pass a raw G-code or sliced 3MF path while previewing a single-spool X1C plate. The comparison does not change export eligibility. |
+| reference-plate-start | Choose one ID from `reference_plates` after a local file choice. End the batch here and follow the new job. |
+| reference-dismiss | Close a pending reference selection and keep earlier reports. No value. |
 | compare-walls, compare-walls-start | Local CLI only. Pass a raw G-code or sliced 3MF path after a successful check-project. |
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
@@ -388,6 +390,20 @@ On a nonempty page of `outline.islands`, add the zero-based row offset to `islan
 Use `outline-layer` for the worst missing edge or first finding. Check `outline_focus` and `outline_total` after navigating. A skipped loop marker identifies a vertex of the loop. A missing edge reports a projected extent along one axis. These controls change only the view. A new slice can change the numbering.
 
 Local file comparisons use the same job slot as [other comparisons](#follow-a-comparison). The local CLI waits for `compare-file` or `compare-walls`. Append `-start` to return as soon as the job queues. The window loads and compares the reference on a worker. Read the matching job ID, `stage`, `elapsed_ms` and `phase`. File paths stay out of `slice_job.value` and both file selection commands stay outside live MCP. Use `compare-cancel` with the current revision and target. A failed or cancelled attempt preserves the last completed report.
+
+### Choose a reference plate
+
+After the first job completes, check `reference_plates` and `reference_kind` in status. A nonempty list means the file is ready for a choice. Any comparison still displayed comes from a previous job. Select by source number using the current target and revision. Live MCP can choose among the numbers the user opened locally. It cannot specify a reference path. Follow the second job and inspect `comparison.source_plate` for G-code or `wall_reference.source_plate` for contact. A zero means there was no explicit selection. Cancelling, leaving Preview or changing tabs releases a pending choice.
+
+For offline inspection, list the reference first. Then supply both the source number and a raw G-code or single-plate candidate.
+
+```sh
+build/engineering-slicer reference-plates Reference.3mf
+build/engineering-slicer reference-plates Reference.3mf --source-plate 5 \
+    --candidate Current.gcode.3mf --compare-walls true
+```
+
+In offline MCP use `reference_plates` with `model`, then add `source_plate`, `candidate` and optional `compare_walls`. Both paths are relative to the MCP root. Listing returns the source numbers without verifying every checksum. Selection checks the chosen member and reports `program.exact`, the two program hashes and the first differing byte. A byte mismatch returns CLI status 1. Read `walls.aligned` and `walls.placement_warning` separately. Use `verify` to compare every named program. The single-plate `compare-walls` command refuses multi-plate input.
 
 Read `comparison.reference_sha256` for a single reference program. When both reports exist, `reference_pair` is `same`, `different` or `unknown` according to the reference programs. An empty string means at least one report is absent. An uncertain or different reference hides any active wall overlay. Inspect `reference_visible` and `overlay_available` before using `reference-walls` to change visibility. An exact match against one reference cannot certify a different program.
 

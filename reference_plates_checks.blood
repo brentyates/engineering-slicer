@@ -1,0 +1,132 @@
+namespace engineering_slicer
+
+fn archive_numbers(code:Vec<u8>,bad:bool=false) -> Vec<u8> fails {zip.Error} {
+    let a=zip.Archive.new()
+    a.put("Metadata/plate_2.gcode","G1 X1 Y2 E.4\n",.Deflated)?
+    a.put("Metadata/plate_2.gcode.md5",hex_digest(std.crypto.md5("G1 X1 Y2 E.4\n")),.Deflated)?
+    a.put("Metadata/plate_5.gcode",code,.Deflated)?
+    a.put("Metadata/plate_5.gcode.md5",if bad {"invalid"} else {hex_digest(std.crypto.md5(code))},.Deflated)?
+    a.to_bytes()
+}
+
+test "reference plate selection preserves exact bytes with nonconsecutive IDs and checks only the requested checksum" {
+    provide {std.sys.Host} {
+        let code=std.bytes.of_str("; model\r\nG1 X20 Y1 E0.3\r\n")
+        let good=archive_numbers(code)?
+        assert reference_listing(good)?==[2u64,5u64]
+        assert selected_reference(good,5)?==code
+        let missing:Option<Vec<u8>>=try selected_reference(good,1)
+        assert missing.is_none()
+        let bad=archive_numbers(code,true)?
+        assert selected_reference(bad,2)?==selected_reference(good,2)?
+        let corrupt:Option<Vec<u8>>=try selected_reference(bad,5)
+        assert corrupt.is_none()
+        let raw=parse_programs("one.gcode",code.clone())?
+        let multi=parse_programs("multi.3mf",good.clone())?
+        let invalid:Option<Vec<u8>>=try wall_input("multi.3mf",good.clone())
+        assert invalid.is_none()
+        let whole=verify_programs(multi,raw)
+        assert !whole.exact && whole.plates.len()==3
+    }
+}
+
+test "reference plate selection rejects ambiguous archive paths, extra programs and overcapacity" {
+    provide {std.sys.Host} {
+        for name in ["Metadata/plate_0.gcode","Metadata/plate_01.gcode","Metadata/plate_2.GCODE",
+                "Metadata/plate_2a.gcode","Metadata/plate_10000.gcode","untitled.gcode","Metadata/plate_é.gcode"] {
+            let a=zip.Archive.new()
+            a.put("Metadata/plate_1.gcode","G1 X1",.Deflated)?
+            a.put(name,"G1 X2",.Deflated)?
+            let invalid:Option<Vec<u64>>=try reference_ids(a)
+            assert invalid.is_none()
+        }
+        let a=zip.Archive.new()
+        for n in 1..=12 {a.put("Metadata/plate_$n.gcode","G1 X$n",.Deflated)?}
+        assert reference_ids(a)?.len()==12
+        a.put("Metadata/plate_13.gcode","G1 X13",.Deflated)?
+        let full:Option<Vec<u64>>=try reference_ids(a)
+        assert full.is_none()
+    }
+}
+
+test "reference plate selection binds the original bytes, no file names or stale choices, and the checked overlay" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("pick")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"private-control.3mf")
+        let f="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--plate","supertack"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-motion-limits"},true)?
+        let original=live_summary(s)
+        let code=checked_plate(checked_download(s.d,original.program_sha256,"supertack")?)?
+        let bytes=archive_numbers(code)?
+        let scene=ui.Scene.open<WindowAction>(840,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let bar=workspace_root().child("reference-plates")
+        for kind in ["compare-file","compare-walls"] {
+            std.sys.Fs.write_atomic(path,bytes)?
+            assert desktop_action(mut s,LiveAction{action:kind.clone(),value:path.clone()},false)?
+            assert finish_test_trial(mut s) && show_reference_pick(s)
+            let pending=live_summary(s)
+            assert pending.reference_kind==kind && pending.reference_plates==[2u64,5u64]
+            assert !inspect_live(s,1).contains("private-control") && !inspect_live(s,1).contains("Metadata/plate_")
+            for val in ["","05","1","0","2,5","3","-1"] {
+                assert !desktop_action(mut s,LiveAction{action:"reference-plate-start",value:val.clone(),revision:s.revision},true)?
+            }
+            assert !desktop_action(mut s,LiveAction{action:"reference-plate-start",value:"5",revision:s.revision-1},true)?
+            std.sys.Fs.write_atomic(path,"replaced file")?
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(bar.child("-reference-plate-start-5")) else {assert false;return}
+            let .Some(cancel)=scene.rect_of(bar.child("-reference-dismiss-")) else {assert false;return}
+            assert b.x>150.0 && b.x+b.w<cancel.x && cancel.x+cancel.w<1120.0 && b.y+b.h<220.0
+            scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+            scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+            assert s.events.len()==1 && s.events[0].value=="5"
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            assert finish_test_trial(mut s) && !show_reference_pick(s) && s.d.reference_pick.bytes.is_empty()
+            let r=reference_review(s.d)
+            assert r.status=="exact" && r.source_plate==5 && r.reference_sha256==original.program_sha256
+            assert live_summary(s).program_sha256==original.program_sha256 && s.d.undo.len()==original.undo
+        }
+        let .Some(w)=s.d.project_check.wall_reference else {assert false;return}
+        assert w.source_plate==5 && w.aligned && w.exact && overlay_available(s.d) && reference_pair(s.d)=="same"
+        std.sys.Fs.write_atomic(path,archive_numbers(code,true)?)?
+        assert desktop_action(mut s,LiveAction{action:"compare-file",value:path.clone()},false)?
+        assert finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"reference-plate-start",value:"5",revision:s.revision},true)?
+        assert !finish_test_trial(mut s) && reference_review(s.d).status=="exact" && overlay_available(s.d)
+        assert desktop_action(mut s,LiveAction{action:"compare-walls",value:path.clone()},false)?
+        assert finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"reference-dismiss"},false)?
+        assert !show_reference_pick(s) && s.d.reference_pick.bytes.is_empty() && reference_pair(s.d)=="same"
+        assert desktop_action(mut s,LiveAction{action:"compare-file",value:path.clone()},false)?
+        assert finish_test_trial(mut s)
+        assert desktop_action(mut s,LiveAction{action:"reference-plate-start",value:"2",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"compare-cancel",revision:s.revision},true)?
+        assert !finish_test_trial(mut s) && !show_reference_pick(s) && s.d.reference_pick.bytes.is_empty()
+        assert reference_pair(s.d)=="same" && s.d.undo.len()==original.undo
+    }
+}
+
+test "reference plate selection local command rejects omitted pairs, mismatched types and paths outside the root" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("selection")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let bytes=archive_numbers(std.bytes.of_str("G1 X2 Y1 E0.2\n"))?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"archive.3mf"),bytes)?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"same.gcode"),selected_reference(bytes,5)?)?
+        for args in [r#"{"source_plate":"5","candidate":"same.gcode"}"#,r#"{"source_plate":5}"#,r#"{"candidate":"same.gcode"}"#,
+            r#"{"source_plate":2,"candidate":"../same.gcode"}"#,r#"{"source_plate":2,"candidate":"archive.3mf"}"#] {
+            let input=std.json.Value.parse(args.replace("{","{\"model\":\"archive.3mf\","))?
+            let answer=call_tool("reference_plates",input,tmp.path())
+            assert answer.contains("\"isError\":true")
+        }
+    }
+}
