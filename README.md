@@ -1126,7 +1126,7 @@ In **Review AI proposal**, look under **Proposed** on the right for the current 
 
 - **Stop analysis** keeps the proposed layout and any unfinished step edits. You can still compare views, revise the steps or dismiss the proposal.
 - **Retry analysis** runs the last preview again after a stop or failure. Choose **Update preview** instead to use changes you made in the editor.
-- **Pause** dismisses the proposal and suspends AI access. **Dismiss** leaves access enabled.
+- **Pause** dismisses the proposal and suspends AI access. It also stops pending AI jobs from changing your plate, even if you resume immediately. Manually started jobs keep running. **Dismiss** leaves access enabled.
 
 Only **Apply group** changes the plate. Applying without a finished analysis is allowed. Slice and check the new plate before export. A completed proposal review may include print holds.
 

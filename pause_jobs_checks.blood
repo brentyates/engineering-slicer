@@ -1,0 +1,184 @@
+namespace engineering_slicer
+
+// The window can drain multiple actions before polling its worker. An
+// intervening Resume must not give the old AI job permission to publish.
+fn pause_then_resume(mut s:Workbench) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,ui.desktop.Host} {
+    let rev=s.revision
+    window_command(mut s,LiveAction{action:"pause"})
+    assert !s.connected
+    window_command(mut s,LiveAction{action:"pause"})
+    assert s.connected && s.revision==rev+2
+}
+
+test "pause barrier prevents queued AI Open after immediate Resume while allowing a fresh request" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let before=live_target(s)
+        let input=input_identity(s.d)
+        let path=std.path.resolve("examples/step.obj")?
+        assert queue_import(mut s,[path.clone()],"open",true)
+        let first=s.slice_job.id
+        pause_then_resume(mut s)
+        let worker=poll_slice(mut s,.None)
+        let launched=worker.is_some()
+        drain_test_import(mut s,move worker)
+        std.sys.Stdio.eprintln("Rapid resume · AI open launched=$launched · ${s.slice_job.phase} · changed target=${live_target(s)!=before}")
+        assert !launched && s.slice_job.phase=="superseded" && live_target(s)==before && input_identity(s.d)==input
+        assert !s.dirty && s.d.undo.is_empty()
+        assert queue_import(mut s,[path.clone()],"open",true) && s.slice_job.id>first
+        assert finish_test_trial(mut s) && live_target(s)!=before
+    }
+}
+
+test "pause barrier discards a finished AI comparison before polling and leaves a manual one intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("compare-pause")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"reference.gcode")
+        let s=proposal_test_plate()?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let before=live_summary(s)
+        assert before.checked_export_available
+        std.sys.Fs.write_atomic(path,checked_plate(preview_archive(s.d,x1c_scripts()?)?)?)?
+        for ai in [true,false] {
+            assert queue_trial(mut s,"compare-file",path,ai)
+            let worker=poll_slice(mut s,.None)
+            let timer=std.time.Timer.start()
+            if worker is .Some(w) {
+                while !w.thread.is_finished() && timer.elapsed_ms()<30000 {std.sys.Clock.sleep(std.time.millis(1))}
+                assert w.thread.is_finished()
+            }
+            assert worker.is_some() && s.d.verification!="exact"
+            pause_then_resume(mut s)
+            drain_test_import(mut s,move worker)
+            std.sys.Stdio.eprintln("Rapid resume · AI=$ai · ${s.slice_job.phase} · verdict=${s.d.verification}")
+            assert (s.d.verification=="exact")==(!ai)
+            assert s.slice_job.phase==if ai {"superseded"} else {"completed"}
+            assert s.reference_path.is_empty() && s.reference_program.is_empty()
+            let after=live_summary(s)
+            assert after.program_sha256==before.program_sha256 && after.checked_export_available
+            assert after.content_revision==before.content_revision && !s.dirty && s.d.undo.is_empty()
+        }
+    }
+}
+
+test "pause barrier keeps the stop signal across absolute and nested worker stage changes" {
+    let progress=std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move progress)
+    let key=31*ANGLE_STAGE_STRIDE
+    post_worker_stage(progress,key)
+    post_worker_stage(progress,4u64,true)
+    assert progress.with(|p| p.load(.Acquire))==key+4
+    post_worker_stage(progress,2001u64)
+    assert progress.with(|p| p.load(.Acquire))==2001
+    progress.with(|p| p.store(SLICE_CANCELLED_AT,.Release))
+    post_worker_stage(progress,key)
+    post_worker_stage(progress,4u64,true)
+    assert progress.with(|p| p.load(.Acquire))==SLICE_CANCELLED_AT
+}
+
+test "pause barrier clears queued plate additions, batch work, mesh checks and slices without undoing explicit cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let file=std.path.resolve("examples/step.obj")?
+        assert queue_import(mut s,[file.clone()],"plate-add",true) && s.plates.adding
+        pause_then_resume(mut s)
+        assert !s.plates.adding && s.import_source.paths.is_empty() && plate_count(s)==1
+        assert duplicate_plate(mut s)?
+        let before=input_identity(s.d)
+        assert queue_all_plates(mut s,true) && s.plate_run.tickets.len()==2
+        pause_then_resume(mut s)
+        assert s.plate_run.tickets.is_empty() && s.slice_job.phase=="superseded"
+        assert queue_mesh_check(mut s,"${s.d.active+1}",true)
+        pause_then_resume(mut s)
+        assert s.slice_job.phase=="superseded"
+        assert queue_slice(mut s,true)
+        pause_then_resume(mut s)
+        assert s.slice_job.phase=="superseded"
+        assert queue_slice(mut s,true) && cancel_slice(mut s,false)
+        pause_then_resume(mut s)
+        assert s.slice_job.phase=="cancelling"
+        let worker=poll_slice(mut s,.None)
+        let stopped=worker.is_none()
+        close_slice(move worker)
+        assert stopped && s.slice_job.phase=="cancelled" && input_identity(s.d)==before && plate_count(s)==2
+    }
+}
+
+test "pause barrier rejects an active angle check, accepts a fresh job and drains a local comparison on close" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("pause-rail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"rails.3mf")
+        let reference=std.path.join(tmp.path(),"reference.gcode")
+        let mesh="examples/bolt-rail.obj"
+        let args=arguments(["studio",mesh.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+            "--copies","12","--limit-flow","true","--limit-wipes","true"])?
+        let s=Workbench{session_id:new_session_id()?,headless:true,d:workspace_for(mesh,args)?}
+        let target=live_target(s)
+        let input=input_identity(s.d)
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        std.sys.Fs.write_atomic(path,saved)?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let before=live_summary(s)
+        assert before.checked_export_available
+        std.sys.Fs.write_atomic(reference,checked_plate(preview_archive(s.d,x1c_scripts()?)?)?)?
+        assert queue_trial(mut s,"wider-angles","",true) && finish_test_trial(mut s)
+        let rows=pending_angles(s.d.angles)
+        assert rows>0
+        for angles in [true,false] {
+            let op=if angles {"check-angles"} else {"compare-file"}
+            assert queue_trial(mut s,op,if angles {""} else {reference.clone()},angles)
+            let id=s.slice_job.id
+            let timer=std.time.Timer.start()
+            let worker=poll_slice(mut s,.None)
+            let observed=false
+            while worker.is_some() && timer.elapsed_ms()<30000 {
+                if worker is .Some(w) {
+                    let n=w.progress.with(|p| p.load(.Acquire))
+                    if (if angles {n>=11*ANGLE_STAGE_STRIDE} else {n>=3}) && !w.thread.is_finished() {
+                        observed=true
+                        break
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            let at=timer.elapsed_ms()
+            assert observed
+            if angles {
+                pause_then_resume(mut s)
+                assert s.slice_job.phase=="superseded" && pending_angles(s.d.angles)==rows
+                assert queue_mesh_check(mut s,"1",true) && s.slice_job.id>id
+                drain_test_import(mut s,move worker)
+                assert s.slice_job.kind=="mesh-check" && s.slice_job.phase=="completed" && s.slice_job.mesh_check.is_some()
+            } else {
+                let sh=ui.Window.headless(.Light)
+                defer sh.close()
+                let scene=ui.Scene.open<WindowAction>(951,1120.0,720.0)
+                defer scene.close()
+                assert sh.host_handle()==0
+                window_command(mut s,LiveAction{action:"request-close"})
+                assert s.d.quit
+                drain_desktop(mut s,mut sh,mut scene,DesktopJobs{worker:move worker})
+            }
+            std.sys.Stdio.eprintln("Interrupted $op on 12 rails at $at ms · drain and follow-up ${timer.elapsed_ms()-at} ms")
+            assert live_target(s)==target && input_identity(s.d)==input && !s.dirty && s.d.undo.is_empty()
+            assert s.d.verification!="exact" && pending_angles(s.d.angles)==rows
+            let after=live_summary(s)
+            // Close drains privately without publishing a final job state.
+            assert s.d.project_check.checked_export_available && after.program_sha256==before.program_sha256
+            assert after.checked_export_available==angles
+        }
+        assert std.sys.Fs.read(path)?==saved
+        let next=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone()])?)?}
+        assert live_target(next)!=target && input_identity(next.d)==input && next.d.angles.candidates.is_empty()
+        slice_for_review(mut next.d)?
+        editor_check(mut next.d,0.03)
+        let reopened=live_summary(next)
+        assert reopened.checked_export_available && reopened.program_sha256==before.program_sha256
+    }
+}
