@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 381 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 382 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v129`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-five fixture cases. With `--headless`, thirty-seven additional cases run for a total of 103.
+The runner reports one JSON record with corpus version `everyday218/v130`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-five fixture cases. With `--headless`, thirty-seven additional cases run for a total of 103.
 
 | Case | Pass condition |
 |---|---|
@@ -1129,6 +1129,8 @@ The MCP and CLI editable files must match byte for byte. With `--headless`, repe
 | Other 379 | Per-layer control | Must match control counts |
 
 Check the isolated inner wall warning on layer 21, deposit 1, before the second range. Require a clear review afterward. Compare CLI and MCP editable files byte for byte. With `--headless`, refuse a deliberately overlapping pair, apply the valid pair as one group, slice, check the program hash, select layers 21–40 and verify both sorted range records. Undo must restore the clean source input and original program. Read `cases[71].modifiers`.
+
+The same headless case opens [Effective settings](../../README.md#find-the-setting-used-on-a-layer). Verify `inspected_fields` is 64 and `inspected_layers` is [19, 20, 21, 40, 41]. Check the wall and infill sources at each step. Layer 20 inherits two walls and overrides infill only. Layers 21 and 40 override both fields. Layers 19 and 41 retain Global. Reject the stale hide command and retain the same approved program and one undo step until the actual Undo.
 
 ### Compare three fixed infill patterns
 

@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+fn effective_test_field(r:EffectiveProcess,key:str) -> EffectiveField {
+    for row in r.rows {if row.key==key {return row.clone()}}
+    assert false
+    EffectiveField{key:"",label:"",tab:0,value:"",global_value:""}
+}
+
+test "effective settings follow sorted half-open ranges, zero infill and an explicit match on linked copies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"object-process","walls=2,infill=27.5")?
+        assert move_fixture(mut s,"height-range","4-8:walls=4")?
+        assert move_fixture(mut s,"height-range","3.8-4:infill=0")?
+        let prep=effective_process(s)
+        assert prep.object==1 && prep.scope=="object" && prep.range_count==2 && prep.layer==0
+        let w=effective_test_field(prep,"walls")
+        assert w.source=="object" && w.value=="2" && w.global_value=="2" && w.object_value=="2"
+        slice_plate(mut s.d)?
+        let prior=live_summary(s)
+        assert move_fixture(mut s,"process-changes","effective")?
+        assert live_summary(s).effective_category=="Strength"
+        for layer in [19u64,20,21,40,41] {
+            assert move_fixture(mut s,"layer","$layer")?
+            let r=effective_process(s)
+            assert effective_visible(s) && r.scope=="layer" && r.layer==layer
+            let walls=effective_test_field(r,"walls")
+            let fill=effective_test_field(r,"infill")
+            let reinforced=layer>=21 && layer<=40
+            assert walls.value==(if reinforced {"4"} else {"2"}) && walls.object_value=="2"
+            assert walls.source==(if reinforced {"height-range"} else {"object"})
+            assert fill.value==(if layer==20 {"0%"} else {"27.5%"}) && fill.object_value=="27.5%"
+            assert fill.source==(if layer==20 {"height-range"} else {"object"})
+            assert effective_test_field(r,"pattern").note.is_empty()==(layer!=20)
+            assert r.range_number==(if reinforced {2u64} else if layer==20 {1u64} else {0u64})
+            if reinforced {assert r.range_first==21 && r.range_last==40}
+            for obj in s.d.layers[layer-1].objects {
+                let loops=0u64
+                for stroke in obj.lines {
+                    if stroke.seam && (stroke.kind==.Inner || stroke.kind==.Wall) {loops+=1}
+                }
+                assert loops==(if obj.part==0 && reinforced {4u64} else {2u64})
+            }
+        }
+        assert move_fixture(mut s,"layer-view","range=21,40")?
+        assert effective_process(s).range_number==2 && effective_visible(s)
+        assert move_fixture(mut s,"select","2")?
+        assert effective_visible(s)
+        let next=effective_process(s)
+        assert next.object==2 && next.range_count==0 && effective_test_field(next,"walls").source=="global"
+        assert effective_test_field(next,"infill").source=="global"
+        let after=live_summary(s)
+        assert after.input_sha256==prior.input_sha256 && after.undo==prior.undo && after.dirty==prior.dirty
+    }
+}
+
+test "effective settings keep opened and applied global comparisons distinct from shell minima" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        let recipe=recipe_current(s.d.job,1)
+        recipe.walls=5
+        s.recipes.entries=[move recipe]
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"1"},false)?
+        assert move_fixture(mut s,"set","walls=3")?
+        assert move_fixture(mut s,"set","top-thickness=2")?
+        let prior=live_summary(s)
+        for source in ["opened","applied"] {
+            assert move_fixture(mut s,"process-reference",source)?
+            assert move_fixture(mut s,"process-changes","effective-strength")?
+            let report=effective_process(s)
+            assert report.rows.len()==number_keys().len()+choice_keys().len()
+            assert effective_test_field(report,"support-spacing").note=="Support is off"
+            assert effective_test_field(report,"skirt-distance").note=="No skirt loops"
+            assert effective_test_field(report,"gyroid-arcs").note=="Requires Gyroid infill"
+            let wall=effective_test_field(report,"walls")
+            assert wall.opened=="2" && wall.applied=="5" && wall.value=="3" && wall.source=="global"
+            assert wall.changed_from_applied && wall.changed_from_opened
+            let top=effective_test_field(report,"top-shell")
+            assert top.source=="minimum-thickness" && top.value=="10" && top.global_value!=top.value
+            assert effective_test_field(report,"limit-flow").key=="limit-flow"
+            assert effective_test_field(report,"limit-wipes").key=="limit-wipes"
+        }
+        assert !move_fixture(mut s,"process-changes","effective-unknown")?
+        assert !desktop_action(mut s,LiveAction{action:"process-changes",revision:prior.revision,value:"effective"},true)?
+        s.connected=false
+        assert !move_fixture(mut s,"process-changes","effective")?
+        assert live_summary(s).input_sha256==prior.input_sha256 && s.d.undo.len()==prior.undo
+    }
+}
+
+test "effective settings compact headless panel switches categories and reveals the matching global field" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0] {
+            let s=repeat_fixture("examples/Post.obj")?
+            let prior=live_summary(s)
+            let scene=ui.Scene.open<WindowAction>(840,width,720.0)
+            defer scene.close()
+            let sh=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let work=workspace_root().child("work")
+            for i in 0..5 {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let target=match i {
+                    0=>work.child("settings").child("pages").child("-process-changes-show")
+                    1=>work.child("settings").child("comparison-mode").child("process-changes-effective")
+                    2=>work.child("effective-1").child("effective-tabs").child("process-changes-effective-others")
+                    3=>work.child("effective-4").child("effective-tabs").child("process-changes-effective-strength")
+                    _=>work.child("effective-1").child("source-walls").child("effective-walls-process-pick-walls")
+                }
+                let .Some(b)=scene.rect_of(target) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<=720.0
+                scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+                scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+            }
+            assert !s.show_changes && s.reveal_key=="walls" && s.process_tab==1
+            assert live_summary(s).input_sha256==prior.input_sha256 && s.d.undo.is_empty()
+        }
+    }
+}

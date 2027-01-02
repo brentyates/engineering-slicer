@@ -1,0 +1,147 @@
+namespace engineering_slicer
+
+// Opened and applied are window snapshots of the global settings.
+// Equality to a snapshot is not evidence that a value came from it.
+@derive(std.Json)
+struct EffectiveField {
+    key:str,label:str,tab:u64,source:str="global",value:str,global_value:str,note:str=""
+    opened:str="",applied:str="",object_value:str="",range_value:str=""
+    changed_from_opened:bool=false,changed_from_applied:bool=false,can_reveal:bool=true
+}
+
+@derive(std.Json)
+struct EffectiveProcess {
+    scope:str="global",object:u64=0,layer:u64=0,range_number:u64=0,range_first:u64=0,range_last:u64=0
+    range_count:u64=0,raised_bottom_layers:u64=0,applied_reference:str="",rows:Vec<EffectiveField>=[]
+}
+
+fn effective_tab(value:str) -> u64 {
+    match value {
+        "effective-quality"=>0
+        "effective" | "effective-strength"=>1
+        "effective-speed"=>2
+        "effective-support"=>3
+        "effective-others"=>4
+        _=>5
+    }
+}
+
+fn effective_visible(s:Workbench) -> bool {comparison_visible(s) && s.effective_tab<5}
+
+// Dependencies that can be determined from settings alone. A blank
+// note makes no promise that geometry will produce this feature.
+fn effective_note(j:Job,key:str) -> str {
+    if key.starts_with("support-") && !j.support {return "Support is off"}
+    if (key=="support-interface-spacing" || key=="support-interface-speed") && j.support_interface_layers==0 {
+        return "No top interface layers"
+    }
+    if (key=="brim-width" || key=="brim-gap") && j.brim_type=="no_brim" {return "Brim is off"}
+    if key=="brim-width" && j.brim_type=="auto_brim" {return "Auto calculates width from the part"}
+    if key=="skirt-distance" && j.skirts==0 {return "No skirt loops"}
+    if overhang_number(key) && !j.enable_overhang_speed {return "Overhang slowdown is off"}
+    if key=="gyroid-arcs" {
+        if j.pattern!="gyroid" {return "Requires Gyroid infill"}
+        if !j.arc_fitting {return "Fit arcs is off"}
+    }
+    if (key=="pattern" || key=="gyroid-arcs") && (j.density==0.0 || j.density==1.0) {
+        return "No sparse infill at this density"
+    }
+    ""
+}
+
+fn effective_choice_value(j:Job,key:str) -> str {
+    if choice_hit(j,key) is .Some(hit) {return hit.value.clone()}
+    ""
+}
+
+fn effective_reference(mut f:EffectiveField,j:Job,base:Job,opened:bool,numeric:bool) {
+    let value=if numeric {recipe_number_text(base,f.key,process_number(f.key))} else {effective_choice_value(base,f.key)}
+    let changed=if numeric {number_changed(j,base,f.key)} else {choice_differs(j,base,f.key)}
+    if opened {f.opened=move value;f.changed_from_opened=changed}
+    else {f.applied=move value;f.changed_from_applied=changed}
+}
+
+fn effective_references(mut f:EffectiveField,s:Workbench,numeric:bool) {
+    let opened=s.number_source=="Opened plate"
+    if s.number_base is .Some(base) {effective_reference(mut f,s.d.job,base,opened,numeric)}
+    if s.alternate_process is .Some(alt) {effective_reference(mut f,s.d.job,alt,!opened,numeric)}
+}
+
+// In Prepare, the object is the base for all its ranges. In Preview
+// the upper slider selects a single plane, even in a stacked view.
+fn effective_process(s:Workbench,tab:u64=5) -> EffectiveProcess {
+    let d=s.d
+    if d.active<d.plan.parts.len() && d.active<d.board.items.len() {
+        return resolve_process(s,tab,d.plan.parts[d.active].item,true)
+    }
+    resolve_process(s,tab,Piece{source:0,name:""},false)
+}
+
+fn resolve_process(s:Workbench,tab:u64,piece:Piece,chosen:bool) -> EffectiveProcess {
+    let d=s.d
+    let j=d.job
+    let out=EffectiveProcess{applied_reference:s.applied_source.clone()}
+    let resolved=process_for(j,piece)
+    let object_walls=recipe_number_text(resolved,"walls",process_number("walls"))
+    let object_fill=recipe_number_text(resolved,"infill",process_number("infill"))
+    let active=HeightModifier{}
+    if chosen {
+        out.object=d.active+1
+        out.range_count=piece.height_ranges.len()
+        out.scope="object"
+        if piece.print_excluded {out.scope="excluded"}
+        else if d.preview {
+            out.layer=d.current+1
+            let n=d.plan.parts[d.active].layers
+            if d.current>=n {out.scope="above-object"}
+            else {
+                out.scope="layer"
+                if modifier_at(piece,modifier_plane(d.plan,d.current)) is .Some(r) {
+                    active=r
+                    apply_modifier(mut resolved,r)
+                    let (first,last)=modifier_layers(d.plan,n,r)
+                    out.range_first=first
+                    out.range_last=last
+                    for i in 0..piece.height_ranges.len() {
+                        if piece.height_ranges[i]==r {out.range_number=i+1;break}
+                    }
+                }
+            }
+        }
+    }
+    out.raised_bottom_layers=shell_depth(j).raised_bottom_layers
+    for key in number_keys() {
+        let meta=process_number(key)
+        if tab<5 && meta.tab!=tab {continue}
+        let field=EffectiveField{key:key.clone(),label:meta.label.clone(),tab:meta.tab,
+            global_value:recipe_number_text(j,key,meta),value:recipe_number_text(resolved,key,meta),
+            can_reveal:number_available(j,key,d.plan.tools.preview_only)}
+        let wall=key=="walls"
+        let fill=key=="infill"
+        if (wall && piece.walls>0) || (fill && piece.density>=0.0) {
+            field.object_value=if wall {object_walls.clone()} else {object_fill.clone()}
+            field.source="object"
+        }
+        if (wall && active.walls>0) || (fill && active.infill_milli_percent>=0) {
+            field.range_value=field.value.clone()
+            field.source="height-range"
+        }
+        if (key=="top-shell" && resolved.top!=j.top) || (key=="bottom-shell" && resolved.bottom!=j.bottom) {
+            field.source="minimum-thickness"
+        }
+        field.note=effective_note(resolved,key)
+        effective_references(mut field,s,true)
+        out.rows.push(move field)
+    }
+    for key in choice_keys() {
+        let .Some(hit)=choice_hit(j,key) else {continue}
+        if tab<5 && hit.tab!=tab {continue}
+        let field=EffectiveField{key:key.clone(),label:hit.label.clone(),tab:hit.tab,
+            global_value:hit.value.clone(),value:hit.value.clone(),
+            can_reveal:process_hit(j,choice_destination(key),d.plan.tools.preview_only).is_some()}
+        field.note=effective_note(resolved,key)
+        effective_references(mut field,s,false)
+        out.rows.push(move field)
+    }
+    move out
+}

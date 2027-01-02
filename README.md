@@ -179,7 +179,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. For two colors on different objects, [add another PLA slot](#preview-two-pla-colors).
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 49 numbers and fourteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 50 numbers and fourteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -196,6 +196,18 @@ Object overrides appear separately below the global changes. Select an object to
 **Speed** groups first-layer, other-layer and travel speeds. The standard single-spool X1C 0.4 mm SuperTack PLA process lets you change the outer wall, gap, support, interface and travel targets. In Preview choose **Speed**, then select **Low** or **Peak** under **G-code speeds** to find the first move at that rate. Flow and cooling can lower the commanded speed. Run **Check project** to verify output eligibility. [Try the two-part example](#set-and-inspect-speeds).
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
+
+### Find the setting used on a layer
+
+Open **Process → Changed → Effective settings**, even when Changed shows zero. You can also select a single part in **Objects** and choose **Effective settings** there. The panel opens on Strength. Use **Prev** and **Next** to compare copies. Select a setting name to find its Global control.
+
+In Prepare, read the base settings for the selected object. In Preview, move the upper layer handle to see which [height range](#reinforce-a-height-range) applies. In Strength, use the layer buttons below the settings to jump to a range.
+
+- **Global** applies to the plate. **Object** identifies an explicit override, even if it matches Global. **Height range** overrides only the fields set in that range. The layer center decides whether a range applies.
+- **Min. thickness** explains why the planned top or bed shell has more layers than the count entered. Raised floors can have another count when the first layer differs in height.
+- **Opened** and **Applied** compare global snapshots. Values are shown for global differences and local overrides. Applying part of a preset captures the resulting settings, including any values left in place.
+
+The panel reports settings. A feature can still be absent from the paths because of geometry. Check Preview for actual extrusion. An excluded object or a layer above an object shows its base settings with a notice.
 
 ### Preview two PLA colors
 

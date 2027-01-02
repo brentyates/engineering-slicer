@@ -5,6 +5,7 @@ struct RangeMoves {inner:u64=0,sparse:u64=0}
 
 @derive(std.Json)
 struct RangeRun {
+    inspected_layers:Vec<u64>=[],inspected_fields:u64=0
     control_sha256:str="",unbacked_sha256:str="",warning_layer:u64=0,span_mm:f64=0.0
     control:RangeMoves=RangeMoves{},below:RangeMoves=RangeMoves{},reinforced:RangeMoves=RangeMoves{}
     untouched:u64=0,mcp_identical:bool=false,native_undo_sha256:str="",preview_first:u64=0,preview_last:u64=0
@@ -120,6 +121,41 @@ fn modifier_case(app:str,root:str,native:bool,mut outcome:Case)
     outcome.reason=""
 }
 
+fn resolved_row(rows:std.json.Value,key:str) -> std.json.Value {
+    for i in 0..rows.len() {
+        let row=rows.at(i) ?? .Null
+        if text(row,"key")==key {return row}
+    }
+    .Null
+}
+
+fn range_sources(peer:NativePeer,base:std.json.Value,mut report:RangeRun) -> std.json.Value needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let state=edit(peer,base,"process-changes","effective")
+    if !yes(state,"ok") || text(state,"effective_category")!="Strength" {return .Null}
+    if yes(edit(peer,base,"process-changes","hide"),"ok") {return .Null}
+    for layer in [19u64,20,21,40,41] {
+        state=edit(peer,state,"layer","$layer")
+        let page=edit(peer,state,"inspect","1")
+        let view=field(page,"effective_process")
+        let rows=field(view,"rows")
+        if !yes(page,"ok") || !yes(state,"checked_export_available") || count(state,"undo")!=1 ||
+            text(state,"input_sha256")!=text(base,"input_sha256") || text(state,"program_sha256")!=text(base,"program_sha256") ||
+            text(view,"scope")!="layer" || count(view,"object")!=1 || count(view,"layer")!=layer || rows.len()!=64 {return .Null}
+        let strong=layer>=21 && layer<=40
+        let walls=resolved_row(rows,"walls")
+        let fill=resolved_row(rows,"infill")
+        if count(view,"range_number")!=(if strong {2u64} else if layer==20 {1u64} else {0u64}) ||
+            text(walls,"value")!=(if strong {"4"} else {"2"}) || text(walls,"global_value")!="2" ||
+            text(walls,"source")!=(if strong {"height-range"} else {"global"}) ||
+            text(fill,"value")!=(if strong {"45%"} else if layer==20 {"100%"} else {"15%"}) ||
+            text(fill,"source")!=(if strong || layer==20 {"height-range"} else {"global"}) ||
+            text(fill,"global_value")!="15%" || text(resolved_row(rows,"pattern"),"note").is_empty()!=(layer!=20) {return .Null}
+        report.inspected_layers.push(layer)
+        report.inspected_fields=rows.len()
+    }
+    edit(peer,state,"process-changes","hide")
+}
+
 fn native_ranges(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
     let .Some(result)=outcome.modifiers.clone() else {return}
     outcome.reason="The overlapping group must fail without changing the live document."
@@ -142,8 +178,11 @@ fn native_ranges(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs 
     if !yes(area,"ok") || result.preview_first!=21 || result.preview_last!=40 || ranges.len()!=2 ||
         yes(first,"custom_walls") || count(first,"first_layer")!=20 || count(first,"last_layer")!=20 || measure(first,"infill_percent")!=100.0 ||
         !yes(second,"active") || count(second,"walls")!=4 || measure(second,"infill_percent")!=45.0 {return}
+    outcome.reason="Effective settings must track both height ranges without changing the checked program."
+    let inspected=range_sources(peer,area,mut result)
+    if !yes(inspected,"ok") || yes(inspected,"show_changes") {return}
     outcome.reason="Undo must restore the clean original and replay its program."
-    let undo=edit(peer,area,"undo")
+    let undo=edit(peer,inspected,"undo")
     if !yes(undo,"ok") || yes(undo,"dirty") || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
     let restored=replay_layers(peer,undo,400,mut outcome)
     result.native_undo_sha256=text(restored,"program_sha256")

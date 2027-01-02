@@ -392,7 +392,7 @@ A processed request does not imply that project checks passed.
 | filament | No value. Show the sliced paths by filament in Preview. |
 | wall-order | Use `inner-first` or `outer-first` for an explicit choice. Omit the value to toggle. Read `inner_first` in the status. |
 | set | Use pattern=gyroid or a numeric assignment in displayed units such as walls=3, infill=25, height=0.20 or inner-speed=60. Inspect infill_patterns and process_fields. |
-| process-changes | `show` or `hide` the Changed panel without editing the plate. |
+| process-changes | `show` or `hide` Changed. Use [`effective`](#inspect-the-effective-process) for the active object and Preview layer. |
 | process-reference | Choose `opened` or `applied` when both are available. Opens the comparison and changes the reset source. |
 | reset-setting | Restore one changed global key from the selected comparison. Adds one undo step. |
 | increase, decrease | One process step or toggle. Examples include height, walls, infill, pattern, supports, brim, skirts, arcs and seam. |
@@ -920,9 +920,17 @@ Use `process-changes` with `show` and read `choice_changes` and `number_changes`
 
 For headless `prepare_project`, use numeric `direction` in degrees and `wall_order` with `inner wall/outer wall` or `outer wall/inner wall`. The same fields are available in plan, slice, estimate, export, package, benchmark and orient. The [Post comparison](validation/everyday218/README.md#compare-wall-order-and-infill-direction) checks the resulting file.
 
+## Inspect the effective process
+
+Use `process-changes` with `effective` to open Strength. Other values are `effective-quality`, `effective-strength`, `effective-speed`, `effective-support` and `effective-others`. Pass the latest revision and target. Read `effective_category` from status. Run `live inspect 1` or `slicer_inspect` to read `effective_process` across all categories while the panel is open. This field is null when the panel is closed.
+
+Use `select` to switch objects. In Preview, use `layer` or `layer-view` and inspect again. For example, on the [reinforced post](validation/everyday218/README.md#reinforce-a-post-by-height) compare layers 20 and 21. The report identifies the one-based object, upper layer, matching range number and inclusive first and last layers. Zero means no matching range. The scope is `layer`, `object`, `global`, `excluded` or `above-object`. Only layer scope applies height overrides.
+
+Read `rows` by key. The formatted `value` has a `source` of `global`, `object`, `height-range` or `minimum-thickness`. Check `global_value`, `object_value` and `range_value` to see the chain. Empty override fields mean inheritance. An explicit `0%` is meaningful. The `opened` and `applied` columns and both change flags compare global snapshots, independent of the current Reset reference. A `note` may identify a dependency. Check paths separately before claiming that a feature printed. Use `process-changes hide` to return to settings. Navigation changes the live revision and preserves the document, undo count and checked program.
+
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 49 numbers with ranges and thirteen choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
+Inspect the intended window. `process_fields` lists up to 50 numbers with ranges and thirteen choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
