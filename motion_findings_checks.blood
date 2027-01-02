@@ -1,0 +1,103 @@
+namespace engineering_slicer
+
+test "motion findings separate each stock ceiling and require a measured replacement" {
+    let digest="17468C38F51E576F321CA057437D7ABEF0D722783A3AAC5E6BD0CDC447C84B24"
+    let r=ProjectCheck{stage:"complete",passed:true,exact:true,replay_checked:true,cycle_checked:true,retractions_checked:true,checked_export_available:true,
+        program_sha256:digest.clone(),reopened_sha256:digest.clone(),walls:PlateWalls{checked:true},outline:OutlineCheck{checked:true},
+        acceleration:AccelerationAudit{deposits:3,first_travel:7000,normal:10001,outer:7000,inner:10000,first:500,top:2000}}
+    assert review_queue(r).warnings==0
+    r.acceleration_note="Stock"
+    r.review=review_queue(r)
+    assert r.review.warnings==3 && r.review.status=="warning" && r.review.findings[0].id=="acceleration-first_travel"
+    assert r.review.findings[0].limit==.Some(6000.0) && r.review.findings[1].limit==.Some(10000.0)
+    let prior=review_baseline(r)
+    r.acceleration_note=""
+    r.acceleration.outer=5000
+    r.acceleration.normal=0
+    r.review=review_queue(r)
+    let delta=review_delta(prior,r)
+    assert delta.removed.len()==1 && delta.removed[0]=="acceleration-outer" && delta.unavailable.len()==2
+    r.acceleration.missing=1
+    assert review_delta(prior,r).unavailable.len()==3
+    r.acceleration_note="Stock"
+    assert review_queue(r).warnings==0
+    r.acceleration.missing=0
+    r.reopened_sha256=""
+    assert review_queue(r).warnings==0
+    for key in acceleration_names() {assert valid_finding_id("acceleration-$key")}
+    for bad in ["acceleration-","acceleration-x","acceleration-outer-1","acceleration-first-travel"] {assert !valid_finding_id(bad)}
+}
+
+test "motion findings click through checked stock to Speed and reject stale or unverified peaks" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--thin-tips","true","--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let before=live_summary(s)
+        let id="acceleration-outer"
+        let panel=workspace_root().child("work").child("slicing-result").child("finding-$id")
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(998,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        for op in ["review-focus","review-setting"] {
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(panel.child("-$op-$id")) else {assert false;return}
+            assert b.x>=802.0 && b.x+b.w<=1048.0 && b.y>0.0 && b.y+b.h<=720.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action==op
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            assert current_review(s)==id && s.d.current==39 && s.d.cursor.number==1
+            assert selected_acceleration(s.d)==10000 && s.d.shading=="gcode-acceleration"
+        }
+        assert visible_review_setting(s)=="enforce-acceleration" && s.process_tab==2
+        assert s.d.undo.is_empty() && !s.dirty && live_summary(s).program_sha256==before.program_sha256
+        assert !desktop_action(mut s,LiveAction{action:"review-focus",value:id.clone(),revision:before.revision},true)?
+        s.d.current=0
+        s.d.cursor=PreviewCursor{}
+        s.d.planes[39].print_acceleration[0]=5000
+        assert !focus_review(mut s,id) && s.d.current==0 && s.d.cursor.number==0
+        s.d.stats.x1c_motion.acceleration.outer=5000
+        assert !focus_review(mut s,id) && !reveal_review_setting(mut s,id)
+    }
+}
+
+test "motion findings distinguish initial travel before the first extrusion and boundary wipes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let a=s.d.project_check.acceleration
+        a.first_travel=7000
+        a.locations.first_travel=AccelerationPoint{layer:1}
+        s.d.project_check.acceleration=a
+        s.d.stats.x1c_motion.acceleration=a
+        s.d.project_check.acceleration_note="Stock"
+        s.d.project_check.review=review_queue(s.d.project_check)
+        s.d.planes[0].events=[ProgramEvent{kind:1,acceleration:7000}]
+        let id="acceleration-first_travel"
+        assert focus_review(mut s,id) && s.d.show_travel && current_review(s)==id
+        assert s.d.cursor.event==1 && s.d.cursor.number==0 && deposit_info(s.d).is_none()
+        s.d.show_travel=false
+        assert current_review(s).is_empty()
+        let w=ProgramEvent{kind:3,e:-1.0,feed:2400.0,b:TravelVector{x:1.0}}
+        s.d.planes[0].events=[w]
+        s.d.planes[1].events=[w]
+        let f=ReviewFinding{id:"wipe",severity:"blocked",source:"motion",title:"Wipe",detail:"",layer:1,measured:.Some(40.0)}
+        assert focus_review_layer(mut s.d,f) && s.d.current==1 && current_motion_event(s.d,f)
+        s.d.planes[1].events[0].known=false
+        assert focus_review_layer(mut s.d,f) && s.d.current==0 && selected_event(s.d)==0 && s.d.show_retract
+        w.after=1
+        w.feed=2399.0
+        assert !matches_wipe(w,f)
+    }
+}

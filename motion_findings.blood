@@ -1,0 +1,82 @@
+namespace engineering_slicer
+
+fn acceleration_finding_key(id:str) -> str {
+    if id.starts_with("acceleration-") {
+        for key in acceleration_names() {
+            if id=="acceleration-$key" {return key.clone()}
+        }
+    }
+    ""
+}
+
+fn travel_finding(id:str) -> bool {
+    id=="acceleration-travel" || id=="acceleration-first_travel"
+}
+
+// The stock note is policy, not a parsed data source. Only ordinary,
+// unmodified stock jobs use the default upper bounds from Process.
+fn acceleration_findings(mut rows:Vec<ReviewFinding>,r:ProjectCheck) {
+    let a=r.acceleration
+    if r.acceleration_note.is_empty() || a.deposits==0 || a.missing!=0 {return}
+    for key in acceleration_names() {
+        let (at,peak)=acceleration_peak(a,key)
+        let setting=key.replace("_","-")
+        let limit=process_number("$setting-acceleration").hi.to_u64()
+        if limit==0 || peak<=limit {continue}
+        let label=acceleration_label(key)
+        rows.push(ReviewFinding{id:"acceleration-$key",severity:"warning",source:"motion",
+            title:"$label accel.",detail:"$peak > $limit mm/s²",feature:label.clone(),
+            layer:at.layer,deposit:at.deposit,measured:.Some(peak.to_f64()),limit:.Some(limit.to_f64()),unit:"mm/s²"})
+    }
+}
+
+fn confirmed_acceleration(d:Desk,f:ReviewFinding,key:str) -> bool {
+    let r=d.project_check
+    if key.is_empty() || r.acceleration_note.is_empty() || r.acceleration.missing!=0 || !command_trace_ready(d) {return false}
+    let (at,peak)=acceleration_peak(r.acceleration,key)
+    let (live,value)=acceleration_peak(d.stats.x1c_motion.acceleration,key)
+    peak>0 && peak==value && f.measured==.Some(peak.to_f64()) && at.layer==live.layer && at.deposit==live.deposit &&
+        f.layer==at.layer && f.deposit==at.deposit && (travel_finding(f.id) || at.deposit>0)
+}
+
+fn matches_wipe(e:ProgramEvent,f:ReviewFinding) -> bool {
+    if !e.known || e.kind!=3 || e.e>=0.0 || e.feed<=0.0 {return false}
+    let a=WipeAudit{}
+    record_wipe(mut a,XY{x:e.a.x.to_f64(),y:e.a.y.to_f64()},XY{x:e.b.x.to_f64(),y:e.b.y.to_f64()},e.e,e.feed,f.layer)
+    a.above_limit==1 && (a.peak_retract_mm_s-(f.measured ?? 0.0)).abs()<0.000001
+}
+
+// Audit belongs to the last deposition. Its wipe may be recorded at
+// the start of the next layer, before that layer's first deposition.
+fn show_wipe_peak(mut d:Desk,f:ReviewFinding) -> bool {
+    if !trace_ready(d) || f.layer==0 || f.layer>d.layers.len() {return false}
+    let before=d.current
+    for index in [f.layer-1,f.layer] {
+        if index>=d.layers.len() {break}
+        d.current=index
+        for i in 0..event_total(d) {
+            let e=d.planes[index].events[i]
+            if (e.after==0)!=(index==f.layer) || !matches_wipe(e,f) {continue}
+            if step_event(mut d,"event",i+1) {
+                d.show_travel=false
+                d.range_view=LayerRange{floor:index+1,single:true}
+                return true
+            }
+        }
+    }
+    d.current=before
+    false
+}
+
+fn current_motion_event(d:Desk,f:ReviewFinding) -> bool {
+    let n=selected_event(d)
+    if n==0 {return false}
+    let e=d.planes[d.current].events[n-1]
+    if e.after!=d.cursor.number || !event_filter(d)[n-1] {return false}
+    if f.id=="wipe" {
+        let source=if e.after==0 {d.current} else {d.current+1}
+        return source==f.layer && d.show_retract && matches_wipe(e,f)
+    }
+    d.show_travel && (e.kind==1 || e.kind==5) && f.layer==d.current+1 && f.deposit==e.after &&
+        f.measured==.Some(e.acceleration.to_f64())
+}

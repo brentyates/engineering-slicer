@@ -32,6 +32,7 @@ fn can_focus_review(d:Desk,f:ReviewFinding) -> bool {
         return p.part==f.part && p.last_layer==f.layer && !p.trimmed
     }
     if !exact_review(r) || f.deposit>d.layers[f.layer-1].deposits {return false}
+    if f.id.starts_with("acceleration-") {return confirmed_acceleration(d,f,acceleration_finding_key(f.id))}
     if f.source=="opening" {
         return f.index>0 && f.index<=d.bore_centers.len() && d.bore_centers.len()==r.bores.zones.len() &&
             r.bores.zones[f.index-1].tight_layer==f.layer && r.bores.zones[f.index-1].measured
@@ -51,7 +52,12 @@ fn can_focus_review(d:Desk,f:ReviewFinding) -> bool {
 fn current_review(s:Workbench) -> str {
     if s.review_id.is_empty() || !s.d.preview {return ""}
     for f in s.d.project_check.review.findings {
-        if f.id!=s.review_id || f.layer!=s.d.current+1 || f.deposit!=s.d.cursor.number {continue}
+        if f.id!=s.review_id {continue}
+        if travel_finding(f.id) || (f.id=="wipe" && s.d.cursor.event>0) {
+            return if current_motion_event(s.d,f) {f.id.clone()} else {""}
+        }
+        if f.layer!=s.d.current+1 || f.deposit!=s.d.cursor.number || s.d.cursor.event>0 {return ""}
+        if f.id.starts_with("acceleration-") && f.measured!=.Some(selected_acceleration(s.d).to_f64()) {return ""}
         if f.part>0 && s.d.active+1!=f.part {return ""}
         if f.deposit>0 && !visible_cursor(s.d) {return ""}
         if f.id=="tip" && current_tip(s.d)!=f.index {return ""}
@@ -66,7 +72,8 @@ fn current_review(s:Workbench) -> str {
 fn review_destination(f:ReviewFinding) -> str {
     let text="L${f.layer}"
     if f.part>0 {text.push("   ·   Part ${f.part}")}
-    if f.deposit>0 {text.push("   ·   Move ${f.deposit}")}
+    if travel_finding(f.id) {text.push("   ·   Travel after ${f.deposit}")}
+    else if f.deposit>0 {text.push("   ·   Move ${f.deposit}")}
     move text
 }
 
@@ -77,51 +84,62 @@ fn focus_review(mut s:Workbench,id:str) -> bool {
     while n<q.findings.len() && q.findings[n].id!=id {n+=1}
     if n==q.findings.len() || !can_focus_review(s.d,q.findings[n]) {return false}
     let f=q.findings[n].clone()
-    let before=s.d.current
-    let marker=s.d.cursor
-    s.d.current=f.layer-1
-    s.d.cursor=PreviewCursor{}
-    if f.deposit>0 && (!seek_deposit(mut s.d,f.deposit) ||
-        (f.part!=0 && s.d.layers[f.layer-1].objects[s.d.cursor.object_index].part+1!=f.part)) {
-        s.d.current=before
-        s.d.cursor=marker
-        return false
-    }
-    let pair=(contact_finding(id) || id=="thin-tips") && f.layer>1
-    s.d.range_view=LayerRange{floor:if pair {f.layer-1} else {f.layer},single: !pair}
-    s.d.visibility=PathVisibility{}
-    s.d.show_reference=false
-    s.d.show_travel=false
-    s.d.show_seams=false
-    s.d.show_retract=id=="wipe"
-    s.d.shading=if id=="flow" {"flow"} else {"type"}
-    if f.part>0 {s.d.active=f.part-1}
-    if id=="tip" {let _=focus_tip(mut s.d,f.index)}
-    else if f.source=="opening" {focus_bore(mut s.d,f.index)}
-    else if f.id=="islands" {let _=focus_island(mut s.d,f.index)}
-    else if f.index>0 {
-        let island=location_island(s.d.stats.outline,f.index)
-        if island>0 && focus_island(mut s.d,island) {s.d.camera.finding=f.index}
-        else {let _=focus_location(mut s.d,f.index)}
-    }
-    else {
-        // A slight tilt exposes the preceding layer behind a contact gap.
-        let cam=Camera{orbit:true,yaw:0.0,tilt:if pair {1.31} else {std.f64.HALF_PI}}
-        if f.part>0 || s.d.plan.parts.len()==1 {
-            let part=s.d.plan.parts[s.d.active]
-            let scale=projection(cam,s.d.job,s.d.plan,true).scale
-            cam.zoom=((1120.0/(part.size.x+4.0)).min(800.0/(part.size.y+4.0))/scale).clamp(0.1,16.0)
-            let at=screen(projection(cam,s.d.job,s.d.plan,true),V{x:part.center_x,y:part.center_y,z:layer_z(s.d.plan,f.layer-1)})
-            cam.pan_x=720.0-at.x
-            cam.pan_y=540.0-at.y
-        }
-        s.d.camera=move cam
-    }
+    if id.starts_with("acceleration-") {
+        if !show_acceleration_peak(mut s.d,acceleration_finding_key(id)) {return false}
+        s.d.shading="gcode-acceleration"
+    } else if !focus_review_layer(mut s.d,f) {return false}
     s.group.clear()
     s.hide_results=false
     s.review_id=id.clone()
     s.review_page=n/3
-    s.notice="${f.title}   ·   ${review_destination(f)}"
+    let destination=if s.d.cursor.event>0 {"L${s.d.current+1}   ·   Event ${s.d.cursor.event}"} else {review_destination(f)}
+    s.notice="${f.title}   ·   $destination"
+    true
+}
+
+fn focus_review_layer(mut d:Desk,f:ReviewFinding) -> bool {
+    let id=f.id
+    let before=d.current
+    let marker=d.cursor
+    d.current=f.layer-1
+    d.cursor=PreviewCursor{}
+    if f.deposit>0 && (!seek_deposit(mut d,f.deposit) ||
+        (f.part!=0 && d.layers[f.layer-1].objects[d.cursor.object_index].part+1!=f.part)) {
+        d.current=before
+        d.cursor=marker
+        return false
+    }
+    let pair=(contact_finding(id) || id=="thin-tips") && f.layer>1
+    d.range_view=LayerRange{floor:if pair {f.layer-1} else {f.layer},single: !pair}
+    d.visibility=PathVisibility{}
+    d.show_reference=false
+    d.show_travel=false
+    d.show_seams=false
+    d.show_retract=id=="wipe"
+    d.shading=if id=="flow" {"flow"} else {"type"}
+    if f.part>0 {d.active=f.part-1}
+    if id=="tip" {let _=focus_tip(mut d,f.index)}
+    else if f.source=="opening" {focus_bore(mut d,f.index)}
+    else if f.id=="islands" {let _=focus_island(mut d,f.index)}
+    else if f.index>0 {
+        let island=location_island(d.stats.outline,f.index)
+        if island>0 && focus_island(mut d,island) {d.camera.finding=f.index}
+        else {let _=focus_location(mut d,f.index)}
+    }
+    else {
+        // A slight tilt exposes the preceding layer behind a contact gap.
+        let cam=Camera{orbit:true,yaw:0.0,tilt:if pair {1.31} else {std.f64.HALF_PI}}
+        if f.part>0 || d.plan.parts.len()==1 {
+            let part=d.plan.parts[d.active]
+            let scale=projection(cam,d.job,d.plan,true).scale
+            cam.zoom=((1120.0/(part.size.x+4.0)).min(800.0/(part.size.y+4.0))/scale).clamp(0.1,16.0)
+            let at=screen(projection(cam,d.job,d.plan,true),V{x:part.center_x,y:part.center_y,z:layer_z(d.plan,f.layer-1)})
+            cam.pan_x=720.0-at.x
+            cam.pan_y=540.0-at.y
+        }
+        d.camera=move cam
+    }
+    if id=="wipe" {let _=show_wipe_peak(mut d,f)}
     true
 }
 
@@ -160,6 +178,7 @@ fn review_marker(mut c:Canvas,s:Workbench,moving:bool) {
 }
 
 fn valid_finding_id(id:str) -> bool {
+    if id.starts_with("acceleration-") {return !acceleration_finding_key(id).is_empty()}
     if id.starts_with("tangent-") || id.starts_with("inner-") || id.starts_with("restored-") || id.starts_with("skin-") || id.starts_with("bridge-") {
         let words=id.split("-")
         if words.len()!=3 {return false}
