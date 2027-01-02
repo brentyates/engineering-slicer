@@ -46,9 +46,10 @@ fn studio_local_center(ids:Vec<u64>,points:Map<u64,V>) -> Option<V> {
 }
 
 // Only marked files need a second pass. The first scanner has gone out
-// of scope. Reuse the inflated XML and store at most 120 vertices. Join
+// of scope. Listings retain at most 120 vertices. Native Open also builds
+// its bounded display mesh here while the XML is already inflated. Join
 // by declaration order, since different model files can reuse object IDs.
-fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,mut view:StudioMarkView,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
     fails {std.Malformed} {
     if a.unit_mm<=0.0 || first>=a.locations.len() {return}
     let scan=xml.Scanner.with_options(xml.Options{max_buffer_bytes:MODEL_XML_BYTES})
@@ -57,6 +58,8 @@ fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,signal:Opti
     let object=0u64
     let vertex=0u64
     let tokens=0u64
+    let pending=StudioMarkBuffer{}
+    let collecting=false
     let start=first
     let end=first
     let wanted=Set.new<u64>()
@@ -68,13 +71,18 @@ fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,signal:Opti
         if step is .Eof {break}
         let .Token(t)=step else {fail std.Malformed{at:0}}
         let buf=scan.buffer()
-        // In 3MF the vertex table precedes the faces. Once it closes
-        // on the last sampled mesh there is no need to rescan its paint.
+        if collecting && t.kind==.EndTag && t.named(buf,"object") {
+            finish_mark_mesh(mut view,move pending)
+            pending=StudioMarkBuffer{}
+            collecting=false
+        }
+        // Listings can stop after the last sampled vertex table.
+        // The native preview also reads the triangle indices.
         if t.kind==.EndTag && (t.named(buf,"object") || t.named(buf,"vertices")) {
             for i in start..end {
                 a.locations[i].local_center_mm=studio_local_center(a.locations[i].vertices,points)
             }
-            if end==a.locations.len() {break}
+            if !collecting && end==a.locations.len() {break}
             start=end
         }
         if t.kind!=.StartTag && t.kind!=.EmptyTag {continue}
@@ -89,7 +97,22 @@ fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,signal:Opti
                 for n in a.locations[end].vertices {let _=wanted.insert(n)}
                 end+=1
             }
+            if view.capture && end>start && t.kind==.StartTag {
+                collecting=true
+                pending.surface.first=start
+                pending.surface.end=end
+                // At most 2,097,152 triangle references across the chooser.
+                while (view.surfaces.len()+1)*view.limit>2097152 {
+                    view.limit/=2
+                    for k in 0..view.surfaces.len() {
+                        if view.surfaces[k].samples.len()>view.limit {thin_mark_mesh(mut view.surfaces[k])}
+                    }
+                }
+            }
+        } else if collecting && t.named(buf,"triangle") {
+            mark_triangle(mut pending,t,buf,a,view.limit)
         } else if t.named(buf,"vertex") {
+            if collecting {mark_vertex(mut pending,t,buf,a.unit_mm,view.vertices)}
             if wanted.contains(vertex) {
                 let point:Option<V>=try studio_local_point(t,buf,a.unit_mm)
                 if point is .Some(p) {points.insert(vertex,p)}

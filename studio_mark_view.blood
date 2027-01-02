@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+fn aim_studio_mark(mut choice:StudioChoice,detail:bool) {
+    choice.view.detail=detail
+    choice.view.camera=Camera{}
+    if !detail {return}
+    let .Some(k)=mark_surface(choice) else {return}
+    let m=choice.view.surfaces[k]
+    let t=m.exact[choice.location-m.first]
+    let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+    let xy=(n.x*n.x+n.y*n.y).sqrt()
+    if length(n)<=1e-16 {return}
+    choice.view.camera.yaw=if xy<1e-16 {0.0f64} else {std.f64.atan2(-n.x,-n.y)}
+    choice.view.camera.tilt=std.f64.atan2(n.z,xy)
+}
+
+fn studio_view_command(mut s:Workbench,a:LiveAction) -> bool {
+    if !mark_ready(s.d.choice) {return false}
+    let op=a.action
+    if op=="mark-view" {
+        s.d.choice.view.open= !s.d.choice.view.open
+        aim_studio_mark(mut s.d.choice,false)
+        s.button=0
+    } else if !s.d.choice.view.open {return false}
+    else if op=="mark-detail" || op=="mark-whole" {
+        aim_studio_mark(mut s.d.choice,op=="mark-detail")
+    } else if op=="orbit" || op=="pan" || op=="zoom" {
+        gesture(mut s.d.choice.view.camera,a)
+    } else {return false}
+    s.revision+=1
+    true
+}
+
+fn studio_view_event(mut s:Workbench,e:ui.InputEvent,x:f64,y:f64) {
+    match e.kind {
+        .Down{button,clicks}=>{
+            s.x=x
+            s.y=y
+            s.button=if button==.Left && !e.mods.ctrl && !e.mods.shift {1} else {2}
+            if s.button==1 && clicks==2 {
+                s.events.push(LiveAction{action:"mark-whole"})
+                s.button=0
+            }
+        }
+        .Move=>pointer_motion(mut s,x,y)
+        .Up{..} | .Cancel=>{s.button=0}
+        .Wheel{dy,precise,..}=>wheel_zoom(mut s,x,y,dy,precise)
+        _=>{}
+    }
+}
+
+// Local coordinates only. Keep pan and zoom in the same logical units
+// as the regular viewport, even during half-resolution motion frames.
+fn studio_mark_canvas(choice:StudioChoice,moving:bool) -> Canvas {
+    let side=if moving {720i64} else {1440i64}
+    let h=side*3/4
+    let size=(side*h).to_u64()
+    let c=Canvas{width:side,height:h,pixels:Vec.filled<u32>(size,0xeaeaea),depth:Vec.filled<f64>(size,-1e9)}
+    let .Some(k)=mark_surface(choice) else {return move c}
+    let m=choice.view.surfaces[k]
+    let t=m.exact[choice.location-m.first]
+    let center=V{x:(t.a.x+t.b.x+t.c.x)/3.0,y:(t.a.y+t.b.y+t.c.y)/3.0,z:(t.a.z+t.b.z+t.c.z)/3.0}
+    let origin=if choice.view.detail {center} else {V{x:(m.lo.x+m.hi.x)*0.5,y:(m.lo.y+m.hi.y)*0.5,z:(m.lo.z+m.hi.z)*0.5}}
+    let span=length(sub(m.hi,m.lo)).max(1e-6)
+    let face=length(sub(t.a,center)).max(length(sub(t.b,center))).max(length(sub(t.c,center)))
+    let fit=if choice.view.detail {340.0/face.max(span*0.0001)} else {925.0/span}
+    let camera=choice.view.camera
+    let (s,co)=std.f64.sin_cos(camera.yaw)
+    let (st,ct)=std.f64.sin_cos(camera.tilt)
+    let unit=side.to_f64()/1440.0
+    let cam=Viewport{cx:(720.0+camera.pan_x)*unit,cy:(540.0+camera.pan_y)*unit,
+        s,c:co,st,ct,half:0.0,scale:fit*camera.zoom*unit}
+    // Bound overdraw from malformed or coincident input. Always draw
+    // the marked face last, even if it is behind the displayed surface.
+    let remaining=64000000.0*unit*unit
+    let stride=if moving {1+m.samples.len()/90000} else {1u64}
+    let j=0u64
+    while j<m.samples.len() {
+        let q=m.samples[j]
+        j+=stride
+        let a=screen(cam,sub(m.points[q.a.to_u64()],origin))
+        let b=screen(cam,sub(m.points[q.b.to_u64()],origin))
+        let d=screen(cam,sub(m.points[q.c.to_u64()],origin))
+        let w=a.x.max(b.x).max(d.x).min(side.to_f64())-a.x.min(b.x).min(d.x).max(0.0)
+        let height=a.y.max(b.y).max(d.y).min(h.to_f64())-a.y.min(b.y).min(d.y).max(0.0)
+        if w<=0.0 || height<=0.0 {continue}
+        remaining-=w*height
+        if remaining<0.0 {break}
+        let n=cross(sub(b,a),sub(d,a))
+        let shade=(n.z.abs()/length(n).max(1e-12)*224.0).to_u32()
+        facet(mut c,a,b,d,blend(0x506871,0xc3d3d7,shade))
+    }
+    let a=screen(cam,sub(t.a,origin))
+    let b=screen(cam,sub(t.b,origin))
+    let d=screen(cam,sub(t.c,origin))
+    a.z=1e8;b.z=1e8;d.z=1e8
+    facet(mut c,a,b,d,0xffb14c)
+    let u=XY{x:a.x,y:a.y}
+    let v=XY{x:b.x,y:b.y}
+    let w=XY{x:d.x,y:d.y}
+    for pass in 0..2u64 {
+        let color=if pass==0 {0xffffffu32} else {0xb54100u32}
+        let thickness=if pass==0 {8.0*unit} else {4.0*unit}
+        stroke(mut c,u,v,thickness,color)
+        stroke(mut c,v,w,thickness,color)
+        stroke(mut c,w,u,thickness,color)
+        if (a.x.max(b.x).max(d.x)-a.x.min(b.x).min(d.x)).max(a.y.max(b.y).max(d.y)-a.y.min(b.y).min(d.y))<48.0*unit {
+            let p=screen(cam,sub(center,origin))
+            let r=24.0*unit
+            stroke(mut c,XY{x:p.x-r,y:p.y},XY{x:p.x+r,y:p.y},thickness,color)
+            stroke(mut c,XY{x:p.x,y:p.y-r},XY{x:p.x,y:p.y+r},thickness,color)
+        }
+    }
+    move c
+}
+
+fn studio_mark_stage(s:Workbench,mut v:ui.View<WindowAction>) {
+    let choice=s.d.choice
+    let .Some(k)=mark_surface(choice) else {return}
+    let m=choice.view.surfaces[k]
+    let p=choice.index.attributes.locations[choice.location]
+    let t=m.exact[choice.location-m.first]
+    let white=surface(mut v,0xffffff)
+    let h=preview_height(s,v.height())
+    let iw=(v.width()-300.0).max(100.0).min(h*4.0/3.0)
+    v.scroll("mark-tools",ui.Box{style:white,w:.Fixed{pt:292.0},h:.Fill,pad:ui.Insets.all(12.0),gap:8.0}) {mut v =>
+        sidebar_heading(mut v,"title","Source mesh   ·   Face ${p.face}")
+        caption(mut v,"legend","Orange shows through the mesh.",12.5,0x994200)
+        let context=if m.stride==1 {"${m.faces} source triangles"} else {"Sampled   ·   ${m.samples.len()} of ${m.faces} triangles"}
+        caption(mut v,"sample",context,12.0,0x435750)
+        v.row("fit",ui.Box{gap:6.0}) {mut v =>
+            action_button(mut v,"mark-whole","Fit mesh",!choice.view.detail)
+            action_button(mut v,"mark-detail","Focus face",choice.view.detail)
+        }
+        caption(mut v,"controls","Left drag to orbit   ·   Right drag to pan",12.0)
+        caption(mut v,"wheel","Wheel to zoom   ·   Double-click to fit",12.0)
+        separator(mut v,"rule")
+        heading(mut v,"vertices","LOCAL VERTICES   ·   MM")
+        caption(mut v,"a","A    ${mesh_coord(t.a)}",12.0)
+        caption(mut v,"b","B    ${mesh_coord(t.b)}",12.0)
+        caption(mut v,"c","C    ${mesh_coord(t.c)}",12.0)
+        caption(mut v,"note","Inspection only   ·   Import remains blocked",12.0,0x94500c)
+    }
+    v.col("mark-stage",ui.Box{w:.Fill,h:.Fill,align:.Center,justify:.Center}) {mut v =>
+        v.image("source-mesh",ui.Size{w:iw,h:iw*0.75},s.image)
+        v.on_input(pointer_message)
+    }
+}
