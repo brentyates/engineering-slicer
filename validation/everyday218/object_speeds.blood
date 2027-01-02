@@ -1,0 +1,121 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ObjectSpeedRun {
+    baseline_sha256:str="",part_sha256:str="",neighbor:u64=0,outer:u64=0,inner:u64=0,sparse:u64=0,range_outer:u64=0
+    untouched:u64=0,mcp_identical:bool=false,preview_moves:Vec<u64>=[],undo_verified:bool=false
+}
+
+fn same_deposit(a:BandMove,b:BandMove) -> bool {
+    a.layer==b.layer && a.part==b.part && a.role==b.role && a.x==b.x && a.y==b.y && a.e==b.e
+}
+
+// Compare the same copies at Global, with three part overrides, then
+// with an outer-wall-only range. Cooling is disabled to isolate scope.
+fn verify_part_feeds(base:Vec<BandMove>,part:Vec<BandMove>,band:Vec<BandMove>,mut report:ObjectSpeedRun) -> bool {
+    if base.len()!=18092 || part.len()!=base.len() || band.len()!=base.len() {return false}
+    for i in 0..base.len() {
+        let a=base[i]
+        let b=part[i]
+        let c=band[i]
+        if !same_deposit(a,b) || !same_deposit(b,c) {return false}
+        let local=a.part==15 && a.layer>1
+        if a.part==30 {report.neighbor+=1}
+        let expected=a.feed
+        if local && a.role=="Outer wall" {expected=1440.0;report.outer+=1}
+        else if local && a.role=="Inner wall" {expected=2040.0;report.inner+=1}
+        else if local && a.role=="Sparse infill" {expected=2640.0;report.sparse+=1}
+        else {report.untouched+=1}
+        if b.feed!=expected {return false}
+        if local && a.layer>=21 && a.layer<=40 && a.role=="Outer wall" {
+            if c.feed!=1230.0 {return false}
+            report.range_outer+=1
+        } else if b.feed!=c.feed {return false}
+    }
+    // The top surface on layer 400 has no inner wall on this fixture.
+    report.outer==1596 && report.inner==1592 && report.sparse==5096 && report.range_outer==80 &&
+        report.neighbor==9046 && report.untouched==9808
+}
+
+fn part_speed_edit() -> str {"outer-speed=24,inner-speed=34,sparse-speed=44"}
+fn object_speeds_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"object-speeds")
+    std.sys.Fs.create_dir(dir)?
+    let model="$dir/Post.obj"
+    std.sys.Fs.write_atomic(model,std.sys.Fs.read("examples/Post.obj")?)?
+    let args=options("export",model)
+    for arg in ["--add",model.clone(),"--cooling-seconds","0"] {args.push(arg.clone())}
+    let part=r#"{"action":"object-process","value":VALUE}"#.replace("VALUE",std.json.encode(part_speed_edit()))
+    let steps=r#"[PART,{"action":"height-range","value":"4-8:outer-speed=20.5"}]"#.replace("PART",part)
+    outcome.reason="Export Global, part and height range projects for the same two posts."
+    for name in ["plain","part","band"] {
+        let cmd=args.clone()
+        if name=="part" {cmd.push("--plate-actions");cmd.push("[$part]")}
+        if name=="band" {cmd.push("--plate-actions");cmd.push(steps.clone())}
+        cmd.push("-o")
+        cmd.push("$dir/$name.3mf")
+        if !ready(run(app,move cmd)?) {return}
+    }
+    outcome.reason="MCP and CLI must agree byte for byte with both scopes enabled."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","add":["Post.obj"],"orientation":"z","machine":"x1c","plate":"supertack","limit_flow":true,"limit_wipes":true,"cooling_seconds":0,"plate_actions":STEPS,"output":"remote.3mf"}}}"#.replace("STEPS",steps)
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read("$dir/band.3mf")?!=std.sys.Fs.read("$dir/remote.3mf")? {return}
+    let control=Case{name:"Two posts at global speeds"}
+    checked(app,"$dir/plain.3mf","$dir/plain.gcode.3mf",mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    let local=Case{name:"One part with three speeds"}
+    checked(app,"$dir/part.3mf","$dir/part.gcode.3mf",mut local)?
+    if local.status!="passed" {outcome.reason=local.reason.clone();return}
+    checked(app,"$dir/band.3mf","$dir/band.gcode.3mf",mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Check every deposited move against its part, range and Global target."
+    let report=ObjectSpeedRun{baseline_sha256:control.program_sha256.clone(),part_sha256:local.program_sha256.clone(),mcp_identical:true}
+    if !verify_part_feeds(band_moves("$dir/plain.gcode.3mf")?,band_moves("$dir/part.gcode.3mf")?,band_moves("$dir/band.gcode.3mf")?,mut report) {return}
+    outcome.object_speeds=.Some(move report)
+    if native {spawn_native(app,mut outcome,"$dir/plain.3mf","object-speeds")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_object_speeds(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.object_speeds.clone() else {return}
+    outcome.reason="Apply three part speeds and a single feature range."
+    let part=edit(peer,initial,"object-process",part_speed_edit())
+    if !unchecked(part) || count(part,"undo")!=1 {return}
+    let changed=edit(peer,part,"height-range","4-8:outer-speed=20.5")
+    if !unchecked(changed) || count(changed,"undo")!=2 {return}
+    let current=replay_layers(peer,changed,400,mut outcome)
+    if text(current,"program_sha256")!=outcome.program_sha256 || !yes(current,"checked_export_available") {return}
+    outcome.reason="Preview must identify the scope of each feature and preserve checked export."
+    if yes(edit(peer,current,"range-speed","1,inner"),"ok") {return}
+    let roles=["outer","inner","sparse","1,outer"]
+    let rates=[24.0f64,34.0,44.0,20.5]
+    let layers=[2u64,2,4,21]
+    let moves=[117u64,113,30,5]
+    for i in 0..4u64 {
+        current=edit(peer,current,if i==3 {"range-speed"} else {"object-speed"},roles[i])
+        let page=edit(peer,current,"inspect","1")
+        let detail=field(page,"speed_detail")
+        let scope=if i==3 {"height-range"} else {"object"}
+        if !yes(current,"checked_export_available") || count(current,"layer")!=layers[i] || count(detail,"part")!=1 ||
+            count(detail,"deposit")!=moves[i] || text(detail,"speed_source")!=scope ||
+            measure(detail,"target_mm_s")!=rates[i] || measure(detail,"command_mm_s")!=rates[i] {return}
+        report.preview_moves.push(count(detail,"deposit"))
+        current=edit(peer,current,"speed-setting")
+        if !yes(current,"ok") || text(current,"program_sha256")!=outcome.program_sha256 || count(current,"undo")!=2 {return}
+    }
+    outcome.reason="Undo each scope and reproduce both prior printer programs."
+    let undo=edit(peer,current,"undo")
+    if !unchecked(undo) || text(undo,"input_sha256")!=text(part,"input_sha256") {return}
+    let back=replay_layers(peer,undo,400,mut outcome)
+    if text(back,"program_sha256")!=report.part_sha256 {return}
+    let again=edit(peer,back,"undo")
+    if !unchecked(again) || text(again,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,again,400,mut outcome)
+    if !yes(restored,"checked_export_available") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.undo_verified=true
+    outcome.object_speeds=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

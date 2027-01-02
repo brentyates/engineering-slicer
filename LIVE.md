@@ -335,6 +335,7 @@ A processed request does not imply that project checks passed.
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
 | line-width, layer-height, layer-time, object-color | Choose a Preview color scheme. Requires the current target and revision. Time needs a complete X1C estimate. |
 | fan-speed, aux-fan | Color by commanded part or auxiliary fan PWM during extrusion. Requires single-spool X1C timing. |
+| object-speed | In Preview, supply `outer`, `inner` or `sparse` to jump to the first extrusion using that part override. |
 | range-speed | In Preview, jump to the first matching extrusion on the selected copy. Supply the range number and feature, e.g. `1,outer`, `1,inner` or `1,sparse`. |
 | speed-setting | Reveal the related Process field or open Objects for a height range on the currently visible extrusion. Requires a current revision and target. No value. |
 | slowdown | Color visible paths by the percentage of planned speed lost to layer cooling on a single-spool X1C plate. |
@@ -402,7 +403,7 @@ A processed request does not imply that project checks passed.
 | reset-object-name | Restore the selected instance's source label when `objects[].source_label` is nonempty. No value. Requires Prepare and the current revision and target. |
 | rename-object | Set one selected copy's name in Prepare. Send the current revision and target. Use 1–96 UTF-8 bytes on one line without path separators, control characters or surrounding spaces. |
 | height-range | Set `4-8:walls=4,infill=45` on one selected copy. Replace range 1 with `1:3-6:walls=3`, remove it with `delete,1` or remove all with `clear`. |
-| object-process | Change the selected part, for example `walls=4,infill=32.5`. Pass either or both. Use `walls=plate` or `infill=plate` to inherit one field and `plate` to inherit both. |
+| object-process | Patch one selected copy with any of `walls=4,infill=32.5,outer-speed=24,inner-speed=34,sparse-speed=44`. Omitted fields stay unchanged. Use `outer-speed=plate` to inherit one setting or `plate` to reset all five. |
 | split-objects | Use the single selected object number in Prepare. Selects all the resulting objects. |
 | merge-objects | Send the exact ordered selection, such as `2,1`. Leaves the combined object selected. |
 | preview-mirror | Use `x,2` or `y,2,1` in Prepare. Supply the exact ordered selection, current revision and target. Inspect `mirror_targets` and leave Apply or Cancel to the user. |
@@ -703,6 +704,12 @@ For a timed Preview, `layer_seconds[0]` is layer 1. Add the array to `non_layer_
 
 Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_layer_seconds`. For a checked X1C archive use `inspect` with `x1c_audit` set to true. Compare `x1c_audit.program_sha256` with the current check before comparing its `layer_seconds`, `non_layer_seconds` and `estimated_total_seconds`. An empty array indicates unavailable timing.
 
+## Set speeds on a part
+
+Select one unlocked copy on a standard single-spool X1C SuperTack PLA plate. Inspect `objects[].process` for `outer_mm_s`, `inner_mm_s` and `sparse_mm_s` with the corresponding `custom_outer`, `custom_inner` and `custom_sparse` flags. The summary counts copies with any explicit speed in `speed_overrides`. An explicit match with Global is still an override. The same limits apply as for height ranges.
+
+Send `object-process` with `outer-speed=24,inner-speed=34,sparse-speed=44`, then `height-range` with `4-8:outer-speed=20.5`. Slice again. With the current target and revision send `object-speed` with `inner` and inspect `speed_detail`. Expect `speed_source` to be `object`. A range overriding only the outer wall leaves the inner wall under part control. For `range-speed` with `1,outer` expect `height-range` and a part target in `object_mm_s` of 24. A zero `object_mm_s` means no explicit part target for this move. See the [CLI example](README.md#change-speed-on-one-copy).
+
 ## Edit a height range
 
 Select one unlocked, printable part and inspect its current target, revision and `objects[].height_ranges`. Each row has a one-based `number` in ascending Z order, `low_mm`, `high_mm`, inclusive `first_layer` and `last_layer`, effective `walls` and `infill_percent`, `custom_walls` and `custom_infill`. In Preview, `active` follows the upper layer slider. The part's ordinary settings remain under `process`.
@@ -711,7 +718,7 @@ Use `height-range` to add or replace settings for a band. Supply heights in mm w
 
 For speed alone, send `height-range` with `4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40`. The three fields are independent, in mm/s, and accept 5–200, 5–300 and 5–270 respectively. Leave fields out to inherit. Inspect `outer_mm_s`, `inner_mm_s`, `sparse_mm_s` and the corresponding `custom_outer`, `custom_inner` and `custom_sparse` flags in the range row. First-layer settings still apply on layer 1. The [checked example](validation/everyday218/README.md#check-speed-overrides-on-one-post) measures the interaction with cooling.
 
-After slicing, send `range-speed` with `1,outer` and inspect `speed_detail`. For a local speed, `range_number` identifies its source and `global_mm_s` records the plate setting. Compare `target_mm_s` and `command_mm_s`. When `setting` is `height-range`, `speed-setting` opens Objects on that part. A later limit such as cooling can point to a different control. Each jump needs the current target and revision. If the feature has no matching extrusion, the cursor stays put.
+After slicing, send `range-speed` with `1,outer` and inspect `speed_detail`. For a range speed, `range_number` identifies its source and `global_mm_s` records the plate setting. Compare `target_mm_s` and `command_mm_s`. When `setting` is `height-range` or `object-process`, `speed-setting` opens Objects on that part. A later limit such as cooling can point to a different control. Each jump needs the current target and revision. If the feature has no matching extrusion, the cursor stays put.
 
 For the [post example](README.md#reinforce-a-height-range), send this array as the JSON string value of `atomic`, or review it first as a proposal. For offline commands use `--plate-actions` or the MCP `plate_actions` array.
 
@@ -989,7 +996,7 @@ With two comparable checks, `review_delta.estimate_change` reports signed `secon
 
 While `state.name_pending` is true the user is renaming an object. The draft stays private. Wait for Apply or Cancel, then inspect the current document again. A rename is one undo step and invalidates the previous slice. Read `objects[].name` to verify the result and keep using the one-based object number for selection. Names can repeat.
 
-Read `wall_overrides` and `infill_overrides` for total explicit overrides. Each entry in `objects` reports its effective `process.walls` and `process.infill_percent` with `custom_walls` and `custom_infill`. Use these flags even when the effective value equals Global. From Changed, selecting an object opens Objects. Use `object-process` with `walls=plate` to inherit wall loops while keeping an explicit infill, or `infill=plate` to inherit only infill.
+Read `wall_overrides`, `infill_overrides` and `speed_overrides` for the number of copies with each kind of explicit override. Each entry in `objects` reports its effective `process.walls` and `process.infill_percent` with `custom_walls` and `custom_infill`. Use these flags even when the effective value equals Global. From Changed, selecting an object opens Objects. Use `object-process` with `walls=plate` to inherit wall loops while keeping an explicit infill, or `infill=plate` to inherit only infill.
 
 ## Compare process settings
 

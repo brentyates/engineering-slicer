@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 387 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 388 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v135`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seventy fixture cases. With `--headless`, thirty-seven additional cases run for a total of 108.
+The runner reports one JSON record with corpus version `everyday218/v136`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seventy-one fixture cases. With `--headless`, thirty-seven additional cases run for a total of 109.
 
 | Case | Pass condition |
 |---|---|
+| [Part and range speeds](object_speeds.blood) | Case 109 compares three 400-layer programs, checks per-feature ownership in Preview and recovers both prior programs with undo. |
 | [Height range speeds](range_speeds.blood) | Case 108 checks both posts under two cooling settings and follows three speed overrides into Preview. |
 | [Support above a shelf](bottom_support.blood) | Case 107 reads both interface stacks and checks the bottom gap, live navigation and three undos. |
 | [Outer brims with support](brim_support.blood) | Case 106 checks three mixed plate archives, computes support clearance from deposited segments, and rechecks after a live edit and Undo. |
@@ -105,6 +106,14 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Check speed overrides on one copy
+
+Repeat the [two-copy export](../../README.md#change-speed-on-one-copy) with `--cooling-seconds 0`. Export a control with no actions, a second project with only the part edit, then the combined edit. Compare the CLI and offline MCP projects byte for byte and use checked packaging on all three versions.
+
+Read `cases[108].object_speeds`. The [reader](object_speeds.blood) verifies object identity, layer, role, XY and E across 18,092 deposits. Expect 1,596 outer wall moves at F1440, 1,592 inner wall moves at F2040 and 5,096 sparse infill moves at F2640 on the first post. The top layer has no inner wall. All 9,046 deposits on the other copy and 762 other deposits on the first keep their original feeds. Adding the range changes only 80 outer wall moves on layers 21–40 to F1230.
+
+In the isolated scene expect `object-speed` to select outer wall move 117 and inner wall move 113 on layer 2, then sparse infill move 30 on layer 4. The range owns outer wall move 5 on layer 21. It cannot claim an inner wall move. Undo the range, slice and verify the part-only digest. Undo the part settings and repeat for the Global digest.
 
 ## Check speed overrides on one post
 
@@ -1290,7 +1299,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 108 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 109 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+test "object speeds reject malformed patches and preserve explicit matches and inherited fields" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for value in ["outer-speed=5,","inner-speed=5=","sparse-speed=270.001","outer-speed=4.999","outer-speed=5,outer-speed=plate",
+            "outer-speed=5,,infill=32","inner-speed=5.0001","outer-speed=NaN","inner-speed=-20","sparse-speed=0","speed-limit=40"] {
+            let parsed:Option<ProcessDraft>=try read_process(value)
+            assert parsed.is_none()
+        }
+        let s=repeat_fixture("examples/Post.obj")?
+        let target=mm3dp(s.d.job.outer_speed)
+        assert move_fixture(mut s,"object-process","walls=4,infill=0,outer-speed=$target,inner-speed=30.125,sparse-speed=42")?
+        assert move_fixture(mut s,"object-process","inner-speed=plate")?
+        assert move_fixture(mut s,"set","outer-speed=35")?
+        let p=instance_process(s.d,0)
+        assert p.custom_outer && p.outer_mm_s!=35.0 && !p.custom_inner && p.inner_mm_s==s.d.job.inner_speed
+        assert p.walls==4 && p.custom_infill && p.infill_percent==0.0 && p.sparse_mm_s==42.0
+        assert object_row_label(s.d.board.items[0],1,false,false).contains("•")
+        assert override_count(s.d,"speeds")==1 && override_count(s.d,"inner-speed")==0
+        assert move_fixture(mut s,"object-process","plate")?
+        let plain=instance_process(s.d,0)
+        assert plain.outer_mm_s==35.0 && !plain.custom_walls && !plain.custom_infill && !plain.custom_sparse
+        s.d.board.items[0].edit_locked=true
+        assert !set_object_process(mut s.d,"outer-speed=21")?
+    }
+}
+
+test "object speeds survive checkpoint replay and reset to byte-identical projects" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"height-range","2-4:outer-speed=18")?
+        let plain=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert move_fixture(mut s,"object-process","inner-speed=27.125,sparse-speed=50")?
+        assert project_version(s.d.board.items,s.d.job)==15
+        let raw=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(raw,.Some(save_plate(s.d)))?
+        let restored=project_info(zip.Archive.from_bytes(raw)?)?
+        assert restored.items[0].object_speeds==HeightSpeeds{inner:27125,sparse:50000}
+        let info=height_info(s.d,0)[0]
+        assert info.custom_outer && !info.custom_inner && info.inner_mm_s==27.125 && info.sparse_mm_s==50.0
+        assert move_fixture(mut s,"undo")?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==plain
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==16
+        let d=decode_checkpoint(encode_checkpoint(copy)?)?
+        history(mut d,false)?
+        assert model_archive(d.board,d.plan,d.job)?==raw
+        assert set_object_process(mut d,"plate")?
+        assert model_archive(d.board,d.plan,d.job)?==plain
+    }
+}
+
+test "object speeds reveal the owning field even when a range repeats the same target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"object-process","outer-speed=24,inner-speed=32")?
+        assert move_fixture(mut s,"height-range","0-4:outer-speed=24")?
+        assert !show_local_speed(mut s.d,0,"outer")
+        slice_for_review(mut s.d)?
+        assert !range_target_varies(s.d,"outer") && object_target_varies(s.d,"outer")
+        assert !has_range_speeds(s.d.layers[0].objects[0].local_speeds)
+        assert !desktop_action(mut s,LiveAction{action:"object-speed",value:"inner",revision:s.revision+1},true)?
+        assert desktop_action(mut s,LiveAction{action:"object-speed",value:"inner",revision:s.revision},true)?
+        let .Some(inner)=selected_speed_detail(s.d) else {assert false;return}
+        assert inner.layer==2 && inner.range_number==0 && inner.target_mm_s==32.0 && inner.speed_source=="object"
+        assert !show_range_speed(mut s.d,"1,inner") && s.d.cursor.number==inner.deposit
+        let process=effective_process(s)
+        let a=effective_test_field(process,"inner-speed")
+        let b=effective_test_field(process,"outer-speed")
+        assert a.source=="object" && a.value==a.object_value && a.range_value.is_empty()
+        assert b.source=="height-range" && b.object_value==b.range_value
+        assert show_local_speed(mut s.d,0,"outer") && s.d.current==20
+        assert show_range_speed(mut s.d,"1,outer") && s.d.current==1
+        let .Some(r)=selected_speed_detail(s.d) else {assert false;return}
+        assert r.object_mm_s==24.0 && r.target_mm_s==24.0 && r.range_number==1 && r.speed_source=="height-range"
+        assert find_live("object-speed").contains("sparse")
+    }
+}
+
+test "object speeds edit and reset in compact Objects without touching the global targets" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=repeat_fixture("examples/Post.obj")?
+        s.page=2
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(1126,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        window_command(mut s,LiveAction{action:"edit-process"})
+        window_command(mut s,LiveAction{action:"plate-walls"})
+        window_command(mut s,LiveAction{action:"range-outer",value:"2.5"})
+        window_command(mut s,LiveAction{action:"apply-process"})
+        assert s.notice.contains("200") && s.draft.pending && s.d.undo.is_empty()
+        window_command(mut s,LiveAction{action:"range-outer",value:"20.5"})
+        window_command(mut s,LiveAction{action:"range-inner",value:"30"})
+        window_command(mut s,LiveAction{action:"range-sparse",value:"40"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let editor=workspace_root().child("work").child("part-editor")
+        for role in ["outer","inner","sparse"] {
+            let .Some(field)=scene.rect_of(editor.child("range-$role").child(role)) else {assert false;return}
+            assert field.y>0.0 && field.y+field.h<720.0 && field.x+field.w<=366.0
+        }
+        let .Some(apply)=scene.rect_of(editor.child("object-submit").child("-apply-process-")) else {assert false;return}
+        assert apply.y+apply.h<720.0
+        scene.input(mut s,.Down{x:apply.x+5.0,y:apply.y+5.0})
+        scene.input(mut s,.Up{x:apply.x+5.0,y:apply.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="apply-process"
+        let commit=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,commit)
+        assert s.d.undo.len()==1 && !s.draft.pending && instance_process(s.d,0).outer_mm_s==20.5
+        window_command(mut s,LiveAction{action:"edit-process"})
+        assert s.draft.sparse_rate=="40" && s.draft.walls=="plate" && s.draft.infill=="plate"
+        window_command(mut s,LiveAction{action:"inherit-sparse"})
+        window_command(mut s,LiveAction{action:"apply-process"})
+        let info=instance_process(s.d,0)
+        assert !info.custom_sparse && info.sparse_mm_s==s.d.job.speed && info.custom_inner && info.custom_outer
+    }
+}

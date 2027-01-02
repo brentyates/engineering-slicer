@@ -191,7 +191,7 @@ These edits support ordinary single-spool X1C plates with up to 64 objects. Matc
 
 To distinguish copies, go to **Prepare → Process → Objects**, select one name and choose **Rename**. Press Return to apply or Escape to cancel. Each copy keeps its own name when you reopen the editable project here. Other readers may show the first name for a shared mesh. **Replace mesh** keeps deliberate names and updates the source shown beneath them. Choose **Use source name** to follow the mesh filename again. Old projects have no rename marker, so labels ending in `.stl`, `.obj` or `.3mf` follow the new filename unless you rename the copy first. [Try the two-rail plate](validation/everyday218/README.md#edit-and-reopen-two-rails).
 
-Object overrides appear separately below the global changes. Select an object to see which values it inherits. An explicit value stays independent even when it matches Global. Choose **Use Global** beside either wall loops or infill to restore inheritance for that field. [Follow the coupon example](validation/everyday218/README.md#compare-process-settings-and-reset-one-at-a-time).
+Object overrides appear separately below the global changes. Select an object to see which values it inherits. An explicit value stays independent even when it matches Global. Choose **Use Global** beside wall loops, infill density or an individual [part speed](#change-speed-on-one-copy) to restore inheritance for that field. [Follow the coupon example](validation/everyday218/README.md#compare-process-settings-and-reset-one-at-a-time).
 
 **Speed** groups first-layer, other-layer and travel speeds. The standard single-spool X1C 0.4 mm SuperTack PLA process lets you change the outer wall, gap, support, interface and travel targets. In Preview choose **Speed**, then select **Low** or **Peak** under **G-code speeds** to find the first move at that rate. Flow and cooling can lower the commanded speed. Run **Check project** to verify output eligibility. [Try the two-part example](#set-and-inspect-speeds).
 
@@ -851,6 +851,23 @@ build/engineering-slicer export examples/Post.obj --machine x1c --plate supertac
 
 Use up to 16 nonoverlapping ranges per copy on a standard fixed-height 0.4 mm X1C SuperTack PLA plate. Z limits stay relative to the bed after transforms. Recheck them after resizing or changing orientation. Changes that leave a range above the part or without a layer center are refused. Remove ranges before cutting, splitting or merging the affected object. Build 315 or later retains ranges in editable projects, workspaces and recovery history. [Live commands](LIVE.md#edit-a-height-range) can apply several changes in one step.
 
+### Change speed on one copy
+
+In **Prepare → Process → Objects**, select one unlocked copy and choose **Edit part**. Set **Outer wall**, **Inner wall** or **Sparse infill** in mm/s. Choose **Apply to part** and slice again. A dot marks a copy with overrides. On a standard single-spool X1C SuperTack PLA plate, each field follows Global until you enter a value. **Use Global** restores one field. **Reset part settings** clears wall loops, infill density and all three part speeds. Height ranges stay in place.
+
+For example, slow one copy while keeping its neighbor at the plate settings. Give the first copy a slower outer wall from 4 to 8 mm above the bed.
+
+```sh
+steps='[{"action":"object-process","value":"outer-speed=24,inner-speed=34,sparse-speed=44"},{"action":"height-range","value":"4-8:outer-speed=20.5"}]'
+build/engineering-slicer export examples/Post.obj --add examples/Post.obj \
+  --machine x1c --plate supertack --orientation z --limit-flow true --limit-wipes true \
+  --plate-actions "$steps" -o post-speeds.3mf
+```
+
+In **Preview → Objects**, choose **Show outer wall speed** to find a move using the part setting. Use **Outer wall** under the range to find its first affected move. The part still supplies the inner wall and sparse infill targets within that band. The [two-post comparison](validation/everyday218/README.md#check-speed-overrides-on-one-copy) isolates these edits by disabling shared cooling. Leave cooling enabled for ordinary slicing.
+
+Part speeds require Build 388 or later, project version 15 and recovery version 16. Projects without part speeds keep their previous format.
+
 ### Change speed in a height range
 
 To slow the outer wall around a shoulder, select its object and open **Process → Objects → Add height range…**. Enter **From** and **To** in mm above the bed. Clear the suggested wall count with **Part** if you only want to change speed. Under **Speed**, set **Outer wall** and leave the other fields blank. Choose **Apply range** and slice again.
@@ -861,11 +878,11 @@ To slow the outer wall around a shoulder, select its object and open **Process �
 | Inner wall | 5–300 |
 | Sparse infill | 5–270 |
 
-Each field accepts up to three decimal places. **Global** removes that override. Keep at least one override or remove the entire range. Layer 1 uses the first-layer settings. Support, bridges and solid surfaces keep their own rules. The local targets are subject to flow limits, overhang slowdown and cooling. Minimum layer time is shared across the plate. Slowing one part can allow another part to move faster. The final wipe can also change the next layer’s cooling time.
+Each field accepts up to three decimal places. **Part** or **Global** clears the field and shows its inherited target. Keep at least one override or remove the entire range. Layer 1 uses the first-layer settings. Support, bridges and solid surfaces keep their own rules. The local targets are subject to flow limits, overhang slowdown and cooling. Minimum layer time is shared across the plate. Slowing one part can allow another part to move faster. The final wipe can also change the next layer’s cooling time.
 
 In Preview, choose the part under **Objects**. Use **Outer wall**, **Inner wall** or **Infill** below the range to jump to its first matching extrusion. The selected move shows the height range, global speed, local target and available G-code feed. A band inside a solid shell may have no sparse infill to show. Use **Changed → Effective settings → Speed** to compare the source at different layers.
 
-The [two-post example](validation/everyday218/README.md#check-speed-overrides-on-one-post) compares all deposits with shared cooling on and off. Editable projects containing these speeds require version 14 and recovery histories require version 15. Build 387 reads both. Older wall and infill ranges retain their previous encoding.
+The [two-post example](validation/everyday218/README.md#check-speed-overrides-on-one-post) compares all deposits with shared cooling on and off. Editable projects with range speeds alone require version 14 and recovery histories require version 15. Build 387 reads both. Older wall and infill ranges retain their previous encoding.
 
 ### Scale several objects together
 

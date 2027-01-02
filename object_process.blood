@@ -36,13 +36,17 @@ fn account_object(mut rows:Vec<ObjectUsage>,count:u64,part:u64,layer:u64,deposit
 
 @derive(Copy,std.Json)
 struct ObjectProcess {
-    walls:u64, infill_percent:f64, custom_walls:bool, custom_infill:bool
+    walls:u64, infill_percent:f64, custom_walls:bool, custom_infill:bool,
+    outer_mm_s:f64,inner_mm_s:f64,sparse_mm_s:f64,custom_outer:bool,custom_inner:bool,custom_sparse:bool
 }
 
 fn instance_process(d:Desk,i:u64) -> ObjectProcess {
     let p=d.board.items[i]
     ObjectProcess{walls:if p.walls>0 {p.walls} else {d.job.walls},
         infill_percent:100.0*(if p.density>=0.0 {p.density} else {d.job.density}),
+        outer_mm_s:if p.object_speeds.outer>0 {p.object_speeds.outer.to_f64()/1000.0} else {d.job.outer_speed},custom_outer:p.object_speeds.outer>0,
+        inner_mm_s:if p.object_speeds.inner>0 {p.object_speeds.inner.to_f64()/1000.0} else {d.job.inner_speed},custom_inner:p.object_speeds.inner>0,
+        sparse_mm_s:if p.object_speeds.sparse>0 {p.object_speeds.sparse.to_f64()/1000.0} else {d.job.speed},custom_sparse:p.object_speeds.sparse>0,
         custom_walls:p.walls>0,custom_infill:p.density>=0.0}
 }
 
@@ -51,7 +55,8 @@ fn instance_process(d:Desk,i:u64) -> ObjectProcess {
 fn override_count(d:Desk,key:str) -> u64 {
     let count=0u64
     for p in d.board.items {
-        if (key=="walls" && p.walls>0) || (key=="infill" && p.density>=0.0) {count+=1}
+        if (key=="walls" && p.walls>0) || (key=="infill" && p.density>=0.0) ||
+            (key=="speeds" && has_range_speeds(p.object_speeds)) || local_speed(p.object_speeds,key)>0 {count+=1}
     }
     count
 }
@@ -59,13 +64,13 @@ fn override_count(d:Desk,key:str) -> u64 {
 // Live values use the same percentages as the editor. Distinguish an
 // explicit zero density or an explicit match to the plate from inheritance.
 fn read_process(raw:str) -> ProcessDraft fails {std.Malformed} {
-    if raw=="plate" {return ProcessDraft{walls:"plate",infill:"plate"}}
+    if raw=="plate" {return ProcessDraft{walls:"plate",infill:"plate",outer_rate:"plate",inner_rate:"plate",sparse_rate:"plate"}}
     let draft=ProcessDraft{}
     let fields=raw.split(",")
-    if raw.is_empty() || raw.len()>96 || fields.len()>2 {fail std.Malformed{at:0}}
+    if raw.is_empty() || raw.len()>128 || fields.len()>5 || raw.starts_with(",") || raw.ends_with(",") || raw.contains(",,") {fail std.Malformed{at:0}}
     for field in fields {
         let pair=field.split("=")
-        if pair.len()!=2 || pair[1].is_empty() {fail std.Malformed{at:0}}
+        if field.ends_with("=") || pair.len()!=2 || pair[1].is_empty() {fail std.Malformed{at:0}}
         let value=pair[1]
         if pair[0]=="walls" && draft.walls.is_empty() {
             if value!="plate" {
@@ -79,6 +84,15 @@ fn read_process(raw:str) -> ProcessDraft fails {std.Malformed} {
                 if !(x>=0.0 && x<=100.0) {fail std.Malformed{at:0}}
             }
             draft.infill=value.clone()
+        } else if pair[0]=="outer-speed" && draft.outer_rate.is_empty() {
+            let _=object_speed_value(value,"outer-speed")?
+            draft.outer_rate=value.clone()
+        } else if pair[0]=="inner-speed" && draft.inner_rate.is_empty() {
+            let _=object_speed_value(value,"inner-speed")?
+            draft.inner_rate=value.clone()
+        } else if pair[0]=="sparse-speed" && draft.sparse_rate.is_empty() {
+            let _=object_speed_value(value,"speed-limit")?
+            draft.sparse_rate=value.clone()
         } else {fail std.Malformed{at:0}}
     }
     move draft
@@ -89,6 +103,7 @@ struct ProcessDraft {outer_rate:str="",inner_rate:str="",sparse_rate:str="",modi
 fn set_object_process(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
     let draft=read_process(value)?
     let i=d.active
+    if i>=d.board.items.len() || d.board.items[i].edit_locked {return false}
     let state=snapshot(d)
     if !draft.walls.is_empty() {
         state.items[i].walls=if draft.walls=="plate" {0u64} else {std.num.parse_u64(draft.walls) ?? 0}
@@ -97,7 +112,11 @@ fn set_object_process(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails 
         state.items[i].density=if draft.infill=="plate" {-1.0} else {std.num.parse_f64(draft.infill)?/100.0}
     }
     let p=d.board.items[i]
-    if state.items[i].walls==p.walls && state.items[i].density==p.density {return false}
+    if !draft.outer_rate.is_empty() {state.items[i].object_speeds.outer=object_speed_value(draft.outer_rate,"outer-speed")?}
+    if !draft.inner_rate.is_empty() {state.items[i].object_speeds.inner=object_speed_value(draft.inner_rate,"inner-speed")?}
+    if !draft.sparse_rate.is_empty() {state.items[i].object_speeds.sparse=object_speed_value(draft.sparse_rate,"speed-limit")?}
+    if has_range_speeds(state.items[i].object_speeds) && (!ordinary_grid_job(d.job) || d.plan.tools.preview_only || d.plan.band.blocks>0 || !d.job.intent.features.is_empty()) {return false}
+    if state.items[i].walls==p.walls && state.items[i].density==p.density && state.items[i].object_speeds==p.object_speeds {return false}
     apply_change(mut d,move state,"Part ${i+1} updated · Slice the plate to review",true)?
     true
 }
@@ -140,8 +159,10 @@ fn process_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,s
     if !s.draft.pending {
         if op!="edit-process" || s.editing_xy {return}
         s.page=2
-        s.draft=ProcessDraft{pending:true,walls:if p.custom_walls {"${p.walls}"} else {"plate"},
-            infill:if p.custom_infill {"${p.infill_percent}"} else {"plate"}}
+        let speeds=s.d.board.items[s.d.active].object_speeds
+        s.draft=ProcessDraft{pending:true,outer_rate:speed_text(speeds.outer),inner_rate:speed_text(speeds.inner),sparse_rate:speed_text(speeds.sparse),
+            walls:if p.custom_walls {"${p.walls}"} else {"plate"},
+            infill:if p.custom_infill {std.json.encode(p.infill_percent)} else {"plate"}}
         s.notice="Type an override or choose Global to inherit its value"
         return
     }
@@ -150,13 +171,25 @@ fn process_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.Fs,s
         "object-infill"=>s.draft.infill=a.value.clone()
         "plate-walls"=>s.draft.walls="plate"
         "plate-infill"=>s.draft.infill="plate"
+        "range-outer"=>s.draft.outer_rate=ellipsis(a.value,12)
+        "range-inner"=>s.draft.inner_rate=ellipsis(a.value,12)
+        "range-sparse"=>s.draft.sparse_rate=ellipsis(a.value,12)
+        "inherit-outer"=>s.draft.outer_rate=""
+        "inherit-inner"=>s.draft.inner_rate=""
+        "inherit-sparse"=>s.draft.sparse_rate=""
         "cancel-process"=>{s.draft=ProcessDraft{};s.notice="Kept current part settings"}
         "apply-process"=>{
-            let value="walls=${s.draft.walls},infill=${s.draft.infill}"
+            let f=s.draft
+            // Keep the stored density exact when only another field changes.
+            if f.infill.contains(",") || f.walls.contains(",") {s.notice="Use a decimal point for infill";return}
+            let fill=if p.custom_infill && f.infill==std.json.encode(p.infill_percent) {""} else {",infill=${f.infill}"}
+            let value="walls=${f.walls}${fill},outer-speed=${object_speed_field(f.outer_rate)},inner-speed=${object_speed_field(f.inner_rate)},sparse-speed=${object_speed_field(f.sparse_rate)}"
+            let error=speed_draft_error(f)
+            if !error.is_empty() {s.notice=error;return}
             let parsed:Option<ProcessDraft>=try read_process(value)
             if parsed.is_none() {s.notice="Enter 1–16 wall loops and 0–100% infill";return}
             if !(desktop_action(mut s,LiveAction{action:"object-process",value},false) ?? false) {
-                s.notice="No change. Check both entries or choose Cancel."
+                s.notice="No change. Check part settings or choose Cancel."
             }
         }
         _=>s.notice="Apply or cancel the part settings first"
@@ -180,7 +213,7 @@ fn object_controls(s:Workbench,mut v:ui.View<WindowAction>) {
     let i=s.d.active
     let p=instance_process(s.d,i)
     let job=s.d.job
-    heading(mut v,"object-label","PART ${i+1}   /   WALLS & INFILL")
+    heading(mut v,"object-label","PART ${i+1}   /   PROCESS")
     if s.draft.pending {
         let style=v.style(ui.Style{bg:.Some(ui.Color.from_rgb(0xebefee,1.0)),color:.Some(ui.Color.from_rgb(0x242b2a,1.0)),
             pad:ui.Insets.xy(6.0,6.0),radius:5.0,font:ui.Font{size_pt:14.0}})
@@ -197,6 +230,12 @@ fn object_controls(s:Workbench,mut v:ui.View<WindowAction>) {
             v.field("part-infill","Part infill percentage",if s.draft.infill=="plate" {mm3dp(job.density*100.0)} else {s.draft.infill.clone()},spec,|move val| .Command("object-infill",move val))
             action_button(mut v,"plate-infill","Global  ·  ${mm3dp(job.density*100.0)}%",s.draft.infill=="plate")
         }
+        if ordinary_grid_job(job) && !s.d.plan.tools.preview_only && s.d.plan.band.blocks==0 && job.intent.features.is_empty() {
+            caption(mut v,"rates","Speed   ·   mm/s from layer 2",12.0,0x475763)
+            range_speed_row(mut v,spec,"outer","Outer wall",s.draft.outer_rate,job.outer_speed)
+            range_speed_row(mut v,spec,"inner","Inner wall",s.draft.inner_rate,job.inner_speed)
+            range_speed_row(mut v,spec,"sparse","Sparse infill",s.draft.sparse_rate,job.speed)
+        }
         v.row("object-submit",ui.Box{gap:6.0}) {mut v =>
             action_button(mut v,"apply-process","Apply to part",true)
             action_button(mut v,"cancel-process","Cancel")
@@ -206,10 +245,23 @@ fn object_controls(s:Workbench,mut v:ui.View<WindowAction>) {
         object_setting_row(mut v,"walls","Wall loops","${p.walls}","${job.walls}",p.custom_walls,locked)
         object_setting_row(mut v,"infill","Sparse infill","${mm3dp(p.infill_percent)}%","${mm3dp(job.density*100.0)}%",p.custom_infill,locked)
         let inspect= !document_draft(s) && !slice_active(s)
+        if p.custom_outer {
+            object_setting_row(mut v,"outer-speed","Outer wall","${mm3dp(p.outer_mm_s)} mm/s","${mm3dp(job.outer_speed)} mm/s",true,locked)
+            if inspect && s.d.preview {action_button(mut v,"object-speed","Show outer wall speed",false,"outer")}
+        }
+        if p.custom_inner {
+            object_setting_row(mut v,"inner-speed","Inner wall","${mm3dp(p.inner_mm_s)} mm/s","${mm3dp(job.inner_speed)} mm/s",true,locked)
+            if inspect && s.d.preview {action_button(mut v,"object-speed","Show inner wall speed",false,"inner")}
+        }
+        if p.custom_sparse {
+            object_setting_row(mut v,"sparse-speed","Sparse infill","${mm3dp(p.sparse_mm_s)} mm/s","${mm3dp(job.speed)} mm/s",true,locked)
+            if inspect && s.d.preview {action_button(mut v,"object-speed","Show sparse infill speed",false,"sparse")}
+        }
         if !locked {
             v.row("part-set",ui.Box{gap:5.0}) {mut v =>
                 action_button(mut v,"edit-process","Edit part")
-                if p.custom_walls && p.custom_infill {action_button(mut v,"object-process","Use Global for both",false,"plate")}
+                if p.custom_outer || p.custom_inner || p.custom_sparse {action_button(mut v,"object-process","Reset part settings",false,"plate")}
+                else if p.custom_walls && p.custom_infill {action_button(mut v,"object-process","Use Global for both",false,"plate")}
                 if inspect {action_button(mut v,"process-changes","Effective settings",false,"effective")}
             }
         } else if inspect {action_button(mut v,"process-changes","Effective settings",false,"effective","locked")}
