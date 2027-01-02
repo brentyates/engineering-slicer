@@ -581,9 +581,11 @@ build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation
 
 ### Check nested parts
 
-Use `clone-selection` with `1` on the single centered Z-up elbow. Inspect the original at (128, 128) and the linked copy at (162, 162) mm. Expect `clearance.projected_pairs` of 1. The same fallback applies to `clone-near`, `plate-send` and `plate-move` on a standard single-spool SuperTack plate with Auto or no brim, skirts off and supports off. The search tries a single translation for the entire selection. It can miss a fit. Undo before trying the rotating example.
+Use `clone-selection` with `1` on the single centered Z-up elbow. Inspect the original at (128, 128) and the linked copy at (162, 162) mm. Expect `clearance.projected_pairs` of 1. The same fallback applies to `clone-near`, `plate-send` and `plate-move` on a standard single-spool SuperTack plate with supports off. Skirts and None, Auto or Outer brims are eligible. The search tries a single translation for the entire selection. It can miss a fit. Undo before trying the rotating example.
 
 On the [large elbow](examples/NestingElbow.obj), use `duplicate`, then `auto-arrange` with `4,rotate`. Inspect `objects` for centers (128, 110) and (128, 146) mm and two quarter turns on the second elbow. `clearance.projected_pairs` counts pairs whose spacing needed a projected check. It is a count, independent of the requested gap. The normal 2 mm floor still applies to later moves. For this pair, placing the selected second part at (128, 143.99) must fail without a revision change. Slice and check the actual toolpaths before export.
+
+For a wider first layer, request `adhesion` with `brim=outer,width=2,gap=0.1,skirts=1,distance=2` on the compact pair in Prepare. The unchanged positions are too close. To allow movement, use `fit-adhesion` with that same value and the current revision and target. Inspect `clearance.projected_pairs` and `clearance.projected_gap_mm`. Expect one pair and an 11.4 mm process minimum. This field reports the model spacing required by the settings. The generated skirt and brim paths are checked separately. Undo restores both the settings and layout.
 
 ## Arrange and check a mixed plate
 
@@ -781,7 +783,7 @@ Headless plate actions take explicit one-based numbers independent of the live s
 
 On a plate with at least one named pair, `auto-arrange` with `4,fixed,groups` preserves member offsets and orientations. Use `4,rotate,groups` to allow each free group to turn about Z in quarter turns. Supply the current target and revision. CLI and offline MCP accept the same values in `plate_actions`. Pinning or locking one member holds the entire group during that operation. The gap applies inside groups as well. Check the membership, centers and turns in the response to `inspect` and slice again before export.
 
-If rectangles fail, eligible SuperTack jobs can nest [whole groups](validation/everyday218/README.md#nest-two-named-mounts) using projected meshes. Disable supports and skirts and use Auto or no brim for this geometry search. Only the grouped contour fallback reserves an additional 2.5 mm at the edges and cutter for nozzle lifts. Inspect `clearance.projected_pairs` and check actual paths. An offline MCP arrangement refusal uses error code `arrangement` and field `plate_actions`. A conflicting pair is identified by one-based row numbers. A search miss does not establish that fitting the parts is impossible. An unchanged layout creates no history or file.
+If rectangles fail, eligible SuperTack jobs can nest [whole groups](validation/everyday218/README.md#nest-two-named-mounts) using projected meshes. Disable supports for this geometry search. Only the grouped contour fallback reserves an additional 2.5 mm at the edges and cutter for nozzle lifts. Inspect `clearance.projected_pairs` and check actual paths. An offline MCP arrangement refusal uses error code `arrangement` and field `plate_actions`. A conflicting pair is identified by one-based row numbers. A search miss does not establish that fitting the parts is impossible. An unchanged layout creates no history or file.
 
 Inspect `objects[].selection_group` in the running window. An empty string means the object is ungrouped. Use the current target and revision on every step.
 

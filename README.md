@@ -851,13 +851,21 @@ Check **Current** against **Preview**. **Reset sizes** restores the starting dim
 
 **Check holes and fit.** Changing one axis stretches every feature along it. A circular opening can become oval and drop out of the round-hole report. Re-slice and inspect the actual walls. The [linked elbow example](validation/everyday218/README.md#resize-one-linked-elbow) shows how to change the width and height while keeping the depth.
 
+### Nest parts with a skirt or brim
+
+Open [NestingElbow.obj](examples/NestingElbow.obj) Z up on a single-spool X1C SuperTack plate. With supports off, duplicate the elbow and select **Objects → Auto arrange**. Allow quarter turns and choose a 4 mm gap. The two 160 mm elbows fit with one turned 180°.
+
+Try **Outer** with 2 mm width, a 0.1 mm object gap and one skirt loop at 2 mm. If the current placement is too tight, choose **Arrange & apply** to move the parts while keeping their rotations. Undo restores the previous positions and settings together. In this example the required gap between models grows to 11.4 mm. The Objects panel reports the minimum for the current settings.
+
+Slice and inspect layer 1 in Preview. On nested plates the slicer checks the width of the generated paths against the machine limits and requires 2 mm between each part’s skirt or brim and the other parts and their adhesion paths. Auto brim size can change after sectioning. Outer brims on concave bases require a single outline and separate loops. If the check fails, increase the spacing or try fewer loops. [Reproduce the checked export](validation/everyday218/README.md#nest-elbows-with-a-skirt-and-brim).
+
 ### Arrange without separating a group
 
 In **Prepare → Process → Objects**, select two or more parts and press **⌘G** to name them. Look for **Arrange / Keep named groups** below the selection controls. Choose a minimum gap under **Keep rotations** or **Allow 90° group turns**. This arranges the entire plate. Every named group moves as a unit. Unnamed parts can move independently, including into open space between members. Pin or lock any member to keep its whole group stationary for this operation.
 
 The gap also applies inside each group. If the spacing is already too tight, try a smaller gap. A layout that would require separating members is refused. Undo restores the previous plate in one step. The option applies only to this edit. The ordinary Arrange commands and later manual edits can still move individual parts.
 
-If rectangles cannot fit, the slicer tries interlocking outlines on standard single-spool SuperTack plates with Auto or no brim, supports off and no skirt. It checks the complete XY projection of each mesh, including overhangs. A post can sit inside the open corner of an L-shaped bracket. This contour pass reserves 2.5 mm extra around bed edges and the cutter for nozzle lifts. The search is bounded and can miss a layout. Check the actual paths after slicing, especially with Auto brim.
+If rectangles cannot fit, the slicer tries interlocking outlines on standard single-spool SuperTack plates with supports off. Skirts and None, Auto or Outer brims are eligible. It checks the complete XY projection of each mesh, including overhangs. A post can sit inside the open corner of an L-shaped bracket. This contour pass reserves 2.5 mm extra around bed edges and the cutter for nozzle lifts. The search is bounded and can miss a layout. Check the actual paths after slicing, especially with Auto brim.
 
 **Grouped** followed by two object numbers means the requested gap conflicts with their fixed spacing. **Fixed** identifies two objects held in place by pins or locks, possibly on other members of their groups. **No fit found** means the search did not find a verified position. Try allowing turns or moving a group to another plate. [Try two interlocking mounts](validation/everyday218/README.md#nest-two-named-mounts) or [reproduce the linked posts and bridge](validation/everyday218/README.md#recall-a-named-selection).
 
@@ -909,7 +917,7 @@ In **Prepare**, right-click a part on the bed or its row in **Objects** and choo
 
 A pin applies to automatic layout on a standard single-spool X1C plate. You can still explicitly move or turn a pinned part, shift the plate inside limits or delete the object. Save a project or workspace to retain pins. Pin changes appear in Undo and require a fresh check before export. [Try the linked posts](validation/everyday218/README.md#pin-one-linked-post).
 
-For mixed parts, try **Objects → Auto arrange**. Pick a minimum gap and keep rotations fixed or allow turns in multiples of 90°. If rectangles cannot fit, the standard single-spool SuperTack workflow can nest projected shapes with Auto or no brim, supports off and no skirt. Add, Copy + fit and Arrange also try nesting with rotations fixed if ordinary rows fail. Undo restores the previous layout.
+For mixed parts, try **Objects → Auto arrange**. Pick a minimum gap and keep rotations fixed or allow turns in multiples of 90°. If rectangles cannot fit, the standard single-spool SuperTack workflow can nest projected shapes with supports off, including [skirts and outer brims](#nest-parts-with-a-skirt-or-brim). Add, Copy + fit and Arrange also try nesting with rotations fixed if ordinary rows fail. Undo restores the previous layout.
 
 To keep the original centered, open [NestingElbow.obj](examples/NestingElbow.obj) with Z up and press **⌘D**. The copy shifts 34 mm along each axis, leaving 2 mm between the arms. In Top view, check the overlapping outlines and the **Nested parts** note. Slice and review the first layer before export. **Clone**, **Clone selection** and transfers between plates use this search without rotating objects. The same support, skirt and brim limits apply.
 

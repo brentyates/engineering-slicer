@@ -1,0 +1,125 @@
+namespace engineering_slicer
+
+// An expanded box can overlap the empty notch of its neighbor. Only
+// substitute the path check when all meshes qualify for XY nesting.
+fn nested_adhesion(plan:Plan,job:Job) -> bool {
+    if plan.parts.len()<2 || (job.skirts==0 && job.brim_type!="outer_only") ||
+        !footprint_allowed(job) || !single_plate_parts(plan.parts) {return false}
+    for i in 1..plan.parts.len() {
+        let p=plan.parts[i]
+        for j in 0..i {
+            if too_close(job,p,plan.parts[j],p.center_x,p.center_y) {return true}
+        }
+    }
+    false
+}
+
+fn adhesion_segment(a:XY,b:XY) -> Tri {
+    let v=V{x:b.x,y:b.y,z:0.0}
+    Tri{a:V{x:a.x,y:a.y,z:0.0},b:v,c:v}
+}
+
+struct AdhesionTrace {
+    lines:Vec<Tri>=[],radii:Vec<f64>=[],boxes:Vec<JointBox>=[],ids:Vec<u64>=[],nodes:Vec<JointNode>=[]
+    root:u64=0,wide:f64=0.0
+}
+
+fn add_adhesion_span(mut trace:AdhesionTrace,a:XY,b:XY,r:f64) needs {std.sys.Stdio} fails {std.Malformed} {
+    let bounds=PackRect{left:a.x.min(b.x)-r,right:a.x.max(b.x)+r,front:a.y.min(b.y)-r,back:a.y.max(b.y)+r}
+    if !valid_brim_envelope(bounds) {reject("Nested skirt or brim reaches a machine limit. Move the parts inward.")?}
+    if trace.lines.len()>=65536 {reject("Too many skirt or brim segments to verify a nested plate.")?}
+    let segment=adhesion_segment(a,b)
+    trace.ids.push(trace.lines.len())
+    trace.lines.push(segment)
+    trace.boxes.push(joint_box(segment))
+    trace.radii.push(r)
+    trace.wide=trace.wide.max(r)
+}
+
+// Bound the complete arc between successive points by its chord plus
+// r * theta² / 8, the endpoint discrepancy and printer rounding allowance.
+fn adhesion_trace(first:Section,job:Job,extent:f64) -> AdhesionTrace needs {std.sys.Stdio} fails {std.Malformed} {
+    let lines=Vec.new<Stroke>()
+    let arcs=Vec.new<Bend>()
+    adhesion_paths(mut lines,mut arcs,first,job,extent)
+    let trace=AdhesionTrace{}
+    let skirt=false
+    for line in lines {
+        if line.kind==.Skirt {skirt=true}
+        if line.kind!=.Skirt && line.kind!=.Brim {reject("Unexpected adhesion move.")?}
+        let half=job.first_width.max(line.width.to_f64())*0.5+0.004
+        if line.arc==0 {add_adhesion_span(mut trace,line.a,line.b,half)?;continue}
+        if line.arc.to_u64()>arcs.len() {reject("Missing skirt arc geometry.")?}
+        let arc=arcs[line.arc.to_u64()-1]
+        let radius=dist(arc.offset,XY{x:0.0,y:0.0})
+        let steps=(arc.sweep.abs()*(radius/0.08).sqrt()).ceil().max(1.0).to_u64()
+        if steps>4096 {reject("Skirt arc exceeds the nesting check limit.")?}
+        let theta=arc.sweep/steps.to_f64()
+        let pad=radius*theta*theta/8.0+dist(arc_point(line.a,arc,1.0),line.b)
+        let a=line.a
+        for k in 1..=steps {
+            let b=if k==steps {line.b} else {arc_point(line.a,arc,k.to_f64()/steps.to_f64())}
+            add_adhesion_span(mut trace,a,b,half+pad)?
+            a=b
+        }
+    }
+    let n=trace.lines.len()
+    if (job.skirts>0 && !skirt) || ((extent>0.0 || job.brim_type=="outer_only") && first.brim.is_empty()) || n==0 {
+        reject("Missing skirt or brim paths for a nested plate.")?
+    }
+    trace.root=joint_tree(mut trace.nodes,mut trace.ids,trace.boxes,0,n,0)
+    move trace
+}
+
+// A segment is a degenerate triangle. The same separating axes used by
+// the placement check handle crossings, containment and end caps.
+fn clears_adhesion(trace:AdhesionTrace,t:Tri,radius:f64,mut stack:Vec<u64>,mut visits:u64) -> bool {
+    let bound=joint_box(t)
+    let broad=2.0+radius+trace.wide
+    stack.push(trace.root)
+    while !stack.is_empty() {
+        if visits==0 {return false}
+        visits-=1
+        let node=trace.nodes[stack[stack.len()-1]]
+        stack.truncate(stack.len()-1)
+        if box_distance_sq(bound,node.box)>=broad*broad {continue}
+        if node.left!=0 {stack.push(node.left);stack.push(node.right);continue}
+        for k in node.start..node.stop {
+            if visits==0 {return false}
+            visits-=1
+            let id=trace.ids[k]
+            let gap=2.0+radius+trace.radii[id]
+            if box_distance_sq(bound,trace.boxes[id])>=gap*gap {continue}
+            if !triangle_gap_clear(t,trace.lines[id],gap*gap) {return false}
+        }
+    }
+    true
+}
+
+fn verify_adhesion_paths(plan:Plan,assets:Vec<Mesh>,traces:Vec<AdhesionTrace>) needs {std.sys.Stdio} fails {std.Malformed} {
+    if traces.len()!=plan.parts.len() {reject("Missing nested adhesion check.")?}
+    let budget=24000000u64
+    let stack=Vec.with_capacity<u64>(40)
+    for i in 0..traces.len() {
+        let t=traces[i]
+        if t.nodes.is_empty() {reject("Empty nested adhesion check.")?}
+        for j in 0..plan.parts.len() {
+            if i==j {continue}
+            let p=plan.parts[j]
+            let mesh=assets[p.item.source]
+            let pose=projected_pose(mesh,p,p.center_x,p.center_y)
+            let valid=true
+            for k in 0..mesh.faces.len()+mesh.fine.len() {
+                if !clears_adhesion(t,shadow_face(mesh,pose,k),0.0,mut stack,mut budget) {valid=false;break}
+            }
+            if valid && j<i {
+                let other=traces[j]
+                for k in 0..other.lines.len() {
+                    if !clears_adhesion(t,other.lines[k],other.radii[k],mut stack,mut budget) {valid=false;break}
+                }
+            }
+            if budget==0 {reject("Nested adhesion check reached its work limit. Use fewer parts.")?}
+            if !valid {reject("Skirt or brim clearance below 2 mm between parts ${i+1} and ${j+1}. Increase the gap.")?}
+        }
+    }
+}

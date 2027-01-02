@@ -1,0 +1,66 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct NestedAdhesionRun {
+    model_gap_mm:f64, skirt_sections:u64, brim_sections:u64, mcp_identical:bool
+}
+
+fn nested_adhesion_case(app:str,dir:str,mut outcome:Case) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let name="AdhesionElbow.obj"
+    let model=std.path.join(dir,name)
+    std.sys.Fs.write_atomic(model,std.sys.Fs.read(std.path.join("examples","NestingElbow.obj"))?)?
+    let steps=r#"[{"action":"duplicate"},{"action":"auto-arrange","value":"4,rotate"}]"#
+    let project=std.path.join(dir,"nested-adhesion.3mf")
+    outcome.reason="CLI could not nest the two elbows."
+    let args=options("export",model)
+    for arg in ["--brim-type","outer_only","--brim-width","2","--brim-object-gap","0.1","--skirts","1","--skirt-distance","2"] {
+        args.push(arg.clone())
+    }
+    args.push("--plate-actions")
+    args.push(steps.clone())
+    args.push("-o")
+    args.push(project.clone())
+    if !ready(run(app,move args)?) {return}
+    outcome.reason="MCP and CLI nested projects differ."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"AdhesionElbow.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"brim_type":"outer_only","brim_width":2,"brim_object_gap":0.1,"skirts":1,"skirt_distance":2,"plate_actions":STEPS,"output":"adhesion-mcp.3mf"}}}"#.replace("STEPS",steps)
+    let remote=plate_tool(app,dir,request)?
+    if !remote.is_object() || std.sys.Fs.read(project)?!=std.sys.Fs.read(std.path.join(dir,"adhesion-mcp.3mf"))? {return}
+    outcome.reason="Reopened elbows lost their pose, linked source or 11.4 mm gap."
+    let reopened=run(app,["plan",project.clone()])?
+    let parts=field(field(reopened.value,"plan"),"parts")
+    if !ready(reopened) || parts.len()!=2 {return}
+    let y=measure(parts.at(0) ?? .Null,"center_y")
+    let gap=measure(parts.at(1) ?? .Null,"center_y")-y-32.0
+    if (gap-11.4).abs()>0.000001 {return}
+    for i in 0..2u64 {
+        let p=parts.at(i) ?? .Null
+        let item=field(p,"item")
+        let size=field(p,"size")
+        if count(item,"source")!=0 || count(item,"turns")!=2*i || measure(size,"x")!=160.0 ||
+            measure(size,"y")!=160.0 || measure(size,"z")!=3.0 || measure(p,"center_x")!=128.0 {return}
+    }
+    let archive=std.path.join(dir,"nested-adhesion.gcode.3mf")
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Expected skirt and brim extrusions on each elbow on the first layer only."
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(archive)?)?
+    let program=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let layer=0u64
+    let features=0u64
+    let waiting=false
+    for line in program.lines() {
+        if line.starts_with("; layer num/total_layer_count:") {layer+=1}
+        if waiting && line.starts_with("G1 X") && line.contains(" E") {waiting=false}
+        if !line.starts_with("; FEATURE:") {continue}
+        if waiting {return}
+        if line!="; FEATURE: Skirt" && line!="; FEATURE: Brim" {continue}
+        if layer!=1 || (features%2==0)!=(line=="; FEATURE: Skirt") {return}
+        waiting=true
+        features+=1
+    }
+    if features!=4 || waiting || layer!=15 {return}
+    outcome.nested_adhesion=.Some(NestedAdhesionRun{model_gap_mm:gap,skirt_sections:2,brim_sections:2,mcp_identical:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

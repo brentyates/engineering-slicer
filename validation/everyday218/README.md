@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 377 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 381 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v128`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-four fixture cases. With `--headless`, thirty-seven additional cases run for a total of 102.
+The runner reports one JSON record with corpus version `everyday218/v129`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-five fixture cases. With `--headless`, thirty-seven additional cases run for a total of 103.
 
 | Case | Pass condition |
 |---|---|
+| [Nested skirt and outer brim](nested_adhesion.blood) | Case 103 checks an 11.4 mm model gap, identical CLI and MCP projects, checked export and first-layer extrusions on both elbows. |
 | [Infill/Wall overlap](overlap.blood) | Case 102 checks default and explicit 15% project identity, 22.5% in CLI and MCP, measured spans on layers 1, 20 and 80, and the original checked program after native Undo. |
 | [Rotated panels](fit_copies.blood) | Case 101 locks a [panel](../../examples/PanelStrip.obj) at X 90, Y 128 mm. Both CLI and MCP must reject three fixed additions and five with rotation without writing a file. With `3:1:rotate` they must produce identical projects with only the last copy turned. Reopen all four positions, check the project and independently verify the archive. |
 | [Multiply on this plate](fit_copies.blood) | Case 100 locks two Z-up posts, rejects 63 additions without a file and adds six. Compare CLI and MCP project bytes. Reopen all eight placements and verify locks, source links and checked output. |
@@ -99,6 +100,22 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Nest elbows with a skirt and brim
+
+[Case 103](nested_adhesion.blood) uses two copies of the same 160 mm elbow. The boxes overlap even though the parts and their adhesion paths are separate.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+steps='[{"action":"duplicate"},{"action":"auto-arrange","value":"4,rotate"}]'
+"$app" export examples/NestingElbow.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true --brim-type outer_only --brim-width 2 \
+  --brim-object-gap 0.1 --skirts 1 --skirt-distance 2 --plate-actions "$steps" -o "$out/elbows.3mf"
+"$app" check-project "$out/elbows.3mf" --plate supertack
+```
+
+Read `cases[102].nested_adhesion`. The Y separation minus the 32 mm leg width gives 11.4 mm. Verify the half turn on object 2. The runner opens the checked archive and requires two Skirt and two Brim sections with extrusion on layer 1 only. The [native tests](../../nested_adhesion_checks.blood) also try a change in place, refit and undo, and check crossing paths and the cutter exclusion.
 
 ## Measure infill/wall overlap
 
@@ -1188,7 +1205,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 102 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 103 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
