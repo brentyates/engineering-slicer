@@ -1,0 +1,173 @@
+namespace engineering_slicer
+
+fn studio_route_sample(child:str,extra:str="",root:str="") -> zip.Archive fails {zip.Error} {
+    let a=zip.Archive.new()
+    let model=r#"<model unit="centimeter" xmlns:p="paths"><resources><object id="7"><components>CHILD</components></object></resources><build><item objectid="7" transform="1 0 0 0 1 0 0 0 1 1 1 3"/>ROOT</build></model>"#
+    a.put("3D/3dmodel.model",model.replace("CHILD",child).replace("ROOT",root),.Deflated)?
+    let part=r#"<model unit="centimeter"><resources>
+    <object id="2"><components><component objectid="1" transform="1 0 0 0 1 0 0 0 1 1 2 0"/></components></object>
+    <object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="3" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices>
+    <triangles><triangle v1="0" v2="1" v3="2" paint_color="1"/></triangles></mesh></object>EXTRA</resources></model>"#
+    a.put("3D/Objects/child.model",part.replace("EXTRA",extra),.Deflated)?
+    move a
+}
+
+test "studio placement joins nested component paths and counts repeated child geometry only where referenced" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let items:Vec<StudioMember>=[StudioMember{source_plate:6,item:3,object_id:7,instance_id:0}]
+        let children=r#"<component objectid="2" p:path="/3D/Objects/child.model" transform="2 0 0 0 3 0 0 0 1 5 0 0"/>"#
+        for i in 0..11 {children.push(r#"<component objectid="1" p:path="Objects/child.model"/>"#)}
+        let a=studio_attributes_for(studio_route_sample(children)?,items,signal)?
+        assert a.placement_issue.is_empty() && a.marked_faces==1 && !a.reason.is_empty()
+        let mark=a.locations[0]
+        assert mark.use_count==12 && mark.uses.len()==8 && mark.object_id==1
+        assert mark.uses[0].source_plate==6 && mark.uses[0].item==3 && mark.uses[0].root_id==7
+        let .Some(p)=mark.uses[0].saved_center_mm else {assert false;return}
+        assert p.x==100.0 && p.y==100.0 && p.z==30.0
+        let .Some(q)=mark.uses[1].saved_center_mm else {assert false;return}
+        assert q.x==20.0 && q.y==20.0 && q.z==30.0
+    }
+}
+
+test "studio placement retains source evidence and discards partial routes for damaged assemblies" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let items:Vec<StudioMember>=[StudioMember{source_plate:2,item:1,object_id:7,instance_id:0}]
+        let good=r#"<component objectid="1" p:path="/3D/Objects/child.model"/>"#
+        for bad in [r#"<component objectid="7"/>"#,r#"<component objectid="9"/>"#,r#"<component objectid="7" transform="broken"/>"#] {
+            let a=studio_attributes_for(studio_route_sample("$good$bad")?,items,signal)?
+            assert !a.placement_issue.is_empty() && a.locations[0].local_center_mm.is_some()
+            assert a.locations[0].use_count==0 && a.locations[0].uses.is_empty() && !a.reason.is_empty()
+        }
+        let later:Vec<StudioMember>=[StudioMember{source_plate:5,item:1,object_id:7,instance_id:2}]
+        let skipped=studio_route_sample(good,"",r#"<item objectid="7" printable="0"/><item objectid="7"/>"#)?
+        let unresolved=studio_attributes_for(skipped,later,signal)?
+        assert unresolved.placement_issue.contains("disabled") && unresolved.locations[0].uses.is_empty()
+        items.push(StudioMember{source_plate:5,item:1,object_id:7,instance_id:1})
+        for build in ["",r#"<item objectid="7" printable="0"/>"#] {
+            let a=studio_attributes_for(studio_route_sample(good,"",build)?,items,signal)?
+            assert a.placement_issue.contains("instance") && a.locations[0].use_count==0 && a.locations[0].uses.is_empty()
+        }
+    }
+}
+
+test "studio placement follows saved rotations and navigates linked items without switching documents" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1080.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let target=live_target(s)
+            let before=input_identity(s.d)
+            load_document(mut s.d,Upload{name:"Marked.3mf",bytes:studio_layout_fixture("seam")?},false,false,false)?
+            let a=s.d.choice.index.attributes
+            assert a.placement_issue.is_empty() && a.locations[0].use_count==5
+            let rotated=a.locations[0].uses[2]
+            assert rotated.source_plate==4 && rotated.item==3 && rotated.instance_id==3
+            let .Some(p)=rotated.saved_center_mm else {assert false;return}
+            assert (p.x-(400.625-55.0/6.0)).abs()<1e-7 && (p.y-607.5).abs()<1e-7 && p.z==0.0
+            let scene=ui.Scene.open<WindowAction>(9351,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shell=ui.Window.headless(.Light)
+            let root=workspace_root()
+            let dialog=root.child("dialog")
+            for op in ["previous-use","show-use","next-use","next-use","next-mark","cancel"] {
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(work)=scene.rect_of(root.child("work")) else {assert false;return}
+                let .Some(line)=scene.rect_of(dialog.child("placements").child("center")) else {assert false;return}
+                assert line.x+line.w<=width && line.y+line.h<=work.y+0.1 && work.h>=164.0
+                let parent=if op=="cancel" {"plate-row"} else if op=="next-mark" {"marked"} else {"placements"}
+                let .Some(box)=scene.rect_of(dialog.child(parent).child("-$op-")) else {assert false;return}
+                let rev=s.revision
+                scene.input(mut s,.Down{x:box.x+4.0,y:box.y+4.0})
+                scene.input(mut s,.Up{x:box.x+4.0,y:box.y+4.0})
+                assert s.events.len()==1 && s.events[0].action==op
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert s.revision==rev+1 && live_target(s)==target
+                if op!="cancel" {
+                    let .Some(info)=live_summary(s).studio_choice else {assert false;return}
+                    assert !info.whole_plate_block.is_empty() && !info.item_block.is_empty()
+                    if op=="previous-use" {assert info.shown_use==5 && info.source_plate==4}
+                    if op=="show-use" {assert info.shown_use==5 && info.source_plate==9 && info.item==1}
+                    if op=="next-mark" {assert info.shown_location==2 && info.shown_use==1}
+                }
+            }
+            assert input_identity(s.d)==before && s.d.choice.bytes.is_empty() && s.d.undo.is_empty()
+        }
+    }
+}
+
+// Use a clean assembly with one component level. Mark the first face in
+// each model entry in memory. Independently transform its three vertices
+// with the full assembly decoder, then average them in saved coordinates.
+test "studio placement checks every sampled instance against the original transformed vertices" {
+    provide {std.sys.Host} {
+        let data=if std.sys.Env.var("ENGINEERING_SLICER_LOCATOR_3MF") is .Some(path) {
+            std.sys.Fs.read(path)?
+        } else {studio_layout_fixture()?}
+        let src=studio_source_archive(data)?
+        let model=assembly_mode(src,true)?
+        let index=studio_index(src,data)?
+        let marked=zip.Archive.new()
+        let changed=0u64
+        for f in src.entries() {
+            if !f.path.ends_with(".model") {continue}
+            let xml=std.text.from_utf8(src.bytes(f.path,model_xml_limits())?) ?? ""
+            if (try xml.find("<triangle ")) is .Ok(at) {
+                let pos=at+10
+                let copy=xml[..pos].clone()
+                copy.push(r#"paint_seam="1" "#)
+                copy.push(xml[pos..])
+                marked.put(f.path,copy,.Deflated)?
+                changed+=1
+            } else {marked.put(f.path,xml,.Deflated)?}
+        }
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let timer=std.time.Timer.start()
+        let a=studio_attributes_for(marked,index.items,signal)?
+        let ms=timer.elapsed_ms()
+        assert changed>0 && a.marked_faces==changed && a.locations.len()==std.num.min(changed,8u64)
+        assert a.placement_issue.is_empty()
+        let checked=0u64
+        let plates=Set.new<u64>()
+        for p in a.locations {
+            let key="${p.model_path}#${p.object_id}"
+            let .Some(part)=model.parts.get_view(key) else {assert false;return}
+            let t=part.faces[0]
+            let k=0u64
+            for row in index.items {
+                let ord=0u64
+                for root in model.build {
+                    if root.key!="3D/3dmodel.model#${row.object_id}" {continue}
+                    ord+=1
+                    if row.instance_id+1!=ord {continue}
+                    let .Some(parent)=model.parts.get_view(root.key) else {assert false;return}
+                    for child in parent.children {
+                        if child.key!=key {continue}
+                        k+=1
+                        if k>8 {continue}
+                        let spot=p.uses[k-1]
+                        assert spot.source_plate==row.source_plate && spot.item==row.item
+                        let .Some(c)=spot.saved_center_mm else {assert false;return}
+                        let stack:Vec<Vec<f64>>=[root.matrix.clone(),child.matrix.clone()]
+                        let v=transformed(t.a,stack,model.scale)
+                        let w=transformed(t.b,stack,model.scale)
+                        let u=transformed(t.c,stack,model.scale)
+                        let q=V{x:(v.x+w.x+u.x)/3.0,y:(v.y+w.y+u.y)/3.0,z:(v.z+w.z+u.z)/3.0}
+                        assert length(sub(q,c))<1e-7
+                        let _=plates.insert(row.source_plate)
+                        checked+=1
+                    }
+                }
+            }
+            assert k>0 && k==p.use_count
+        }
+        std.sys.Stdio.write_out("Placement control $changed marked, $checked verified, ${plates.len()} plates, $ms ms\n")?
+    }
+}

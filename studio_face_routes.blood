@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+// Studio's saved build coordinates span a virtual layout of all plates.
+// They are never recentered onto the current bed or used to drive a printer.
+@derive(std.Json)
+struct StudioFaceUse {
+    source_plate:u64,item:u64,root_id:u64,instance_id:u64
+    saved_center_mm:Option<V>=.None
+}
+
+struct StudioRouteNode {
+    children:Vec<Instance>=[],marks:Vec<u64>=[]
+}
+
+struct StudioRoutes {
+    nodes:Vec<StudioRouteNode>=[]
+    ids:Map<str,u64>=Map.new<str,u64>()
+    builds:Map<str,Instance>=Map.new<str,Instance>()
+    seen:Map<str,u64>=Map.new<str,u64>()
+    disabled:Set<str>=Set.new<str>()
+    edges:u64=0,issue:str=""
+}
+
+// Capture just the assembly references while the inventory scanner has
+// the XML. An unreadable reference disables the diagnostic, never Open's
+// existing validation or the original local face sample.
+fn studio_route_object(mut r:StudioRoutes,path:str,id:u64) {
+    if !r.issue.is_empty() {return}
+    if path.len()>256 || r.nodes.len()>=16384 {
+        r.issue="Model reference limit reached."
+        return
+    }
+    let key="$path#$id"
+    if id==0 || r.ids.contains(key) {
+        r.issue="Missing or repeated source object ID."
+        return
+    }
+    r.ids.insert(key.clone(),r.nodes.len())
+    r.nodes.push(StudioRouteNode{})
+}
+
+fn studio_route_edge(mut r:StudioRoutes,t:xml.Token,buf:[u8],path:str,parent:u64,build:bool) needs {std.sys.Stdio} {
+    if !r.issue.is_empty() {return}
+    if r.edges>=32768 || path.len()>256 || attr(t,buf,"path").len()>256 ||
+        attr(t,buf,"objectid").len()>20 || attr(t,buf,"transform").len()>1024 {
+        r.issue="Component reference limit reached."
+        return
+    }
+    r.edges+=1
+    let ref=read_instance(t,buf,path) catch {_=>{
+        r.issue="Invalid saved transform."
+        return
+    }}
+    for x in ref.matrix {
+        if !(x.abs()<=1e12) {r.issue="Invalid saved transform.";return}
+    }
+    if build {
+        // Preserve the original occurrence order. Never silently shift
+        // later instance numbers past a disabled build item.
+        let n=r.seen.get(ref.key) ?? 0
+        r.seen.insert(ref.key.clone(),n+1)
+        if disabled_instance(t,buf) {let _=r.disabled.insert(ref.key.clone())}
+        ref.disabled=r.disabled.contains(ref.key)
+        let key="${ref.key}/$n"
+        r.builds.insert(move key,move ref)
+    } else {
+        let index=r.ids.get("$path#$parent") ?? std.u64.MAX
+        if index>=r.nodes.len() {r.issue="Missing component parent.";return}
+        r.nodes[index].children.push(move ref)
+    }
+}
+
+fn studio_saved_center(local:Option<V>,stack:Vec<Vec<f64>>,scale:f64) -> Option<V> {
+    let .Some(p)=local else {return .None}
+    if scale<=0.0 {return .None}
+    let q=transformed(V{x:p.x/scale,y:p.y/scale,z:p.z/scale},stack,scale)
+    if !(q.x.abs()<=1e12 && q.y.abs()<=1e12 && q.z.abs()<=1e12) {return .None}
+    .Some(q)
+}
+
+fn route_studio_marks(r:StudioRoutes,node:Instance,row:StudioMember,mut a:StudioAttributes,
+    mut stack:Vec<Vec<f64>>,mut visits:u64,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) fails {std.Malformed} {
+    if visits%256==0 {check_worker_cancel(signal)?}
+    if stack.len()>=32 || visits>=100000 {
+        a.placement_issue="Assembly too deep or large to locate all marks."
+        return
+    }
+    visits+=1
+    let .Some(index)=r.ids.get_view(node.key) else {a.placement_issue="Missing component in source assembly.";return}
+    let part=r.nodes[index]
+    stack.push(node.matrix.clone())
+    for j in part.marks {
+        a.locations[j].use_count+=1
+        if a.locations[j].uses.len()>=8 {continue}
+        let xyz=studio_saved_center(a.locations[j].local_center_mm,stack,a.unit_mm)
+        a.locations[j].uses.push(StudioFaceUse{source_plate:row.source_plate,item:row.item,
+            root_id:row.object_id,instance_id:row.instance_id,saved_center_mm:xyz})
+    }
+    for child in part.children {
+        route_studio_marks(r,child,row,mut a,mut stack,mut visits,signal)?
+        if !a.placement_issue.is_empty() {break}
+    }
+    stack.truncate(stack.len()-1)
+}
+
+fn studio_mark_uses(mut r:StudioRoutes,rows:[StudioMember],mut a:StudioAttributes,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) fails {std.Malformed} {
+    if a.locations.is_empty() || rows.is_empty() {return}
+    a.placement_issue=r.issue.clone()
+    if !a.placement_issue.is_empty() {return}
+    for j in 0..a.locations.len() {
+        let p=a.locations[j]
+        let id=r.ids.get("${p.model_path}#${p.object_id}") ?? std.u64.MAX
+        if id>=r.nodes.len() {a.placement_issue="Marked mesh has no source object.";return}
+        r.nodes[id].marks.push(j)
+    }
+    let visits=0u64
+    let stack=Vec.new<Vec<f64>>()
+    for row in rows {
+        check_worker_cancel(signal)?
+        let key="3D/3dmodel.model#${row.object_id}/${row.instance_id}"
+        let .Some(root)=r.builds.get_view(key) else {a.placement_issue="Missing Studio build instance.";break}
+        if root.disabled {a.placement_issue="A disabled instance obscures the build order.";break}
+        route_studio_marks(r,root,row,mut a,mut stack,mut visits,signal)?
+        if !a.placement_issue.is_empty() {break}
+    }
+    // Do not publish a partial count as the set of affected items.
+    if !a.placement_issue.is_empty() {
+        for j in 0..a.locations.len() {
+            a.locations[j].use_count=0
+            a.locations[j].uses.clear()
+        }
+    }
+}
