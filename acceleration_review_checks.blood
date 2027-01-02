@@ -1,0 +1,123 @@
+namespace engineering_slicer
+
+test "acceleration review checks nine destinations against the independent preview trace" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--process-preset","examples/Rail-acceleration.esprocess"])?)?}
+        assert !show_acceleration_peak(mut s.d,"outer")
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let a=s.d.project_check.acceleration
+        assert a.deposits==4364 && a.travels==4277 && a.missing==0
+        assert std.json.encode(a)==std.json.encode(s.d.stats.x1c_motion.acceleration)
+        let stale=LiveAction{action:"acceleration-peak",value:"outer",revision:s.revision}
+        for key in acceleration_names() {
+            let (at,peak)=acceleration_peak(a,key)
+            assert peak>0 && at.layer>0
+            let step=parse_live_step(std.json.Value.parse("{\"action\":\"acceleration-peak\",\"value\":\"$key\"}")?,s.revision)?
+            assert desktop_action(mut s,step,true)?
+            assert s.d.current+1==at.layer && s.d.range_view.single && s.d.cursor.number==at.deposit
+            assert selected_acceleration(s.d)==peak && s.d.shading=="speed"
+            let page=std.json.Value.parse(inspect_live(s,1))?
+            assert page.get("selected_acceleration_mm_s2")?.as_u64()==.Some(peak)
+            if key=="travel" || key=="first_travel" {
+                let n=selected_event(s.d)
+                assert n>0 && s.d.show_travel
+                let motion=s.d.planes[s.d.current].events[n-1]
+                assert motion.kind==1 || motion.kind==5
+            } else {assert selected_event(s.d)==0 && !s.d.show_travel}
+        }
+        assert !desktop_action(mut s,stale,true)? && s.d.project_check.exact && s.d.undo.is_empty()
+        let before=s.d.current
+        let cursor=s.d.cursor
+        let old=a.locations.outer
+        s.d.stats.x1c_motion.acceleration.locations.outer=AccelerationPoint{layer:old.layer,deposit:1}
+        assert !show_acceleration_peak(mut s.d,"outer") && s.d.current==before && s.d.cursor.number==cursor.number
+        s.d.stats.x1c_motion.acceleration.locations.outer=old
+        for width in [1120.0f32,1440.0f32] {
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(995,width,if width<1200.0 {720.0f32} else {900.0f32})
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let panel=workspace_root().child("work").child("slicing-result").child("command-speeds")
+            assert scene.rect_of(panel.child("selected-acceleration")).is_some()
+            for key in acceleration_names() {
+                let .Some(b)=scene.rect_of(panel.child("limit-$key").child("-acceleration-peak-$key")) else {assert false;return}
+                assert b.x>0.0 && b.x+b.w<=width
+            }
+        }
+    }
+}
+
+test "acceleration review locates the tapered tip and enforces default values without changing any target" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let f="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack",
+            "--thin-tips","true","--limit-flow","true","--limit-wipes","true"])?)?}
+        capture_process(mut s,"Opened plate")
+        let original=live_summary(s).input_sha256
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let before=s.d.project_check.clone()
+        assert before.exact && before.acceleration.outer==10000 && !before.acceleration_note.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"acceleration-peak",value:"outer",revision:s.revision},true)?
+        assert s.d.current==39 && s.d.cursor.number==1 && selected_acceleration(s.d)==10000
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(997,1440.0,900.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let panel=workspace_root().child("work").child("slicing-result").child("command-speeds")
+        let .Some(b)=scene.rect_of(panel.child("-set-enforce-acceleration=on")) else {assert false;return}
+        assert b.x>0.0 && b.x+b.w<=1440.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1
+        let command=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,command)
+        assert s.d.job.enforce_acceleration && !s.d.preview && s.d.undo.len()==1
+        assert changed_numbers(s).is_empty() && changed_choices(s).len()==1 && !adjusted_acceleration(s.d.job)
+        assert s.process_tab==2 && s.reveal_key=="enforce-acceleration"
+        assert !s.d.project_check.checked_export_available && live_summary(s).input_sha256!=original
+        assert project_version(s.d.board.items,s.d.job)==11 && recipe_current(s.d.job,1).acceleration.is_none()
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let after=s.d.project_check
+        assert after.exact && after.acceleration.outer==5000 && after.acceleration_note.is_empty()
+        assert after.moves==before.moves && after.program_sha256!=before.program_sha256
+        assert std.json.encode(before.command_speeds)==std.json.encode(after.command_speeds)
+        assert show_speed_peak(mut s.d,"outer")
+        s.d.current=39
+        assert seek_deposit(mut s.d,1) && selected_acceleration(s.d)==5000
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert !s.d.job.enforce_acceleration && live_summary(s).input_sha256==original
+    }
+}
+
+test "acceleration review rejects incompatible inputs and keeps plate policy across preset application" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/bolt-rail.obj"
+        let o=arguments(["plan",model.clone(),"--plate","supertack","--enforce-acceleration","true"])?
+        let j=to_job(o,"plan","balanced")?
+        assert j.enforce_acceleration && custom_acceleration(j) && !adjusted_acceleration(j)
+        let reference:Option<Job>=try to_job(o,"compare","balanced")
+        assert reference.is_none()
+        o.data.insert("plate","textured-pei")
+        let other:Option<Job>=try to_job(o,"plan","balanced")
+        assert other.is_none()
+        let r=decode_portable(std.sys.Fs.read_text("examples/Rail-acceleration.esprocess")?)?
+        set_recipe_values(mut j,r.preset)
+        assert j.enforce_acceleration && adjusted_acceleration(j)
+        j.enforce_acceleration=false
+        assert custom_acceleration(j)
+        let bad:Option<LiveAction>=try parse_live_step(std.json.Value.parse(r#"{"action":"acceleration-peak","value":"missing"}"#)?,1)
+        assert bad.is_none()
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","plate":"supertack","enforce_acceleration":"true"}}}"#
+        assert std.json.Value.parse(rpc(req,std.path.resolve(".")?))?.get("result")?.get("isError")?.as_bool()==.Some(true)
+    }
+}

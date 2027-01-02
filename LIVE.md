@@ -787,7 +787,7 @@ For headless `prepare_project`, use numeric `direction` in degrees and `wall_ord
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 49 numbers with ranges and twelve choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
+Inspect the intended window. `process_fields` lists up to 49 numbers with ranges and thirteen choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
@@ -1015,4 +1015,6 @@ Inspect the active target and revision, then use the [Speed panel keys](README.m
  {"action":"set","value":"travel-acceleration=3200"}]
 ```
 
-Refresh the revision and slice. When the X1C estimate is ready, inspect `acceleration` and `acceleration_note`. Stock motion may exceed a displayed default. Any lower value enables all nine limits. Values are peaks in mm/s² read from model commands. `normal` covers every deposit after the first layer. `first` covers first-layer deposits. `first_travel` and `travel` separate first and later positioning moves. Zero means no peak was measured. Check `missing` is zero and `deposits` matches the move count. A pre-slice response has zero counts. Use `reset-setting` with the key to restore a single field to the opened value. Undo restores the whole group.
+Refresh the revision and slice. When the X1C estimate is ready, inspect `acceleration` and `acceleration_note`. Stock motion may exceed a displayed default. Use `set` with `enforce-acceleration=on` to activate all nine limits without changing any numbers, then slice again. Inspect `enforce_acceleration` for that plate. Any lower value also enables all nine limits with the switch off. Values are peaks in mm/s² read from model commands. `normal` covers every deposit after the first layer. `first` covers first-layer deposits. `first_travel` and `travel` separate first and later positioning moves. Zero means no peak was measured. Check `missing` is zero and `deposits` matches the move count. A pre-slice response has zero counts. Use `reset-setting` with the key to restore a single field to the opened value. Undo restores the whole group.
+
+After slicing, use `{"action":"acceleration-peak","value":"outer"}` to select the first outer-wall peak in Preview. The other keys are `first`, `first_travel`, `normal`, `travel`, `inner`, `top`, `sparse` and `solid`. Each entry under `acceleration.locations` gives the one-based layer and deposit. For travel, the deposit counts preceding extrusions on that layer and can be zero. A zero layer means no peak. Inspect the new revision for `selected_acceleration_mm_s2`. Zero means no value is available. Navigation requires a matching trace and leaves the checked program intact.

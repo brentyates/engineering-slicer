@@ -114,7 +114,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. For two colors on different objects, [add another PLA slot](#preview-two-pla-colors).
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 49 numbers and thirteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 49 numbers and fourteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -1028,7 +1028,11 @@ On a standard single-spool X1C 0.4 mm PLA SuperTack plate, open **Prepare → Pr
 | Sparse infill | `sparse-acceleration` | 10000 |
 | Internal solid infill | `solid-acceleration` | 10000 |
 
-**Stock behavior.** With all nine values at their defaults, the slicer keeps its original command sequence. A move can inherit a higher acceleration. For example, the narrow tip on the [wedge](examples/tapered-tip.obj) can inherit 10,000 mm/s² for an outer wall. Preview and `acceleration_note` flag the first category over its default. Lower any one setting to enforce all nine ceilings. Reset every field to its default to return to stock behavior.
+**Find the move.** Choose a number in **Peak M204** to jump to the first matching move. The layer and move sliders follow the selection. Travel selects the positioning event. **Selected move** shows the acceleration in effect as you step through the trace.
+
+**Stock behavior.** With **Enforce at defaults** off and all nine values at their defaults, the slicer keeps its original command sequence. A move can inherit a higher acceleration. For example, the narrow tip on the [wedge](examples/tapered-tip.obj) can inherit 10,000 mm/s² for an outer wall. Preview and `acceleration_note` flag the first category over its default. Choose **Enforce at defaults** on the warning or under **Speed → Acceleration**, then slice again. This applies all nine ceilings without changing the numbers. Lowering any one number also activates the limits, even with the switch off. To return to stock, turn the switch off and restore all nine defaults.
+
+[Case 93](validation/everyday218/default_limits.blood) uses the wedge with thin tips enabled. The first deposit on layer 40 reaches a commanded 10,000 mm/s² in stock motion. With enforcement on, the outer-wall peak is 5,000 mm/s². Both programs have 4,119 deposits. Use `--enforce-acceleration true` on the CLI or `"enforce_acceleration": true` in MCP. The switch belongs to the plate. Saving or applying a process preset transfers only the numeric acceleration settings.
 
 The minimum is 1. Initial layer governs all first-layer deposition. After layer 1, Normal printing limits all deposition including supports and bridges. Outer wall also covers overhang walls and thin tips. The lower of the normal, feature and existing modal limits wins. Travel includes model hops, lifts and dry links, with a separate limit on layer 1. Short moves keep any lower limit. Wipes, purge, scan and machine scripts are outside these controls.
 
@@ -1048,7 +1052,7 @@ app=build/engineering-slicer
   jq '{exact, acceleration, seconds:.usage.total.seconds}'
 ```
 
-[Case 91](validation/everyday218/acceleration.blood) checks the CLI and MCP project bytes, checked packaging and archive readback. Use numeric underscore keys in MCP. The [live editor](LIVE.md#acceleration-limits) uses hyphens. Only customized plates require editable project format 10. [Save these limits in a preset](#reuse-acceleration-limits) or edit them on the plate. Keep them separate from raw motion-only `slice`, two-filament previews and Studio comparisons. With all defaults the existing emission path stays active.
+[Case 91](validation/everyday218/acceleration.blood) checks the CLI and MCP project bytes, checked packaging and archive readback. Use numeric underscore keys in MCP. The [live editor](LIVE.md#acceleration-limits) uses hyphens. Customized acceleration numbers require editable project format 10. Turning on the switch requires format 11. [Save these limits in a preset](#reuse-acceleration-limits) or edit them on the plate. Keep them separate from raw motion-only `slice`, two-filament previews and Studio comparisons. With all defaults and the switch off the existing emission path stays active.
 
 #### Adjust overhang speeds
 

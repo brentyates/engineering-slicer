@@ -1748,3 +1748,20 @@ Repeat the preceding mixed and paired package benchmarks in 338, 339, 339, 338 o
 | Rail, manual to preset on 339 | 13.63 | 13.69 | 15.29 | 14.03 |
 
 The rail comparison measures packaging after option resolution. It excludes file chooser latency, preset parsing and application startup. All tests were headless and no print was sent.
+
+## Build 340 · Locate peak commands and enforce stock limits
+
+The [model audit](acceleration.blood) records the first location of each of nine M204 peaks. The interactive [trace](motion_trace.blood) retains one u16 per deposit and the travel limit on positioning events. [Preview](acceleration_review.blood) checks the selected move against that separate trace before navigating. A stale location must leave the view unchanged. The plate switch uses project version 11 when on. Off preserves older project bytes and still honors customized numeric limits.
+
+Run [case 93](validation/everyday218/default_limits.blood) or export examples/tapered-tip.obj with `--orientation z --plate supertack --limit-flow true --limit-wipes true --thin-tips true` and vary `--enforce-acceleration` between false and true. Run `check-project` on both with SuperTack. The stock outer-wall maximum occurs at layer 40, deposit 1. Enabling all defaults reduces the peak from 10,000 to 5,000 mm/s², first reached on layer 2, deposit 5. Both programs have 4,119 deposits, the same feed summaries and 1.344 g estimated material. One Undo and reslice recovers the stock program.
+
+All 1,820 uncached native tests passed with four workers, including three focused [review tests](acceleration_review_checks.blood). Both the development and ad hoc signed builds passed all 93 headless workflows in everyday218/v102. Program and archive hash fields matched Build 339 for all 92 prior cases. The offline validator passed 25 tests and 31 kit checks. CLI alone passed 59 and skipped 34. Absent profiles made all 93 unavailable. A damaged rail failed seven cases with empty archive hashes.
+
+Across 42 saved projects and 2,098,530 deposits, only elapsed time, warning wording and the new peak locations differed in the check reports. One pre-existing hold remained. Enabling the switch on the six flagged projects reduced every outer-wall peak from 10,000 to 5,000 mm/s². All six passed exact checks with unchanged feed summaries, deposit counts and material estimates. The largest estimated time increase was 0.0381 s. These are commanded limits and planner estimates. No physical print was run.
+
+Repeat the preceding mixed and paired package benchmarks in 339, 340, 340, 339 order with nine runs per batch. All programs and archives matched their respective warmups. Values in ms are the median and nearest-rank p95 of 18 samples per build. This benchmark excludes interactive trace capture and rendering.
+
+| Plate | 339 median | 340 median | 339 p95 | 340 p95 |
+|---|---:|---:|---:|---:|
+| Mixed | 31.75 | 31.85 | 32.67 | 32.99 |
+| Pair | 142.25 | 142.32 | 145.72 | 143.18 |

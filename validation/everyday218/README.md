@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 339 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 340 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,12 +10,13 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v101`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-seven fixture cases. With `--headless`, thirty-four additional cases run for a total of 92.
+The runner reports one JSON record with corpus version `everyday218/v102`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-four additional cases run for a total of 93.
 
 | Case | Pass condition |
 |---|---|
+| [Enforce at defaults](default_limits.blood) | Case 93 checks stock wedge bytes, identical CLI and MCP projects with enforcement enabled, matching feed rates and a 5,000 mm/s² outer-wall peak. Headless mode seeks the 10,000 mm/s² move on layer 40, enables the switch, reslices and restores the stock program with Undo. |
 | [Studio acceleration](studio_limits.blood) | Case 92 lists seven fields, skips four ambiguous or invalid values, rejects an invalid combination atomically and selects two of three valid changes. CLI and MCP must produce the same linked plate. Verify Normal at 3,000, Outer at 1,300 and unchanged first layer and travel in the checked program. |
-| [Acceleration limits](acceleration.blood) | Case 91 repeats the [rail example](../../README.md#set-acceleration-limits) via CLI and MCP. Compare manual settings with [the file](../../examples/Rail-acceleration.esprocess) and inline preset, refuse conflicting overrides, check both archive digests, inspect the model and verify peaks for nine settings across 4,364 deposits and 4,277 travel moves. Headless mode also applies all nine limits in a single live batch and restores the stock program with one undo. |
+| [Acceleration limits](acceleration.blood) | Case 91 repeats the [rail example](../../README.md#set-acceleration-limits) via CLI and MCP. Compare manual settings with [the file](../../examples/Rail-acceleration.esprocess) and inline preset, refuse conflicting overrides, check both archive digests, inspect the model and verify peaks for nine settings across 4,364 deposits and 4,277 travel moves. Headless mode also applies all nine limits in a single live batch, selects each of the nine peaks and restores the stock program with one undo. |
 | [Tower clearance](tower_clearance.blood) | Case 90 moves a narrow post after placing a tower. Check 20 brim loops, 141 envelope hits, 120 same-layer contacts and a live MCP jump to deposit 329. Reject an occupied position. Reposition and reslice through live and offline control with no remaining overlap or deposit schedule change. |
 | [Prime tower placement](tower_position.blood) | Case 89 reopens a CLI placement, compares all return paths with offline MCP and checks live MCP placement, refusal and undo. The 41 changes, object placements and deposit review must survive. Return travel on the sample plate falls from about 6,466 to 1,938 mm. |
 | [Two-slot schedules](slot_order.blood) | Case 88 pairs a short rail with a 400-layer post. Verify 41 Studio and 40 Auto changes on CLI and offline MCP. Compare all incoming directions, tower volumes and 13,410 part moves. In the isolated app edit order, undo, redo, slice and use live MCP to select change 1. Verify deposit 90, then change 40 at deposit 313 on layer 40. Reject change 41 and machine-event inspection. |
@@ -1071,7 +1072,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 92 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 93 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

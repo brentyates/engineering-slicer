@@ -1,0 +1,68 @@
+namespace everyday_acceptance
+
+const STOCK_WEDGE:str="ACFD4093A226250F991147DB616261AD853C112EF211A3A7DFE1FAA620A4FD5E"
+
+fn default_limits_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let base=std.path.join(dir,"default-wedge.3mf")
+    let changed=std.path.join(dir,"bounded-wedge.3mf")
+    let archive=std.path.join(dir,"bounded-wedge.gcode.3mf")
+    let model=std.path.join(dir,"limits-wedge.obj")
+    outcome.reason="Could not prepare the narrow-tip acceleration control."
+    std.sys.Fs.write_atomic(model,std.sys.Fs.read("examples/tapered-tip.obj")?)?
+    let args=options("export",model)
+    args.push("--thin-tips")
+    args.push("true")
+    let plain=args.clone()
+    plain.push("-o")
+    plain.push(base.clone())
+    if !ready(run(app,move plain)?) {return}
+    let original=run(app,["check-project",base.clone(),"--plate","supertack"])?
+    let stock=field(original.value,"acceleration")
+    let at=field(field(stock,"locations"),"outer")
+    outcome.reason="The stock program or first peak changed."
+    if !ready(original) || !exact(original.value) || text(original.value,"program_sha256")!=STOCK_WEDGE ||
+       count(stock,"outer")!=10000 || count(at,"layer")!=40 || count(at,"deposit")!=1 ||
+       text(original.value,"acceleration_note").is_empty() {return}
+    outcome.reason="The CLI and MCP did not save the same bounded plate."
+    for word in ["--enforce-acceleration","true","-o",changed.clone()] {args.push(word.clone())}
+    if !ready(run(app,move args)?) {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"limits-wedge.obj","machine":"x1c","plate":"supertack","orientation":"z","limit_flow":true,"limit_wipes":true,"thin_tips":true,"enforce_acceleration":true,"output":"bounded-mcp.3mf"}}}"#
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read(changed)?!=std.sys.Fs.read(std.path.join(dir,"bounded-mcp.3mf"))? {return}
+    outcome.reason="Enforcement changed the feed report or failed to cap the outer wall."
+    let checked_limits=run(app,["check-project",changed.clone(),"--plate","supertack"])?
+    if !ready(checked_limits) || !exact(checked_limits.value) || count(checked_limits.value,"moves")!=4119 ||
+        count(field(checked_limits.value,"acceleration"),"outer")!=5000 || !text(checked_limits.value,"acceleration_note").is_empty() ||
+        field(checked_limits.value,"command_speeds").encode()!=field(original.value,"command_speeds").encode() ||
+        text(checked_limits.value,"program_sha256")==STOCK_WEDGE {return}
+    checked(app,changed,archive,mut outcome)?
+    if outcome.status=="passed" && native {
+        outcome.status="failed"
+        outcome.reason="Could not open the isolated stock wedge."
+        spawn_native(app,mut outcome,base,"default-limits")?
+    }
+}
+
+fn native_default_limits(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    outcome.reason="The native stock wedge did not select its over-limit tip."
+    let checked=replay_layers(peer,initial,40,mut outcome)
+    if text(checked,"program_sha256")!=STOCK_WEDGE {return}
+    let point=edit(peer,checked,"acceleration-peak","outer")
+    if !same_checked_plate(checked,point,count(checked,"revision")+1,40,1) {return}
+    let page=edit(peer,point,"inspect","1")
+    if count(page,"selected_acceleration_mm_s2")!=10000 || text(page,"acceleration_note").is_empty() {return}
+    outcome.reason="Changing only the plate switch must invalidate the check and yield the CLI program."
+    let bounded=edit(peer,point,"set","enforce-acceleration=on")
+    if !yes(bounded,"ok") || !unchecked(bounded) || count(bounded,"undo")!=1 {return}
+    let result=replay_layers(peer,bounded,40,mut outcome)
+    if !yes(result,"check_passed") || text(result,"program_sha256")!=outcome.program_sha256 {return}
+    let after=edit(peer,result,"inspect","1")
+    if !yes(after,"enforce_acceleration") || count(field(after,"acceleration"),"outer")!=5000 || !text(after,"acceleration_note").is_empty() {return}
+    outcome.reason="Undo did not recover stock acceleration."
+    let undo=edit(peer,result,"undo")
+    if !yes(undo,"ok") || !unchecked(undo) || yes(undo,"dirty") || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,undo,40,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!=STOCK_WEDGE {return}
+    outcome.status="passed"
+    outcome.reason=""
+}
