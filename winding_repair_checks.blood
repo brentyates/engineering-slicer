@@ -1,0 +1,206 @@
+namespace engineering_slicer
+
+fn proposed_test_mesh(m:Mesh,mut r:MeshCheck) -> Option<Mesh> fails {std.Malformed} {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    propose_winding(m,mut r,signal)?
+}
+
+test "winding repair reverses each subset on a tetrahedron and leaves good faces byte exact" {
+    let m=topology_pair(V{x:6.0,y:0.0,z:0.0},1.0)
+    m.faces.truncate(4)
+    let original=mesh_digest(m)
+    for mask in 0..16u64 {
+        let broken=m.clone()
+        let expected=0u64
+        let bits=mask
+        for i in 0..4u64 {
+            if bits%2==1 {broken.faces[i]=reverse_winding(m.faces[i]);expected+=1}
+            bits=bits/2
+        }
+        let r=surface_test_report(broken)?
+        let candidate=proposed_test_mesh(broken,mut r)?
+        if mask==0 {assert candidate.is_none() && r.repair.is_none();continue}
+        let .Some(fixed)=candidate else {assert false;return}
+        let .Some(p)=r.repair else {assert false;return}
+        assert p.changed_faces==expected && p.changed_surfaces==1 && p.repaired_geometry==original
+        assert p.original_geometry==mesh_digest(broken) && mesh_digest(fixed)==original
+        assert p.signed_before_mm3.is_some()==(mask==15) && p.conflicts_after==0
+        assert p.volume_after_mm3==p.volume_before_mm3 && p.through_holes_before==0
+    }
+}
+
+test "winding repair preserves cavities and alternating depth on interleaved shells" {
+    let m=topology_pair(V{x:0.4,y:0.4,z:0.4},0.4)
+    let island=topology_tetra(V{x:0.55,y:0.55,z:0.55},0.1)
+    let outer=m.faces.clone()
+    m.faces.clear()
+    for i in 0..4u64 {
+        m.faces.push(outer[i])
+        m.faces.push(outer[i+4])
+        m.faces.push(reverse_winding(island[i]))
+    }
+    let r=surface_test_report(m)?
+    let .Some(fixed)=proposed_test_mesh(m,mut r)? else {assert false;return}
+    let .Some(p)=r.repair else {assert false;return}
+    assert p.changed_surfaces==2 && p.changed_faces==8 && p.cavities_before==1 && p.cavities_after==1
+    assert (p.volume_after_mm3-(64.0/6.0)*(1.0-0.064+0.001)).abs()<1e-8
+    let after=surface_test_report(fixed)?
+    assert after.spatial.nested==2 && after.spatial.reversed==0
+    assert after.spatial.surfaces[1].signed_mm3<0.0 && after.spatial.surfaces[2].signed_mm3>0.0
+}
+
+test "winding repair refuses gaps, duplicate facets, skipped geometry, ambiguous joins and intersections" {
+    for reason in ["gap","duplicate","skip","rounded","touch","crossing"] {
+        let m=topology_pair(if reason=="crossing" {V{x:1.0,y:1.0,z:1.0}} else if reason=="touch" {V{x:4.0,y:0.0,z:0.0}} else {V{x:7.0,y:1.0,z:1.0}},1.0)
+        m.faces[0]=reverse_winding(m.faces[0])
+        if reason=="gap" {m.faces.truncate(7)}
+        if reason=="duplicate" {let t=m.faces[5];m.faces.push(t)}
+        if reason=="skip" {m.skipped=1}
+        if reason=="rounded" {m.faces[0].a.x+=0.0001}
+        let r=surface_test_report(m)?
+        assert proposed_test_mesh(m,mut r)?.is_none() && r.repair.is_none()
+    }
+}
+
+fn winding_test_plate(root:str) -> Workbench needs {std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let m=decode_model("rail.obj",std.sys.Fs.read("examples/bolt-rail.obj")?)?
+    reverse_test_faces(mut m,0)
+    let path=std.path.join(root,"Inside out.stl")
+    std.sys.Fs.write_atomic(path,winding_stl(m))?
+    let args=arguments(["studio",path.clone(),"--plate","supertack","--machine","x1c","--orientation","z","--copies","2","--limit-flow","true","--limit-wipes","true"])?
+    let s=Workbench{session_id:"0123456789abcdef0123456789abcdef",d:workspace_for(path,args)?}
+    capture_process(mut s,"Opened plate")
+    s.d.active=1
+    move s
+}
+
+test "winding repair changes one linked rail, preserves bores and placement and round trips through recovery and 3MF" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("wind-rail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=winding_test_plate(tmp.path())?
+        assert rename_object(mut s.d,"Selected rail")?
+        assert set_object_process(mut s.d,"walls=4,infill=32.5")?
+        let prior=input_identity(s.d)
+        let old=s.d.board.assets[0].disk.clone()
+        let undo=s.d.undo.len()
+        let center=s.d.plan.parts[1].translation
+        assert queue_mesh_check(mut s,"2",true) && finish_test_trial(mut s)
+        let .Some(r)=s.slice_job.mesh_check.clone() else {assert false;return}
+        let .Some(p)=r.repair else {assert false;return}
+        assert p.through_holes_before==3 && p.through_holes_after==3 && p.changed_faces==2176
+        let value=winding_action(s.slice_job,p)
+        let action=LiveAction{action:"apply-winding",value:value.clone(),revision:s.revision}
+        assert desktop_action(mut s,action,true)?
+        assert s.dirty && s.d.undo.len()==undo+1 && s.d.active==1 && s.d.board.items[1].source==1
+        assert s.d.board.items[1].walls==4 && s.d.board.items[1].name=="Selected rail"
+        assert length(sub(s.d.plan.parts[1].translation,center))==0.0
+        assert s.d.board.assets[1].disk.path.is_empty() && !old.path.is_empty() && s.d.board.assets[0].disk.path==old.path
+        assert mesh_digest(s.d.board.assets[0])==p.original_geometry && mesh_digest(s.d.board.assets[1])==p.repaired_geometry
+        assert hex_digest(std.crypto.sha256(std.sys.Fs.read(old.path)?))==old.sha256
+        let changed=input_identity(s.d)
+        assert changed!=prior && !desktop_action(mut s,action,true)?
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert input_identity(restored)==changed
+        history(mut restored,true)?
+        assert input_identity(restored)==prior
+        history(mut restored,false)?
+        assert input_identity(restored)==changed
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==prior
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==changed
+        let raw=model_archive(s.d.board,s.d.plan,s.d.job)?
+        load_document(mut s.d,Upload{name:"fixed.3mf",bytes:move raw},false,false,false)?
+        assert s.d.board.assets.len()==2 && s.d.board.items[1].walls==4
+        assert surface_test_report(s.d.board.assets[s.d.board.items[0].source])?.spatial.reversed==1
+        assert surface_test_report(s.d.board.assets[s.d.board.items[1].source])?.spatial.reversed==0
+    }
+}
+
+test "winding repair rejects stale job, altered proposal, lock, pause and selection drift" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("wind-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=winding_test_plate(tmp.path())?
+        assert queue_mesh_check(mut s,"2",true) && finish_test_trial(mut s)
+        let .Some(r)=s.slice_job.mesh_check else {assert false;return}
+        let .Some(p)=r.repair else {assert false;return}
+        let action=LiveAction{action:"apply-winding",value:winding_action(s.slice_job,p),revision:s.revision}
+        for reason in ["revision","lock","selection","job","content","pause","tamper"] {
+            let next=s.clone()
+            if reason=="revision" {next.revision+=1}
+            if reason=="lock" {next.d.board.items[1].edit_locked=true}
+            if reason=="selection" {next.d.active=0}
+            if reason=="job" {next.slice_job.id+=1}
+            if reason=="content" {next.d.mark.number+=1}
+            if reason=="pause" {next.connected=false}
+            if reason=="tamper" {next.mesh_fault.repaired=.Some(next.d.board.assets[0].clone())}
+            let before=input_identity(next.d)
+            assert !desktop_action(mut next,action,true)?
+            assert next.d.undo.is_empty() && next.d.board.assets.len()==1 && input_identity(next.d)==before
+        }
+    }
+}
+
+test "winding repair headless native Fix winding button applies one step at two sizes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory,ui.WindowHost} {
+        let tmp=std.r#test.TempDir.with_prefix("wind-window")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for width in [1060.0f32,1440.0f32] {
+            let s=winding_test_plate(tmp.path())?
+            assert queue_mesh_check(mut s,"2",false) && finish_test_trial(mut s) && s.confirm=="mesh-check"
+            let .Some(r)=s.slice_job.mesh_check else {assert false;return}
+            let .Some(p)=r.repair else {assert false;return}
+            let value=winding_action(s.slice_job,p)
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1097,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let panel=ui.Id.root().child("root").child("work").child("report")
+            let .Some(b)=scene.rect_of(panel.child("-apply-winding-$value")) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=346.0 && b.y+b.h<680.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="apply-winding"
+            let click=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,click)
+            assert s.confirm.is_empty() && s.d.undo.len()==1 && s.dirty && s.d.board.items[1].source==1
+            assert !mesh_review_available(s)
+        }
+    }
+}
+
+test "winding repair failed import saves only the reviewed snapshot through a memory dialog" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("wind-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        let m=decode_model("rail.obj",std.sys.Fs.read("examples/bolt-rail.obj")?)?
+        let expected=mesh_digest(m)
+        m.faces[42]=reverse_winding(m.faces[42])
+        let source=std.path.join(tmp.path(),"one.stl")
+        let output=std.path.join(tmp.path(),"copy.stl")
+        std.sys.Fs.write_atomic(source,winding_stl(m))?
+        assert queue_import(mut s,[source.clone()],"add",false) && !finish_test_trial(mut s)
+        window_command(mut s,LiveAction{action:"mesh-issues"})
+        assert s.confirm=="mesh-check"
+        let save=LiveAction{action:"save-winding",value:"${s.slice_job.id}"}
+        std.sys.Fs.write_atomic(source,"new CAD export")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,save)
+        assert s.mesh_fault.message.contains("Cancelled") && !std.sys.Fs.exists(output)?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(source.clone()))
+        window_command(mut s,save)
+        assert s.mesh_fault.message.contains("already exists") && std.sys.Fs.read_text(source)?=="new CAD export"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(output.clone()))
+        window_command(mut s,save)
+        assert s.mesh_fault.message.contains("Saved")
+        let result=decode_model(output,std.sys.Fs.read(output)?)?
+        assert mesh_digest(result)==expected && input_identity(s.d)==before && !s.dirty && s.d.undo.is_empty()
+        assert std.sys.Fs.read_text(source)?=="new CAD export" && s.confirm=="mesh-check"
+    }
+}

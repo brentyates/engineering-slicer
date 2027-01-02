@@ -1,0 +1,103 @@
+namespace engineering_slicer
+
+fn winding_action(j:SliceJob,p:WindingRepair) -> str {"${j.id}:${j.part}:${p.repaired_geometry}"}
+
+fn winding_block(s:Workbench) -> str {
+    let d=s.d
+    let j=s.slice_job
+    if j.kind!="mesh-check" || j.phase!="completed" || !mesh_job_matches(s) ||
+        j.target!=live_target(s) || j.content_revision!=d.mark.number || j.input_sha256!=d.input_sha256 ||
+        s.mesh_fault.repaired.is_none() {return "Check this object again."}
+    if d.preview {return "Run Check mesh in Prepare to apply."}
+    if d.board.items[d.active].edit_locked {return "Unlock this object before repairing."}
+    if s.place_mode || !can_replace_model(d) || !transfer_ready(d) {return "Requires an editable X1C object."}
+    if !fits_mesh_budget(d,d.board.assets[d.board.items[d.active].source].faces.len()) {return "Save and reopen to compact the project."}
+    ""
+}
+
+// The worker already verified the candidate. Bind it to both digests,
+// the exact job and the selected resource before appending an undoable
+// asset. Face indices and painting follow the same physical triangles.
+fn install_winding(mut d:Desk,m:Mesh,p:WindingRepair) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    let source=d.board.items[d.active].source
+    if mesh_digest(d.board.assets[source])!=p.original_geometry || mesh_digest(m)!=p.repaired_geometry ||
+        m.faces.len()!=d.board.assets[source].faces.len() || p.changed_faces==0 || !m.disk.path.is_empty() {return false}
+    let base=d.board.assets.len()
+    let state=snapshot(d)
+    state.items[d.active].source=base
+    d.board.assets.push(m.clone())
+    errdefer d.board.assets.truncate(base)
+    let plan=arrange(d.board.assets,state.items,state.job)?
+    for i in 0..plan.parts.len() {
+        let a=plan.parts[i]
+        let b=d.plan.parts[i]
+        if a.axis!=b.axis || a.center_x!=b.center_x || a.center_y!=b.center_y ||
+            length(sub(a.translation,b.translation))!=0.0 || length(sub(a.size,b.size))!=0.0 {
+            reject("Winding repair would change placement. Choose a fixed orientation first.")?
+        }
+    }
+    commit_change(mut d,move state,move plan,"Corrected winding on object #${d.active+1} · ${p.changed_faces} faces",true)?
+    true
+}
+
+fn apply_winding(mut s:Workbench,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !mesh_review_available(s) || !winding_block(s).is_empty() {return false}
+    let .Some(report)=s.slice_job.mesh_check else {return false}
+    let .Some(p)=report.repair else {return false}
+    if value!=winding_action(s.slice_job,p) {return false}
+    let .Some(fixed)=s.mesh_fault.repaired else {return false}
+    if !install_winding(mut s.d,fixed,p)? {return false}
+    s.mesh_fault=MeshFault{}
+    s.slice_job=SliceJob{id:s.slice_job.id}
+    s.page=2
+    true
+}
+
+fn winding_dialog(s:Workbench) -> str needs {ui.desktop.Host,std.sys.Fs,std.sys.Stdio} fails {ui.desktop.Error,std.sys.IoError,std.Malformed} {
+    let .Some(r)=s.slice_job.mesh_check else {return "Check this mesh again."}
+    let .Some(p)=r.repair else {return "No verified correction."}
+    let .Some(m)=s.mesh_fault.repaired else {return "Check this mesh again."}
+    let options=ui.desktop.SaveFileOptions{title:.Some("Save a corrected mesh as a new STL"),default_name:.Some("Corrected mesh"),allowed_extensions:["stl"]}
+    let .Some(path)=ui.desktop.save_file(options)? else {return "Cancelled. No file written."}
+    if !std.text.lower(path).ends_with(".stl") {return "Choose a filename ending in .stl."}
+    if std.sys.Fs.exists(path)? {return "Choose a new name. File already exists."}
+    let _=publish_winding_copy(path,m,p)?
+    "Saved ${ellipsis(leaf_name(path),30)}"
+}
+
+fn winding_window_action(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if s.confirm!="mesh-check" {return}
+    if a.action=="save-winding" {
+        if s.slice_job.phase!="failed" || a.value!="${s.slice_job.id}" {return}
+        let result=winding_dialog(s) catch {_=>{"Unable to save a new STL here."}}
+        s.mesh_fault.message=move result
+        s.revision+=1
+        return
+    }
+    if a.action=="apply-winding" {
+        s.confirm=""
+        if !(desktop_action(mut s,a,false) ?? false) {
+            s.confirm="mesh-check"
+            s.mesh_fault.message="Could not apply. Check the object again."
+            s.revision+=1
+        }
+    }
+}
+
+fn winding_panel(s:Workbench,p:WindingRepair,n:u64,mut v:ui.View<WindowAction>) {
+    sidebar_heading(mut v,"repair","Correct winding")
+    caption(mut v,"changes","Reverse ${p.changed_faces} of $n triangles",13.0)
+    caption(mut v,"mass","Volume    ${short_num(p.volume_before_mm3)} → ${short_num(p.volume_after_mm3)} mm³",12.0)
+    caption(mut v,"holes","Through holes    ${p.through_holes_before} → ${p.through_holes_after}     Cavities    ${p.cavities_before} → ${p.cavities_after}",12.0)
+    if s.slice_job.kind=="mesh-check" {
+        let block=winding_block(s)
+        if block.is_empty() {
+            caption(mut v,"scope-repair","Selected object only. Unlinks its source.",12.0,0x465953)
+            action_button(mut v,"apply-winding","Fix winding",true,winding_action(s.slice_job,p))
+        } else {caption(mut v,"blocked",block,12.0,0x94500c)}
+    } else {
+        caption(mut v,"scope-repair","New STL only. Geometry without materials.",12.0,0x465953)
+        action_button(mut v,"save-winding","Save corrected STL…",true,"${s.slice_job.id}")
+    }
+    if !s.mesh_fault.message.is_empty() {caption(mut v,"feedback",s.mesh_fault.message,12.0)}
+}

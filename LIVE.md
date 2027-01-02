@@ -123,6 +123,14 @@ For a checked mesh, `geometry_sha256` identifies the ordered resource coordinate
 
 When an ordinary STL or OBJ import fails topology validation, read `slice_job.mesh_check` on the matching failed job. Use `file_index` and `value` for the one-based file position and basename. Cancelled and superseded results are discarded. A subsequent job replaces the report. While the user reviews **Mesh issues**, wait before editing and inspect the target and revision again on return. Pause still stops live access.
 
+## Apply a reviewed winding correction
+
+For one unlocked object in Prepare, run `mesh-check-start` and wait for the matching completed job. Read `slice_job.mesh_check.repair`. If present, compare the changed face and surface counts, the coherent before and after volumes, through holes and cavity counts. An absent proposal means there is no verified change to apply. See [scope and restrictions](README.md#fix-reversed-faces).
+
+To edit the running document, use `slicer_live` with `action` set to `apply-winding`. Form the string `value` by joining the decimal job ID, decimal part number and full `repaired_geometry` digest with colons. Supply the current target and revision. This detaches the selected copy from linked instances and its disk source. The original asset remains available to Undo. An open manual review blocks live edits. A new check, changed selection or intervening edit can invalidate the request. Inspect again before acting. The live command never writes a file.
+
+Offline MCP offers `repair_winding` for an explicitly requested new STL copy. Send the same relative `model` used with `mesh_check`, its `source_sha256` and a new relative `output` ending in `.stl`. A stale digest, an existing destination or a missing correction fails the request. Compare the returned `stl_sha256` with the new file and the reported `repair.repaired_geometry` with its `geometry_sha256`.
+
 ## Follow an import
 
 Use the local live CLI to choose files. `open`, `add`, `add-many`, `plate-add-many`, `preview-replace`, `preview-replace-source`, `replace` and `replace-source` wait in the client while the window works. Append `-start` to return the queued job immediately. With either form, send the current revision and target. Only the user can confirm replacing unsaved work. An AI open on a dirty plate is refused.

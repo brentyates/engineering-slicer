@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+// A winding correction never inserts, removes or relocates a vertex.
+// Before volume is measured after making each shell internally coherent,
+// with the sign chosen by nesting depth. A mixed input has no signed volume.
+@derive(std.Json)
+struct WindingRepair {
+    changed_faces:u64,changed_surfaces:u64,conflicts_before:u64,conflicts_after:u64
+    volume_before_mm3:f64,volume_after_mm3:f64,signed_before_mm3:Option<f64>=.None
+    through_holes_before:u64,through_holes_after:u64,cavities_before:u64,cavities_after:u64
+    original_geometry:str,repaired_geometry:str
+    scope:str="One mesh. Reverse triangle traversal only. Volume uses coherent shells and depth. Through holes count topological handles."
+}
+
+fn winding_eligible(m:Mesh,r:MeshCheck) -> bool {
+    r.checked && r.triangles>=4 && r.triangles<=100000 && r.components<=64 &&
+    r.open_edges==0 && r.crowded_edges==0 && r.split_vertices==0 && r.zero_area==0 &&
+    r.skipped==0 && m.fine.is_empty() && m.cleanup.is_empty() && !r.spatial.rounded_join &&
+    (r.winding_edges>0 || (r.spatial.orientation_checked && r.spatial.reversed>0))
+}
+
+fn reverse_winding(t:Tri) -> Tri {Tri{a:t.a,b:t.c,c:t.b}}
+
+fn winding_volume(p:SpatialCheck,signed:bool) -> f64 {
+    let total=0.0f64
+    for row in p.surfaces {
+        if signed {total+=row.signed_mm3}
+        else if row.depth%2==0 {total+=row.signed_mm3.abs()}
+        else {total-=row.signed_mm3.abs()}
+    }
+    total
+}
+
+fn winding_cavities(p:SpatialCheck) -> u64 {
+    let count=0u64
+    for row in p.surfaces {if row.depth%2==1 {count+=1}}
+    count
+}
+
+// V - E + F = 2C - 2G and 2E = 3F on a closed orientable surface.
+fn winding_handles(r:MeshCheck) -> u64 {
+    let sum=4*r.components+r.triangles
+    if sum<2*r.vertices || (sum-2*r.vertices)%4!=0 {return std.u64.MAX}
+    (sum-2*r.vertices)/4
+}
+
+// Both faces must meet on opposite sides when coplanar. A fold back onto
+// the same side can evade the nonadjacent triangle screen.
+fn winding_fold(m:Mesh,a:u64,b:u64) -> bool {
+    let p=solid_corner(m,a)
+    let edge=sub(solid_corner(m,solid_next_corner(a)),p)
+    let x=cross(edge,sub(solid_corner(m,solid_next_corner(solid_next_corner(a))),p))
+    let y=cross(edge,sub(solid_corner(m,solid_next_corner(solid_next_corner(b))),p))
+    joint_dot(x,y)>0.0 && length(cross(x,y))<=1e-10*length(x)*length(y)
+}
+
+// Per corner, store the mate corner and a bit requiring opposite flip
+// decisions. Traverse every connected component, including interleaved shells.
+fn winding_parity(m:Mesh,links:Vec<u64>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Vec<u64> fails {std.Malformed} {
+    let signs=Vec.filled<u64>(m.faces.len(),2)
+    let stack=Vec.new<u64>()
+    let done=0u64
+    for seed in 0..m.faces.len() {
+        if signs[seed]!=2 {continue}
+        signs[seed]=0
+        stack.push(seed)
+        while !stack.is_empty() {
+            if done%1024==0 {check_worker_cancel(signal)?}
+            done+=1
+            let i=stack[stack.len()-1]
+            stack.truncate(stack.len()-1)
+            for k in i*3..i*3+3 {
+                let mate=links[k]/2
+                if k<mate && winding_fold(m,k,mate) {return []}
+                let next=mate/3
+                let sign=(signs[i]+links[k]%2)%2
+                if signs[next]==2 {signs[next]=sign;stack.push(next)}
+                else if signs[next]!=sign {return []}
+            }
+        }
+    }
+    move signs
+}
+
+fn propose_winding(m:Mesh,mut r:MeshCheck,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> Option<Mesh> fails {std.Malformed} {
+    if !winding_eligible(m,r) {return .None}
+    let links=Vec.filled<u64>(3*m.faces.len(),0)
+    let local=MeshCheck{triangles:m.faces.len(),skipped:m.skipped}
+    let parents=mesh_adjacency(m,mut local,signal,mut links)?
+    if local.components!=r.components || local.spatial.rounded_join || local.open_edges+local.crowded_edges+local.split_vertices+local.zero_area!=0 || local.winding_edges!=r.winding_edges {return .None}
+    let signs=winding_parity(m,links,signal)?
+    if signs.len()!=m.faces.len() {return .None}
+    let fixed=m.clone()
+    fixed.disk=MeshDisk{}
+    for i in 0..signs.len() {if signs[i]==1 {fixed.faces[i]=reverse_winding(m.faces[i])}}
+    let before=if r.winding_edges==0 {r.clone()} else {inspect_mesh(fixed,signal)?}
+    if !before.topology_ok || !before.spatial.orientation_checked || before.components!=r.components {return .None}
+    let invert=Set.new<u64>()
+    for row in before.spatial.surfaces {
+        if row.direction!=row.expected {invert.insert(row.first_face-1)}
+    }
+    let changed=0u64
+    let affected=Set.new<u64>()
+    for i in 0..signs.len() {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        let root=shell_root(mut parents,i)
+        if invert.contains(root) {fixed.faces[i]=reverse_winding(fixed.faces[i])}
+        if (signs[i]==1)!=invert.contains(root) {changed+=1;affected.insert(root)}
+    }
+    if changed==0 {return .None}
+    let after=inspect_mesh(fixed,signal)?
+    if !after.topology_ok || !after.spatial.orientation_checked || after.spatial.reversed!=0 ||
+        after.components!=before.components || after.vertices!=before.vertices || after.triangles!=before.triangles ||
+        after.spatial.surfaces.len()!=before.spatial.surfaces.len() {return .None}
+    for i in 0..before.spatial.surfaces.len() {
+        let a=before.spatial.surfaces[i]
+        let b=after.spatial.surfaces[i]
+        if a.first_face!=b.first_face || a.triangles!=b.triangles || a.depth!=b.depth ||
+            (a.signed_mm3.abs()-b.signed_mm3.abs()).abs()>1e-8*a.signed_mm3.abs().max(1.0) {return .None}
+    }
+    let volume=winding_volume(before.spatial,false)
+    let result=winding_volume(after.spatial,true)
+    let holes=winding_handles(before)
+    if !(volume>1e-9 && (result-volume).abs()<=volume.max(1.0)*1e-8) ||
+        holes==std.u64.MAX || holes!=winding_handles(after) || winding_cavities(before.spatial)!=winding_cavities(after.spatial) {return .None}
+    if r.geometry_sha256.is_empty() {r.geometry_sha256=mesh_digest(m)}
+    let preview=WindingRepair{changed_faces:changed,changed_surfaces:affected.len(),conflicts_before:r.winding_edges,conflicts_after:after.winding_edges,
+        volume_before_mm3:volume,volume_after_mm3:result,through_holes_before:holes,through_holes_after:winding_handles(after),
+        cavities_before:winding_cavities(before.spatial),cavities_after:winding_cavities(after.spatial),
+        original_geometry:r.geometry_sha256.clone(),repaired_geometry:mesh_digest(fixed)}
+    if r.winding_edges==0 {preview.signed_before_mm3=.Some(winding_volume(before.spatial,true))}
+    r.repair=.Some(move preview)
+    .Some(move fixed)
+}

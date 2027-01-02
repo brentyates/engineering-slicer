@@ -1543,3 +1543,43 @@ Run the Build 327 test command with the same fixtures and `ENGINEERING_SLICER_HI
 Development and ad hoc signed builds each passed 80 [headless cases](validation/everyday218/README.md). The isolated live MCP check read the selected 960-triangle resource with the same geometry digest and surface report as the coupon file. Layer 10, deposit 2 and the checked program survived. All 25 validator tests and 31 kit checks passed. The CLI-only run passed 53 with 27 skipped. Missing profiles left 80 unavailable. A damaged rail produced the five expected failures with no archive hashes.
 
 The 42 saved reviews matched Build 327 except elapsed time, including one hold and 2,098,530 deposits. Nine benchmark repeats per leg in order 327, 328, 328, 327 produced mixed plate medians of 32.006 and 32.004 ms and paired plate medians of 140.672 and 140.664 ms. All 72 program and archive checks matched. This does not establish a slicing speedup. No physical window or printer tests ran.
+
+## Build 329 · Reversible winding repair
+
+The [solver](winding_repair.blood) uses the existing directed edge table to build one parity constraint per paired edge. A component traversal assigns compatible face directions or rejects a contradiction. The surface screen determines depth and corrects the sign of each component independently. Another scan verifies the candidate before publishing a proposal. The report compares coherent material volume, per-shell volume magnitude, depth, face count, topological handles and enclosed cavities. Inconsistent original winding has no meaningful signed volume. The [scope and limits](README.md#fix-reversed-faces) apply.
+
+[Seven focused tests](winding_repair_checks.blood) exercise all 16 subsets of a tetrahedron, interleaved shells, refusal cases, editable history, recovery, 3MF, a headless button click at two widths and in-memory save dialogs. Blood rejected keeping a borrowed report alive across a mutable command in an early test. Cloning the small report lets the test compare before and after state. Mesh candidates remain outside live JSON, save files and undo until explicitly applied.
+
+On this Mac the final `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` passed 1,777 tests in 118.24 s with the previous local fixtures. Use `-k 'winding repair'` for the focused group. The development binary and detached ad hoc signed app each passed all 82 [workflows](validation/everyday218/README.md) headlessly. All 25 offline validator tests and 31 kit checks passed. The CLI-only run passed 54 with 28 skipped. Without profiles 82 were unavailable. The corrupted rail produced six expected failures with no archive digests.
+
+[Cases 81 and 82](validation/everyday218/winding.blood) compare one flipped face and a reversed shell against a separately sliced intact rail. Both repairs preserved three through holes, 6,929.885 mm³ of material and the control's 40-layer, 4,364-move print program. The live test applies the proposal via MCP, rejects a stale revision, undoes, redoes and rechecks it. The copy test checks source hash drift, CLI and MCP STL equality, refusal to replace an existing file and independent archive readback.
+
+### Reproduce the winding measurements
+
+Use a fresh scratch directory for each run of this block. Output publication requires a filesystem with hard links.
+
+```sh
+scratch=$(mktemp -d)
+build/everyday-acceptance --history-obj > "$scratch/housing.obj"
+for part in examples/bolt-rail.obj "$scratch/housing.obj"
+do
+  name=$(basename "$part")
+  awk '$1=="f"{print "f",$2,$4,$3;next} {print}' "$part" > "$scratch/reversed-$name"
+  for run in 1 2 3 4 5
+  do
+    /usr/bin/time -lp build/engineering-slicer repair-winding "$scratch/reversed-$name" -o "$scratch/$name-$run.stl"
+    cmp "$scratch/$name-1.stl" "$scratch/$name-$run.stl"
+  done
+  build/engineering-slicer mesh-check "$part"
+  build/engineering-slicer mesh-check "$scratch/$name-1.stl"
+done
+```
+
+| Reversed input | Wall time range | Median | Highest resident bytes | Handles |
+|---|---:|---:|---:|---:|
+| Rail, 2,176 faces | 0.01–0.02 s | 0.02 s | 10,223,616 | 3 |
+| Housing, 81,620 faces | 0.94–0.98 s | 0.95 s | 56,508,416 | 1 |
+
+These fresh process measurements include decoding, checking, correction, file write and readback. Resolution was 0.01 s. All five output files per part were byte identical and the restored geometry digest and spatial report matched the intact model. A [new file](winding_copy.blood) contains geometry only. The measurements exclude UI response time and do not qualify crash durability or physical fit.
+
+All 42 saved project reviews matched Build 328 after excluding elapsed time, including one hold and 2,098,530 deposits. Nine benchmark runs per leg in order 328, 329, 329, 328 gave mixed plate medians of 31.205 and 31.312 ms and paired plate medians of 139.604 and 139.998 ms. All 72 program and archive checks matched. No physical window or printer tests ran.

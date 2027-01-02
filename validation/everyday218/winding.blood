@@ -1,0 +1,133 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct WindingRun {
+    faces:u64,holes:u64,volume_mm3:f64,geometry:str
+    replay_matches:bool=false,stale_refused:bool=false,undo_restored:bool=false
+}
+
+fn damaged_rail(all:bool) -> str needs {std.sys.Fs} fails {std.sys.IoError} {
+    let data=(std.text.from_utf8(std.sys.Fs.read("examples/bolt-rail.obj")?) ?? "")
+    let out=""
+    let first=true
+    for line in data.split("\n") {
+        if line.starts_with("f ") && (all || first) {
+            let v=line.split(" ")
+            if v.len()!=4 {return ""}
+            out.push("f ${v[1]} ${v[3]} ${v[2]}\n")
+            first=false
+        } else {out.push("$line\n")}
+    }
+    move out
+}
+
+fn winding_result(proof:std.json.Value,faces:u64) -> Option<WindingRun> {
+    let volume=measure(proof,"volume_after_mm3")
+    let hash=text(proof,"repaired_geometry")
+    if count(proof,"changed_faces")!=faces || count(proof,"changed_surfaces")!=1 ||
+        count(proof,"through_holes_before")!=3 || count(proof,"through_holes_after")!=3 ||
+        (volume-6929.884853921321).abs()>1e-7 || (volume-measure(proof,"volume_before_mm3")).abs()>1e-8 ||
+        hash!="45B2024DBBBC6F9D1E3C28768C5F3A942C14EEF1AAFFE6F6F0BDDCCCBDBA705D" {return .None}
+    .Some(WindingRun{faces,holes:count(proof,"through_holes_after"),volume_mm3:volume,geometry:move hash})
+}
+
+fn intact_program(app:str,dir:str) -> str needs {std.sys.Process} fails {std.sys.IoError} {
+    let model=std.path.join(dir,"intact.3mf")
+    let args=options("export","examples/bolt-rail.obj")
+    args.push("-o")
+    args.push(model.clone())
+    if !ready(run(app,move args)?) {return ""}
+    let control=run(app,["check-project",model,"--plate","supertack"])?
+    if !ready(control) || !exact(control.value) || count(control.value,"moves")!=4364 || count(control.value,"layers")!=40 {return ""}
+    text(control.value,"program_sha256")
+}
+
+fn winding_case(app:str,root:str,mut outcome:Case) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError} {
+    let dir=std.path.join(root,"winding")
+    std.sys.Fs.create_dir(dir)?
+    let raw=damaged_rail(false)?
+    let path=std.path.join(dir,"bad.obj")
+    let output=std.path.join(dir,"fixed.stl")
+    std.sys.Fs.write_atomic(path,raw)?
+    outcome.reason="The broken rail must have one wrong face on a closed surface."
+    let check=run(app,["mesh-check",path.clone()])?
+    let proof=field(check.value,"repair")
+    let .Some(record)=winding_result(proof,1) else {return}
+    let sha=text(check.value,"source_sha256")
+    if !ready(check) || sha.len()!=64 || count(check.value,"winding_edges")!=3 || yes(check.value,"topology_ok") {return}
+    outcome.reason="Refuse a stale source hash and leave the output path unused."
+    let template=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repair_winding","arguments":{"model":"bad.obj","source_sha256":"SHA","output":"remote.stl"}}}"#
+    let remote_path=std.path.join(dir,"remote.stl")
+    let request=template.replace("SHA",sha)
+    std.sys.Fs.write_atomic(path,"$raw\n")?
+    let stale=plate_tool(app,dir,request,true)?
+    if stale.is_null() || std.sys.Fs.exists(remote_path)? {return}
+    record.stale_refused=true
+    std.sys.Fs.write_atomic(path,raw)?
+    outcome.reason="CLI and MCP must write identical verified STL copies and preserve the source."
+    let remote=plate_tool(app,dir,request)?
+    let args:Vec<str>=["repair-winding",path.clone(),"--source-sha256",sha,"-o",output.clone()]
+    let local=run(app,args.clone())?
+    if !ready(local) || local.value.encode()!=remote.encode() || field(local.value,"repair").encode()!=proof.encode() ||
+        std.sys.Fs.read(output)?!=std.sys.Fs.read(remote_path)? || (std.text.from_utf8(std.sys.Fs.read(path)?) ?? "")!=raw {return}
+    if run(app,move args)?.code==0 {return}
+    let reopened=run(app,["mesh-check",output.clone()])?
+    if !ready(reopened) || !yes(reopened.value,"topology_ok") || !yes(field(reopened.value,"spatial"),"orientation_checked") ||
+       text(reopened.value,"geometry_sha256")!=record.geometry || text(reopened.value,"source_sha256")!=text(remote,"stl_sha256") {return}
+    outcome.reason="The repaired rail must match the intact rail through export and archive readback."
+    let expected=intact_program(app,dir)?
+    if expected.len()!=64 {return}
+    let model=std.path.join(dir,"checked.3mf")
+    let export_args=options("export",output)
+    export_args.push("-o")
+    export_args.push(model.clone())
+    if !ready(run(app,move export_args)?) {return}
+    checked(app,model,std.path.join(dir,"review.gcode.3mf"),mut outcome)?
+    if outcome.status!="passed" {return}
+    if outcome.program_sha256!=expected {
+        outcome.status="failed"
+        outcome.reason="The repaired program differs from the intact control."
+        return
+    }
+    record.replay_matches=true
+    outcome.winding=.Some(move record)
+}
+
+fn check_native_winding(app:str,dir:str,path:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="Check the loaded reversed rail and offer a geometry-bound correction."
+    let target=text(initial,"target")
+    let input=text(initial,"input_sha256")
+    let queued=edit(peer,initial,"mesh-check-start","1")
+    if !busy_job(queued) {return}
+    let id=count(job(queued),"id")
+    let done=wait_job(peer,target,id)
+    let repair=field(field(job(done),"mesh_check"),"repair")
+    let .Some(record)=winding_result(repair,2176) else {return}
+    if text(job(done),"phase")!="completed" || text(done,"input_sha256")!=input || measure(repair,"signed_before_mm3")>=0.0 {return}
+    outcome.reason="Apply only the current proposal as one native edit through live MCP."
+    let template=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"apply-winding","target":"TARGET","revision":REV,"value":"VALUE"}}}"#
+    let msg=template.replace("TARGET",target).replace("REV","${count(done,"revision")}").replace("VALUE","$id:1:${record.geometry}")
+    let applied=plate_tool(app,dir,msg,false,true)?
+    if !yes(applied,"ok") || count(applied,"undo")!=1 || !yes(applied,"dirty") || text(applied,"target")!=target ||
+        text(applied,"input_sha256")==input || text(applied,"mode")!="prepare" {return}
+    let stale=plate_tool(app,dir,msg,true,true)?
+    if !text(stale,"error").contains("Revision changed") {return}
+    record.stale_refused=true
+    outcome.reason="Undo and redo the winding edit without changing the source file."
+    let undo=edit(peer,applied,"undo")
+    if !yes(undo,"ok") || text(undo,"input_sha256")!=input || count(undo,"redo")!=1 {return}
+    let redo=edit(peer,undo,"redo")
+    if !yes(redo,"ok") || text(redo,"input_sha256")!=text(applied,"input_sha256") || count(redo,"undo")!=1 ||
+        (std.text.from_utf8(std.sys.Fs.read(path)?) ?? "")!=damaged_rail(true)? {return}
+    record.undo_restored=true
+    outcome.reason="The restored correction must regenerate the independent intact rail program."
+    let expected=intact_program(app,dir)?
+    let checked=replay_40_layers(peer,redo,mut outcome)
+    if expected.len()!=64 || !yes(checked,"checked_export_available") || text(checked,"program_sha256")!=expected {return}
+    record.replay_matches=true
+    outcome.winding=.Some(move record)
+    outcome.program_sha256=move expected
+    outcome.status="passed"
+    outcome.reason=""
+}

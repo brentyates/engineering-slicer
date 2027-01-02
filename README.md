@@ -264,6 +264,23 @@ For a crossing or contact, the orange face and the blue outline show the pair. U
 
 The [surface check](mesh_spatial.blood) stops at 64 surfaces, 64 million tree visits, two million candidate pairs or four million solid-angle contributions. It skips deeper checks if distinct vertex positions coincide only after rounding. Inspect `spatial.pairs_checked` and `spatial.orientation_checked` before using the results. Triangle pairs that share an edge are skipped. For pairs that share a vertex the test looks for piercing only. Tangencies, coplanar overlap, near-degenerate geometry and features near floating-point precision can be ambiguous. This is a diagnostic aid. Review the actual slice separately.
 
+## Fix reversed faces
+
+Select one object in **Prepare → Process → Objects** and choose **Check mesh**. If the report offers **Fix winding**, compare the proposed face count, volume, through holes and cavities. The button applies the correction to that instance as one undoable edit. It keeps the placement, face numbers and process settings. Other linked copies keep the original mesh. The corrected instance becomes independent and loses its disk link so a reload cannot silently restore the old winding. Undo restores the original links. Slice and check the result again before export.
+
+When an STL or OBJ fails to import because adjacent faces disagree, open **Mesh issues**. A verified proposal offers **Save corrected STL…**. Choose a new name. This writes the reviewed geometry to a new binary STL and leaves the active plate alone. Open the new file separately to inspect it. The file contains geometry and recalculated facet normals. OBJ materials, groups, textures and other attributes do not carry over. Publication requires a filesystem that supports hard links.
+
+For the CLI, run the first command to inspect the proposal. The second command writes a separate file only if a verified correction is available. Supply the reported source hash with `--source-sha256` to bind the operation to that version.
+
+```sh
+build/engineering-slicer mesh-check part.obj
+build/engineering-slicer repair-winding part.obj -o corrected.stl
+```
+
+The [solver](winding_repair.blood) reverses triangle traversal without moving vertices or changing triangle order. It checks consistency across edges, evaluates nested shells, then screens the corrected result. For mixed directions the original signed volume is undefined. The displayed before volume uses coherent shells with cavities subtracted. Through holes count topological handles. That count alone cannot establish hole diameter or fit.
+
+Corrections are limited to 100,000 retained faces and 64 surfaces. The solver declines holes in the surface, duplicate or collapsed faces, ambiguous rounding, prior cleanup, detected intersections and incomplete checks. The [surface screen limits](#check-an-object-on-the-plate) still apply. A missing proposal can mean the mesh needs no change or that the solver could not verify one.
+
 ## Inspect a rejected mesh
 
 If an STL or OBJ fails topology validation during Open, Add, or Replace, choose **Mesh issues** in the footer. For a batch, check the filename and position in the list. Use **Next** and **Previous** to step through examples. The orange triangle and red edge or vertex show through the model. Switch between Isometric, Top, Front and Right to locate the issue. The surrounding model may be sampled. Press Escape or **Back to plate** to return. Edit the original in CAD and retry the import. The failed import leaves the plate, checked preview and undo history intact.
@@ -277,7 +294,7 @@ build/engineering-slicer mesh-check examples/step.obj
 
 The pyramid has one missing side with three open edges. Step has one connected surface with no local issues. A successful command returns JSON even when it finds defects. Read `checked` first, then `topology_ok`. The check groups coordinates at 0.001 mm and counts surfaces connected by edges. It reports edges with one face, two faces running in the same direction or more than two faces. It also looks for separate groups of faces meeting at a single vertex. `skipped` includes both collapsed triangles and tiny triangles retained separately as `fine`.
 
-The [report](mesh_diagnosis.blood) includes up to three examples per category. Triangle numbers start at one in the retained triangulation. Coordinates refer to the original file in mm, before placement. The detail limit is 500,000 retained triangles. Files that fail parsing before validation can still give a generic error. For locally clean input see the separate [surface check](#check-an-object-on-the-plate). Neither step repairs geometry or establishes printability.
+The [report](mesh_diagnosis.blood) includes up to three examples per category. Triangle numbers start at one in the retained triangulation. Coordinates refer to the original file in mm, before placement. The detail limit is 500,000 retained triangles. Files that fail parsing before validation can still give a generic error. For locally clean input see the separate [surface check](#check-an-object-on-the-plate). Checking alone leaves the geometry unchanged. [Fix winding](#fix-reversed-faces) is optional. No mesh check establishes printability.
 
 ## Review a replacement mesh
 

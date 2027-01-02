@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v90`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-two fixture cases. With `--headless`, twenty-seven additional cases run for a total of 80.
+The runner reports one JSON record with corpus version `everyday218/v91`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-three fixture cases. With `--headless`, twenty-eight additional cases run for a total of 82.
 
 | Case | Pass condition |
 |---|---|
+| [Winding correction and live undo](winding.blood) | Case 81 reverses a single rail triangle. Require matching new STL copies from CLI and MCP, an unchanged source and checked archive replay. Case 82 reverses all 2,176 triangles in a fresh session. Apply through live MCP, reject a stale retry, undo, redo and recheck. Both jobs must preserve all three through holes and produce the intact control's 4,364 moves and program digest. |
 | [Surface checks](surfaces.blood) | The same two closed surfaces yield three crossing pairs, one correctly oriented cavity or one reversed inner surface depending on position and winding. Check CLI against MCP. The [live MCP test](imports.blood) also checks the coupon against the file while preserving layer 10, deposit 2 and checked output. |
 | [Mesh diagnosis](diagnose.blood) | CLI and MCP agree on the [open pyramid](open-pyramid.obj) and closed Step. Preserve source bytes and identify the first open edge. The [live import case](imports.blood) also checks the failed report against a checked coupon. |
 | [Eight linked rails](path_contact.blood) | Preserve the wall warning, witness location and lengths across the CLI, MCP and archive checks. |
@@ -1060,7 +1061,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 80 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 82 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1091,4 +1092,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 80 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, five failed cases, 48 passing cases and 27 skipped live cases. None of the five failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 82 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, six failed cases, 48 passing cases and 28 skipped live cases. None of the six failures should carry an archive digest.

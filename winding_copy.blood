@@ -1,0 +1,68 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct WindingCopy {source_sha256:str,stl_sha256:str,repair:WindingRepair}
+
+fn winding_stl(m:Mesh) -> Vec<u8> {
+    let data=header()
+    for t in m.faces {
+        let n=cross(sub(t.b,t.a),sub(t.c,t.a))
+        let len=length(n)
+        let offset=data.len()
+        write_face(mut data,t)
+        data.put_u32_le(offset,std.f32.to_bits((n.x/len).to_f32()))
+        data.put_u32_le(offset+4,std.f32.to_bits((n.y/len).to_f32()))
+        data.put_u32_le(offset+8,std.f32.to_bits((n.z/len).to_f32()))
+    }
+    data.put_u32_le(80,m.faces.len().to_u32())
+    std.bytes.Bytes.into_vec(move data)
+}
+
+// A new hard link publishes the complete, checked sibling file without
+// replacing a destination that appeared during validation. Abort removes
+// only the temporary name. Do not fall back to overwrite on other volumes.
+fn publish_winding_copy(path:str,mesh:Mesh,proof:WindingRepair) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    if !std.text.lower(path).ends_with(".stl") || std.sys.Fs.exists(path)? {
+        reject_input("Choose a new STL file for the corrected mesh.")?
+    }
+    let bytes=winding_stl(mesh)
+    let temp=std.sys.AtomicFile.create(path,420u32)?
+    defer std.sys.AtomicFile.abort(move temp)
+    std.sys.AtomicFile.write_all(temp,bytes)?
+    let stage=std.sys.AtomicFile.temp_path(temp).to_str()?
+    let disk=std.sys.Fs.read_regular_bounded_nofollow(stage,bytes.len())?
+    if !std.bytes.eq(bytes,disk) {reject_input("Corrected STL readback failed.")?}
+    let opened=read_mesh(disk.view_of())?
+    if opened.skipped!=0 || opened.faces.len()!=mesh.faces.len() || mesh_digest(opened)!=proof.repaired_geometry {
+        reject_input("The STL lost geometry during round trip.")?
+    }
+    let digest=hex_digest(std.crypto.sha256(bytes))
+    std.sys.Fs.link_os(std.path.OsPath.from_str(stage),std.path.OsPath.from_str(path))?
+    move digest
+}
+
+fn winding_copy(o:Options,root:str) -> WindingCopy needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    for k in o.data.keys_view() {
+        if k!="model" && k!="output" && k!="source_sha256" {reject_input("Use repair-winding MODEL -o NEW.stl")?}
+    }
+    let source=scoped(root,opt(o,"model",""))?
+    let dest=scoped(root,opt(o,"output",""))?
+    let lower=std.text.lower(source)
+    if !lower.ends_with(".stl") && !lower.ends_with(".obj") {reject_input("Choose STL or OBJ input.")?}
+    let raw=std.sys.Fs.read(source)?
+    let digest=hex_digest(std.crypto.sha256(raw))
+    if (!root.is_empty() || o.data.contains("source_sha256")) && opt(o,"source_sha256","")!=digest {
+        reject_input("Source changed. Run mesh-check and review the new proposal.")?
+    }
+    let m=decode_model(lower,raw)?
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let report=inspect_mesh(m,signal)?
+    let .Some(fixed)=propose_winding(m,mut report,signal)? else {
+        reject_input("No verified winding correction available. Inspect mesh-check first.")?
+        fail std.Malformed{at:0}
+    }
+    let .Some(proof)=report.repair else {fail std.Malformed{at:0}}
+    let hash=publish_winding_copy(dest,fixed,proof)?
+    WindingCopy{source_sha256:move digest,stl_sha256:move hash,repair:proof.clone()}
+}
