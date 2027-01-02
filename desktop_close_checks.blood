@@ -1,0 +1,251 @@
+namespace engineering_slicer
+
+fn held_completion(mut s:Workbench) -> Option<SliceWorker>
+    needs {std.sys.Threads,std.sys.Clock,std.tasks.Tasks,std.sys.Fs,std.sys.Env,std.sys.Stdio,ui.desktop.Host} {
+    let worker=poll_slice(mut s,.None)
+    let timer=std.time.Timer.start()
+    if worker is .Some(w) {
+        while !w.thread.is_finished() && timer.elapsed_ms()<30000 {std.sys.Clock.sleep(std.time.millis(1))}
+        assert w.thread.is_finished()
+    }
+    assert worker.is_some() && s.slice_job.phase=="running" && s.dirty
+    let rev=s.revision
+    window_command(mut s,LiveAction{action:"request-close"})
+    assert s.revision>rev && hold_for_close(s) && live_summary(s).unsaved_prompt=="close"
+    let decision=s.revision
+    for op in ["request-close","new-project","save","discard-close","open-context","mesh-issues","cancel"] {
+        window_command(mut s,LiveAction{action:op.clone(),revision:rev})
+        worker=poll_slice(mut s,move worker)
+        assert worker.is_some() && hold_for_close(s) && s.revision==decision && !s.d.quit
+    }
+    move worker
+}
+
+test "desktop close holds a completed import through a cancelled Save and Escape then publishes it once" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"set","walls=4")?
+        let target=live_target(s)
+        let before=input_identity(s.d)
+        let path=std.path.resolve("examples/step.obj")?
+        assert queue_import(mut s,[path.clone()],"add",false)
+        let worker=held_completion(mut s)
+        assert s.d.undo.len()==1 && input_identity(s.d)==before && s.d.board.items.len()==2
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,LiveAction{action:"save-close",revision:s.revision})
+        let held=poll_slice(mut s,move worker)
+        assert hold_for_close(s) && s.save_problem.contains("cancelled") && s.dirty
+        window_command(mut s,LiveAction{action:"cancel",revision:s.revision})
+        drain_test_import(mut s,move held)
+        assert s.slice_job.phase=="completed" && s.d.board.items.len()==3 && s.d.undo.len()==2
+        assert live_target(s)==target && move_fixture(mut s,"undo")? && input_identity(s.d)==before
+    }
+}
+
+test "desktop close defers a queued Open and rejects a held result on Pause or changed target" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let file=std.path.resolve("examples/step.obj")?
+        for cause in ["pause","target","open"] {
+            let s=proposal_test_plate()?
+            assert move_fixture(mut s,"set","walls=4")?
+            let before=input_identity(s.d)
+            if cause=="open" {
+                assert queue_import(mut s,[file.clone()],"open",false)
+                request_close(mut s)
+                let worker=poll_slice(mut s,.None)
+                let waiting=worker.is_none()
+                close_slice(move worker)
+                assert waiting && s.slice_job.phase=="queued" && input_identity(s.d)==before
+                window_command(mut s,LiveAction{action:"cancel"})
+                assert finish_test_trial(mut s) && !s.dirty && s.d.model=="step.obj"
+            } else {
+                assert queue_import(mut s,[file.clone()],"add",true)
+                let worker=held_completion(mut s)
+                if cause=="pause" {
+                    window_command(mut s,LiveAction{action:"pause"})
+                    assert !s.connected && !hold_for_close(s) && s.confirm=="close"
+                    window_command(mut s,LiveAction{action:"pause"})
+                } else {s.document_number+=1}
+                window_command(mut s,LiveAction{action:"cancel"})
+                drain_test_import(mut s,move worker)
+                assert s.slice_job.phase==if cause=="pause" {"cancelled"} else {"superseded"}
+                assert input_identity(s.d)==before && s.d.undo.len()==1 && s.dirty && s.d.board.items.len()==2
+            }
+        }
+    }
+}
+
+test "desktop close preserves the checked plate during reference and angle comparisons until Escape" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("close-compare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"review.gcode")
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"set","walls=4")?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let hash=s.d.project_check.program_sha256.clone()
+        let before=input_identity(s.d)
+        let spool=s.d.spool.clone()
+        std.sys.Fs.write_atomic(path,checked_plate(preview_archive(s.d,x1c_scripts()?)?)?)?
+        for op in ["compare-file-start","nearby-angles-start","check-start"] {
+            assert move_fixture(mut s,op,if op=="compare-file-start" {path.clone()} else {""})?
+            let worker=held_completion(mut s)
+            assert !live_summary(s).checked_export_available && s.d.project_check.program_sha256==hash
+            if op=="compare-file-start" {assert s.d.verification!="exact"}
+            if op=="nearby-angles-start" {assert s.d.angles.candidates.is_empty()}
+            window_command(mut s,LiveAction{action:"cancel"})
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase=="completed" && std.bytes.eq(s.d.spool.view_of(),spool.view_of()) && s.d.undo.len()==1 && s.dirty
+            assert live_summary(s).checked_export_available && input_identity(s.d)==before
+            if op=="compare-file-start" {assert s.d.verification=="exact"}
+            if op=="nearby-angles-start" {assert !s.d.angles.candidates.is_empty()}
+        }
+    }
+}
+
+test "desktop close keeps the held job message and Escape usable in compact and wide scenes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            assert move_fixture(mut s,"set","walls=4")? && queue_slice(mut s,false)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let w=ui.Scene.open<WindowAction>(947,width,720.0)
+            defer w.close()
+            w.prefer(.Instant)
+            let _=w.step(s,mut sh,ui.OutlineText{})
+            w.input(mut s,.Key{key:.Char{ch:'w'},mods:ui.Mods{cmd:true}})
+            assert s.events.len()==1 && s.events[0].action=="request-close"
+            let close=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,close)
+            w.invalidate()
+            let _=w.step(s,mut sh,ui.OutlineText{})
+            let panel=workspace_root().child("dialog")
+            let .Some(msg)=w.rect_of(panel.child("save-question").child("held-work")) else {assert false;return}
+            let .Some(save)=w.rect_of(panel.child("-save-close-")) else {assert false;return}
+            assert msg.x>=0.0 && msg.y+msg.h<=720.0 && msg.x+msg.w<=save.x
+            w.input(mut s,.Key{key:.Escape,mods:ui.Mods{}})
+            assert s.events.len()==1
+            let escape=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,escape)
+            assert s.confirm.is_empty() && slice_active(s) && !s.d.quit
+            request_close(mut s)
+            window_command(mut s,LiveAction{action:"discard-close"})
+            w.invalidate()
+            let _=w.step(s,mut sh,ui.OutlineText{})
+            assert w.rect_of(ui.Id.root().child("closing").child("title")).is_some()
+            w.input(mut s,.Key{key:.Char{ch:'s'},mods:ui.Mods{cmd:true}})
+            assert s.events.is_empty()
+        }
+    }
+}
+
+test "desktop close drains background jobs and recovery before reopening the saved project" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.new_in("/tmp","es-close")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let dir="$home/Recovery"
+        prepare_recovery_directory(dir)?
+        let socket="$home/local.sock"
+        let path="$home/Pièce.3mf"
+        let file=std.path.resolve("examples/step.obj")?
+        let reference="$home/Review.gcode"
+        let timer=std.time.Timer.start()
+        for op in ["slice-start","compare-file-start","nearby-angles-start","add-start","check-start","wider-angles-start"] {
+            let s=proposal_test_plate()?
+            s.headless=true
+            start_recovery(mut s,dir)
+            assert !recovery_prompt(s)
+            let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+            std.sys.Fs.write_atomic(path,original)?
+            let initial=input_identity(s.d)
+            let clean=op=="wider-angles-start"
+            let save=op=="slice-start" || op=="check-start" || op=="compare-file-start"
+            if !clean {assert move_fixture(mut s,"set","walls=4")?}
+            if op=="check-start" || op=="compare-file-start" {
+                slice_for_review(mut s.d)?
+                std.sys.Fs.write_atomic(reference,checked_plate(preview_archive(s.d,x1c_scripts()?)?)?)?
+            }
+            let before=input_identity(s.d)
+            let target=live_target(s)
+            let value=if op=="compare-file-start" {reference.clone()} else if op=="add-start" {file.clone()} else {""}
+            assert move_fixture(mut s,op,value)?
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let scene=ui.Scene.open<WindowAction>(951,1120.0,720.0)
+            defer scene.close()
+            assert sh.host_handle()==0
+            let listener=std.sys.Unix.listen_with_mode(socket,4,384u32)?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener,true)?
+            if save {ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))}
+            s.events.push(LiveAction{action:"request-close"})
+            if save {s.events.push(LiveAction{action:"save-close"})}
+            // Also avoid leaving the test in the event loop if a save fails.
+            if !clean {s.events.push(LiveAction{action:"discard-close"})}
+            s.events.push(LiveAction{action:"undo"})
+            let worker=poll_slice(mut s,.None)
+            let writer=poll_recovery(mut s,.None)
+            let started=worker.is_some() && (clean || writer.is_some())
+            let at=timer.elapsed_ms()
+            desktop_session(mut s,listener,mut sh,mut scene,DesktopJobs{worker:move worker,save_worker:move writer})
+            let elapsed=timer.elapsed_ms()-at
+            std.sys.Fs.remove(socket)?
+            assert started && s.d.quit && live_target(s)==target && input_identity(s.d)==before
+            assert s.dirty==(!clean && !save) && read_recovery(dir)?.is_empty()
+            assert s.d.angles.candidates.is_empty() && !s.d.project_check.checked_export_available
+            let next=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone()])?)?}
+            start_recovery(mut next,dir)
+            assert !recovery_prompt(next) && !next.dirty && next.d.undo.is_empty() && next.d.layers.is_empty()
+            assert live_target(next)!=target && input_identity(next.d)==if save {before.clone()} else {initial.clone()}
+            assert (std.sys.Fs.read(path)?==original)==(!save)
+            std.sys.Stdio.eprintln("Closed $op with save=$save in $elapsed ms and reopened")
+        }
+    }
+}
+
+test "desktop close recovers after terminating headless children during comparison verification and batch slicing" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let .Some(app)=std.sys.Env.var("ENGINEERING_SLICER_TEST_EXECUTABLE") else {return}
+        let .Some(profiles)=std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES") else {return}
+        let original=encode_plates(recovery_pair(8)?)?
+        let expected=""
+        for kind in ["compare-process","check","slice-all"] {
+            let tmp=std.r#test.TempDir.new_in("/tmp","es-close-restart")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let home=std.sys.Fs.resolve(tmp.path())?
+            std.sys.Fs.create_dir("$home/Library")?
+            std.sys.Fs.create_dir("$home/Library/Caches")?
+            let dir="$home/Library/Application Support/Engineering Slicer/Recovery"
+            let file="$home/Équerre initiale.esplates"
+            std.sys.Fs.write_atomic(file,original)?
+            let active=interrupt_session(app,home,file,profiles,false,kind)?
+            let disk=read_recovery(dir)?
+            let prompt=interrupt_session(app,home,file,profiles,true)?
+            assert plates_header(disk) && prompt.session_id!=active.session_id && prompt.recovery=="pending"
+            assert read_recovery(dir)?==disk && std.sys.Fs.read(file)?==original
+            let s=blank_test_plate()?
+            start_recovery(mut s,dir)
+            window_command(mut s,LiveAction{action:"recover-restore"})
+            assert s.dirty && current_plate(s)==2 && plate_count(s)==2 && s.d.board.items.len()==8
+            assert s.d.undo.len()==1 && s.d.redo.len()==1 && input_identity(s.d)==active.input_sha256
+            assert s.d.layers.is_empty() && !live_summary(s).checked_export_available && !slice_active(s)
+            assert !s.d.comparison_process.ready && !s.d.project_check.passed && s.d.spool.len()==0
+            assert move_fixture(mut s,"redo")? && s.d.job.walls==5
+            assert move_fixture(mut s,"undo")? && input_identity(s.d)==active.input_sha256
+            assert queue_slice(mut s,false) && finish_test_trial(mut s)
+            assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+            let checked=live_summary(s)
+            assert checked.checked_export_available && !checked.program_sha256.is_empty()
+            if expected.is_empty() {expected=checked.program_sha256.clone()}
+            assert expected==checked.program_sha256 && std.sys.Fs.read(file)?==original
+            std.sys.Stdio.eprintln("Restarted $kind at ${active.slice_job.stage} and checked $expected")
+        }
+    }
+}

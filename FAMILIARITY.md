@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 343 coverage
+## Build 344 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -102,6 +102,7 @@ Run the same tasks in both applications with a mouse, then with a trackpad. Use 
 | Inspect a slice | Slice plate at upper right, Preview tab, Slicing Result and line-type colors on the right | Verify camera gestures, color and time breakdowns, layer-range handles, travel and seam visibility. Test bottom, top and one interior layer. |
 | Inspect one extrusion | Drag the vertical layer slider, then the horizontal move slider at the bottom | Check dense layers, layer floor and single layer mode, trackpad direction and arrow keys |
 | Hand control to an agent | History, visible changes and the Pause control in the footer | Interrupt an edit, reject an obsolete result, undo a proposal, then resume by hand without losing selection |
+| [Close during a job](README.md#close-during-a-background-job) | Edit Wall loops, start Slice plate, press ⌘W and wait before pressing Escape. Repeat and use Save & close. | Escape allows the matching preview to appear. Reopening the saved project restores the edited Wall loops and needs a fresh slice. |
 | Switch with unsaved edits | Change Wall loops, press ⌘O and select another file. Press Escape. Repeat and choose Save & open. | Escape keeps the edits. Saving includes every tab. The selected file opens only after a successful save. |
 | Save an edited project | Choose a filename with ⌘S. Change wall loops, press ⌘S again, then use ⇧⌘S to save a second copy. | Verify the second Save updates the file directly. Canceling Save As keeps the original destination. Adding another plate asks for a workspace name. |
 | Finish offline | Check project, review any warnings, Save project and export only after approval | Compare reopened settings, program, warnings and verified archive. A blocked export must stay blocked. No physical print is part of this walkthrough. |

@@ -1087,6 +1087,20 @@ Require the line beginning `Recovered after running` in the output. Without both
 
 The test makes an isolated home and starts an app process there. The two-plate workspace has linked rails with a seven-field group and eight posts. The test changes the posts to four walls, then five, undoes once and waits for recovery protection. It aborts only its own process after the worker reports a running stage. A second headless process in the same home must find the intact copy and refuse remote inspection, restore, delete and slicing. The test reopens that same checkpoint in the native test scene to exercise the local decision. Redo must recover five walls, Undo must return to four. Saving to a new workspace must preserve the original bytes. Compare the rail program with the original and the post program with a separate four-wall editable project.
 
+### Close during work
+
+Use Build 344 or later for [these six checks](../../desktop_close_checks.blood). Run them separately from the 95 workflows, with the same X1C profiles and executable as above.
+
+```sh
+ENGINEERING_SLICER_TEST_EXECUTABLE="$PWD/build/engineering-slicer" \
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=4 blood test --engine native --frozen \
+  --show-output --timeout 360 -k 'desktop close'
+```
+
+Require six lines beginning `Closed` and three beginning `Restarted`. The process test returns early without both the executable and profiles. The first set runs the desktop event loop with in-memory file decisions and an isolated socket. It queues local close input with a worker outstanding, checks the saved or original bytes, and reopens the file in a fresh document. The worker may already have finished computing. Separate tests deliberately hold a completed result through a close prompt and check cancellation, Pause, stale targets and keyboard input at 1120 and 1440 pt.
+
+The second set interrupts separate headless children during Compare process, Check project and Slice all. Require a running stage after preparation. Relaunch in each temporary home, check the on-disk copy and restore it through local commands in a test scene. Check the two plates, Undo, Redo and absence of inherited approval. Slice and check the restored eight-post plate. All three program hashes must match. This procedure exercises abrupt process exit separately from orderly close. It does not simulate a macOS Quit event.
+
 ### Interrupt a recovery write
 
 The [staging checks](../../recovery_staging_checks.blood) use the same isolated setup as the slice interruption test, plus a large generated housing. Build the current app and the everyday runner as described above. Set the profile directory and run from the checkout.

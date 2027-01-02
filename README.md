@@ -446,6 +446,16 @@ Choose a single file in **Open** or **Open Experimental** first. If you have uns
 
 If the save panel appears, choose a different destination from the file you are opening. Canceling the save or encountering a conflict keeps the current project and the prompt available. If you choose discard and the import fails or you cancel it, the current edits and Undo history stay in place.
 
+### Close during a background job
+
+Press **⌘W** to close the project. When the save prompt appears, a queued job waits and a running job can finish in the background. Its result stays out of the document until you decide.
+
+* **Cancel** or Escape keeps the window open. The job can continue or show its result if it still matches the plate. Use the job’s own Cancel control to stop it.
+* **Save & close** saves the edits already in the document. Canceling the file panel or encountering a save conflict leaves the decision open.
+* **Discard changes** closes without saving. Closing a clean project skips the prompt.
+
+Once you confirm closing, late results are discarded. You may see **Finishing background work** while the app waits for tasks such as a recovery write. The [headless close tests](validation/everyday218/README.md#close-during-work) cover the decision and reopening.
+
 ### Review a recovery copy
 
 The native workspace opens in light mode. On supported plates the footer changes from **Saving recovery…** to **Recovery saved** after committed edits. An interruption before that can lose the latest changes. The next launch offers a preview. For a workspace, choose **Previous** or **Next** above the bed to check each plate. **Inspect history** also lets you select a plate by name. Use **Show changes** to see what changed in an earlier, current or redo step. The bed stays on the selected plate’s most recent saved recovery state as you read the comparisons.

@@ -1814,3 +1814,33 @@ Run the package benchmarks in 342, 343, 343, 342 order with nine runs in each ba
 |---|---:|---:|---:|---:|
 | Mixed | 32.77 | 32.40 | 37.92 | 32.77 |
 | Pair | 143.69 | 143.11 | 145.21 | 143.91 |
+
+## Build 344 closing during background work
+
+Previously, opening the close prompt invalidated a pending job at the next poll. The [window](desktop_close.blood) now keeps the handle until the decision. A completed result stays with its worker. After Escape, the ordinary target, input and cancellation checks still govern publication. After an accepted close, the window signals both cancellable workers before waiting for file reads and recovery. It processes host input while waiting but ignores further commands. A slow filesystem can still delay exit. Saving is synchronous.
+
+Run the [six close checks](validation/everyday218/README.md#close-during-work) with four workers, the local profile directory and a fresh executable. The focused run and full suite used the development executable for child processes. Three more uncached runs used the signed app for those children. All five runs passed. The event-loop tests used headless scenes in the Blood test process. They enter the loop with a job started and a local decision queued. A small job may have finished before the window takes the result. A separate test waits for completion before opening the prompt to exercise that race deterministically.
+
+Across 30 iterations, elapsed time from entering the headless loop with close input queued until worker cleanup and recovery removal was 9–89 ms, median 29 ms, nearest-rank p95 88 ms. Reopening is checked separately. These figures include the loop delay and any save. They exclude file chooser interaction and physical window events.
+
+| Worker | Decision | Range in ms over five runs |
+|---|---|---:|
+| Slice | Save | 39–54 |
+| Reference comparison | Save | 77–82 |
+| Check project | Save | 84–89 |
+| Nearby angles | Discard | 14–19 |
+| Add model | Discard | 12–19 |
+| Wider angles | Clean close | 9–14 |
+
+In 15 additional interrupted child sessions the reported stages were Current (process comparison), Packaging preview (Check project) and Toolpaths (Slice all). Every fresh child offered recovery. Local restoration preserved the two tabs and both history directions. No restored job inherited permission to export. Every fresh check of the eight posts produced `125DD7004F6B41148115EF91BC677F2054A70C4E54650D130D210DC54162443A`, also verified against the independent four-wall project in the slice interruption test. Real Mac Quit and physical panels remain untested here.
+
+All 1,842 uncached tests passed. Both executables passed all 95 headless workflows in everyday218/v105 with unchanged program and archive hash fields. Across 42 saved projects, 153 objects and 2,098,530 deposits, all fields except elapsed time matched Build 343, including the existing hold. The geometry test performed 100 replacements in 17,682 ms with 3,999,380 retained faces. The offline validator passed 25 tests and 31 kit checks. CLI alone passed 59 and skipped 36. Missing profiles made all 95 unavailable and a damaged rail failed seven with empty archive hashes. No hardware was contacted.
+
+Each packaging batch used nine runs. The first comparison ran 343, 344, 344, 343. The mixed median increased by 1.53 ms, so a second comparison reversed that order. The difference fell to 0.01 ms. Every program and archive matched its warmup. Values are medians and nearest-rank p95 in ms over 18 runs per version in each row.
+
+| Plate and order | 343 median | 344 median | 343 p95 | 344 p95 |
+|---|---:|---:|---:|---:|
+| Mixed, first | 32.56 | 34.09 | 36.82 | 37.01 |
+| Mixed, reversed | 33.34 | 33.36 | 34.25 | 34.03 |
+| Pair, first | 143.22 | 144.64 | 153.17 | 154.18 |
+| Pair, reversed | 146.62 | 145.90 | 156.77 | 151.22 |
