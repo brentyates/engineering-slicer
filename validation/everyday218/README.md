@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 320 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 321 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v82`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-eight fixture cases. With `--headless`, twenty-seven additional cases run for a total of 76.
+The runner reports one JSON record with corpus version `everyday218/v83`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
 
 | Case | Pass condition |
 |---|---|
+| [Resize linked posts independently](group_dimensions.blood) | Change width and height while preserving depth, links, overrides and bridge. Check the 60 differing object labels against the independent control. |
 | [Select a reference plate](reference_plates.blood) | Compare two different programs, match the selected program and wall planes, and preserve a whole-archive mismatch. |
 | [Compare a flipped Step](flip.blood) | Keep two exact programs and both warnings, verify the estimated differences through CLI and MCP and undo the trial at the original deposit. |
 | [Assemble three tabs](assemble.blood) | Verify independent inputs and programs, byte-identical CLI and MCP saves, refusal of partial loads, marked plates and one list undo. |
@@ -992,9 +993,17 @@ Listing must return `[2,5]`. Comparing plate 2 must identify a byte difference. 
 
 With `--headless`, start from the checked wall warning on layer 31, deposit 23. Use the private session to load the reference, reject plate 1 and select each valid number through live MCP. Confirm the difference, exact match, matching wall overlay, preserved camera and unchanged approval. The [native tests](../../reference_plates_checks.blood) separately change the file while the picker is open, check a corrupted member, cancel a queued selection and exercise a 1120 × 720 light scene.
 
+### Resize linked posts independently
+
+[Case 77](group_dimensions.blood) starts from the [linked posts](#scale-linked-posts). Read `cases[76].selection_dimensions`. A trial of `size=30:90:8,center,2,1` must overlap the bridge and fail without creating a file. Then use `size=108:keep:8,center,2,1` through CLI export. Repeat with `size=108:20:8,center,2,1` through MCP. The editable files must be byte-identical.
+
+Open the saved project. Each post should measure 18 × 20 × 8 mm. The centers should be at (83, 108) and (173, 108), with Locator retaining three walls and 25% infill. The bridge remains 24 × 10 × 4 mm at (128, 153). Check the linked program against a separate control built by resizing and placing each post individually. Keep the two program hashes. Exactly 40 object ID comments for the second post and 20 for the bridge must change with source numbering. All remaining bytes must match.
+
+With `--headless`, send the linked edit through live MCP, reject the stale revision, confirm the retained order and source counts, undo and redo once, and replay all 40 layers. The resulting hash must match the linked export. The [native tests](../../group_dimensions_checks.blood) exercise mixed poses, staging and cancellation, adjusted axis grips, bounds, locks, a rejected batch, and review before applying an AI proposal.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 76 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 77 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1025,4 +1034,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 76 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 45 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 77 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 46 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.

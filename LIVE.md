@@ -306,7 +306,7 @@ A processed request does not imply that project checks passed.
 | mirror | Reflect one or several meshes in Prepare. Use `x,2`, `y,2,1` or `z,all`. The first object becomes active. X and Y mirror the group around its bounds center. Z reflects each object through its own mid-height. Requires the current target and revision. Adds a mesh, so use one ordinary action outside atomic edit groups. |
 | align-parts | [Align or space selected objects](#align-or-space-selected-objects) in Prepare. Use `front,2,1,3` or `space-x,2,1,3`. The list must match `selected_parts` in order. One undo step. |
 | preview-align-parts | Same value. Open the alignment draft for the user to adjust and apply or cancel. Read `alignment_pending`, `alignment_problem` and `alignment_targets` in inspection. |
-| scale-parts | [Resize a selection](#scale-several-objects-together) with `150,center,2,1` or `x=108,center,2,1`. |
+| scale-parts | [Resize a selection](#scale-several-objects-together) with `150,center,2,1`, `x=108,center,2,1` or `size=108:keep:8,center,2,1`. |
 | preview-scale-parts | Same values. Show a draft in Prepare for the user to adjust, apply or cancel. |
 | turn-parts | Rotate 2–64 objects together around Z. Use `90,center,2,1` for a quarter turn about the selection center. |
 | preview-turn-parts | Same value. Start an adjustable [group rotation](#turn-several-objects-together) in the window. |
@@ -670,7 +670,11 @@ For a direct change, send `align-parts`. Success retains the selection and creat
 
 Use the current target and revision. Send `{"action":"preview-scale-parts","value":"x=108,center,2,1"}` as the last step to show a 108 mm wide selection. Read `state.handle_preview` for the ordered request, resulting dimensions in `size_mm` and any warning. When an edit is blocked the original dimensions stay visible. Leave Apply and Cancel to the user.
 
-The first field is a percentage of current sizes or one overall dimension in mm (`x=`, `y=`, `z=`). The factor and each resulting object scale must be within 5–1000%. The pivot is `center` for the selection bounds, `anchor` for the first listed part or `plate` for the bed center. End with 2–64 distinct one-based part numbers or `all`. Every selected size and XY offset from that pivot scales together. Object overrides and linked sources survive.
+For **Uniform** scaling the first field is a percentage of current sizes or one overall dimension in mm (`x=`, `y=`, `z=`). The factor and each resulting object scale must be within 5–1000%. The pivot is `center` for the selection bounds, `anchor` for the first listed part or `plate` for the bed center. End with 2–64 distinct one-based part numbers or `all`. Every selected size and XY offset from that pivot scales together. Object overrides and linked sources survive.
+
+For **Independent** scaling use `size=X:Y:Z` in millimeters. Enter `keep` for each unchanged axis. The three values refer to the selected objects' combined bounds in their current plate orientation, including gaps. The selected XY offsets from the pivot change by their corresponding factors, and each part stays on the bed. Each dimension must be within 5–1000% of its current size and pass the plate and clearance checks. Names, overrides and uniform scale values remain on the instances. The edited geometry gets new sources shared between compatible copies. Check `size_mm` and `source_instances` in `inspect`.
+
+For example, `{"action":"preview-scale-parts","value":"size=108:keep:8,center,2,1"}` previews a 108 mm width and 8 mm height with the existing depth. The person at the window can adjust the three fields and pivot or cancel. To apply the same change offline, pass `[{"action":"scale-parts","value":"size=108:keep:8,center,2,1"}]` as `--plate-actions` or MCP `plate_actions`.
 
 Use `scale-parts` for a direct live edit, a named edit group, CLI plate actions or offline MCP. A direct live edit sets `selected_parts` in the requested order. Inside a batch of plate edits, subsequent single-object changes address the first listed member. Scaling is relative, so reapplying 150% twice gives 225% of the starting size.
 

@@ -2,7 +2,7 @@ namespace engineering_slicer
 
 struct ScaleSelection {
     request:GroupScale=GroupScale{},target:str="",step:u64=0
-    placed:Vec<Placement>=[],warning:str=""
+    placed:Vec<Placement>=[],warning:str="",meshes:Vec<Mesh>=[]
 }
 
 fn scaling_parts(s:Workbench) -> bool {s.transform.pending && !s.transform.selection.request.members.is_empty()}
@@ -18,6 +18,11 @@ fn group_scale_target(s:Workbench) -> PartTarget {
     let q=draft.request
     let c=group_turn_pivot(s.d,q.members,"center")
     let at=group_turn_pivot(s.d,q.members,q.pivot)
+    if q.mode=="size" {
+        let k=if draft.placed.is_empty() {V{x:1.0,y:1.0,z:1.0}} else {group_ratios(s.d,q)}
+        let size=if draft.placed.is_empty() {preview_group_size(s.d.plan.parts,q.members)} else {preview_group_size(draft.placed,q.members)}
+        return PartTarget{independent:true,axis:0,turns:0,scale:1.0,center:XY{x:at.x+(c.x-at.x)*k.x,y:at.y+(c.y-at.y)*k.y},size}
+    }
     let k=if draft.placed.is_empty() {1.0f64} else {group_scale_factor(s.d,q)}
     let size=preview_group_size(s.d.plan.parts,q.members)
     PartTarget{axis:0,turns:0,scale:k,center:XY{x:at.x+(c.x-at.x)*k,y:at.y+(c.y-at.y)*k},
@@ -26,10 +31,18 @@ fn group_scale_target(s:Workbench) -> PartTarget {
 
 fn refresh_group_scale(mut s:Workbench) needs {std.sys.Stdio} {
     let q=s.transform.selection.request
+    if holding_handle(s) && !s.grip.saved_meshes {
+        s.grip.original_meshes=move s.transform.selection.meshes
+        s.transform.selection.meshes=[]
+        s.grip.saved_meshes=true
+    }
+    s.transform.selection.meshes.clear()
     s.transform.selection.placed.clear()
     let raw=scale_request(q)
     let parsed:Option<GroupScale>=try parse_group_scale(raw,s.d.board.items.len())
-    if q.amount.contains(",") || q.amount.contains("=") || parsed.is_none() {
+    if q.mode=="size" {
+        preview_group_dimensions(mut s,q,parsed.is_some())
+    } else if q.amount.contains(",") || q.amount.contains("=") || parsed.is_none() {
         s.transform.selection.warning="Enter 5–1000% or a positive size in mm."
     } else {
         let trial:Option<(Revision,Plan)>=try plan_group_scale(s.d,q)
@@ -40,7 +53,8 @@ fn refresh_group_scale(mut s:Workbench) needs {std.sys.Stdio} {
         } else {s.transform.selection.warning=scale_failure(s.d,raw)}
     }
     let warning=s.transform.selection.warning
-    s.notice=if warning=="No change" {"Drag a corner or enter a target size."}
+    s.notice=if q.mode=="size" && warning=="No change" {"Drag an axis or enter an overall dimension."}
+        else if warning=="No change" {"Drag a corner or enter a target size."}
         else if warning.is_empty() {"Preview only   ·   Return applies one edit   ·   Esc cancels"}
         else {warning.clone()}
     s.revision+=1
@@ -56,6 +70,7 @@ fn begin_group_scale(mut s:Workbench,proposal:str) -> bool needs {std.sys.Stdio}
     open_handles(mut s,false)
     s.transform.selection=ScaleSelection{request:move q,target:live_target(s),step:s.d.mark.number}
     s.proposed= !proposal.is_empty()
+    if s.transform.selection.request.mode=="size" {start_group_dimensions(mut s,s.transform.selection.request.amount.clone())}
     refresh_group_scale(mut s)
     true
 }
@@ -79,13 +94,22 @@ fn group_scale_command(mut s:Workbench,a:LiveAction) needs {std.sys.Env,std.sys.
         s.proposed=false
         return
     }
-    if op=="transform-mode" && among(["percent","x","y","z"],a.value) {
+    if (op=="transform-independent" && s.transform.independent) || (op=="transform-uniform" && !s.transform.independent) {return}
+    if op=="transform-independent" && can_resize(s.d) {
+        start_group_dimensions(mut s,"")
+    } else if op=="transform-uniform" {
+        s.transform.independent=false
+        s.transform.selection.request.mode="percent"
+        s.transform.selection.request.amount="100"
+    } else if op=="scale-pivot" && among(["center","plate","anchor"],a.value) {
+        s.transform.selection.request.pivot=a.value.clone()
+    } else if s.transform.independent {
+        if !change_group_dimensions(mut s,a) {return}
+    } else if op=="transform-mode" && among(["percent","x","y","z"],a.value) {
         let t=group_scale_target(s)
         let n=if a.value=="percent" {100.0*t.scale} else if a.value=="x" {t.size.x} else if a.value=="y" {t.size.y} else {t.size.z}
         s.transform.selection.request.mode=a.value.clone()
         s.transform.selection.request.amount=std.json.encode(n)
-    } else if op=="scale-pivot" && among(["center","plate","anchor"],a.value) {
-        s.transform.selection.request.pivot=a.value.clone()
     } else if op=="transform-size" || op=="grip-frame" {
         if op=="grip-frame" {s.transform.selection.request.mode="percent"}
         s.transform.selection.request.amount=a.value.clone()
@@ -99,15 +123,27 @@ fn group_scale_panel(s:Workbench,mut v:ui.View<WindowAction>,spec:ui.FieldSpec) 
     let n=q.members[0]
     let at=group_turn_pivot(s.d,q.members,q.pivot)
     heading(mut v,"scale-selection","SCALE   /   ${q.members.len()} OBJECTS")
-    caption(mut v,"scale-hint","Resize parts and spacing together.",13.0)
-    v.row("size-mode",ui.Box{gap:5.0}) {mut v =>
-        for mode in ["percent","x","y","z"] {
-            action_button(mut v,"transform-mode",if mode=="percent" {"%"} else {std.text.upper(mode)},q.mode==mode,mode)
+    if can_resize(s.d) {
+        v.row("scale-modes",ui.Box{gap:5.0}) {mut v =>
+            action_button(mut v,"transform-uniform","Uniform",!s.transform.independent)
+            action_button(mut v,"transform-independent","Independent",s.transform.independent)
         }
     }
-    v.row("size-row",ui.Box{gap:7.0,align:.Center}) {mut v =>
-        v.field("transform-number","Selection size",q.amount.clone(),spec,|move val| .Command("transform-size",move val))
-        caption(mut v,"size-units",if q.mode=="percent" {"% of current selection"} else {"mm overall   ·   ${std.text.upper(q.mode)}"})
+    if s.transform.independent {
+        caption(mut v,"scale-distortion","Unequal scaling can distort holes and affect fit.",12.5,0x934608)
+        let size=preview_group_size(s.d.plan.parts,q.members)
+        dimension_fields(s,mut v,spec,size,.Some(group_scale_target(s)))
+    } else {
+        caption(mut v,"scale-hint","Resize parts and spacing together.",13.0)
+        v.row("size-mode",ui.Box{gap:5.0}) {mut v =>
+            for mode in ["percent","x","y","z"] {
+                action_button(mut v,"transform-mode",if mode=="percent" {"%"} else {std.text.upper(mode)},q.mode==mode,mode)
+            }
+        }
+        v.row("size-row",ui.Box{gap:7.0,align:.Center}) {mut v =>
+            v.field("transform-number","Selection size",q.amount.clone(),spec,|move val| .Command("transform-size",move val))
+            caption(mut v,"size-units",if q.mode=="percent" {"% of current selection"} else {"mm overall   ·   ${std.text.upper(q.mode)}"})
+        }
     }
     heading(mut v,"pivot-title","PIVOT")
     v.row("pivots",ui.Box{gap:6.0}) {mut v =>
@@ -127,9 +163,10 @@ fn group_scale_panel(s:Workbench,mut v:ui.View<WindowAction>,spec:ui.FieldSpec) 
         if !draft.placed.is_empty() {action_button(mut v,"apply-transform","Apply scale",true)}
         action_button(mut v,"cancel-transform","Cancel")
     }
-    heading(mut v,"members","OBJECTS   /   SCALE AND CENTER IN MM")
+    heading(mut v,"members",if s.transform.independent {"OBJECTS   /   SIZE AND CENTER IN MM"} else {"OBJECTS   /   SCALE AND CENTER IN MM"})
     for id in q.members {
         let p=if draft.placed.is_empty() {s.d.plan.parts[id-1]} else {draft.placed[id-1]}
-        caption(mut v,"part-$id","#$id    ${mm3dp(100.0*p.item.scale)}%    ·    ${mm3dp(p.center_x)}, ${mm3dp(p.center_y)}",13.0)
+        let measure=if s.transform.independent {"${mm3dp(p.size.x)} × ${mm3dp(p.size.y)} × ${mm3dp(p.size.z)}"} else {"${mm3dp(100.0*p.item.scale)}%"}
+        caption(mut v,"part-$id","#$id    $measure    ·    ${mm3dp(p.center_x)}, ${mm3dp(p.center_y)}",13.0)
     }
 }

@@ -1,0 +1,114 @@
+namespace engineering_slicer
+
+// size=X:Y:Z uses outside dimensions in the plate frame. Untouched axes
+// never take part in a display-text round trip.
+fn parse_group_dimensions(amount:str) -> V fails {std.Malformed} {
+    let axes=amount.split(":")
+    if axes.len()!=3 {fail std.Malformed{at:0}}
+    let fields=Vec.new<str>()
+    for i in 0..3u64 {
+        if axes[i]=="keep" {continue}
+        fields.push("${ring_name(i)}=${axes[i]}")
+    }
+    parse_resize(std.text.join(fields,","))?
+}
+
+fn group_ratios(d:Desk,q:GroupScale) -> V {
+    let old=preview_group_size(d.plan.parts,q.members)
+    let target=parse_group_dimensions(q.amount) ?? origin3()
+    V{x:if target.x==0.0 {1.0} else {target.x/old.x},
+      y:if target.y==0.0 {1.0} else {target.y/old.y},
+      z:if target.z==0.0 {1.0} else {target.z/old.z}}
+}
+
+fn group_dimension_warning(d:Desk,q:GroupScale) -> str {
+    if !can_resize(d) {return "Use a standard single-spool plate in Prepare."}
+    let k=group_ratios(d,q)
+    for f in [k.x,k.y,k.z] {
+        if !(f>=0.05 && f<=10.0) {return "Use 5–1000% of each current dimension."}
+    }
+    if (k.x-1.0).abs().max((k.y-1.0).abs()).max((k.z-1.0).abs())<1e-12 {return "No change"}
+    for n in q.members {
+        let h=d.plan.parts[n-1].size.z*k.z
+        if !(h>=0.08 && h>d.plan.first*0.5 && h<=d.job.height) {return "Part $n would be outside printable height."}
+    }
+    ""
+}
+
+// A quarter turn can change which source axis must stretch. Reuse a mesh
+// exactly when both its source and the three source-space ratios agree.
+fn stretch_key(p:Placement,k:V) -> str {
+    "${p.item.source}/${std.json.encode(source_ratios(p,k))}"
+}
+
+fn stage_group_dimensions(mut d:Desk,q:GroupScale,mut problem:str) -> (Revision,Plan) needs {std.sys.Stdio} fails {std.Malformed} {
+    problem=scale_parts_warning(d,q)
+    if !problem.is_empty() {fail std.Malformed{at:0}}
+    let k=group_ratios(d,q)
+    let pivot=group_turn_pivot(d,q.members,q.pivot)
+    let parts=d.plan.parts.clone()
+    let state=snapshot(d)
+    state.active=q.members[0]-1
+    state.job.intent.review.confirmed=false
+    let base=d.board.assets.len()
+    errdefer d.board.assets.truncate(base)
+    let sources=Map.new<str,u64>()
+    let painted=Set.new<str>()
+    for n in q.members {
+        let p=d.plan.parts[n-1]
+        if has_marked_faces(p.item) {let _=painted.insert(stretch_key(p,k))}
+    }
+    for n in q.members {
+        let i=n-1
+        let p=d.plan.parts[i]
+        let key=stretch_key(p,k)
+        if !sources.contains(key) {
+            problem="Part $n   ·   Check mesh precision and history limits."
+            let original=d.board.assets[p.item.source]
+            if !fits_mesh_budget(d,original.faces.len()) {fail std.Malformed{at:n}}
+            let fresh=stretch_geometry(original,source_ratios(p,k),painted.contains(key))?
+            let id=d.board.assets.len()
+            retain_mesh(mut d,move fresh)?
+            sources.insert(key.clone(),id)
+        }
+        let id=sources.get(key) ?? {fail std.Malformed{at:n}}
+        let mesh=d.board.assets[id]
+        let span=rigid_direction(pose_size(mesh,p.item.scale),p)
+        let actual=V{x:span.x.abs(),y:span.y.abs(),z:span.z.abs()}
+        let ideal=V{x:p.size.x*k.x,y:p.size.y*k.y,z:p.size.z*k.z}
+        if length(sub(actual,ideal))>0.00005 {
+            problem="Part $n lost precision at a mesh boundary."
+            fail std.Malformed{at:n}
+        }
+        state.items[i].axis=p.axis
+        state.items[i].source=id
+        parts[i].item=state.items[i].clone()
+        let c=XY{x:pivot.x+(p.center_x-pivot.x)*k.x,y:pivot.y+(p.center_y-pivot.y)*k.y}
+        preview_transform(mut parts[i],mesh,PartTarget{axis:p.axis,turns:p.item.turns,scale:p.item.scale,center:c,size:actual})
+    }
+    let before=preview_group_size(d.plan.parts,q.members)
+    let after=preview_group_size(parts,q.members)
+    if length(sub(before,after))<1e-7 {problem="No change";fail std.Malformed{at:0}}
+    let (revision,plan)=checked_group_plan(d,move state,parts) catch {_=>{
+        problem=group_placement_failure(d,q.members,parts)
+        fail std.Malformed{at:0}
+    }}
+    let locked=changed_lock(d,plan)
+    if locked>0 {problem=lock_notice(locked);fail std.Malformed{at:locked}}
+    problem=""
+    (move revision,move plan)
+}
+
+fn resize_group(mut d:Desk,q:GroupScale) -> bool needs {std.sys.Stdio} {
+    let problem=""
+    let trial:Option<(Revision,Plan)>=try stage_group_dimensions(mut d,q,mut problem)
+    let .Some((state,plan))=move trial else {return false}
+    let v=preview_group_size(plan.parts,q.members)
+    let label="${mm3dp(v.x)} × ${mm3dp(v.y)} × ${mm3dp(v.z)} mm"
+    let hidden=move d.hidden
+    d.hidden=[]
+    publish_change(mut d,move state,move plan,"Resized ${q.members.len()} parts   ·   $label   ·   Check holes and fit",true)
+    d.hidden=move hidden
+    reveal_members(mut d,q.members)
+    true
+}

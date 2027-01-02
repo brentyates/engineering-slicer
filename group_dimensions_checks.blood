@@ -1,0 +1,208 @@
+namespace engineering_slicer
+
+test "independent group dimensions map every vertex about three pivots through rotations, history and recovery" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for mode in ["center","anchor","plate"] {
+            let path="examples/step.obj"
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","y","--copies","3"])?)?
+            assert move_center(mut d,2,XY{x:209.0,y:201.0})?
+            assert move_center(mut d,0,XY{x:79.0,y:113.0})?
+            assert move_center(mut d,1,XY{x:147.0,y:123.0})?
+            d.active=0
+            assert transform_part(mut d,"percent=135,rotate=270")?
+            assert set_object_process(mut d,"walls=5,infill=32.5")?
+            let initial=input_identity(d)
+            let parts=d.plan.parts.clone()
+            let pivot=group_turn_pivot(d,[2,1],mode)
+            let span=preview_group_size(parts,[2,1])
+            let width=std.json.encode((span.x*1250000.0).round()/1000000.0)
+            let depth=std.json.encode((span.y*750000.0).round()/1000000.0)
+            let goal="size=$width:$depth:keep,$mode,2,1"
+            let steps=d.undo.len()
+            assert scale_parts(mut d,goal)?
+            assert d.active==1 && d.undo.len()==steps+1 && d.board.assets.len()==3
+            assert d.board.items[0].walls==5 && d.board.items[0].density==0.325
+            for i in 0..3u64 {
+                let a=parts[i]
+                let b=d.plan.parts[i]
+                assert a.item.scale==b.item.scale && a.axis==b.axis && a.item.turns==b.item.turns
+                let old=d.board.assets[0]
+                let fresh=d.board.assets[b.item.source]
+                assert fresh.faces.len()==old.faces.len()
+                for j in 0..old.faces.len() {
+                    let u=old.faces[j]
+                    let v=fresh.faces[j]
+                    let source=[u.a,u.b,u.c]
+                    let target=[v.a,v.b,v.c]
+                    for k in 0..3u64 {
+                        let x=locate(source[k],a)
+                        let y=locate(target[k],b)
+                        assert x.z==y.z
+                        if i==2 {assert x.x==y.x && x.y==y.y && b.item.source==0;continue}
+                        assert (y.x-(pivot.x+(x.x-pivot.x)*1.25)).abs()<0.000003
+                        assert (y.y-(pivot.y+(x.y-pivot.y)*0.75)).abs()<0.000003
+                    }
+                }
+            }
+            let result=input_identity(d)
+            assert result!=initial
+            let .Some(copy)=recovery_copy(d) else {assert false;return}
+            let opened=decode_checkpoint(encode_checkpoint(copy)?)?
+            assert input_identity(opened)==result
+            history(mut opened,true)?
+            assert input_identity(opened)==initial
+            history(mut opened,false)?
+            assert input_identity(opened)==result
+        }
+    }
+}
+
+test "independent group dimensions share an edited source across compatible poses, leave old links and settings intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=alignment_fixture([60.0,120.0,202.0],[96.0,96.0,175.0])?
+        d.active=0
+        assert transform_part(mut d,"rotate=90")?
+        let initial=input_identity(d)
+        assert scale_parts(mut d,"size=keep:keep:60,anchor,2,1")?
+        assert d.board.assets.len()==2 && d.board.items[0].source==1 && d.board.items[1].source==1 && d.board.items[2].source==0
+        assert d.plan.parts[0].size.z==60.0 && d.plan.parts[2].size.z==80.0
+        assert d.plan.parts[0].center_x==60.0 && d.plan.parts[1].center_x==120.0
+        history(mut d,true)?
+        assert initial==input_identity(d)
+        assert scale_parts(mut d,"size=95:keep:60,anchor,2,1")?
+        assert d.board.assets.len()==3 && d.board.items[0].source!=d.board.items[1].source
+        assert d.plan.parts[1].center_x==120.0 && d.plan.parts[0].center_x==45.0
+        for i in 0..2u64 {
+            let size=d.plan.parts[i].size
+            assert size.x==20.0 && size.y==16.0 && size.z==60.0
+        }
+        assert d.plan.parts[2].size.x==16.0 && d.plan.parts[2].size.z==80.0
+    }
+}
+
+test "independent group dimensions reject bad requests, locks, overlap and bed limits without leaking meshes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=alignment_fixture([64.0,120.0,155.0],[112.0,112.0,112.0])?
+        let initial=input_identity(d)
+        let steps=d.undo.len()
+        for value in ["size=keep:keep:keep","size=72::50","size=72:20","size=72:20:80:1","size=-2:20:80",
+            "size=72:nan:80","size=72:16:80","size=keep:keep:300","size=keep:0.1:keep","size=144:keep:keep",
+            "size=190:keep:keep","size=3.59:keep:keep"] {
+            assert !scale_parts(mut d,"$value,center,1,2")?
+            assert d.board.assets.len()==1 && input_identity(d)==initial && d.undo.len()==steps
+        }
+        let edge=alignment_fixture([64.0,120.0,155.0],[112.0,112.0,112.0])?
+        assert scale_parts(mut edge,"size=3.6:keep:keep,center,1,2")?
+        let a=edge.plan.parts[0]
+        let b=edge.plan.parts[1]
+        assert (b.center_x-a.center_x-(a.size.x+b.size.x)*0.5-2.0).abs()<0.000001
+        assert set_object_lock(mut d,"on:2")?
+        assert !scale_parts(mut d,"size=keep:keep:120,center,1,2")?
+        assert d.board.assets.len()==1
+    }
+}
+
+test "independent group dimensions native grips snap, roll back a drag and allow a single approval" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let before=input_identity(s.d)
+            let scene=ui.Scene.open<WindowAction>(1104,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let side=workspace_root().child("work").child("handle-settings")
+            window_command(mut s,LiveAction{action:"select-parts",value:"2,1"})
+            window_command(mut s,LiveAction{action:"edit-transform"})
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(toggle)=scene.rect_of(side.child("scale-modes").child("-transform-independent-")) else {assert false;return}
+            scene.input(mut s,.Down{x:toggle.x+4.0,y:toggle.y+4.0})
+            scene.input(mut s,.Up{x:toggle.x+4.0,y:toggle.y+4.0})
+            assert s.events.len()==1 && s.events[0].action=="transform-independent"
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+            assert scaling_parts(s) && s.transform.independent && handle_preview(s).warning=="No change"
+            window_command(mut s,LiveAction{action:"transform-dim-x",value:"67.5"})
+            window_command(mut s,LiveAction{action:"scale-pivot",value:"anchor"})
+            let h=handle_preview(s)
+            assert h.value=="size=67.5:keep:keep,anchor,2,1" && h.size_mm.x==67.5 && h.size_mm.z==8.0
+            assert s.d.board.assets.len()==1 && s.transform.selection.meshes.len()==1
+            let grips=dimension_grips(camera_projection(s.d),group_scale_target(s))
+            let z=grips[grips.len()-1]
+            assert z.index==2 && begin_handle(mut s,z.point.x,z.point.y)
+            handle_sample(mut s,z.point.x+0.48*(z.point.x-z.base.x),z.point.y+0.48*(z.point.y-z.base.y),true)
+            assert s.events.len()==1
+            let frame=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,frame)
+            assert handle_preview(s).size_mm.z==12.0 && s.d.undo.is_empty() && input_identity(s.d)==before
+            end_handle(mut s,true)
+            s.events.clear()
+            assert handle_preview(s).value==h.value && s.transform.selection.meshes.len()==1
+            let _=desktop_frame(s,true)
+            window_command(mut s,frame)
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(apply)=scene.rect_of(side.child("scale-options").child("-apply-transform-")) else {assert false;return}
+            assert apply.x+apply.w<366.0 && apply.y+apply.h<720.0
+            window_command(mut s,LiveAction{action:"apply-transform"})
+            assert !handle_editor(s) && s.d.undo.len()==1 && selected_parts(s)==[2u64,1u64]
+            assert s.d.plan.parts[0].size.z==12.0 && s.d.plan.parts[1].size.x==67.5
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+        }
+    }
+}
+
+test "independent group dimensions AI preview is editable and supports reset, cancellation and stale rejection" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let initial=input_identity(s.d)
+        let step=parse_live_step(std.json.Value.parse(r#"{"action":"preview-scale-parts","value":"size=81:keep:10,center,2,1"}"#)?,s.revision)?
+        assert desktop_action(mut s,step,true)?
+        let h=handle_preview(s)
+        assert h.proposed && h.size_mm.x==81.0 && h.size_mm.z==10.0 && h.value==step.value
+        assert s.transform.independent && s.transform.selection.meshes.len()==1
+        window_command(mut s,LiveAction{action:"transform-dim-y",value:"1:2"})
+        assert !handle_preview(s).warning.is_empty() && s.transform.selection.meshes.is_empty()
+        window_command(mut s,LiveAction{action:"transform-reset-dimensions"})
+        assert handle_preview(s).warning=="No change"
+        window_command(mut s,LiveAction{action:"transform-dim-z",value:"10"})
+        s.transform.selection.target="stale"
+        window_command(mut s,LiveAction{action:"apply-transform"})
+        assert handle_editor(s) && initial==input_identity(s.d)
+        window_command(mut s,LiveAction{action:"cancel-transform"})
+        assert !s.dirty && s.d.board.assets.len()==1 && s.d.undo.is_empty()
+        assert !desktop_action(mut s,step,true)?
+    }
+}
+
+test "independent group dimensions isolate staged geometry in rejected batches and reviewed AI changes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        let steps=r#"[{"action":"scale-parts","value":"size=81:keep:10,center,2,1"},{"action":"rename-object","value":"Upper rail"}]"#
+        let bad=atomic_test_request(s,steps.replace(r#"{"action":"rename-object","value":"Upper rail"}"#,r#"{"action":"scale-parts","value":"size=510:keep:10,center,2,1"}"#))
+        assert !live_ok(atomic_reply(mut s,bad)) && input_identity(s.d)==before && s.d.board.assets.len()==1
+        let accepted=""
+        for op in ["group-dismiss","group-apply"] {
+            let proposal=LiveAction{action:"propose-group",target:live_target(s),revision:s.revision,
+                value:"{\"label\":\"Resize rails\",\"steps\":$steps}"}
+            assert live_ok(atomic_reply(mut s,proposal))
+            let .Some(g)=s.pending_group else {assert false;return}
+            assert s.d.board.assets.len()==1 && input_identity(s.d)==before && g.meshes.len()==1
+            assert group_canvas(s.d,g).width==1440
+            let review=group_snapshot(s.d.board.assets,g)
+            assert review.board.items[1].name=="Upper rail" && review.board.items[0].source==review.board.items[1].source
+            assert review.plan.parts[0].size.x==81.0 && review.plan.parts[1].size.z==10.0
+            accepted=input_identity(review)
+            slice_for_review(mut review)?
+            assert review.layers.len()==50
+            window_command(mut s,LiveAction{action:op.clone()})
+            assert s.pending_group.is_none()
+            if op=="group-dismiss" {assert input_identity(s.d)==before && s.d.board.assets.len()==1}
+        }
+        assert input_identity(s.d)==accepted && s.d.board.assets.len()==2 && s.d.undo.len()==1
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+    }
+}

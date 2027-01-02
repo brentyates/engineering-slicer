@@ -481,9 +481,13 @@ Use up to 16 nonoverlapping ranges per copy on a standard fixed-height 0.4 mm X1
 
 In Prepare, ⌘-drag a box around two or more parts, then press **S** or choose **Scale** above the bed. Drag a corner, hold Shift for 5% increments, or enter a percentage of the current selection. **X**, **Y** and **Z** set one overall dimension in millimeters. All three dimensions and the spacing between centers scale by the same factor. Each base stays on the bed.
 
-Choose **Selection center** to keep the group centered, **Object #** to hold the first selected object's center, or **Plate center** to scale around the middle of the bed. The sidebar lists the resulting scale and XY center of each part. Check the preview and press Return to apply everything in one undo step. Escape cancels.
+Choose **Independent** to set the overall X, Y and Z dimensions separately. Drag an axis grip or enter a dimension in mm. Shift snaps a drag to 1 mm. An untouched field keeps its original precision. **Reset sizes** returns to the original dimensions. Unequal scaling can turn a circular hole into an oval.
+
+Choose **Selection center** to keep the group centered, **Object #** to hold the first selected object's center, or **Plate center** to scale around the middle of the bed. The sidebar shows each part’s resulting scale or size and its XY center. Check the preview and press Return to apply everything in one undo step. Escape cancels.
 
 On the [two-post example](validation/everyday218/README.md#scale-linked-posts), the original span is 72 mm. Enter **108** under X to make both posts 50% larger while keeping the separate bridge fixed. The posts keep their source link and individual wall and infill settings. A lock, insufficient spacing, excess height or a bed conflict can block the edit. Adjust the value or cancel to change the selection.
+
+To [widen those posts without changing their depth](validation/everyday218/README.md#resize-linked-posts-independently), start from the original 72 mm span. Select **Independent**, set X to 108 and Z to 8, and leave Y untouched. The posts become 18 × 20 × 8 mm with centers at X 83 and 173. They still share a mesh. Unselected copies keep the original mesh. Rotated copies split into separate sources only when they need different changes along the source axes.
 
 ### Measure a model
 
