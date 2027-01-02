@@ -321,13 +321,21 @@ The [report](mesh_diagnosis.blood) includes up to three examples per category. T
 
 ## Review a replacement mesh
 
-In **Prepare → Process → Objects**, select one part. Choose **Review mesh…** for that instance or **Review all…** for every linked copy on this plate. Pick the revised STL or OBJ. **Replace mesh…** and **All copies…** still apply directly.
+In **Prepare → Process → Objects**, select one part. Choose **Review mesh…** for that instance or **Review all…** for every linked copy on this plate. Pick the revised STL or OBJ. **Replace mesh…** and **All copies…** apply directly only when the affected copies have no painting or manual support settings.
 
 Switch between **Before** and **After** without changing the view. Orange marks triangles missing from the revision, green marks new triangles and blue marks matches. Counts refer to the selected instance. The list shows which objects would change and their wall and infill settings. Use **Bottom** to see a recess facing the bed. Drag to orbit, right-drag to pan or scroll to zoom.
 
 **Apply** uses the geometry you reviewed, even if the CAD export changed on disk. Recheck the plate after applying. **Undo** restores the whole edit. **Cancel** or Escape keeps the original and any redo steps. Only the person in the window can accept a staged proposal.
 
 This compares placed triangles on a 0.001 mm grid. A new tessellation can change the colors without changing the solid. Above four million combined triangles the review shows dimensions and both meshes without face highlighting. Use an ordinary plate without experimental feature references.
+
+### Keep support and seam painting on a CAD revision
+
+Use **Review mesh…**, **Review all…** or **Reload from disk** for a painted part. In the left panel, switch from **Changes** to **Support** or **Seams**. Compare **Before** and **After**. Green enforces support, red blocks it, cyan prefers a seam and orange avoids one. Each copy keeps its own rules. Counts include both tools and every affected copy.
+
+A mark follows a triangle only when its three source coordinates and winding match uniquely in both meshes. Face numbering and which vertex comes first can change. The matcher uses the decoded coordinates before bed placement, at higher precision than the 0.001 mm Changes view. Remeshing a flat face, changing the CAD origin or reversing a face can prevent a match. A larger connected surface does not automatically inherit paint on new triangles.
+
+Pink in **Before** identifies unmatched marks. **Apply** is unavailable until you choose **Allow removing … unmatched marks**. Cancel to keep everything. If you apply the revision, repaint changed areas and inspect a new slice. **Enforcers only** stays enabled on each affected copy. If no enforcers remain, the object gets no support until you add enforcers or restore automatic detection. Undo restores the original geometry and paint together.
 
 ## Protect your work
 
@@ -701,7 +709,7 @@ build/engineering-slicer export examples/Post.obj --machine x1c --plate supertac
 
 The setting influences existing vertices of outside walls on layers that intersect the marked face. Avoid takes priority at a shared corner. The global start wins ties and remains in force when no better vertex exists. Inner walls and holes keep their usual starts. The brush cannot force a start halfway along a straight edge. A face rotated flat has no wall to mark.
 
-Seam paint is per instance on standard single-spool 0.4 mm X1C PLA SuperTack plates. Marks follow the source triangles when moving, rotating, mirroring or resizing the part. Clear them before replacing, cutting or merging the marked geometry. Keep the editable project or workspace in Build 314 or later to retain the marks. These marks use Engineering Slicer metadata and do not import Studio brush strokes.
+Seam paint is per instance on standard single-spool 0.4 mm X1C PLA SuperTack plates. Marks follow the source triangles when moving, rotating, mirroring or resizing the part. [Review a replacement](#keep-support-and-seam-painting-on-a-cad-revision) to retain matching marks. Clear them before cutting or merging the marked geometry. Keep the editable project or workspace in Build 314 or later to retain the marks. These marks use Engineering Slicer metadata and do not import Studio brush strokes.
 
 ### Paint support on a part
 
@@ -711,7 +719,7 @@ In **Prepare**, select one object, turn on **Process → Global → Support → 
 
 [Try the bracket](validation/everyday218/README.md#keep-a-bore-clear). In a front view, tilt the part until you can see the ceiling of the opening. Block the flat center of that ceiling. Check layers 48–49 for an empty bore and 78–79 for the ledge interface. Blocking a surface leaves bridging to the model toolpaths. Inspect the unsupported span before using it.
 
-Marks are local to the instance and stay with its source triangles through placement and ordinary transforms. A triangle that turns upward no longer requests support. Clear marks before replacing the mesh, cutting, splitting or merging. Save the editable 3MF to retain marks in Engineering Slicer. Painted projects require Build 279 or later. Studio support annotations, freehand brush radii and tree supports are outside this tool.
+Marks are local to the instance and stay with its source triangles through placement and ordinary transforms. A triangle that turns upward no longer requests support. Use [reviewed replacement](#keep-support-and-seam-painting-on-a-cad-revision) to keep matching marks. Clear them before cutting, splitting or merging. Save the editable 3MF to retain marks in Engineering Slicer. Painted projects require Build 279 or later. Studio support annotations, freehand brush radii and tree supports are outside this tool.
 
 **Others → Bed adhesion** controls the brim, skirt, initial perimeter and fill speeds, and support switch on ordinary X1C plates with a 0.20 mm first layer. If the new margins need more room, return to Prepare. **Arrange & apply** is offered when a new layout works. This moves parts without rotating them and takes one undo step. [Reproduce the mixed plate](LIVE.md#arrange-and-check-a-mixed-plate).
 

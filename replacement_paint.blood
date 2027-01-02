@@ -1,0 +1,132 @@
+namespace engineering_slicer
+
+// Count assignments per printed instance and per tool. Two linked objects
+// may intentionally disagree on the same source triangle.
+@derive(Copy,std.Json)
+struct PaintTransfer {
+    objects:u64=0,manual:u64=0,manual_without_enforcers:u64=0,support_kept:u64=0,seam_kept:u64=0
+    support_lost:u64=0,seam_lost:u64=0,renumbered:u64=0
+}
+
+struct PaintTarget {original:u64,prior:u64=0,matches:u64=0,face:u64=0}
+
+// Only intern vertices belonging to marked triangles. The two mesh scans
+// are linear even when many copies share a large unpainted resource.
+// Compare exact decoded source coordinates, independent of bed placement.
+// The micron-rounded, unoriented geometry overlay is unsuitable here.
+fn transfer_vertex(v:V) -> Key {
+    Key{x:if v.x==0.0 {0} else {std.f64.to_bits(v.x).to_i64()},
+        y:if v.y==0.0 {0} else {std.f64.to_bits(v.y).to_i64()},
+        z:if v.z==0.0 {0} else {std.f64.to_bits(v.z).to_i64()}}
+}
+
+fn transfer_facet(t:Tri,vertices:Map<Key,u64>) -> Option<FacetKey> {
+    let .Some(a)=vertices.lookup(transfer_vertex(t.a)) else {return .None}
+    let .Some(b)=vertices.lookup(transfer_vertex(t.b)) else {return .None}
+    let .Some(c)=vertices.lookup(transfer_vertex(t.c)) else {return .None}
+    if a==b || b==c || c==a {return .None}
+    if b<a && b<c {return .Some(FacetKey{a:b,b:c,c:a})}
+    if c<a && c<b {return .Some(FacetKey{a:c,b:a,c:b})}
+    .Some(FacetKey{a,b,c})
+}
+
+fn scan_paint_targets(mesh:Mesh,after:bool,vertices:Map<Key,u64>,wanted:Map<FacetKey,u64>,mut targets:Vec<PaintTarget>,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) fails {std.Malformed} {
+    for i in 0..mesh.faces.len() {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        let .Some(key)=transfer_facet(mesh.faces[i],vertices) else {continue}
+        let same=wanted.lookup(key)
+        let index=if same is .Some(n) {n} else {
+            let .Some(reverse)=wanted.lookup(FacetKey{a:key.a,b:key.c,c:key.b}) else {continue}
+            reverse
+        }
+        if after {
+            targets[index].matches+=1
+            if same.is_some() {targets[index].face=i+1}
+        } else {targets[index].prior+=1}
+    }
+}
+
+fn transferred_marks(marks:Vec<PaintMark>,numbers:Map<u64,u64>,mut summary:PaintTransfer) -> Vec<PaintMark> {
+    let kept=Vec.new<PaintMark>()
+    for mark in marks {
+        let face=numbers.lookup(mark.face) ?? 0
+        if face==0 {continue}
+        if face!=mark.face {summary.renumbered+=1}
+        kept.push(PaintMark{face,block:mark.block})
+    }
+    kept.sort_by {a,b=>a.face.cmp(b.face)}
+    move kept
+}
+
+fn manual_without_paint(item:Piece) -> bool {
+    if !item.support_manual {return false}
+    for mark in item.support_paint {if !mark.block {return false}}
+    true
+}
+
+fn transfer_paint(old:Mesh,next:Mesh,mut items:Vec<Piece>,active:u64,linked:bool,mut result:ReplacementFaces,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) fails {std.Malformed} {
+    let source=items[active].source
+    let faces=Set.new<u64>()
+    let selected=Vec.new<u64>()
+    let summary=PaintTransfer{}
+    for i in 0..items.len() {
+        let item=items[i]
+        if i!=active && (!linked || item.source!=source) {continue}
+        if !has_face_paint(item) {continue}
+        if !valid_face_paint(item,old) {fail std.Malformed{at:i}}
+        selected.push(i)
+        summary.objects+=1
+        if item.support_manual {summary.manual+=1}
+        if manual_without_paint(item) {summary.manual_without_enforcers+=1}
+        for mark in item.support_paint {let _=faces.insert(mark.face)}
+        for mark in item.seam_paint {let _=faces.insert(mark.face)}
+    }
+    result.paint=summary
+    if faces.is_empty() {return}
+    let vertices=Map.new<Key,u64>()
+    let wanted=Map.new<FacetKey,u64>()
+    let targets=Vec.new<PaintTarget>()
+    for number in faces.items_view() {
+        let t=old.faces[number-1]
+        for v in [t.a,t.b,t.c] {
+            let key=transfer_vertex(v)
+            if !vertices.contains(key) {vertices.insert(key,vertices.len())}
+        }
+        let .Some(key)=transfer_facet(t,vertices) else {fail std.Malformed{at:number}}
+        // A repeated or oppositely wound source face is ambiguous even
+        // when both occurrences have marks. Neither can be transferred.
+        let reverse=FacetKey{a:key.a,b:key.c,c:key.b}
+        if !wanted.contains(key) && !wanted.contains(reverse) {wanted.insert(key,targets.len())}
+        targets.push(PaintTarget{original:number})
+    }
+    scan_paint_targets(old,false,vertices,wanted,mut targets,signal)?
+    scan_paint_targets(next,true,vertices,wanted,mut targets,signal)?
+    let numbers=Map.new<u64,u64>()
+    for t in targets {
+        if t.prior==1 && t.matches==1 && t.face>0 {numbers.insert(t.original,t.face)}
+        else {result.unmatched.push(t.original)}
+    }
+    result.unmatched.sort()
+    for i in selected {
+        check_worker_cancel(signal)?
+        let support=transferred_marks(items[i].support_paint,numbers,mut summary)
+        let seams=transferred_marks(items[i].seam_paint,numbers,mut summary)
+        summary.support_kept+=support.len()
+        summary.seam_kept+=seams.len()
+        summary.support_lost+=items[i].support_paint.len()-support.len()
+        summary.seam_lost+=items[i].seam_paint.len()-seams.len()
+        let empty=manual_without_paint(items[i])
+        items[i].support_paint=move support
+        if !empty && manual_without_paint(items[i]) {summary.manual_without_enforcers+=1}
+        items[i].seam_paint=move seams
+        if !valid_face_paint(items[i],next) {fail std.Malformed{at:i}}
+    }
+    result.paint=summary
+}
+
+fn lost_marks(p:PaintTransfer) -> u64 {p.support_lost+p.seam_lost}
+fn can_apply_revision(r:ReplacementInfo) -> bool {
+    r.pending && (lost_marks(r.paint)==0 || r.drop_unmatched)
+}

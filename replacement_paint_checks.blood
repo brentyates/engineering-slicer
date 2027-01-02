@@ -1,0 +1,175 @@
+namespace engineering_slicer
+
+// Move the underside past the last wall and rotate its vertex order.
+// Optionally move the top plane, which changes the painted end wall.
+fn revised_ledge(raise_top:bool) -> str needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let raw=std.sys.Fs.read_text("examples/ledge.obj")?
+    let body=raw.replace("f 3 9 10\nf 10 4 3\n","").trim().clone()
+    if raise_top {body=body.replace(" 36\n"," 37\n")}
+    body.push("\nf 4 3 10\nf 9 10 3\n")
+    move body
+}
+
+fn paint_test_pair() -> Workbench needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Random} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let path="examples/ledge.obj"
+    let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--copies","2","--plate","supertack","--limit-flow","true","--limit-wipes","true","--support"])?)?
+    d.active=0
+    assert paint_support(mut d,"manual")? && paint_support(mut d,"enforce,13")?
+    assert paint_seam(mut d,"prefer,11")?
+    d.active=1
+    assert paint_support(mut d,"block,13")? && paint_seam(mut d,"avoid,15")?
+    Workbench{session_id:new_session_id()?,d:move d}
+}
+
+test "paint transfer reviews renumbered source faces on linked copies and commits a single reversible revision" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        let tmp=std.r#test.TempDir.with_prefix("review-paint")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"revision.obj")
+        std.sys.Fs.write_atomic(file,revised_ledge(false)?)?
+        let s=paint_test_pair()?
+        let initial=input_identity(s.d)
+        let depth=s.d.undo.len()
+        let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert queue_import(mut s,[file.clone()],"preview-replace-source",true)
+        assert finish_test_trial(mut s) && s.replacement.pending && s.replacement.candidate
+        let changes=s.replacement.paint
+        assert changes.objects==2 && changes.support_kept==4 && changes.seam_kept==4 && changes.manual==1
+        assert changes.renumbered==6 && lost_marks(changes)==0 && can_apply_revision(s.replacement)
+        assert s.d.undo.len()==depth && input_identity(s.d)==initial
+        assert !desktop_action(mut s,LiveAction{action:"apply-replacement"},true)?
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert s.d.undo.len()==depth+1 && !s.replacement.pending
+        let revised=input_identity(s.d)
+        assert revised!=initial
+        for i in 0..2u64 {
+            let item=s.d.board.items[i]
+            assert item.source==1 && item.support_manual==(i==0)
+            assert item.support_paint.len()==2 && item.seam_paint.len()==2
+            for j in 0..2u64 {
+                assert item.support_paint[j].face==19+j && item.support_paint[j].block==(i==1)
+                assert item.seam_paint[j].face==11+2*i+j && item.seam_paint[j].block==(i==1)
+            }
+        }
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(saved,.Some(save_plate(s.d)))?
+        let copy=decode_board("reopened.3mf",saved)?
+        assert copy.items[0].support_paint==s.d.board.items[0].support_paint && copy.items[1].seam_paint==s.d.board.items[1].seam_paint
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+        assert input_identity(s.d)==initial && std.bytes.eq(original,model_archive(s.d.board,s.d.plan,s.d.job)?)
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==revised
+        assert std.bytes.eq(saved,model_archive(s.d.board,s.d.plan,s.d.job)?)
+    }
+}
+
+test "paint transfer requires the local decision for a moved wall and preserves the other copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("review-unmatched")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"revision.obj")
+        std.sys.Fs.write_atomic(file,revised_ledge(true)?)?
+        let s=paint_test_pair()?
+        let initial=input_identity(s.d)
+        let depth=s.d.undo.len()
+        for width in [1120.0f32,1440.0f32] {
+            assert queue_import(mut s,[file.clone()],"preview-replace",true)
+            assert finish_test_trial(mut s) && s.replacement.pending && !s.replacement.candidate
+            let p=s.replacement.paint
+            assert p.objects==1 && p.support_kept==2 && p.seam_lost==2 && p.seam_kept==0
+            assert s.replacement.paint_view=="seam" && !can_apply_revision(s.replacement)
+            assert !desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+            assert !desktop_action(mut s,LiveAction{action:"replacement-drop"},true)?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(910,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let root=ui.Id.root().child("root")
+            let apply=root.child("navigation").child("nav-apply-replacement-")
+            assert scene.rect_of(apply).is_none()
+            let panel=root.child("work").child("replacement-details")
+            let .Some(drop)=scene.rect_of(panel.child("-replacement-drop-")) else {assert false;return}
+            assert drop.x+drop.w<325.0 && drop.y+drop.h<680.0
+            let frame=desktop_frame(s,true)
+            assert frame.width==720
+            scene.input(mut s,.Down{x:drop.x+4.0,y:drop.y+4.0})
+            scene.input(mut s,.Up{x:drop.x+4.0,y:drop.y+4.0})
+            assert s.events.len()==1 && s.events[0].action=="replacement-drop"
+            window_command(mut s,s.events[0].clone())
+            s.events.clear()
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert can_apply_revision(s.replacement) && scene.rect_of(apply).is_some()
+            assert input_identity(s.d)==initial && depth==s.d.undo.len()
+            if width==1120.0 {
+                assert desktop_action(mut s,LiveAction{action:"cancel-replacement"},false)?
+                assert input_identity(s.d)==initial && depth==s.d.undo.len()
+            }
+        }
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert s.d.undo.len()==depth+1 && s.d.board.items[1].seam_paint.is_empty()
+        assert s.d.board.items[1].support_paint[0].face==19 && s.d.board.items[1].support_paint[0].block
+        assert s.d.board.items[0].support_paint[0].face==13 && s.d.board.items[0].seam_paint.len()==2
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==initial
+    }
+}
+
+test "paint transfer distinguishes reversed duplicates and submicron changes from exact source matches" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=paint_test_pair()?
+        let old=s.d.board.assets[0]
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let displaced=old.clone()
+        displaced.faces[12].a.x+=0.01
+        displaced.faces[13].a.x+=0.01
+        let manual=s.d.board.items.clone()
+        let missing=ReplacementFaces{}
+        transfer_paint(old,displaced,mut manual,0,true,mut missing,signal)?
+        assert missing.paint.manual_without_enforcers==1 && missing.paint.support_lost==4
+        assert manual_without_paint(manual[0]) && !manual_without_paint(manual[1])
+        for change in ["reverse","extra","tiny","ambiguous","same"] {
+            let before=old.clone()
+            let after=old.clone()
+            let t=old.faces[12]
+            if change=="reverse" {after.faces[12]=Tri{a:t.a,b:t.c,c:t.b}}
+            if change=="extra" {after.faces.push(t)}
+            if change=="tiny" {after.faces[12].a.x+=1e-9}
+            if change=="ambiguous" {before.faces.push(t)}
+            let items=s.d.board.items.clone()
+            let f=ReplacementFaces{}
+            transfer_paint(before,after,mut items,0,true,mut f,signal)?
+            if change=="same" {assert f.paint.support_kept==4 && f.unmatched.is_empty()}
+            else {
+                assert f.paint.support_lost==2 && f.paint.support_kept==2 && f.unmatched==[13u64]
+                assert items[0].support_paint[0].face==14 && items[1].support_paint[0].face==14
+            }
+        }
+    }
+}
+
+test "paint transfer preserves emitted X1C instructions on a pure face reorder with manual supports and a seam" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("paint-program")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"revision.obj")
+        std.sys.Fs.write_atomic(file,revised_ledge(false)?)?
+        let path="examples/ledge.obj"
+        let s=Workbench{session_id:new_session_id()?,d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--support","--plate","supertack","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert paint_support(mut s.d,"manual")? && paint_support(mut s.d,"enforce,13")?
+        assert paint_seam(mut s.d,"prefer,11")?
+        let scripts=x1c_scripts()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let original=checked_plate(preview_archive(s.d,scripts)?)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert queue_import(mut s,[file.clone()],"preview-replace",false)
+        assert finish_test_trial(mut s) && s.replacement.pending && s.replacement.paint.renumbered==2
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let revised=checked_plate(preview_archive(s.d,scripts)?)?
+        assert std.bytes.eq(revised,original)
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        assert s.d.project_check.passed && s.d.project_check.exact && s.d.project_check.program_sha256==hex_digest(std.crypto.sha256(original))
+    }
+}
