@@ -1583,3 +1583,22 @@ done
 These fresh process measurements include decoding, checking, correction, file write and readback. Resolution was 0.01 s. All five output files per part were byte identical and the restored geometry digest and spatial report matched the intact model. A [new file](winding_copy.blood) contains geometry only. The measurements exclude UI response time and do not qualify crash durability or physical fit.
 
 All 42 saved project reviews matched Build 328 after excluding elapsed time, including one hold and 2,098,530 deposits. Nine benchmark runs per leg in order 328, 329, 329, 328 gave mixed plate medians of 31.205 and 31.312 ms and paired plate medians of 139.604 and 139.998 ms. All 72 program and archive checks matched. No physical window or printer tests ran.
+
+## Build 330 · Saved motion preview
+
+The [motion reader](prediction.blood) can now retain a byte offset, modal state and cumulative deposit count at each layer boundary. Device keeps the decompressed, verified program in its read-only file session. A seek runs the same reader over the selected interval. Only one layer of individual motions is retained. This avoids a second whole-job drawing model at the cost of decoding each newly selected layer. The native canvas draws a top view with illustrative widths. Layer changes render on the UI thread and interactive latency on dense layers remains unmeasured. There is a 250,000-motion ceiling per preview layer.
+
+Use a checked single-spool archive and the same installed templates as the export. For a layer-by-layer comparison, repeat this invocation with N from one through the reported layer count.
+
+```sh
+N=2
+build/engineering-slicer inspect saved.gcode.3mf --handoff true --archive-layer "$N" --archive-move 1 --event-layer "$N"
+```
+
+Compare `archive_preview.counts` with `motion_events.counts` and add the deposit count to the non-deposit total. On a paired plate with 98 layers, all 73,342 motions including 47,581 deposits were accounted for. Each layer started with a non-deposit. Its kind, feed and both endpoints matched on every layer. Those checks share a parser. [Case 83](validation/everyday218/saved_paths.blood) separately pins a literal coupon command, feature and position. [A synthetic arc test](archive_preview_checks.blood) checks inherited feed, XY, wipe classification, arc pixels, cursor clipping and shutdown exclusion.
+
+With N=98, omit the event page and prefix the command with `/usr/bin/time -l`. Five fresh processes took 0.03 to 0.04 s each at 0.01 s resolution and used at most 24,870,912 bytes of peak resident memory. Output was byte identical. These figures include archive verification and exclude window rendering.
+
+All 1,778 native tests passed. The [headless Device test](device_file_checks.blood) exercised both sliders and returned to the same receipt and history at 1120 and 1440 points. All 83 acceptance cases passed headlessly on the development executable and the detached ad hoc signed bundle. The offline validator passed 25 tests and all 31 kit checks. CLI-only ran 55 cases with 28 skips. Missing profiles yielded 83 unavailable cases. A damaged rail fixture caused six expected failures, each without a saved digest.
+
+All 42 saved project reviews matched Build 329 apart from elapsed time, including one held review and 2,098,530 deposits. Nine benchmark runs per leg in order 329, 330, 330, 329 gave mixed plate medians of 31.679 and 31.538 ms and paired plate medians of 141.062 and 140.626 ms. All 72 program and archive checks matched. These small differences do not establish a speedup. No visible window or printer tests ran.

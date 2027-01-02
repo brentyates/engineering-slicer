@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+struct ArchiveView {
+    code:Vec<u8>=[],marks:Vec<ArchiveMark>=[],paths:SavedLayer=SavedLayer{}
+    layer:u64=0,selected:u64=0,open:bool=false,travel:bool=false,closeup:bool=false
+    dragging:u64=0,wheel:LayerWheel=LayerWheel{}
+}
+
+fn select_saved_layer(mut p:ArchiveView,n:u64) needs {std.sys.Stdio} {
+    if n==0 || n>=p.marks.len() || n==p.layer {return}
+    p.layer=n
+    p.selected=0
+    p.closeup=false
+    p.paths=saved_layer(p.code,p.marks,n) ?? SavedLayer{}
+}
+
+fn saved_command_action(mut p:ArchiveView,a:LiveAction) needs {std.sys.Stdio} {
+    if p.marks.len()<2 {return}
+    let op=a.action
+    if op=="guide-paths" {p.open=true;return}
+    if !p.open {return}
+    let n=std.num.parse_u64(a.value) ?? 1
+    let total=p.paths.moves.len()
+    let end=if p.selected==0 {total} else {p.selected}
+    match op {
+        "guide-back"=>{p.open=false;p.dragging=0;p.wheel=LayerWheel{}}
+        "guide-travel"=>{p.travel= !p.travel}
+        "guide-zoom"=>{if p.selected>0 {p.closeup= !p.closeup}}
+        "guide-all"=>{p.selected=0;p.closeup=false}
+        "guide-layer"=>select_saved_layer(mut p,n)
+        "guide-up"=>select_saved_layer(mut p,std.num.min(p.marks.len()-1,p.layer+std.num.min(n,p.marks.len())))
+        "guide-down"=>select_saved_layer(mut p,p.layer-std.num.min(p.layer-1,n))
+        "guide-move"=>{if n>0 && n<=total {p.selected=n}}
+        "guide-left"=>{if end>0 {p.selected=end-std.num.min(end-1,n)}}
+        "guide-right"=>{p.selected=std.num.min(total,p.selected+std.num.min(n,total))}
+        _=>{}
+    }
+}
+
+fn saved_scrub(mut s:Workbench,e:ui.InputEvent,horizontal:bool) {
+    let id=if horizontal {2u64} else {1u64}
+    let count=if horizontal {s.guide.file.preview.paths.moves.len()} else {s.guide.file.preview.marks.len()-1}
+    if count==0 {return}
+    match e.kind {
+        .Cancel | .Up{..}=>{s.guide.file.preview.dragging=0;return}
+        .Down{..}=>{s.guide.file.preview.dragging=id}
+        .Wheel{dy,precise,..}=>{
+            let step=wheel_steps(mut s.guide.file.preview.wheel,e.time_ns,e.x,e.y,dy,precise,horizontal,false)
+            if step==0 {return}
+            let op=if horizontal {if step>0 {"guide-right"} else {"guide-left"}} else if step>0 {"guide-up"} else {"guide-down"}
+            s.events.push(LiveAction{action:move op,value:"${step.abs()}"})
+            return
+        }
+        .Move=>{}
+        _=>{return}
+    }
+    if s.guide.file.preview.dragging!=id {return}
+    let fraction=if horizontal {(e.x-6.0)/(e.rect.w-12.0).max(1.0)} else {1.0-(e.y-LAYER_GRIP*0.5)/(e.rect.h-LAYER_GRIP).max(1.0)}
+    let n=slider_position(fraction,count)
+    s.events.push(LiveAction{action:if horizontal {"guide-move"} else {"guide-layer"},value:"$n"})
+}
+
+// Fit to the complete layer so scrubbing never shifts the view. Event
+// drawing applies the editor's +2 mm Y offset. Cancel it for machine XY.
+fn saved_camera(p:ArchiveView) -> Viewport {
+    let cam=Viewport{cx:512.0,cy:384.0,half:0.0,scale:1.0,c:1.0,s:0.0,st:1.0,ct:0.0}
+    let lo=XY{x:256.0,y:256.0}
+    let hi=XY{x:0.0,y:0.0}
+    for item in p.paths.moves {
+        let e=item.event
+        if e.kind!=0 {continue}
+        let a=XY{x:e.a.x.to_f64(),y:e.a.y.to_f64()}
+        let b=XY{x:e.b.x.to_f64(),y:e.b.y.to_f64()}
+        lo.x=lo.x.min(a.x).min(b.x)
+        lo.y=lo.y.min(a.y).min(b.y)
+        hi.x=hi.x.max(a.x).max(b.x)
+        hi.y=hi.y.max(a.y).max(b.y)
+        if event_bend(cam,e) is .Some(bend) {
+            for j in 1..16 {
+                let q=arc_point(a,bend,j.to_f64()/16.0)
+                lo.x=lo.x.min(q.x);lo.y=lo.y.min(q.y)
+                hi.x=hi.x.max(q.x);hi.y=hi.y.max(q.y)
+            }
+        }
+    }
+    let x=(hi.x+lo.x)*0.5
+    let y=(hi.y+lo.y)*0.5
+    if p.paths.counts.deposits>0 {cam.scale=(940.0/(hi.x-lo.x+2.0)).min(690.0/(hi.y-lo.y+2.0)).min(80.0)}
+    if p.closeup && p.selected>0 {
+        let e=p.paths.moves[p.selected-1].event
+        if e.known {x=e.b.x.to_f64();y=e.b.y.to_f64();cam.scale=(cam.scale*4.0).min(160.0)}
+    }
+    cam.cx-=x*cam.scale
+    cam.cy+=(y+2.0)*cam.scale
+    cam
+}
+
+fn saved_canvas(p:ArchiveView) -> Canvas {
+    let c=Canvas{width:1024,height:768,pixels:Vec.filled<u32>(786432,0x30383d),depth:[]}
+    let cam=saved_camera(p)
+    let paths=p.paths
+    let end=if p.selected==0 {paths.moves.len()} else {p.selected}
+    let width=(0.38*cam.scale).clamp(2.0,15.0)
+    for i in 0..end {
+        let m=paths.moves[i]
+        let e=m.event
+        if !e.known {continue}
+        let selected=i+1==p.selected
+        if e.kind!=0 {
+            if p.travel || selected {draw_event(mut c,cam,e,selected)}
+        } else {
+            let color=feature_time_color(paths.roles[m.feature].feature)
+            event_path(mut c,cam,e,width,color)
+            if selected {
+                event_path(mut c,cam,e,3.0,0xffffff)
+                let q=event_endpoint(cam,e.b)
+                stroke(mut c,q,q,24.0,0x101a21)
+                stroke(mut c,q,q,17.0,0xffe476)
+                stroke(mut c,q,q,7.0,0x101a21)
+            }
+        }
+    }
+    move c
+}

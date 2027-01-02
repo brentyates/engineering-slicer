@@ -1,0 +1,75 @@
+namespace engineering_slicer
+
+// The final mark is the machine-end boundary. Keep modal state per layer,
+// then decode only the selected interval with the same motion reader used
+// by inspect. Machine preparation never establishes a known model start.
+struct ArchiveMark {
+    offset:u64,deposits:u64,point:TravelVector,e:f64,feed:f32,feature:u64
+    relative:bool,relative_e:bool,wiping:bool,model_x:bool,model_y:bool
+}
+struct SavedMove {offset:u64,label:u64,feature:u64,event:ProgramEvent}
+struct SavedLayer {
+    number:u64=0,z:f64=0.0,counts:EventCounts=EventCounts{}
+    moves:Vec<SavedMove>=[],roles:Vec<FeatureTime>=[]
+}
+
+fn archive_mark(p:Planner,offset:u64,deposits:u64) -> ArchiveMark {
+    ArchiveMark{offset,deposits,point:p.point,e:p.e,feed:p.program_feed,feature:p.feature,
+        relative:p.relative,relative_e:p.relative_e,wiping:p.wiping,model_x:p.model_x,model_y:p.model_y}
+}
+
+fn archive_index_ok(t:Schedule,r:Evidence) -> bool {
+    r.handoff.checked && r.layers>0 && t.marks.len()==r.layers+1 &&
+        t.event_counts.deposits==r.x1c_audit.motion.deposited_moves && t.marks[r.layers].deposits==t.event_counts.deposits
+}
+
+fn saved_layer(src:[u8],marks:Vec<ArchiveMark>,n:u64) -> SavedLayer needs {std.sys.Stdio} fails {std.Malformed} {
+    if n==0 || n>=marks.len() {reject("Layer outside the saved program.")?}
+    let first=marks[n-1]
+    let limit=marks[n].offset
+    let pos=first.offset
+    if pos>=limit || limit>src.len() {reject("Missing layer boundary.")?}
+    let p=Planner{point:first.point,e:first.e,feed:first.feed/60.0,program_feed:first.feed,feature:first.feature,
+        relative:first.relative,relative_e:first.relative_e,wiping:first.wiping,model_x:first.model_x,model_y:first.model_y}
+    let out=Schedule{record_layer:true,progress:false,clock:feature_clock(),elapsed:[0.0]}
+    while pos<limit {
+        let stop=std.num.min(limit,std.bytes.find(src,pos,limit,"\n"))
+        schedule_line(mut p,mut out,src[pos..stop],pos)
+        if out.paths.moves.len()>250000 {reject("This layer exceeds the saved preview limit.")?}
+        pos=stop+1
+    }
+    if p.layer!=1 || first.deposits+out.event_counts.deposits!=marks[n].deposits || out.paths.moves.is_empty() {
+        reject("Layer motion does not match the saved index.")?
+    }
+    out.paths.number=n
+    out.paths.counts=out.event_counts
+    out.paths.roles=move out.clock
+    move out.paths
+}
+
+@derive(std.Json)
+struct ArchiveDetail {
+    layer:u64,z_mm:f64,counts:EventCounts,total:u64,selected:u64
+    motion:Option<EventDetail>=.None,line:str="",feature:str="",label_id:u64=0
+}
+
+fn saved_command(src:[u8],item:SavedMove) -> str {
+    let pos=item.offset
+    let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+    let stop=std.num.min(end,std.bytes.find(src,pos,end,";"))
+    (std.text.from_utf8_slice(src[pos..stop]) ?? "").trim().clone()
+}
+
+fn archive_detail(src:[u8],paths:SavedLayer,n:u64) -> ArchiveDetail needs {std.sys.Stdio} fails {std.Malformed} {
+    if n>paths.moves.len() {reject("Move outside the saved layer.")?}
+    let d=ArchiveDetail{layer:paths.number,z_mm:event_coord(paths.z.to_f32()),counts:paths.counts,total:paths.moves.len(),selected:n}
+    if n>0 {
+        let item=paths.moves[n-1]
+        let e=event_detail(item.event,n)
+        if item.event.kind==0 {e.kind="deposit";d.feature=paths.roles[item.feature].feature.clone()}
+        d.motion=.Some(move e)
+        d.line=saved_command(src,item)
+        d.label_id=item.label
+    }
+    move d
+}

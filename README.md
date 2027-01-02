@@ -67,6 +67,12 @@ Open **Device** to see the active plate and its next action. **Slice plate** ope
 
 **Device → Inspect a saved file** works even after restarting the app. Choose an Engineering Slicer `.gcode.3mf`. The file opens for read-only inspection in the background. The panel shows its embedded small thumbnail, printer model, nozzle, plate, material, object count, support use, layers, estimated time, mass and digest prefixes. You can inspect a file without opening its source project.
 
+Choose **Preview paths** to see the model moves from the verified G-code. The right slider and ↑ ↓ select a layer. The bottom slider and ← → step through individual motions in file order. **All** shows the whole layer. **Travel and retractions** adds travel, lift, wipe, retract and prime marks. Select a move to read its command along the bottom, then use **Zoom to endpoint** for a closer look. Esc returns to Device.
+
+This is a single-layer top view with illustrative stroke widths. It omits startup and shutdown. Moves with an unknown starting position appear in the readout only. The viewer keeps the opened bytes until you clear or close the file. Reopen it to check a newer disk copy. A layer over 250,000 motions is unavailable for preview.
+
+For the same readout from the CLI, run `engineering-slicer inspect saved.gcode.3mf --handoff true --archive-layer 2 --archive-move 11`. Omit the move for a layer summary. Both numbers start at one. Count every motion including wipes and stationary primes. The separate `--event-layer` list excludes deposits.
+
 With a checked plate open, the panel compares the file with the current review. Read the result carefully. Two files can share a picture but use different toolpaths. An exact archive match also requires the current saved export receipt. Clear the file or close the guide to dismiss it. No file inspection can approve a held project.
 
 After saving, return to **Device → Verify copy** to compare a transferred file, including one on a mounted microSD card, with that verified export. This checks the SHA-256 of the entire archive while the matching review remains current. A changed archive can contain the same instructions. Check the source and copy again if it differs.

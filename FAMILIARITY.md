@@ -4,14 +4,14 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 329 coverage
+## Build 330 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
 | Feature guide (⌘F) | Find settings and tools by location or availability. Search “support” to compare enabled settings, limited painting and missing tree supports. | The guide describes common desktop tasks and available process fields | Full Studio inventory and profile translation |
-| Device | Current plate, Slice, Check, Export, embedded thumbnail, read-only inspection of a saved file, program comparison and whole-file verification of a local copy | Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
+| Device | Current plate, Slice, Check, Export, embedded thumbnail, [saved-file preview](archive_panel.blood) with a layer rail, move slider, line types, motion overlays and command readout, program comparison and whole-file verification of a local copy | Single-layer top view for our checked single-spool files. Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |
 | Prepare and file controls | [New and empty bed](README.md#start-with-an-empty-plate), background Open, [Recent and Paste from Finder](README.md#open-recent-files-and-paste-from-finder), Add and Replace, Cancel import, Save As, overwrite, dirty close prompt, undo, redo and local recovery | Studio project, whole plate or item, one material per plate, bounded recovery history | Finder double-click, drag and drop, empty tabs in saved workspaces |
 | Process → Objects → [Check mesh](README.md#check-an-object-on-the-plate) | Right-click or use the button next to Split. Review crossing pairs, cavity depth and signed volumes. [Fix winding](README.md#fix-reversed-faces) on one object and undo it. | One loaded resource at a time, before placement. Bounded checks on closed surfaces. | Fill holes, resolve overlaps and check separate placed objects together |
 | Import footer → [Mesh issues](README.md#inspect-a-rejected-mesh) | Failed Open, Add or Replace can identify open edges, winding conflicts and nonmanifold features. Step through examples, switch views and save a corrected STL for eligible winding errors. | STL and OBJ after decoding, with sampled context on larger meshes | Reapply a batch automatically after fixing one file |
@@ -122,7 +122,7 @@ Native tests used simulated Mac file dialogs with real temporary files and headl
 ## Build 286 walkthrough
 
 1. Use Device to slice and check a single-spool X1C plate. Review the embedded preview and the printer details above the export action.
-2. Save a checked file, then choose **Device → Inspect a saved file**. Select that archive again. Look for an exact match and compare the two small images. Use the same control after reopening to inspect a previous job without replacing your current one.
+2. Save a checked file, then choose **Device → Inspect a saved file**. Select that archive again. Look for an exact match and compare the two small images. Use the same control after reopening to inspect a previous job without replacing your current one. Open Preview paths, move the right slider and step through the file on the bottom slider. Esc should return to Device.
 3. Change a setting, reslice and check again. Select the prior archive. Different G-code should be visible even if the images look identical. Close Device to return to the same plate and history.
 
 The [native tests](device_file_checks.blood) used a real temporary file, a simulated Mac file chooser and light headless scenes 1120 and 1440 points wide. They check which command a click sends, both image positions, file comparisons and the effect of dismissing a pending read. Physical card, printer and Bambu Connect checks remain open.

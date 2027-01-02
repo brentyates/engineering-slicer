@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 329
+## Evidence at Build 330
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Device → Preview paths](archive_view.blood) reads verified single-spool files without their source. [Case 83](validation/everyday218/saved_paths.blood) compares a saved motion through CLI and MCP. [Headless input checks](device_file_checks.blood) exercise the native sliders and preserve the working plate. | Stacked and 3D views of saved files, reproducible source and profile records, and physical acceptance. |
 | [Fix winding](README.md#fix-reversed-faces) reverses inconsistent triangles or shells. [Cases 81 and 82](validation/everyday218/winding.blood) verify copies, a live edit, stale rejection, undo, redo, three holes and the intact print program. | Check more damaged CAD exports, overlapping facets, performance on large files and independent feature dimensions. |
 | [Check mesh](README.md#check-an-object-on-the-plate) works on the selected resource. [Case 80](validation/everyday218/surfaces.blood) compares a crossing, a cavity and reversed winding through CLI and MCP. The [live job](validation/everyday218/imports.blood) preserves checked output. | Robust coplanar and adjacent face overlap tests, whole-plate checks, repairs beyond winding and verification on complex damaged CAD exports. |
 | [Mesh issues](README.md#inspect-a-rejected-mesh) highlights source triangles on failed imports. [Case 79](validation/everyday218/diagnose.blood) compares the CLI and MCP on open and closed surfaces. [Headless tests](mesh_diagnosis_checks.blood) cover batch rollback, replacement, stale jobs and the native controls. | Malformed files can still fail before diagnostics. Missing facets and self-intersections still need external repair. |
@@ -201,7 +202,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **C11** Merge all findings into one queue with severity, source, part, feature, layer, move, measured value and limit. Jump from each finding to its geometry. Keep unknown, warning and blocked states distinct. Old results must remain visibly historical. [Build 276](README.md#inspect-a-project-check) locates support starts above the bed.
 - [ ] **C12** Compare a baseline and a proposed change at the same world location and Z. Show time, mass, support, purge, first differing path, opening and contact deltas. Refuse misleading overlays when placements differ.
 - [ ] **C13** Break estimates down by plate, part, feature, startup, purge and finish. Track estimation error against measured jobs and expose the assumptions used for cost. [Build 293](plate_usage.blood) reconciles labeled single-spool estimates. The calculator accepts a per-kg material price.
-- [ ] **C14** Open a sliced archive independently of its editable source. Inspect what was actually saved. Recover a reproducible review record with project, profile, warnings, G-code identity and verification result.
+- [ ] **C14** Build 330 opens a checked single-spool archive independently and displays its actual layer motions. Recover a reproducible review record with project, profile, warnings, G-code identity and verification result.
 
 ## D · Native shared control for people and agents
 

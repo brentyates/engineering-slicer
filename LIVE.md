@@ -22,6 +22,8 @@ When `state.feature_guide` is true, status and inspect remain available. Wait fo
 
 The active project's `handoff` record in live inspect shows the archive identity and hashes checked during project replay. An open Device file is local to the person using the window. Its path, name and pixels are excluded from live inspection. To check an archive independently, call offline MCP `inspect` with `{"model":"plate.gcode.3mf","handoff":true}` under the authorized root. Read `handoff.checked` and `x1c_audit.program_sha256`. This operation does not confer an export approval.
 
+For the same data as **Device → Preview paths**, include `"archive_layer":2` and optionally `"archive_move":11` in that offline request. Read `archive_preview` for layer Z, counts, total motions, selected move, G-code line, label ID and deposition feature. Moves include travel, retract, wipe, prime, lift and deposit in file order. Layers and moves start at one. Only use endpoints for drawing when `motion.known` is true. The offline call reads the named file afresh. Compare the program hash before stepping between requests. It does not steer the open window.
+
 ## Respect an open object menu
 
 Status reports `context_menu` as `object`, `selection`, `plate` or an empty string. Right-clicking another part can change the selection. While a menu is open, only status and inspection are available to live clients. Read the current target, revision and selected parts again after it closes.
