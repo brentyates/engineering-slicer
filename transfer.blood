@@ -5,9 +5,14 @@ namespace engineering_slicer
 @derive(std.Json)
 struct PlateLink {source:u64,departure:u64,dest:u64,arrival:u64}
 
+// Only the explicit word "new" names a future tab. Numeric destinations
+// must resolve to a tab the caller already inspected.
+const NEW_TAB:u64=PLATE_LIMIT+1
+
 fn parse_transfer(value:str) -> (u64,Vec<u64>) fails {std.Malformed} {
     let pair=value.split(":")
     if pair.len()!=2 || pair[1]=="all" {fail std.Malformed{at:0}}
+    if pair[0]=="new" {return (NEW_TAB,parse_group(pair[1],64)?)}
     let n=std.num.parse_u64(pair[0]) ?? 0
     if n==0 || n>PLATE_LIMIT || pair[0]!="$n" {fail std.Malformed{at:0}}
     (n,parse_group(pair[1],64)?)
@@ -38,16 +43,33 @@ fn after_transfer(mut d:Desk,label:str) {
 fn transfer_action(mut s:Workbench,a:LiveAction,ai:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
     if s.d.preview || cut_preview_visible(s.d) || !can_store_plate(s.d) {return false}
     let (n,ids)=parse_transfer(a.value) catch {_=>{return false}}
-    if n>plate_count(s) || n==current_plate(s) || ids!=selected_parts(s) {return false}
+    if (n!=NEW_TAB && n>plate_count(s)) || n==current_plate(s) || ids!=selected_parts(s) {return false}
     transfer_parts(mut s,n,ids,a.action=="plate-move",ai)?
 }
 
 fn transfer_parts(mut s:Workbench,n:u64,ids:Vec<u64>,cut:bool,ai:bool) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
-    let dest=plate_key(s,n)
-    let slot=parked_index(s,dest)
-    if slot==std.u64.MAX || !can_store_plate(s.plates.parked[slot].d) {return false}
-    let plan=stage_transfer(s.d,s.plates.parked[slot].d,ids,cut) catch {_=>{return false}}
-    if cut && (plan.outgoing.is_none() || plan.departure.is_none()) {return false}
+    if n==NEW_TAB {
+        if !blank_tab_allowed(s) {return false}
+        let fresh=blank_from(s.d)
+        let plan=stage_transfer(s.d,fresh,ids,cut) catch {_=>{return false}}
+        let id=append_plate_row(mut s)
+        if id==0 {return false}
+        let number=plate_count(s)
+        commit_transfer(mut s,ParkedPlate{id,d:move fresh},move plan,number,ids,cut,ai)
+    } else {
+        let slot=parked_index(s,plate_key(s,n))
+        if slot==std.u64.MAX {return false}
+        let plan=stage_transfer(s.d,s.plates.parked[slot].d,ids,cut) catch {_=>{return false}}
+        let next=s.plates.parked.remove(slot) ?? {return false}
+        commit_transfer(mut s,move next,move plan,n,ids,cut,ai)
+    }
+    true
+}
+
+// Both layouts have passed. Publish the departure, arrival and paired
+// history edge together, including when the arrival is the first model.
+fn commit_transfer(mut s:Workbench,move next:ParkedPlate,move plan:TransferPlan,n:u64,ids:Vec<u64>,cut:bool,ai:bool) {
+    let dest=next.id
     let from=current_plate(s)
     let source=plate_key(s,from)
     let verb=if cut {"Moved"} else {"Copied"}
@@ -57,9 +79,6 @@ fn transfer_parts(mut s:Workbench,n:u64,ids:Vec<u64>,cut:bool,ai:bool) -> bool n
     let detail="$verb $count $noun from plate $from to $n"
     let label="$actor / $detail"
     let TransferPlan{incoming,arrival,assets,outgoing,departure}=move plan
-    // All fallible layout work is complete. Reuse the window's single
-    // selection switch and leave every unrelated desk and preview intact.
-    let next=s.plates.parked.remove(slot) ?? {return false}
     let first=next.d.board.items.len()+1
     for mesh in move assets {next.d.board.assets.push(move mesh)}
     publish_change(mut next.d,move incoming,move arrival,detail,true)
@@ -85,5 +104,4 @@ fn transfer_parts(mut s:Workbench,n:u64,ids:Vec<u64>,cut:bool,ai:bool) -> bool n
     s.dirty=true
     s.notice="$verb $count $noun to plate $n"
     record(mut s,ai,detail)
-    true
 }

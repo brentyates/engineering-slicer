@@ -46,7 +46,7 @@ In **Preview**, open the **Color scheme** selector in **Slicing Result**. The le
 
 Launching the app or running `build/engineering-slicer studio` starts with an empty X1 Carbon plate, a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. **New** (⌘N) starts over in the same window. For unsaved work, choose [Save & start new](#save-before-switching-projects), discard the changes across all plates or cancel. **Open sample** adds the bundled coupon.
 
-Choose **Add models** to bring in your first meshes together. You can set the process before importing. Blank settings are temporary until you add geometry. **Open** loads a document, including its saved settings where available. Preview, slicing, checking and project saves require geometry. In a single-plate session **Undo** can return to the empty bed and **Redo** restores the batch. A new workspace and crash recovery retain only steps with models.
+Choose **Add models** to bring in your first meshes together. You can set the process before importing. On a standalone plate, settings are temporary until you add geometry or start a workspace. **Open** loads a document, including its saved settings where available. Preview, slicing, checking and standalone 3MF saves require geometry. In a single-plate session **Undo** can return to the empty bed and **Redo** restores the batch. To save empty tabs and their history, choose [Plates → + Empty plate](#work-with-several-plates).
 
 ## Review STL and OBJ units
 
@@ -546,7 +546,9 @@ One private file under `~/Library/Application Support/Engineering Slicer/Recover
 
 ## Work with several plates
 
-Open a model, then choose **Plates** in the top bar. **Duplicate plate** starts an independent copy with the same parts and settings and a fresh history. **+ Add plate…** opens a model or project in a new tab. For a Studio file, choose a plate or item each time. Use **+ Add** in Prepare to put more parts on the current plate.
+Choose **Plates** in the top bar. **+ Empty plate** (**+ Empty** in compact windows) adds a blank tab with a copy of the active process. Try starting with an empty bed, setting the walls and layer height and adding two tabs for later. Name each tab and save the workspace. Use **Add models…** to fill a reserved tab. Undoing that import returns to the blank bed. Redo brings the models back.
+
+On a populated tab, **Duplicate plate** starts an independent copy with the same parts and settings and a fresh history. **+ Add plate…** opens a model or project in a new tab. For a Studio file, choose a plate or item each time. Use **+ Add** in Prepare to put more parts on the current plate.
 
 Click a tab to return to its camera, layer, settings and undo history. A star marks changes and a check mark means the offline check passed. Review any warnings on that plate. Choose **Rename**, **Move left** or **Move right** to organize the tabs. **Undo plate change** reverses the latest unsaved list change. You can undo adding a plate only while its edit history is untouched.
 
@@ -581,11 +583,11 @@ Use **Restore plate** to bring back the tab at its original position with its se
 
 Saved and recovered workspaces contain only the remaining plates. If a move involved a deleted tab, restore that tab to undo the move. Saving drops the paired undo steps that would require a missing plate and any earlier history you could reach only through those steps. Later independent edits remain available. A separate 3MF copy leaves the workspace undo history intact.
 
-A single remaining tab keeps its name and edit history in an `.esplates` file. This one-tab format requires Build 307 or later. Use **Save plate as 3MF…** for a standalone copy. Multi-plate files retain their existing format.
+A single remaining tab keeps its name and edit history in an `.esplates` file. One-tab files without empty steps require Build 307 or later. A workspace with any empty tab or empty history step requires Build 370 or later. Use **Save plate as 3MF…** for a standalone copy of a populated tab.
 
 ### Slice and review a workspace
 
-Open two or more plates. Choose **Slice all** beside **Slice plate**. The top strip shows the current tab, operation and elapsed time. **Cancel all** keeps the previous previews. The app checks one plate at a time and replaces the results together. A rerun can reuse a checked preview that still matches its input. An edit to one plate leaves the other plates available.
+Open two or more plates. Choose **Slice all** beside **Slice plate** or **Add models…**. Empty tabs are skipped and labeled **Empty** in Results. If only tabs 1 and 3 have models, the job checks 1 and 3 even while tab 2 is selected. The top strip shows the current tab, operation and elapsed time. **Cancel all** keeps the previous previews. The app checks one plate at a time and replaces the results together. A rerun can reuse a checked preview that still matches its input. An edit to one plate leaves the other plates available.
 
 **To slice only some plates**, open **Plates → Results**. Click **+** below each name to mark it. A checkmark means the plate is included. Use the arrows to browse more plates without switching the active one. Choose **Slice selected** to check the marked plates in tab order. The other tabs keep their current previews and history. **Clear** removes the marks and restores whole-workspace totals. The selection follows plate reordering and stays local to this open workspace.
 
@@ -598,11 +600,13 @@ build/engineering-slicer check-workspace Project.esplates
 build/engineering-slicer check-workspace Project.esplates --plates 1,3
 ```
 
-The report includes the workspace digest, plate settings for the build surface, individual program digests, review findings and combined estimates. A completed report with a failed check returns exit 1 and MCP marks the result as an error. Read the full report even then. `passed` requires every requested plate to pass exact replay. `--plates` takes distinct one-based tab numbers. The report keeps the original numbers, lists `requested_plates` and counts all tabs in `workspace_count`. For a subset, `whole_workspace` and `all_export_available` are false. Use `requested_export_available` to check eligibility for that subset. Review `needs_review`, `all_export_available` and `estimates_complete` separately. This command writes no files and cannot approve a physical print.
+With no filter, the command checks every populated tab and lists skipped positions in `empty_plates`. Naming an empty tab explicitly or checking an entirely empty workspace fails. A skipped tab prevents whole-workspace export eligibility. The report includes the workspace digest, plate settings for the build surface, individual program digests, review findings and combined estimates. A completed report with a failed check returns exit 1 and MCP marks the result as an error. Read the full report even then. `passed` requires every requested plate to pass exact replay. `--plates` takes distinct one-based tab numbers. The report keeps the original numbers, lists `requested_plates` and counts all tabs in `workspace_count`. For a subset, `whole_workspace` and `all_export_available` are false. Use `requested_export_available` to check eligibility for that subset. Review `needs_review`, `all_export_available` and `estimates_complete` separately. This command writes no files and cannot approve a physical print.
 
 ### Transfer parts between plates
 
 In **Prepare**, show **Plates**. Drag a visible part by its name under **Process → Objects** onto another plate tab. A short click still selects the object. To drag from the bed, press **M** for Move first.
+
+To create a plate during a drag, release over **+ New**. The new plate inherits the source process. Holding **Option** copies the selection. Both layouts must fit before a new tab appears. **Undo both** after a move returns the parts to the source and leaves the new tab empty for Redo.
 
 While dragging, look for **Other plates** in the top strip. Numbered buttons appear there for any tabs that were out of view. Hover over a number to check its name. A blue tab shows the destination and the strip names the action. Release to move, or hold **Option** as you release to copy. Select several parts first and drag any selected member to transfer them together. Grabbing an unselected part transfers just that part. You can also drag the round center handle. The X and Y arrows stay on the current plate.
 
@@ -614,7 +618,7 @@ The app keeps the selected parts together. It tries their original XY centers, t
 
 **Undo both** and **Redo both** work from either plate after a move. If the other plate has later edits, undo those first. Step across a move one action at a time. Editing after undo drops the affected redo branch on both plates. The 48-step history limit can also retire a shared move on both sides. A copy has an ordinary destination-only undo.
 
-Workspaces with shared moves use version 2 and need Build 249 or later. The app still reads version 1 and uses it for workspaces with independent histories.
+A workspace with a blank tab or a blank step in Undo or Redo uses version 4, introduced in Build 370. Without blank steps, multi-plate files use version 2 for shared moves and version 1 for independent histories. A single remaining populated plate without blank steps uses version 3.
 
 ## Review a Studio import
 

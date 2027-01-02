@@ -2219,3 +2219,19 @@ All 45 focused tests passed in 8.53 s. [Light in-memory scenes](object_drag_chec
 The development executable and ad hoc signed app each passed all 100 headless workflows in 83.88 s and 83.41 s respectively. The 84 program hashes, 58 archive hashes and linked post transfer results matched Build 368. That transfer workflow exercises the shared document operations. The pointer coverage comes from the separate scene tests. CLI alone passed 63 cases and skipped 37. Missing profiles made all 100 unavailable and a damaged rail failed the expected seven cases without producing archive hashes. The offline validator passed 25 tests and the kit passed 31 checks.
 
 The full uncached run passed 1,953 tests in 158.10 s. Timings overlap with other validation runs. No visible window or printer connection was used.
+
+## Build 370 Empty workspace tabs and paired transfers
+
+[Workspace version 4](plates_archive.blood) retains zero-object revisions in the same checked envelope as populated tabs. This includes the starting point of the first import, an empty destination after a paired Undo and meshes used only by Redo. The decoder allows an empty revision only inside version 4 and checks the active index, settings, edit metadata and complete history before adoption. A standalone checkpoint still requires a model. The encoder keeps versions 1–3 for workspaces without empty steps.
+
+Run with the Build 367 fixtures, release executable and X1C profiles. Use pinned Blood 0.0.28 and check for seven `Blank tab` lines. The cross-surface replay test requires the printer profiles.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'blank' -k 'empty plate' -k 'workspace' -k 'plate strip' -k 'plate tab drop' -k 'object row' -k 'slice all' -k 'slice selected' -k 'checkpoint' -k 'recovery' -k 'plate transfer' -k 'live inspection'
+```
+
+The 141 focused tests passed in 35.81 s. [Blank tab tests](blank_tabs_checks.blood) used an in-memory Objects drag at 1120 points and a bed drag at 1680. Both created a tab during the drop, reopened a paired move, undid back to an empty bed, reopened again and replayed the exact layout. The tests also checked a workspace started with no models, a first import, selective batch checks, recovery, a one-tab blank workspace, rejection of invalid metadata and a stale request. With the empty tab selected between two populated plates, the window, CLI and MCP agreed on the program hashes for plates 1 and 3.
+
+Both executables passed the 100 [everyday workflows](validation/everyday218/README.md) headlessly. Development took 83.50 s and the ad hoc signed copy took 83.57 s. In the extended [linked-post case](validation/everyday218/transfers.blood), the client reserved tab 3 and requested Slice all. The window reused both existing checks and left tab 3 empty. A linked pair moved there, Undo restored the blank state and Redo reproduced the input digest. The other plate retained its checked program. All 84 program hashes and 58 archive hashes in the corpus matched Build 369. CLI alone passed 63 and skipped 37. Missing profiles made 100 unavailable, and a damaged rail failed the expected seven without archive hashes. The offline validator passed 25 tests and the kit passed 31 checks.
+
+The full uncached run passed 1,959 tests in 163.63 s. Validation jobs overlapped. The native control checks ran in memory. Hardware gestures and physical printing remain unverified. Older readers cannot open version 4.

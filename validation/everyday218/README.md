@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v124`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v125`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -716,6 +716,8 @@ The [native linked part transfer and paired undo](transfers.blood) case opens th
 The runner moves both posts to plate 2. It compares their links, centers, dimensions, orientations and individual overrides with the originals. The bridge on plate 1 and existing model on plate 2 must keep their positions. It checks the 30-layer combined plate and the 20-layer bridge. Undo on plate 2 must return both plates to their starting geometry and clear both checks. Redo must restore both edited inputs. Undo on plate 1 must also restore the pair.
 
 Copying those same posts to plate 2 must reproduce the moved destination while leaving three parts on plate 1. After undoing the copy, both plates must match their original checked CLI programs. Read `transfers` on case 25 (zero-based) for the four program digests and the move, copy and history checks.
+
+The same window then reserves tab 3 using `plate-empty`. Slice all must reuse both checked programs and leave the selected blank tab in Prepare. The runner moves the two linked posts onto that tab, undoes to an empty bed and redoes the move. Read `reserved_tab` for the tab number, reused checks, linked part count and history results.
 
 ### Slice all plates and reuse checked previews
 

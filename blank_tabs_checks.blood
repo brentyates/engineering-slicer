@@ -1,0 +1,239 @@
+namespace engineering_slicer
+
+test "blank tab saves an empty process and reopens a first import on both sides of Undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("blank-tab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Parts.esplates"
+        let s=proposal_test_plate()?
+        let source=live_target(s)
+        assert move_fixture(mut s,"set","walls=4")?
+        let before=input_identity(s.d)
+        let request=LiveAction{action:"plate-empty",revision:s.revision,target:source.clone()}
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert current_plate(s)==2 && empty_plate(s) && s.d.job.walls==4 && s.d.undo.is_empty()
+        assert !inspect_live(s,1).is_empty() && live_target(s)!=source && s.dirty && !queue_slice(mut s,false)
+        assert move_fixture(mut s,"plate-rename","Lid")?
+        save_window_file(mut s,"save",path)?
+        assert !s.dirty && can_save_in_place(s)
+        let bytes=std.sys.Fs.read(path)?
+        assert std.bytes.load_u32_le(bytes,8)==4 && decode_plates(bytes)?.desks[1].board.assets.is_empty()
+        let bad:Option<()>=try save_window_file(mut s,"plate-save","$root/empty.3mf")
+        assert bad.is_none()
+        assert move_fixture(mut s,"set","walls=3")? && s.dirty
+        let prepared=input_identity(s.d)
+        assert queue_import(mut s,[std.path.resolve("examples/step.obj")?],"add",true)
+        assert finish_test_trial(mut s) && !empty_plate(s) && s.d.job.walls==3
+        let filled=input_identity(s.d)
+        save_document(mut s,false)?
+        assert !s.dirty && s.d.undo.len()==2
+        let loaded=decode_plates(std.sys.Fs.read(path)?)?
+        install_plates(mut s,move loaded,false)
+        assert current_plate(s)==2 && input_identity(s.d)==filled && workspace_plate_label(s,2)=="Lid"
+        assert move_fixture(mut s,"undo")? && empty_plate(s) && s.dirty && input_identity(s.d)==prepared
+        let .Some(.Workspace(copy))=recovery_snapshot(s) else {assert false;return}
+        let snapshot=encode_plates(copy)?
+        let restored=decode_plates(snapshot)?
+        install_plates(mut s,move restored,true)
+        assert empty_plate(s) && s.dirty && s.d.redo.len()==1 && !inspect_live(s,1).is_empty()
+        assert move_fixture(mut s,"undo")? && s.d.job.walls==4 && empty_plate(s)
+        assert move_fixture(mut s,"redo")? && move_fixture(mut s,"redo")? && input_identity(s.d)==filled
+        assert move_fixture(mut s,"plate-select","1")? && input_identity(s.d)==before
+        std.sys.Stdio.eprintln("Blank tab · inherited process, durable save, import, empty undo, recovery and redo")
+    }
+}
+
+test "blank tab archive gates all empty states and rejects malformed metadata without weakening prior formats" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-empty")?
+        let .Some(p)=plates_copy(s) else {assert false;return}
+        assert recovery_copy(s.d).is_none()
+        let bare=encode_checkpoint(p.copies[1])?
+        let standalone:Option<Desk>=try decode_checkpoint(bare)
+        assert standalone.is_none()
+        let old=encode_plates(p)?
+        old[8]=1
+        seal_plate_fixture(mut old)
+        let masquerade:Option<OpenPlates>=try decode_plates(old)
+        assert masquerade.is_none()
+        let pair=encode_plates(plate_pair_fixture()?)?
+        assert pair[8]==1
+        pair[8]=4
+        seal_plate_fixture(mut pair)
+        let fake:Option<OpenPlates>=try decode_plates(pair)
+        assert fake.is_none()
+        for issue in ["active","process","history","label"] {
+            let corrupted=p.clone()
+            if issue=="active" {corrupted.copies[1].header.current.active=1}
+            if issue=="process" {corrupted.copies[1].header.current.job.bed_temp=188}
+            if issue=="history" {corrupted.copies[1].header.current.mark.from_rows=[1u64]}
+            if issue=="label" {corrupted.copies[1].header.current.mark.label="bad\nlabel"}
+            let raw=encode_plates(corrupted)?
+            let restored:Option<OpenPlates>=try decode_plates(raw)
+            assert restored.is_none()
+        }
+        assert move_fixture(mut s,"plate-delete","2")?
+        let .Some(one)=plates_copy(s) else {assert false;return}
+        assert encode_plates(one)?[8]==3
+        std.sys.Stdio.eprintln("Blank tab · strict format, standalone and four damaged revision refusals")
+    }
+}
+
+test "blank tab slice all and workspace replay skip empty slots and keep original tab numbers" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if (x1c_folder() ?? "").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("tab-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Batch.esplates"
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-empty")? && move_fixture(mut s,"plate-select","1")?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"plate-select","2")?
+        assert !queue_plate_batch(mut s,false,"1,2")
+        save_window_file(mut s,"save",path)?
+        let target=live_target(s)
+        assert queue_all_plates(mut s,true) && s.slice_job.plate_numbers==[1u64,3] && s.slice_job.plate_count==2
+        assert finish_test_trial(mut s) && empty_plate(s) && live_target(s)==target && !s.d.preview
+        let rows=live_plates(s)
+        assert rows[0].checked && !rows[1].checked && rows[2].checked && rows[1].program_sha256.is_empty()
+        let (label,_)=plate_result_state(rows[1])
+        assert label=="Empty" && plate_result_action(mut s,LiveAction{action:"plate-mark",value:"2"}) && marked_plates(s).is_empty()
+        let report=workspace_command(arguments(["check-workspace",path.clone()])?,"")?
+        assert report.passed && report.empty_plates==[2u64] && report.requested_plates==[1u64,3]
+        assert !report.whole_workspace && !report.all_export_available && report.checked==2
+        assert report.plates[0].program_sha256==rows[0].program_sha256 && report.plates[1].program_sha256==rows[2].program_sha256
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Batch.esplates"}}}"#
+        assert rpc(req,root).contains(std.json.encode(report))
+        let invalid:Option<WorkspaceCheck>=try workspace_command(arguments(["check-workspace",path.clone(),"--plates","2"])?, "")
+        assert invalid.is_none()
+        std.sys.Stdio.eprintln("Blank tab · slice 1 and 3, skip active 2 · CLI and MCP matched ${rows[0].program_sha256}")
+    }
+}
+
+test "blank tab drag from bed and Objects creates a plate, saves paired undo and replays from the empty destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1680.0f32] {
+            let s=proposal_test_plate()?
+            assert move_fixture(mut s,"select-parts","1")?
+            s.plates.visible=true
+            let bed=width>1200.0
+            if bed {window_command(mut s,LiveAction{action:"move-tool"})}
+            let old=live_target(s)
+            let before=input_identity(s.d)
+            let scene=ui.Scene.open<WindowAction>(972,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let strip=workspace_root().child("plate-strip")
+            draw_drop_test(mut s,mut scene,mut sh)
+            if bed {press_rail(mut s,mut scene,1)}
+            else {
+                let .Some(name)=scene.rect_of(object_drag_name(1)) else {assert false;return}
+                scene.input(mut s,.Down{x:name.x+3.0,y:name.y+3.0})
+            }
+            scene.input(mut s,.Move{x:457.0,y:80.0})
+            drop_test_events(mut s)
+            draw_drop_test(mut s,mut scene,mut sh)
+            let .Some(tab)=scene.rect_of(strip.child("plate-select-$NEW_TAB")) else {assert false;return}
+            let x=tab.x+4.0
+            let y=tab.y+4.0
+            scene.input(mut s,.Move{x,y})
+            drop_test_events(mut s)
+            assert s.drag.tab==NEW_TAB && drop_hint(s).contains("new plate") && !workspace_open(s)
+            scene.input(mut s,.Up{x,y})
+            drop_test_events(mut s)
+            assert current_plate(s)==2 && s.d.board.items.len()==1 && s.plates.parked[0].d.board.items.len()==1
+            assert paired_tab(s,true)==1 && live_target(s)!=old
+            let after=input_identity(s.d)
+            let .Some(copy)=plates_copy(s) else {assert false;return}
+            let bytes=encode_plates(copy)?
+            assert bytes[8]==4 && copy.links.len()==1
+            install_plates(mut s,decode_plates(bytes)?,false)
+            assert move_fixture(mut s,"undo")? && empty_plate(s) && paired_tab(s,false)==1
+            assert input_identity(s.plates.parked[0].d)==before && s.dirty
+            let .Some(undone)=plates_copy(s) else {assert false;return}
+            install_plates(mut s,decode_plates(encode_plates(undone)?)?,false)
+            assert paired_tab(s,false)==1 && move_fixture(mut s,"redo")? && input_identity(s.d)==after
+            assert move_fixture(mut s,"plate-select","1")? && move_fixture(mut s,"undo")?
+            assert input_identity(s.d)==before && empty_tab_at(s,2)
+            std.sys.Stdio.eprintln("Blank tab · width $width · drag to new · saved and reopened both sides of paired undo")
+        }
+    }
+}
+
+test "blank tab native navigation and live transfers reject stale or impossible moves before creating a tab" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let start=input_identity(s.d)
+        assert move_fixture(mut s,"select-parts","1,2")?
+        assert !move_fixture(mut s,"plate-move","new:1,2")? && !move_fixture(mut s,"plate-move","13:1,2")?
+        assert !workspace_open(s) && input_identity(s.d)==start
+        assert move_fixture(mut s,"plate-send","new:1,2")?
+        assert plate_count(s)==2 && current_plate(s)==2 && s.plates.links.is_empty()
+        assert move_fixture(mut s,"undo")? && empty_plate(s) && move_fixture(mut s,"redo")?
+        assert move_fixture(mut s,"plate-select","1")?
+        s.plates.visible=true
+        let scene=ui.Scene.open<WindowAction>(973,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        let strip=workspace_root().child("plate-strip")
+        let nav=workspace_root().child("navigation")
+        draw_drop_test(mut s,mut scene,mut sh)
+        let .Some(tab)=scene.rect_of(strip.child("-plate-empty-")) else {assert false;return}
+        assert tab.x+tab.w<1120.0
+        scene.input(mut s,.Down{x:tab.x+4.0,y:tab.y+4.0})
+        scene.input(mut s,.Up{x:tab.x+4.0,y:tab.y+4.0})
+        drop_test_events(mut s)
+        assert empty_plate(s) && current_plate(s)==3
+        draw_drop_test(mut s,mut scene,mut sh)
+        assert scene.rect_of(nav.child("nav-save-")).is_some() && scene.rect_of(nav.child("nav-plates-")).is_some()
+        assert scene.rect_of(strip.child("-plate-save-")).is_none() && !inspect_live(s,1).is_empty()
+        window_command(mut s,LiveAction{action:"name-plate"})
+        window_command(mut s,LiveAction{action:"name-input",value:"Reserved"})
+        window_command(mut s,LiveAction{action:"name-apply"})
+        assert workspace_plate_label(s,3)=="Reserved"
+        window_command(mut s,LiveAction{action:"plate-select",value:"1"})
+        assert current_plate(s)==1 && move_fixture(mut s,"select-parts","1")?
+        let stale=LiveAction{action:"plate-move",value:"new:1",target:live_target(s),revision:s.revision}
+        pause_then_resume(mut s)
+        assert !desktop_action(mut s,stale,true)? && plate_count(s)==3
+        assert move_fixture(mut s,"plate-move","3:1")? && current_plate(s)==3 && paired_tab(s,true)==1
+        assert move_fixture(mut s,"undo")? && empty_plate(s)
+        assert move_fixture(mut s,"plate-order","1")? && current_plate(s)==1 && empty_plate(s)
+        assert move_fixture(mut s,"redo")? && !empty_plate(s) && paired_tab(s,true)==2
+        std.sys.Stdio.eprintln("Blank tab · empty button, rename, copy, stale rejection, move to reserved tab and reordered redo")
+    }
+}
+
+test "blank tabs from a fresh project preserve the first bed history and reject empty replay" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("blank-file")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Reserved.esplates"
+        let s=blank_test_plate()?
+        assert move_fixture(mut s,"set","walls=4")?
+        window_command(mut s,LiveAction{action:"plates"})
+        assert s.plates.visible
+        window_command(mut s,LiveAction{action:"plate-empty"})
+        assert plate_count(s)==2 && current_plate(s)==2 && empty_plate(s) && s.dirty
+        assert !queue_all_plates(mut s,false) && populated_tabs(s)==0
+        save_window_file(mut s,"save",path)?
+        assert !s.dirty && can_save_in_place(s)
+        let rejected:Option<WorkspaceCheck>=try workspace_command(arguments(["check-workspace",path.clone()])?, "")
+        assert rejected.is_none()
+        assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+        assert current_plate(s)==2 && empty_plate(s) && s.d.job.walls==4 && !s.dirty
+        assert move_fixture(mut s,"plate-select","1")? && move_fixture(mut s,"undo")? && s.d.job.walls!=4 && s.dirty
+        assert move_fixture(mut s,"plate-delete","1")? && current_plate(s)==1
+        let .Some(one)=plates_copy(s) else {assert false;return}
+        let single=decode_plates(encode_plates(one)?)?
+        assert single.desks.len()==1 && single.desks[0].board.items.is_empty()
+        std.sys.Stdio.eprintln("Blank tab · fresh workspace, threaded reopen, retained history, one blank tab and no empty replay")
+    }
+}

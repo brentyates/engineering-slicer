@@ -17,8 +17,8 @@ fn recovery_supported(r:Revision) -> bool {
         !r.job.record_roofs && r.job.sample_layers==0 && r.job.sample_support=="local" && r.job.nozzle_mm==0.4
 }
 
-fn collect_recovery(mut copy:RecoveryCopy,d:Desk,mut r:Revision) -> bool {
-    if r.items.is_empty() || !recovery_supported(r) {return false}
+fn collect_recovery(mut copy:RecoveryCopy,d:Desk,mut r:Revision,workspace:bool) -> bool {
+    if (r.items.is_empty() && !workspace) || !recovery_supported(r) {return false}
     // The checkpoint header has an 8 MiB limit. Reserve at most 5 MiB
     // for painted triangles across the available undo and redo states.
     // Keep the nearest complete revisions, as for the mesh budget below.
@@ -48,12 +48,12 @@ fn collect_recovery(mut copy:RecoveryCopy,d:Desk,mut r:Revision) -> bool {
     true
 }
 
-fn recovery_copy(d:Desk,undo_limit:u64=std.u64.MAX,redo_limit:u64=std.u64.MAX) -> Option<RecoveryCopy> {
-    if d.detail.passed || d.board.items.is_empty() {return .None}
+fn recovery_copy(d:Desk,undo_limit:u64=std.u64.MAX,redo_limit:u64=std.u64.MAX,workspace:bool=false) -> Option<RecoveryCopy> {
+    if d.detail.passed || (d.board.items.is_empty() && !workspace) {return .None}
     let copy=RecoveryCopy{sources:Map.new<u64,u64>(),header:RecoveryHeader{version:1,build:DESKTOP_BUILD,
         name:ellipsis(leaf_name(d.model),100),serial:d.serial,asset_count:0,current:snapshot(d)}}
     let current=copy.header.current.clone()
-    if !collect_recovery(mut copy,d,mut current) {return .None}
+    if !collect_recovery(mut copy,d,mut current,workspace) {return .None}
     copy.header.current=move current
     // Walk outwards, keeping the contiguous history nearest the current step.
     // A protected Studio header in an earlier step cannot be restored.
@@ -63,7 +63,7 @@ fn recovery_copy(d:Desk,undo_limit:u64=std.u64.MAX,redo_limit:u64=std.u64.MAX) -
         let cap=if back {undo_limit} else {redo_limit}
         for k in 0..std.num.min(n,cap) {
             let r=if back {d.undo[n-k-1].clone()} else {d.redo[n-k-1].clone()}
-            if !collect_recovery(mut copy,d,mut r) {break}
+            if !collect_recovery(mut copy,d,mut r,workspace) {break}
             stack.push(move r)
         }
         for k in 0..stack.len() {
@@ -105,21 +105,22 @@ fn encode_checkpoint(copy:RecoveryCopy) -> Vec<u8> fails {std.Malformed,std.json
     std.bytes.Bytes.into_vec(move raw)
 }
 
-fn checkpoint_plan(assets:Vec<Mesh>,r:Revision) -> Plan needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+fn checkpoint_plan(assets:Vec<Mesh>,r:Revision,blank:bool=false) -> Plan needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
     if !recovery_supported(r) || !r.job.mesh.is_empty() || !r.job.output.is_empty() ||
        r.mark.label.len()>512 {fail std.Malformed{at:0}}
-    checked_recovery_plan(assets,r)?
+    checked_recovery_plan(assets,r,blank)?
 }
 
-fn decode_checkpoint(raw:[u8]) -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
+fn decode_checkpoint(raw:[u8],blank:bool=false) -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad} {
     if raw.len()<4 || raw.len()>167772160 {fail std.Malformed{at:0}}
     let size=std.bytes.load_u32_le(raw,0).to_u64()
     let pos=4+size
     if size>8388608 || pos>raw.len() {fail std.Malformed{at:0}}
     let h=std.json.decode_bytes<RecoveryHeader>(raw[4..pos])?
     if h.version!=checkpoint_version(h) || h.build==0 || !recovery_label_ok(h.name) || h.name.len()>104 || h.name!=leaf_name(h.name) ||
-       h.asset_count==0 || h.asset_count>512 || h.serial>=std.u64.MAX-1000000 ||
+       (h.asset_count==0 && !blank) || h.asset_count>512 || h.serial>=std.u64.MAX-1000000 ||
        h.current.mark.number>h.serial || h.undo.len()+h.redo.len()>48 {fail std.Malformed{at:0}}
+    if blank && h.asset_count>0 && only_empty_revisions(h) {fail std.Malformed{at:0}}
     let assets=Vec.with_capacity<Mesh>(h.asset_count)
     for _ in 0..h.asset_count {
         if pos+4>raw.len() {fail std.Malformed{at:pos}}
@@ -148,12 +149,12 @@ fn decode_checkpoint(raw:[u8]) -> Desk needs {std.sys.Stdio} fails {std.Malforme
             }
             let step=r.mark.number
             if step>h.serial || (back && step>=previous) || (!back && step<=previous) {fail std.Malformed{at:k}}
-            let _=checkpoint_plan(assets,r)?
+            let _=checkpoint_plan(assets,r,blank)?
             previous=step
         }
     }
     let current=move h.current
-    let plan=checkpoint_plan(assets,current)?
+    let plan=checkpoint_plan(assets,current,blank)?
     let machine=current.job.machine.clone()
     Desk{serial:h.serial,model:move h.name,machine:move machine,mark:move current.mark,active:current.active,
         job:move current.job,board:Board{assets:move assets,items:move current.items},plan:move plan,
