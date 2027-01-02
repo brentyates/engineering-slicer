@@ -89,6 +89,23 @@ build/engineering-slicer inspect plate.gcode.3mf --handoff true
 
 This includes the X1C motion replay and checks the single-plate identity, display metadata, ordered object references, assigned material and both thumbnail decodes. The JSON `handoff` section omits object names. Use `check-project` with the editable source for the geometry and export decision. A valid PNG alone cannot establish which part it depicts. General Studio files and mixed-height experiments are outside this particular archive check. [Reproduce the offline handoff comparison](validation/handoff286/README.md).
 
+### Recover an editable plate from a sliced file
+
+If you still have the original editable project or workspace, use it to keep excluded objects, edit locks and other plates. When only an ordinary single-spool Engineering Slicer X1C `.gcode.3mf` remains, choose **Device → Inspect a saved file → Recover project**. The app works from the inspected snapshot. Reopen the file first if it has changed on disk.
+
+Recovery reads the embedded objects and process, slices them with the local X1C templates, then saves and reopens an editable copy in memory. It requires reproducible G-code, matching plate details and a fresh successful export check. Read any warnings before choosing **Save editable copy…**. Choose a new `.3mf` filename on your Mac. **Save review…** writes a separate JSON record with project, settings, profile, archive and program digests, checks and findings. Use **Open** to edit the copy and run a fresh check before exporting.
+
+The recovered file contains only the printed plate. The slicer cannot infer excluded objects, other plates, edit locks or undo history. The report describes a fresh offline replay. It cannot establish who created the file, prior approval or a physical result. Experimental settings, unsupported archives and over-limit motion are refused. Saving requires a filesystem supporting hard links. Existing files are never replaced.
+
+For a read-only review and an optional copy, use the `archive_sha256` from the first command in the second.
+
+```sh
+build/engineering-slicer recover-project plate.gcode.3mf
+build/engineering-slicer recover-project plate.gcode.3mf --expect-archive-sha256 HASH -o recovered.3mf
+```
+
+`embedded_project_exact` compares the regenerated editable file with a clean project assembled from the archived model, settings and optional paint and shell data. It does not compare with a lost original. A normalized project can still reproduce the same G-code. Inspect the settings in that case.
+
 ## Try it
 
 The native workspace defaults to light mode. The [everyday coverage table](FAMILIARITY.md) lists the controls available in each area and the gaps that remain.

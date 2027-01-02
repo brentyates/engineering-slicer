@@ -24,6 +24,12 @@ The active project's `handoff` record in live inspect shows the archive identity
 
 For the same data as **Device → Preview paths**, include `"archive_layer":2` and optionally `"archive_move":11` in that offline request. Read `archive_preview` for layer Z, counts, total motions, selected move, G-code line, label ID and deposition feature. Moves include travel, retract, wipe, prime, lift and deposit in file order. Layers and moves start at one. Only use endpoints for drawing when `motion.known` is true. The offline call reads the named file afresh. Compare the program hash before stepping between requests. It does not steer the open window.
 
+## Recover a saved printed plate
+
+Use the offline MCP tool `recover_project` with `{"model":"plate.gcode.3mf"}` under the approved root. This first call is read-only. Review `plate`, `embedded_project_exact`, `review.findings`, `export_note`, `program_sha256` and `archive_sha256`. The result tracks the current replay of the printed objects. Excluded objects, other plates, edit locks and history cannot be reconstructed. A matching program does not establish authorship or physical fit.
+
+When a new editable copy is requested, call the same tool with the reviewed archive digest as `expect_archive_sha256` and a new relative `output` ending in `.3mf`. A changed archive or existing destination fails. Verify `saved` and the project digest. This operation never changes the live document. Use the usual Open and Check project workflow for later edits.
+
 ## Respect an open object menu
 
 Status reports `context_menu` as `object`, `selection`, `plate` or an empty string. Right-clicking another part can change the selection. While a menu is open, only status and inspection are available to live clients. Read the current target, revision and selected parts again after it closes.

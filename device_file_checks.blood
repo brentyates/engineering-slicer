@@ -50,6 +50,8 @@ test "Device file handoff accepts an actual disk copy, detects a different progr
             scene.input(mut s,.Up{x:chooser.x+4.0,y:chooser.y+5.0})
             assert s.events.len()==1 && s.events[0].action=="guide-inspect"
             s.events.clear()
+            let .Some(recover)=scene.rect_of(panel.child("separate").child("-guide-recover-")) else {assert false;return}
+            assert recover.x+recover.w<width
             let .Some(paths)=scene.rect_of(panel.child("separate").child("-guide-paths-")) else {assert false;return}
             assert paths.x+paths.w<width
             scene.input(mut s,.Down{x:paths.x+6.0,y:paths.y+6.0})
@@ -100,6 +102,72 @@ test "Device file handoff accepts an actual disk copy, detects a different progr
             assert s.file_image_hash==s.guide.file.identity.small_png_sha256
             s.guide.file=f.clone()
         }
+        // Select the original file, then replace it on disk. Recovery
+        // must use the bytes displayed by Device, never a path reread.
+        let original=std.sys.Fs.read(file)?
+        std.sys.Fs.write_atomic(file,"replaced")?
+        window_command(mut s,LiveAction{action:"guide-recover"})
+        assert s.guide.file.recovered.phase=="queued"
+        let job=poll_device_file(mut s,.None)
+        assert s.guide.file.recovered.phase=="busy"
+        let clock=std.time.Timer.start()
+        while job.is_some() && clock.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            job=poll_device_file(mut s,move job)
+        }
+        close_device_file(move job)
+        assert s.guide.file.recovered.phase=="ready"
+        assert std.sys.Fs.read_text(file)?=="replaced"
+        std.sys.Fs.write_atomic(file,original)?
+        let .Some(verified)=s.guide.file.recovered.report else {assert false;return}
+        assert verified.program_sha256==receipt.program_sha256 && verified.archive_sha256==receipt.archive_sha256 && !verified.saved
+        let scene=ui.Scene.open<WindowAction>(950,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        s.plate_image_hash=""
+        s.file_image_hash=""
+        sync_device_images(mut s,mut sh)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let actions=ui.Id.root().child("guide").child("device").child("recovered").child("actions")
+        let .Some(save)=scene.rect_of(actions.child("-guide-recovered-copy-")) else {assert false;return}
+        let .Some(record)=scene.rect_of(actions.child("-guide-recovered-report-")) else {assert false;return}
+        assert save.x+save.w<record.x && record.x+record.w<1120.0 && save.y+save.h<720.0
+        let copy=std.path.join(tmp.path(),"new.3mf")
+        let json=std.path.join(tmp.path(),"check.json")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,LiveAction{action:"guide-recovered-copy"})
+        assert s.guide.file.recovered.note.is_empty()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        window_command(mut s,LiveAction{action:"guide-recovered-copy"})
+        assert std.bytes.eq(std.sys.Fs.read(file)?,original)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(copy.clone()))
+        scene.input(mut s,.Down{x:save.x+5.0,y:save.y+5.0})
+        scene.input(mut s,.Up{x:save.x+5.0,y:save.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="guide-recovered-copy"
+        window_command(mut s,s.events[0].clone())
+        s.events.clear()
+        let editable=std.sys.Fs.read(copy)?
+        assert std.bytes.eq(editable,model_archive(s.d.board,s.d.plan,s.d.job)?)
+        assert zip.Archive.from_bytes(editable)?.find("Metadata/plate_1.gcode").is_none()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(json.clone()))
+        window_command(mut s,LiveAction{action:"guide-recovered-report"})
+        let detail=std.sys.Fs.read_text(json)?
+        let saved=std.json.decode<RecoveredPlate>(detail)?
+        assert saved.saved && saved.embedded_project_exact && saved.exact && saved.project_sha256==hex_digest(std.crypto.sha256(editable))
+        assert !detail.contains(tmp.path()) && !detail.contains("saved.gcode.3mf") && !detail.contains("Post.obj")
+        assert s.revision==rev && s.d.undo.is_empty() && std.json.encode(s.d.project_check)==std.json.encode(receipt)
+        s.guide.file=f.clone()
+        window_command(mut s,LiveAction{action:"guide-recover"})
+        let dropped=poll_device_file(mut s,.None)
+        window_command(mut s,LiveAction{action:"guide-forget"})
+        let timeout=std.time.Timer.start()
+        while dropped.is_some() && timeout.elapsed_ms()<30000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            dropped=poll_device_file(mut s,move dropped)
+        }
+        close_device_file(move dropped)
+        assert s.guide.file.phase.is_empty() && s.guide.file.recovered.report.is_none()
         let other=receipt.clone()
         other.archive_sha256="other"
         assert file_relation(other,f).starts_with("Different archive")
@@ -154,5 +222,32 @@ test "printer handoff rejects altered archive metadata while the original G-code
             let result:Option<()>=try verify_reviewed_archive(bad.to_bytes(),scripts,r,r.program_sha256)
             assert result.is_none()
         }
+    }
+}
+
+test "Device file handoff recovers only printed instances and refuses corrupt archive metadata" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--copies","2","--limit-flow","true","--limit-wipes","true"])?)?
+        d.board.items[0].edit_locked=true
+        d.board.items[1].print_excluded=true
+        d.plan=arrange(d.board.assets,d.board.items,d.job)?
+        slice_plate(mut d)?
+        let scripts=x1c_scripts()?
+        let bytes=preview_archive(d,scripts)?
+        let sha=hex_digest(std.crypto.sha256(bytes))
+        let (r,copy)=recover_plate(bytes.clone(),scripts,sha)?
+        let result=recovered_desk(copy)?
+        assert r.embedded_project_exact && r.exact && r.plate.object_ids.len()==1 && result.plan.parts.len()==1
+        assert !result.plan.parts[0].item.edit_locked && !result.plan.parts[0].item.print_excluded
+        assert result.plan.parts[0].center_x==d.plan.parts[0].center_x && result.plan.parts[0].center_y==d.plan.parts[0].center_y
+        assert d.plan.parts[0].item.edit_locked && d.plan.parts[1].item.print_excluded
+        let input=zip.Archive.from_bytes(bytes)?
+        let damaged=link_change(input,"Metadata/plate_1.gcode.md5","","")?
+        let rejected:Option<(RecoveredPlate,Vec<u8>)>=try recover_plate(damaged.to_bytes(),scripts,"")
+        assert rejected.is_none()
+        assert !recovery_destination("unsafe.gcode.3mf") && !recovery_destination("unsafe.GCODE.3MF")
+        assert !recovery_destination("double.3mf.3mf") && recovery_destination("editable.3mf")
     }
 }

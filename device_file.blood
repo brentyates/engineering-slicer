@@ -4,12 +4,13 @@ namespace engineering_slicer
 // document. The chooser and the path stay local to the window. A background
 // read cannot arm export or change the current ProjectCheck.
 struct DeviceFile {
+    recovered:SavedPlateRecovery=SavedPlateRecovery{}
     preview:ArchiveView=ArchiveView{}
     phase:str="",path:str="",name:str="",archive:str="",program:str=""
     identity:Handoff=Handoff{},pixels:Vec<u8>=[],over_limit:bool=false
 }
 
-struct DeviceRead {path:str,scripts:MachineScripts}
+struct DeviceRead {path:str,scripts:MachineScripts,archive:str="",snapshot:Vec<u8>=[]}
 struct DeviceWorker {thread:std.sys.Thread<DeviceFile>}
 
 fn choose_device_file(mut s:Workbench) needs {ui.desktop.Host} fails {ui.desktop.Error} {
@@ -30,7 +31,7 @@ fn read_device_file(move request:DeviceRead) -> DeviceFile needs {std.sys.Stdio,
         let data=std.sys.Fs.read(request.path)?
         let digest=hex_digest(std.crypto.sha256(data))
         let scene=SupportScene{}
-        let (report,code)=read_x1c_program(move data,request.scripts,false,"",mut scene,true)?
+        let (report,code)=read_x1c_program(data.clone(),request.scripts,false,"",mut scene,true)?
         let index=predict_tools(code,false,false,false,0,true)
         let preview=ArchiveView{}
         if archive_index_ok(index,report) {
@@ -39,32 +40,51 @@ fn read_device_file(move request:DeviceRead) -> DeviceFile needs {std.sys.Stdio,
         }
         let a=report.x1c_audit
         let limits=a.motion.flow.above_nominal>0 || a.motion.wipes.above_limit>0
-        DeviceFile{phase:"complete",preview:move preview,name:name.clone(),identity:report.handoff.clone(),pixels:move scene.handoff_pixels,
+        DeviceFile{phase:"complete",recovered:SavedPlateRecovery{bytes:if limits {[]} else {move data}},preview:move preview,name:name.clone(),identity:report.handoff.clone(),pixels:move scene.handoff_pixels,
             program:a.program_sha256.clone(),archive:move digest,over_limit:limits}
     }
     result ?? DeviceFile{phase:"failed",name:move name}
 }
 
-fn poll_device_file(mut s:Workbench,move pending:Option<DeviceWorker>) -> Option<DeviceWorker> needs {std.sys.Threads,std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+fn poll_device_file(mut s:Workbench,move pending:Option<DeviceWorker>) -> Option<DeviceWorker> needs {std.sys.Threads,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
     if move pending is .Some(worker) {
         if !worker.thread.is_finished() {return .Some(move worker)}
         let read=join_device_file(move worker)
         // Reopening the guide always creates a new selection with an empty
         // or queued phase. Never attach a previous session's result.
         if s.guide.open && s.guide.file.phase=="reading" {s.guide.file=move read}
+        else if s.guide.open && s.guide.file.recovered.phase=="busy" && read.archive==s.guide.file.archive {
+            s.guide.file.recovered=move read.recovered
+        }
     }
-    if !s.guide.open || s.guide.file.phase!="queued" {return .None}
+    let recover=s.guide.file.phase=="complete" && s.guide.file.recovered.phase=="queued"
+    if !s.guide.open || (!recover && s.guide.file.phase!="queued") {return .None}
     let scripts:Option<MachineScripts>=try x1c_scripts()
-    let .Some(profile)=scripts else {s.guide.file=DeviceFile{phase:"profiles"};return .None}
+    let .Some(profile)=scripts else {
+        if recover {s.guide.file.recovered=SavedPlateRecovery{phase:"failed"}}
+        else {s.guide.file=DeviceFile{phase:"profiles"}}
+        return .None
+    }
     let req=DeviceRead{path:move s.guide.file.path,scripts:profile.clone()}
     s.guide.file.path=""
-    let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Inspect sliced file")},{move arg => read_device_file(move arg)})
+    if recover {
+        req.archive=s.guide.file.archive.clone()
+        req.snapshot=move s.guide.file.recovered.bytes
+        s.guide.file.recovered.bytes=[]
+    }
+    let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some(if recover {"Recover printed plate"} else {"Inspect sliced file"})},{move arg =>
+        if arg.archive.is_empty() {read_device_file(move arg)} else {recover_device_file(move arg)}
+    })
     match move started {
         .Ok(thread)=>{
-            s.guide.file.phase="reading"
+            if recover {s.guide.file.recovered.phase="busy"} else {s.guide.file.phase="reading"}
             .Some(DeviceWorker{thread:move thread})
         }
-        .Err(_)=>{s.guide.file=DeviceFile{phase:"failed"};.None}
+        .Err(_)=>{
+            if recover {s.guide.file.recovered=SavedPlateRecovery{phase:"failed"}}
+            else {s.guide.file=DeviceFile{phase:"failed"}}
+            .None
+        }
     }
 }
 
@@ -133,9 +153,11 @@ fn device_file_panel(s:Workbench,mut v:ui.View<WindowAction>) {
         if !busy {action_button(mut v,"guide-inspect","Choose .gcode.3mf…")}
         if !f.phase.is_empty() {action_button(mut v,"guide-forget",if busy {"Dismiss"} else {"Clear"})}
         if f.phase=="complete" && !f.preview.marks.is_empty() {action_button(mut v,"guide-paths","Preview paths",true)}
-        caption(mut v,"name",ellipsis(f.name,32),13.0)
+        if can_recover_file(f) {action_button(mut v,"guide-recover","Recover project")}
+        caption(mut v,"name",ellipsis(f.name,if can_recover_file(f) {18u64} else {32u64}),13.0)
     }
     if f.phase=="complete" {
+        if !f.recovered.phase.is_empty() {recovered_panel(f,mut v)}
         device_identity(mut v,f.identity,s.file_image,s.file_image_hash,f.program)
         let relation=file_relation(s.d.project_check,f)
         let warning=relation.starts_with("Different") || f.over_limit

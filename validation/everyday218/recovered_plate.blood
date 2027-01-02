@@ -1,0 +1,67 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct RecoveredRun {
+    project_sha256:str,settings_sha256:str,templates_sha256:str,moves:u64,arcs:u64
+    original_identical:bool,stale_refused:bool,overwrite_refused:bool,changed_process_refused:bool
+}
+
+fn changed_process(source:Vec<u8>) -> Vec<u8> fails {std.Malformed,zip.Error} {
+    let archive=zip.Archive.from_bytes(source)?
+    let altered=zip.Archive.new()
+    for entry in archive.entries() {
+        let bytes=archive.bytes(entry.path,zip.Options.default())?
+        if entry.path=="Metadata/engineering-slicer.json" {
+            let text=std.text.from_utf8(bytes)?
+            let settings=text.replace(r#""walls":2"#,r#""walls":3"#)
+            if text==settings {fail std.Malformed{at:0}}
+            altered.put(entry.path.clone(),settings,.Deflated)?
+        } else {altered.put(entry.path.clone(),bytes,.Deflated)?}
+    }
+    altered.to_bytes()
+}
+
+fn recovered_case(app:str,root:str,mut outcome:Case) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError,std.Malformed,zip.Error} {
+    let dir=std.path.join(root,"recovered")
+    std.sys.Fs.create_dir(dir)?
+    let project=std.path.join(root,"recovery-original.3mf")
+    let archive=std.path.join(dir,"only.gcode.3mf")
+    if !ready(coupon_export(app,project,true)?) {return}
+    checked(app,project,archive,mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Independently review the saved program and project before creating any files."
+    let check=run(app,["recover-project",archive.clone()])?
+    let c=check.value
+    let sha=outcome.archive_sha256
+    if !ready(check) || !yes(c,"embedded_project_exact") || yes(c,"saved") || !yes(c,"exact") || !yes(c,"cycle_checked") || !yes(c,"retractions_checked") ||
+        !yes(c,"replay_checked") || text(c,"program_sha256")!=outcome.program_sha256 || text(c,"archive_sha256")!=sha ||
+        count(c,"moves")!=7096 || count(c,"arcs")!=419 || count(field(c,"plate"),"layers")!=40 ||
+        text(c,"settings_sha256").len()!=64 || text(c,"templates_sha256").len()!=64 || text(c,"project_sha256").len()!=64 {return}
+    let msg=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recover_project","arguments":{"model":"only.gcode.3mf","expect_archive_sha256":"HASH","output":"editable.3mf"}}}"#
+    let path=std.path.join(dir,"editable.3mf")
+    outcome.reason="MCP must reject a changed archive digest and leave no file."
+    let stale=plate_tool(app,dir,msg.replace("HASH",outcome.program_sha256),true)?
+    if stale.is_null() || std.sys.Fs.exists(path)? {return}
+    outcome.reason="MCP must reconstruct the exact editable bytes and reject an existing destination."
+    let request=msg.replace("HASH",sha)
+    let saved=plate_tool(app,dir,request)?
+    if !yes(saved,"saved") || saved.encode().replace(r#""saved":true"#,r#""saved":false"#)!=c.encode() {return}
+    let refused=plate_tool(app,dir,request,true)?
+    if refused.is_null() || !std.bytes.eq(std.sys.Fs.read(path)?,std.sys.Fs.read(project)?) {return}
+    let confirmed=run(app,["check-project",path.clone(),"--plate","supertack","--download",archive.clone(),
+        "--expect-archive-sha256",sha.clone(),"--expect-sha256",outcome.program_sha256.clone()])?
+    if !ready(confirmed) || !exact(confirmed.value) || !yes(field(confirmed.value,"download"),"matched") {return}
+    outcome.reason="A changed saved process with unchanged G-code must fail recovery."
+    let changed=std.path.join(dir,"changed.gcode.3mf")
+    std.sys.Fs.write_atomic(changed,changed_process(std.sys.Fs.read(archive)?)?)?
+    let inspected=run(app,["inspect",changed.clone(),"--handoff","true"])?
+    if !ready(inspected) || text(field(inspected.value,"x1c_audit"),"program_sha256")!=outcome.program_sha256 {return}
+    let bad=run(app,["recover-project",changed])?
+    if bad.code==0 {return}
+    outcome.recovered_plate=.Some(RecoveredRun{project_sha256:text(c,"project_sha256"),settings_sha256:text(c,"settings_sha256"),
+        templates_sha256:text(c,"templates_sha256"),moves:7096,arcs:419,original_identical:true,stale_refused:true,
+        overwrite_refused:true,changed_process_refused:true})
+    outcome.status="passed"
+    outcome.reason=""
+}

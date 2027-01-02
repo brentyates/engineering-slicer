@@ -1,0 +1,88 @@
+namespace engineering_slicer
+
+// Bytes are the inspected snapshot until handoff to the worker. On success
+// they are replaced with the independently replayed editable project.
+struct SavedPlateRecovery {
+    phase:str="",bytes:Vec<u8>=[],report:Option<RecoveredPlate>=.None,note:str=""
+}
+
+fn can_recover_file(f:DeviceFile) -> bool {
+    f.phase=="complete" && !f.over_limit && f.identity.checked && f.recovered.phase.is_empty() && !f.recovered.bytes.is_empty()
+}
+
+fn recover_device_file(move request:DeviceRead) -> DeviceFile needs {std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} {
+    let result:Option<SavedPlateRecovery>=try {
+        let (report,raw)=recover_plate(move request.snapshot,request.scripts,request.archive)?
+        SavedPlateRecovery{phase:"ready",report:.Some(move report),bytes:move raw}
+    }
+    DeviceFile{archive:move request.archive,recovered:result ?? SavedPlateRecovery{phase:"failed"}}
+}
+
+fn recovered_dialog(f:DeviceFile,report:RecoveredPlate,record:bool,mut saved:bool) -> str
+    needs {std.sys.Stdio,std.sys.Fs,ui.desktop.Host} fails {std.Malformed,std.sys.IoError,ui.desktop.Error} {
+    let opts=ui.desktop.SaveFileOptions{title:.Some(if record {"Save offline recovery review"} else {"Save recovered editable plate"}),
+        default_name:.Some(if record {"Plate review"} else {"Recovered plate"}),allowed_extensions:if record {["json"]} else {["3mf"]}}
+    let .Some(path)=ui.desktop.save_file(opts)? else {return f.recovered.note.clone()}
+    if std.sys.Fs.exists(path)? {return "Choose a new filename. The existing file was left alone."}
+    if record {
+        if !std.text.lower(path).ends_with(".json") {return "Choose a .json file for the review."}
+        let text=std.json.encode(report)
+        publish_recovered(path,std.bytes.of_str(text),hex_digest(std.crypto.sha256(text)))?
+        return "Saved the offline review. Keep it with the archive and editable copy."
+    }
+    if !recovery_destination(path) {return "Choose a new editable .3mf name without .gcode."}
+    publish_recovered(path,f.recovered.bytes,report.project_sha256)?
+    saved=true
+    "Saved a verified editable copy. Use Open to edit it. The current plate is unchanged."
+}
+
+fn recovered_action(mut f:DeviceFile,op:str) needs {std.sys.Stdio,std.sys.Fs,ui.desktop.Host} {
+    if op=="guide-recover" {
+        if can_recover_file(f) {f.recovered.phase="queued"}
+        return
+    }
+    if f.phase!="complete" || f.recovered.phase!="ready" {return}
+    let .Some(report)=f.recovered.report else {return}
+    if report.archive_sha256!=f.archive || report.program_sha256!=f.program {return}
+    let record=op=="guide-recovered-report"
+    let saved=false
+    let result:Option<str>=try recovered_dialog(f,report,record,mut saved)
+    f.recovered.note=result ?? "Could not save a new copy here. Try a new filename on your Mac."
+    if saved {
+        let updated=report.clone()
+        updated.saved=true
+        f.recovered.report=.Some(move updated)
+    }
+}
+
+fn recovered_panel(f:DeviceFile,mut v:ui.View<WindowAction>) {
+    let state=f.recovered
+    if state.phase=="busy" || state.phase=="queued" {
+        caption(mut v,"recovering","Recovering printed objects and checking the reopened plate against the saved G-code…",14.0)
+        return
+    }
+    let .Some(r)=state.report else {
+        caption(mut v,"cannot","Recovery unavailable. Check the embedded model, settings and local profiles. Only reproducible ordinary plates can be saved.",13.0,0x96460b)
+        return
+    }
+    let bg=surface(mut v,0xf0f6f2)
+    v.col("recovered",ui.Box{style:bg,pad:ui.Insets.all(12.0),gap:7.0}) {mut v =>
+        v.row("actions",ui.Box{gap:12.0,align:.Center}) {mut v =>
+            caption(mut v,"title","Recovered plate   ·   Exact G-code match",16.0,0x185036)
+            action_button(mut v,"guide-recovered-copy","Save editable copy…",true)
+            action_button(mut v,"guide-recovered-report","Save review…")
+        }
+        caption(mut v,"objects","Printed objects only   ·   ${mm3dp(r.layer_mm)} mm layers   ·   ${r.walls} wall loops   ·   ${r.pattern}   ·   Project ${ellipsis(r.project_sha256,12)}",13.0)
+        let match_text=if r.embedded_project_exact {"Embedded project matches."} else {"Embedded project normalized. Review the settings before use."}
+        caption(mut v,"scope","$match_text  Other plates, excluded objects, edit locks and history are unavailable.",13.0)
+        if !state.note.is_empty() {caption(mut v,"saved",state.note,14.0)}
+        if !r.review.findings.is_empty() {
+            caption(mut v,"findings","Review   ·   ${r.review.warnings} warnings   ·   ${r.review.unknown} unknown   ·   ${r.review.blocked} blocked",13.0,0x96460b)
+            for i in 0..r.review.findings.len() {
+                let row=r.review.findings[i]
+                let layer=if row.layer>0 {"Layer ${row.layer}   ·   "} else {""}
+                caption(mut v,"item-$i",ellipsis("$layer${row.title}   /   ${row.detail}",116),12.5,0x884716)
+            }
+        }
+    }
+}

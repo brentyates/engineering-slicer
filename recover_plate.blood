@@ -1,0 +1,119 @@
+namespace engineering_slicer
+
+// A fresh review of a single printed plate. The archive cannot tell us
+// about excluded objects, sibling plates or the author's previous session.
+@derive(std.Json)
+struct RecoveredPlate {
+    format:str="engineering-slicer/recovered-plate/v1",build:u64=DESKTOP_BUILD
+    archive_sha256:str,program_sha256:str,project_sha256:str,settings_sha256:str
+    profile:str="Bambu Studio 02.09.02.65",templates_sha256:str
+    plate:Handoff,layer_mm:f64,walls:u64,pattern:str,limit_flow:bool,limit_wipes:bool
+    moves:u64,arcs:u64,embedded_project_exact:bool,exact:bool,replay_checked:bool,cycle_checked:bool,retractions_checked:bool
+    review:ReviewQueue,export_note:str,saved:bool=false
+    scope:str="Rechecked offline. Only the printed plate is recovered. Excludes other plates, excluded parts, edit locks and history. No export approval or printer test."
+}
+
+fn recovery_templates(s:MachineScripts) -> str {
+    let list:Vec<str>=[s.start.clone(),s.filament.clone(),s.timelapse.clone(),s.change.clone(),s.end.clone()]
+    hex_digest(std.crypto.sha256(std.json.encode(list)))
+}
+
+// Build a clean editable container with fresh relationships. Cross the
+// normal model reader and writer before offering any of these bytes.
+fn editable_members(data:Vec<u8>) -> Vec<u8> needs {std.sys.Stdio} fails {std.Malformed,zip.Error,std.json.Bad} {
+    let input=zip.Archive.from_bytes_with(data,plate_zip_options())?
+    let p=project_info(input)?
+    if p.settings.experimental || !p.settings.output.is_empty() || !p.settings.mesh.is_empty() || excluded_count(p.items)>0 {
+        reject_input("Recover an ordinary single-spool plate with only printed objects.")?
+    }
+    let output=project_header(false)?
+    for key in ["3D/3dmodel.model",paint_entry(),"Metadata/positive-shells.json",project_metadata()] {
+        if input.find(key).is_some() {output.put(key.clone(),input.bytes(key,zip.Options.default())?,.Deflated)?}
+    }
+    output.to_bytes()
+}
+
+fn recovered_desk(raw:Vec<u8>) -> Desk needs {std.sys.Stdio} fails {std.Malformed,std.json.Bad,zip.Error} {
+    let job=saved_job(raw,false)?
+    let board=checked_board("plate.3mf",raw,false)?
+    for m in board.assets {validate(m)?}
+    let plan=arrange(board.assets,board.items,job)?
+    if plan.tools.preview_only {reject_input("Only single-spool X1C recovery is supported.")?}
+    Desk{board:move board,plan:move plan,job:move job,camera:Camera{},model:"plate.3mf",machine:"x1c",
+        layers:[],stats:Stats{},spool:std.bytes.Bytes.new()}
+}
+
+fn recover_plate(move data:Vec<u8>,scripts:MachineScripts,expected:str) -> (RecoveredPlate,Vec<u8>)
+    needs {std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let archive=hex_digest(std.crypto.sha256(data))
+    if !expected.is_empty() && expected!=archive {reject_input("The sliced archive changed. Inspect the current file before recovery.")?}
+    let original=handoff_replay(data.clone(),scripts)?
+    if original.x1c_audit.motion.flow.above_nominal>0 || original.x1c_audit.motion.wipes.above_limit>0 {
+        reject_input("The saved program exceeds motion limits. Recovery held.")?
+    }
+    let embedded=editable_members(data)?
+    let embedded_digest=hex_digest(std.crypto.sha256(embedded))
+    let d=recovered_desk(embedded)?
+    slice_plate(mut d)?
+    let r=ProjectCheck{source:"recovery",macos:std.os.target()==.MacOs,plate:d.job.build_plate.clone()}
+    r.clearance.edge_mm=0.03
+    if !begin_editor_replay(d,mut r) {reject_input("The embedded project could not pass Preview checks.")?}
+    let raw=Vec.new<u8>()
+    let scene=SupportScene{wall_contact:true,wall_audit:true,gap:0.0}
+    let progress:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move progress)
+    editor_replay_control(d,mut raw,mut r,mut scene,scripts,.None,progress)?
+    if !r.passed || !r.checked_export_available || !reviewed_evidence(original,r,r.program_sha256) {
+        reject_input("Reslicing the embedded project did not reproduce the checked plate. No copy written.")?
+    }
+    let settings=std.json.encode(project_info(zip.Archive.from_bytes(raw)?)?.settings)
+    let project_digest=hex_digest(std.crypto.sha256(raw))
+    let result=RecoveredPlate{embedded_project_exact:embedded_digest==project_digest,archive_sha256:move archive,program_sha256:r.program_sha256.clone(),
+        project_sha256:move project_digest,settings_sha256:hex_digest(std.crypto.sha256(settings)),
+        templates_sha256:recovery_templates(scripts),plate:r.handoff.clone(),layer_mm:d.job.layer,walls:d.job.walls,
+        pattern:d.job.pattern.clone(),limit_flow:d.job.limit_flow,limit_wipes:d.job.limit_wipes,moves:r.moves,arcs:r.arcs,
+        exact:r.exact,replay_checked:r.replay_checked,cycle_checked:r.cycle_checked,retractions_checked:r.retractions_checked,
+        review:review_queue(r),export_note:r.export_note.clone()}
+    (move result,move raw)
+}
+
+fn recovery_destination(path:str) -> bool {
+    let name=std.text.lower(leaf_name(path))
+    name.ends_with(".3mf") && !name.ends_with(".gcode.3mf") && !name.ends_with(".3mf.3mf") && name.len()>4
+}
+
+// Never replace another file, even if the destination changes after the
+// dialog. Only publish the same bytes that passed save/reopen and replay.
+fn publish_recovered(path:str,bytes:[u8],digest:str) needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError} {
+    if std.sys.Fs.exists(path)? || digest!=hex_digest(std.crypto.sha256(bytes)) {reject_input("Choose a new destination and recheck the reviewed copy.")?}
+    let temp=std.sys.AtomicFile.create(path,420u32)?
+    defer std.sys.AtomicFile.abort(move temp)
+    std.sys.AtomicFile.write_all(temp,bytes)?
+    let stage=std.sys.AtomicFile.temp_path(temp).to_str()?
+    let disk=std.sys.Fs.read_regular_bounded_nofollow(stage,bytes.len())?
+    if !std.bytes.eq(bytes,disk) {reject_input("Readback of the recovered copy failed.")?}
+    std.sys.Fs.link_os(std.path.OsPath.from_str(stage),std.path.OsPath.from_str(path))?
+}
+
+fn recover_command(o:Options,root:str) -> RecoveredPlate needs {std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.tasks.Tasks}
+    fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    for key in o.data.keys_view() {
+        if !among(["model","output","expect_archive_sha256"],key) {reject_input("Use recover-project FILE.gcode.3mf [--expect-archive-sha256 HASH -o NEW.3mf]")?}
+    }
+    let path=scoped(root,opt(o,"model",""))?
+    if !std.text.lower(path).ends_with(".gcode.3mf") {reject_input("Choose an Engineering Slicer .gcode.3mf.")?}
+    let expected=if o.data.contains("expect_archive_sha256") {digest_option(opt(o,"expect_archive_sha256",""))?} else {""}
+    let output=""
+    if o.data.contains("output") {
+        output=scoped(root,opt(o,"output",""))?
+        if expected.is_empty() || !recovery_destination(output) || std.sys.Fs.exists(output)? {
+            reject_input("Review the archive first. Supply expect_archive_sha256 and a new editable .3mf path.")?
+        }
+    }
+    let (report,bytes)=recover_plate(std.sys.Fs.read(path)?,x1c_scripts()?,expected)?
+    if !output.is_empty() {
+        publish_recovered(output,bytes,report.project_sha256)?
+        report.saved=true
+    }
+    move report
+}

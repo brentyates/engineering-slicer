@@ -1602,3 +1602,26 @@ With N=98, omit the event page and prefix the command with `/usr/bin/time -l`. F
 All 1,778 native tests passed. The [headless Device test](device_file_checks.blood) exercised both sliders and returned to the same receipt and history at 1120 and 1440 points. All 83 acceptance cases passed headlessly on the development executable and the detached ad hoc signed bundle. The offline validator passed 25 tests and all 31 kit checks. CLI-only ran 55 cases with 28 skips. Missing profiles yielded 83 unavailable cases. A damaged rail fixture caused six expected failures, each without a saved digest.
 
 All 42 saved project reviews matched Build 329 apart from elapsed time, including one held review and 2,098,530 deposits. Nine benchmark runs per leg in order 329, 330, 330, 329 gave mixed plate medians of 31.679 and 31.538 ms and paired plate medians of 141.062 and 140.626 ms. All 72 program and archive checks matched. These small differences do not establish a speedup. No visible window or printer tests ran.
+
+## Build 331 · Recover an editable project from a checked printer archive
+
+The [recovery reader](recover_plate.blood) validates a single-spool handoff, rebuilds a clean editable container from the model, project, shell and paint members, then uses the ordinary Preview and editor replay paths. The new copy must reproduce the reviewed program and plate evidence and pass export checks. It receives no approval state. A separate digest compares the regenerated project against the clean editable container built from the printer archive. It cannot establish whether an earlier editable document had additional objects or locks.
+
+The [Device worker](recover_device.blood) uses a snapshot from inspection. It retains the compressed input alongside the decompressed Preview program until recovery or dismissal. Recovery consumes the snapshot. A successful result holds the verified editable bytes instead. Dismissing a running job discards its result when it finishes. The two saves use new filenames, staged readback and same-volume hard links. No overwrite fallback. The JSON review includes the current build and digests of both files, the program, the normalized process and the ordered local machine scripts. It contains neither machine scripts nor project paths.
+
+For an ordinary checked single-spool file, run five separate processes, capturing stdout and timing output separately. Compare the JSON results byte for byte. Repeat for the second sample.
+
+```sh
+/usr/bin/time -l build/engineering-slicer recover-project saved.gcode.3mf
+```
+
+| Plate | Layers | Deposits | Elapsed per run | Maximum resident bytes |
+|---|---:|---:|---:|---:|
+| Public coupon | 40 | 7,096 | 0.05 s | 37,191,680 |
+| Paired plate | 98 | 47,581 | 0.37 s | 80,838,656 |
+
+All five outputs per sample matched. Time resolution was 0.01 s. These measurements include decoding, slicing, saving in memory and checking the reopened project. They exclude output publication, open-window memory and UI latency.
+
+All 42 saved project reviews matched Build 330 apart from elapsed time. One remained held. On the 41 eligible exports, all 151 printed instances, 2,085,366 deposits and 211,733 arcs were covered by archive rechecks. Each recovered copy matched the embedded project. A fresh check against the corresponding printer archive matched the original program and recovery findings in every case, including 31 with warnings. Against the original editable files, 38 copies were byte identical. Two originals had edit locks and one had excluded objects. Those fields and objects were absent in the printer files. The [public recovery case](validation/everyday218/recovered_plate.blood) verifies byte identity for the coupon and refusal when the wall count changes but the program stays fixed.
+
+All 1,779 native tests, 25 offline validator tests, 31 kit checks and 84 headless acceptance cases on both the development executable and detached ad hoc signed bundle passed. The CLI-only run passed 56 cases with 28 skips. Missing profiles yielded 84 unavailable cases. A damaged rail produced six expected failures without saved archive digests. Nine benchmark runs per leg in order 330, 331, 331, 330 gave mixed plate medians of 32.136 and 32.323 ms and paired plate medians of 141.062 and 140.834 ms. All 72 program and archive checks matched. No visible window or physical printer tests ran.
