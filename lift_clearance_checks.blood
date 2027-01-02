@@ -1,0 +1,111 @@
+namespace engineering_slicer
+
+test "lift clearance separates the four machine edges and cutter from model bounds" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        let from=[XY{x:31.0,y:128.0},XY{x:223.0,y:128.0},XY{x:128.0,y:31.0},XY{x:128.0,y:240.0},XY{x:47.0,y:40.0}]
+        let edges=["left","right","front","back","cutter"]
+        let dx=[2.5f64,-2.5,0.0,0.0,0.5]
+        let dy=[0.0f64,0.0,2.5,-2.5,0.0]
+        for i in 0..from.len() {
+            assert move_center(mut d,0,from[i])?
+            let r=plate_clearance(d)
+            assert r.inside && !r.can_shift && r.lift.attention && r.lift.can_shift
+            assert r.lift.part==1 && r.lift.edge==edges[i] && r.lift.dx_mm==dx[i] && r.lift.dy_mm==dy[i]
+            assert shift_lifts(mut d)? && !shift_lifts(mut d)?
+            let fixed=plate_clearance(d)
+            assert fixed.inside && !fixed.lift.attention && fixed.lift.margin_mm==2.5
+            assert d.plan.parts[0].center_x==from[i].x+dx[i] && d.plan.parts[0].center_y==from[i].y+dy[i]
+        }
+        assert d.undo.len()==10
+    }
+}
+
+test "lift clearance respects skirt allowance, lock and pin on another object and unfixable spans" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z","--copies","2","--skirts","2","--skirt-distance","2"])?)?
+        assert move_center(mut d,0,XY{x:128.0,y:34.0})?
+        let r=plate_clearance(d)
+        assert r.inside && r.skirt_mm==3.0 && r.lift.dy_mm==2.5
+        d.preview=true
+        assert !plate_clearance(d).lift.can_shift && !shift_lifts(mut d)?
+        d.preview=false
+        d.job.experimental=true
+        assert !shift_lifts(mut d)?
+        d.job.experimental=false
+        for lock in [true,false] {
+            if lock {assert set_object_lock(mut d,"on:2")?} else {assert set_arrange_pin(mut d,"on:2")?}
+            let before=input_identity(d)
+            let blocked=plate_clearance(d).lift
+            assert blocked.attention && blocked.blocked_by==2 && !blocked.can_shift && blocked.message.contains("#2")
+            assert !shift_lifts(mut d)? && input_identity(d)==before && d.undo.len()==2
+            history(mut d,true)?
+        }
+        assert move_center(mut d,1,XY{x:128.0,y:237.0})?
+        let both=plate_clearance(d)
+        assert both.inside && both.lift.attention && !both.lift.can_shift && !shift_lifts(mut d)?
+        assert d.undo.len()==2 && both.lift.message.contains("Rearrange")
+    }
+}
+
+test "lift clearance accounts for a measured brim and a shifted placement" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        assert move_center(mut d,0,XY{x:128.0,y:234.0})?
+        d.plan.parts[0].arrange_shift.y=4.0
+        assert plate_clearance(d).lift.dy_mm== -0.5
+        d.plan.parts[0].brim_extent=1.0
+        d.plan.parts[0].brim_min=XY{x:100.0,y:228.0}
+        d.plan.parts[0].brim_max=XY{x:156.0,y:248.5}
+        assert plate_clearance(d).lift.dy_mm== -2.0
+    }
+}
+
+test "lift clearance moves the entire plate from Prepare and keeps selected objects through one edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0] {
+            let s=proposal_test_plate()?
+            s.d=spaced_coupons()?
+            assert move_center(mut s.d,2,XY{x:128.0,y:234.0})?
+            assert name_selection(mut s.d,"1,3:Ends")?
+            assert desktop_action(mut s,LiveAction{action:"select-parts",value:"3,1"},false)?
+            if width>1200.0 {s.page=0}
+            assert plate_clearance(s.d).lift.attention
+            let before=input_identity(s.d)
+            let prior=s.d.plan.parts.clone()
+            s.connected=true
+            assert !desktop_action(mut s,LiveAction{action:"shift-lifts"},true)?
+            assert !desktop_action(mut s,LiveAction{action:"shift-lifts",revision:s.revision+1},true)?
+            let scene=ui.Scene.open<WindowAction>(960,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let id=workspace_root().child("work").child("settings").child("-shift-lifts-")
+            let .Some(hit)=scene.rect_of(id) else {assert false;return}
+            assert hit.x>=0.0 && hit.x+hit.w<360.0 && hit.y>50.0 && hit.y+hit.h<660.0
+            scene.input(mut s,.Down{x:hit.x+4.0,y:hit.y+4.0})
+            scene.input(mut s,.Up{x:hit.x+4.0,y:hit.y+4.0})
+            assert s.events.len()==1 && s.events[0].action=="shift-lifts"
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+            assert s.d.undo.len()==3 && shell_object_ids(s)=="3,1" && !plate_clearance(s.d).lift.attention
+            for i in 0..3u64 {
+                let p=s.d.plan.parts[i]
+                assert p.center_x==prior[i].center_x && p.center_y==prior[i].center_y-2.5
+                assert p.item.selection_group==prior[i].item.selection_group && p.item.turns==prior[i].item.turns
+            }
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert scene.rect_of(id).is_none()
+            window_command(mut s,LiveAction{action:"undo"})
+            assert input_identity(s.d)==before
+            window_command(mut s,LiveAction{action:"redo"})
+            assert !plate_clearance(s.d).lift.attention
+        }
+    }
+}

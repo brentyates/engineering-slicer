@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v119`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v120`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -1197,3 +1197,24 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 ### Check failure reporting
 
 Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 90 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, six failed cases, 50 passing cases and 34 skipped live cases. None of the six failures should carry an archive digest.
+
+## Check lift clearance
+
+[Case 64](lifts.blood) places two coupon ends on the rear limit and a third coupon between them. The first motion check should reject a lift near printer Y247.839. The plate model ends at Y249, which is printer Y247 after the frame offset.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+setup='[{"action":"transform","value":"rotate=270,x=58,y=209"},{"action":"select","value":"3"},{"action":"transform","value":"rotate=270,x=198,y=209"},{"action":"select","value":"2"},{"action":"transform","value":"rotate=90,x=128,y=128"},{"action":"group-objects","value":"1,3:Ends"}]'
+"$app" export examples/coupon.stl --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --copies 3 --plate-actions "$setup" -o "$out/rear.3mf"
+"$app" plan "$out/rear.3mf" | jq '.clearance'
+if "$app" check-project "$out/rear.3mf" --plate supertack
+then
+    echo "Unexpected motion approval"
+    exit 1
+fi
+"$app" export "$out/rear.3mf" --plate-actions '[{"action":"shift-lifts"}]' -o "$out/moved.3mf"
+"$app" check-project "$out/moved.3mf" --plate supertack
+```
+
+Expect `inside` and `lift.attention` on the first plan. After the move, centers should be (58, 206.5), (128, 125.5) and (198, 206.5) mm. The linked copies retain their rotations and the two ends stay grouped. Inspect `cases[63].lifts` for the checked program and archive hashes, CLI and MCP equality, and the isolated headless scene's replay and undo check.

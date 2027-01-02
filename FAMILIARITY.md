@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 359 coverage
+## Build 360 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -41,6 +41,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | [Multiply across plates](README.md#multiply-across-plates) | Prepare → Objects or right-click. Enter one quantity for a set or a list in selection order, preview each tab, add all, Slice selected and undo together. | Choose New plates. Fixed orientations and unplaced counts. | Mixed materials and combining free space on several existing tabs |
 | Named groups in Objects | Name group… (⌘G), Select group, Rename group… and Ungroup. Membership labels in Prepare and Preview. | Recall from any member. Regroup to change members. | Nested groups |
 | [Arrange / Keep named groups](README.md#arrange-without-separating-a-group) in Objects | Move groups together, permit quarter turns or keep current rotations. A pin or lock holds the whole group. | [Contour nesting](validation/everyday218/README.md#nest-two-named-mounts) on single-spool SuperTack with Auto or no brim, no supports or skirts. The toolbar Arrange still moves members independently. | Persistent assembly constraints and contour nesting with skirts or supports |
+| Prepare → Global or Objects → Nozzle lift | See which edge or cutter corner needs room. Move all parts together, then Undo or Redo. | An advisory for inside single-spool X1C plates. Honors pins and locks. [Headless clicks](lift_clearance_checks.blood) at 1120 and 1440 pt. | Actual path review after slicing, physical screen and hardware confirmation |
 | Align above the bed | Choose two or more parts, then Align or right-click → Align and distribute. The sidebar shows the reference, axes, proposed centers and gaps. | Standard single-spool X1C. A selected lock or pin takes precedence. Return applies and Escape cancels. | Arbitrary reference planes and persistent constraints |
 | Lock in Objects | Lock object, Unlock object and selection variants in the sidebar and right-click menu. Locked parts can serve as alignment references. | Standard single-spool X1C. Global process changes still apply. | Independent protection for individual properties |
 | Pin for Arrange | Right-click one object or a selection on the bed or in Objects. Look for Pinned in the row and use Arrange above the bed. | Single-spool X1C. Manual movement remains available. New copies start free. | Pin by axis |

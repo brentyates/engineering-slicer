@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 359
+## Evidence at Build 360
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Nozzle lift allowance](lift_clearance_checks.blood) in Prepare. [Three coupons](validation/everyday218/lifts.blood) fit the model envelope but fail motion replay. A single edit preserves the layout and clears the back edge. | A conservative estimate. Actual brims, supports and travel need a separate check. No physical verification. |
 | [Grouped contour search](grouped_nesting_checks.blood) fits two interlocking elbow assemblies with one locked post. [Case 64](validation/everyday218/grouped_nesting.blood) measures the gaps independently, compares checked programs and rejects an impossible internal gap. | Search limits and restricted adhesion settings. Physical clearance and on-screen handling remain untested. |
 | [Keep named groups](grouped_pack_checks.blood) preserves 32 pairs on a 64-part plate. [Case 43](validation/everyday218/named_group.blood) fits a linked post between group members and checks the changed program against the saved file. | Explicit action for a single spool. Verify on-screen use. |
 | [G-code listing](command_window_checks.blood) follows the current selection in Preview and Device. The mixed plate matches all 40,782 motion commands against the stored program. | Motion commands only. Verify the interaction on a physical display. |

@@ -873,6 +873,10 @@ Use **+ Add** to import several models and arrange the whole plate in one step. 
 
 On a single-spool X1C plate, check **X1C print margins** in Prepare. **Shift inside limits** moves the group together when a translation can clear the estimated boundaries. Check brims, supports and actual moves after slicing.
 
+If the model fits but sits close to a machine limit, **Prepare → Global** and **Objects** show **Nozzle lift** with the object number, nearest edge and space available. A circular lift can swing out beyond the model. Choose **Move all** to apply the displayed X and Y offsets in one undoable edit. All objects move together, including unselected ones. A lock or Arrange pin prevents this correction.
+
+The 2.5 mm allowance is an estimate. The warning can appear on a job that would pass. Automatic brims, supports and actual travel still need review after slicing. See the [three-coupon example](validation/everyday218/README.md#check-lift-clearance).
+
 ### Adjust normal support
 
 In **Prepare → Process → Global → Support**, choose **Enable support**. These controls apply to a standard single-spool X1C 0.4 mm PLA plate on SuperTack. You can edit them with support off. They take effect when enabled. Enter **0** for Auto on the threshold, top Z distance, XY distance or base spacing. For interface layers, 0 means off. For interface spacing, 0 means no nominal gap. Choose **Reset** to restore the reference value.
