@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+test "wall span navigator covers both rails and returns to the checked longest without changing the job" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let before=live_summary(s)
+        let hash=before.program_sha256.clone()
+        let job=checked_plate(checked_download(s.d,hash,"supertack")?)?
+        let report=std.json.encode(s.d.project_check)
+        let count=before.wall_spans.available
+        std.sys.Stdio.eprintln("Wall span · two rails · $count sites · longest ${before.wall_spans.longest} · ${s.d.review_marks.browser.segments} segments")
+        assert count>=6 && before.wall_spans.total==count && before.wall_spans.selected==0
+        assert focus_review(mut s,"walls")
+        let best=wall_navigation(s).selected
+        assert best==before.wall_spans.longest && best>0 && review_flip(s)
+        let scene=ui.Scene.open<WindowAction>(837,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let card=workspace_root().child("work").child("slicing-result").child("finding-walls")
+        let next=best%count+1
+        for key in ["next-wall-span-$next","prev-wall-span-$best"] {
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(card.child("span-nav").child(key)) else {assert false;return}
+            assert b.x>=802.0 && b.x+b.w<=1048.0 && b.y>0.0 && b.y+b.h<=720.0
+            if key.starts_with("prev") {assert scene.rect_of(card.child("step")).is_none()}
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="wall-span"
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            assert wall_navigation(s).selected==if key.starts_with("prev") {best} else {next}
+            assert review_flip(s)==(wall_navigation(s).selected==best)
+        }
+        let sum=0.0f64
+        let parts=0u64
+        let last=0u64
+        for n in 1..=count {
+            let step=std.json.Value.parse("{\"action\":\"wall-span\",\"value\":\"$n\"}")?
+            let a=parse_live_step(step,s.revision)?
+            assert desktop_action(mut s,a,true)?
+            assert !desktop_action(mut s,a,true)?
+            let info=wall_navigation(s)
+            assert info.selected==n && info.highlighted && info.length_mm>0.0
+            assert s.d.current==20 && s.d.range_view.floor==20 && visible_cursor(s.d)
+            assert s.d.cursor.number>=last
+            last=s.d.cursor.number
+            let .Some(move_info)=deposit_info(s.d) else {assert false;return}
+            assert move_info.part==s.d.active+1 && move_info.part<=2
+            parts=parts | move_info.part
+            let len=0.0f64
+            for m in s.d.review_marks.browser.sites[n-1].trace {len+=dist(m.a,m.b)}
+            assert (len-info.length_mm).abs()<0.001
+            sum+=info.length_mm
+        }
+        assert parts==3 && (sum-s.d.project_check.walls.isolated_mm).abs()<0.001
+        assert find_live("wall-span").contains("state.wall_spans")
+        assert inspect_live(s,1).contains("\"wall_spans\"")
+        assert !desktop_action(mut s,LiveAction{action:"wall-span",value:"1"},true)?
+        assert !desktop_action(mut s,LiveAction{action:"wall-span",revision:s.revision,value:"${count+1}"},true)?
+        let after=live_summary(s)
+        assert before.content_revision==after.content_revision && before.undo==after.undo && before.dirty==after.dirty
+        assert std.json.encode(s.d.project_check)==report && after.checked_export_available
+        assert std.bytes.eq(job,checked_plate(checked_download(s.d,hash,"supertack")?)?)
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"1"},false)?
+        assert wall_navigation(s).selected==0
+        s.d.project_check.reopened_sha256="changed"
+        assert wall_navigation(s).available==0 && !focus_review(mut s,"walls",1)
+    }
+}
+
+test "wall span capture bounds keep the first equal longest and substitute later records" {
+    let plane=WallPlane{roles:[1],ordinals:[7],trace:WallTrace{marks:[WallMark{a:XY{x:1.0,y:2.0},b:XY{x:3.0,y:2.0}}]}}
+    let r=Bearing{layer:2,z_mm:0.4}
+    let run=MissRun{length_mm:1.0,start:XY{x:1.25,y:2.0},end:XY{x:2.25,y:2.0}}
+    let nav=WallBrowser{}
+    for i in 0..4097 {remember_isolated(mut nav,plane,r,run)}
+    assert nav.total==4097 && nav.longest==1 && nav.segments==4096
+    assert nav.sites[0].trace[0].a.x==1.25 && nav.sites[0].trace[0].b.y==4.0
+    run.length_mm=1.5
+    remember_isolated(mut nav,plane,Bearing{layer:4},run)
+    assert nav.sites.len()==4096 && nav.longest==4096 && nav.sites[4095].layer==4
+    let limited=WallBrowser{segments:65536}
+    remember_isolated(mut limited,plane,r,run)
+    assert limited.sites[0].trace.is_empty() && limited.sites[0].start.y==4.0
+}
+
+test "wall span worker crosses layers with separate parts and refuses paused or edited views" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"select",value:"2"},false)?
+        assert desktop_action(mut s,LiveAction{action:"transform",value:"percent=75",revision:s.revision},true)?
+        assert queue_slice(mut s,false) && finish_test_trial(mut s)
+        assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+        let n=wall_navigation(s).available
+        assert n>1
+        let first=s.d.review_marks.browser.sites[0].clone()
+        let last=s.d.review_marks.browser.sites[n-1].clone()
+        std.sys.Stdio.eprintln("Wall span · worker · $n sites · part ${first.part} on L${first.layer} to part ${last.part} on L${last.layer}")
+        assert first.layer<last.layer && first.part==2 && last.part==1
+        for value in ["1","$n","1"] {
+            let a=LiveAction{action:"wall-span",value:value.clone(),revision:s.revision,target:live_target(s)}
+            s.connected=false
+            assert !desktop_action(mut s,a,true)?
+            s.connected=true
+            assert desktop_action(mut s,a,true)?
+            let at=if value=="1" {first.layer} else {last.layer}
+            assert s.d.current+1==at && s.d.range_view.floor==at-1 && visible_cursor(s.d)
+            let canvas=new_canvas(720,540)
+            review_marker(mut canvas,s,true)
+            let red=0u64
+            for color in canvas.pixels {if color==0xcc163c {red+=1}}
+            assert red>120
+        }
+        assert desktop_action(mut s,LiveAction{action:"set",value:"walls=4"},false)?
+        assert wall_navigation(s).available==0 && !focus_review(mut s,"walls",1)
+    }
+}

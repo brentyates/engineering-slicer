@@ -2298,3 +2298,24 @@ A three-plate run preserved two verified results and sliced the recovered plate.
 In the [interrupted writer case](recovery_staging_checks.blood), an edited project gained the fourth tab of the last verified workspace. Reopening the combined file retained the original edit plus two instances sharing one 81,620-face housing. The recovered history reached both endpoints with 36 Undo and 12 Redo steps retained. The synchronous addition after the preview loaded took 3.16 ms in the focused run. This excludes checkpoint decoding and the later verified save. Larger groups of distinct meshes still need memory and latency measurements.
 
 The focused run passed 118 tests in 19.60 s and the full uncached run passed 1,973 in 158.92 s. The development and ad hoc signed executables passed all 100 [everyday workflows](validation/everyday218/README.md) in 84.16 s and 83.86 s. The recorded program and archive hashes and transfer results matched Build 372. The new recovery tests run separately from the unchanged everyday corpus. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 and skipped 37 scene cases. Missing profiles made 100 cases unavailable. A damaged rail produced seven expected failures without archive hashes. Runs overlapped and stayed headless.
+
+## Build 374 Inspect individual isolated wall spans
+
+The [wall browser](wall_browser.blood) captures nonempty isolated intervals where the existing contact sampler closes them. Only the interactive review paths request this index. The reopened program is split into layers once for the index. On each affected layer, a complete alignment check precedes a forward walk through deposits and sites. This lets multiple intervals share an arc ordinal. Layers without a verified match retain geometric markers with no move or part. Navigation uses the saved data without another replay.
+
+The list retains up to 4,096 entries and 65,536 trace segments. A later record can replace the last entry. Strict greater-than selection preserves the earliest tie. The original longest trace and report remain independent of the browser. The [headless tests](wall_browser_checks.blood) exercise both limits and compare two checked programs byte for byte before and after browsing. The compiler caught a borrowed test site held over a mutable view action. Copying the two expected sites in the test separated them from the changing workspace.
+
+Use pinned Blood 0.0.28, four threads and jobs, the Build 367 fixtures and the X1C machine profiles. Check both `Wall span` lines to verify that the profile-dependent tests exercised the rails.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'wall span' -k 'wall contact' -k 'isolated' -k 'wall layer' -k 'opening' -k 'project check' -k 'review queue' -k 'review settings' -k 'live inspection' -k 'flip' -k 'plate review'
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360
+build/everyday-acceptance --headless "$PWD/build/engineering-slicer"
+build/engineering-slicer live find wall-span
+```
+
+Two equal Z-up rails produced 12 spans with 960 trace segments. Span 9 was the longest. In a 1120 × 720 headless light window the test clicked Next and Prev, then walked all 12 numbers through parsed live steps. The lengths summed to the full isolated length within 0.001 mm. With the second copy at 75%, a background check produced 12 sites across layers 16 and 21. The red overlay followed the active part and layer. Pausing refused external navigation and a process edit invalidated the index. CLI discovery and the MCP `slicer_find_commands` response matched.
+
+The 72 focused tests passed in 18.14 s. All 100 everyday workflows passed in 83.90 s on the development executable and 83.80 s on the ad hoc signed copy. Program and archive hash fields and transfer results matched Build 373. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 and skipped 37 scene cases. Missing profiles made all 100 unavailable. A corrupt rail produced the seven expected failures and no archive hashes for those cases. Timings include concurrent checks and do not measure per-click latency.
+
+The uncached native suite passed 1,976 tests in 160.83 s. All scene checks were headless. Physical gestures and printed wall quality remain untested.

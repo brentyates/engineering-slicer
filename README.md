@@ -354,7 +354,9 @@ On an ordinary single-spool X1C SuperTack plate, use **Prepare → Process → S
 
 ### Inspect an isolated wall
 
-In **Preview → Slicing Result → Isolated walls**, choose **Show**. The red cross marks the start of the longest isolated span. The red line follows that span, including any curves, over the preceding layer. Very long traces (over 8,192 segments) show only the cross.
+In **Preview → Slicing Result → Isolated walls**, choose **Show**. The red cross marks the start of the longest isolated span. The red line follows that span, including any curves, over the preceding layer. Use **Prev** and **Next** to step through the spans in print order. The counter wraps at either end. Watch the layer, part and move change as you go. When the checker cannot match the layer's deposits to the preview, it shows the gap without assigning a move or part. **Show longest** returns to the original finding, including any opening measurements and flip controls. Browsing leaves the checked file and export decision unchanged.
+
+Preview keeps up to 4,096 spans, always including the longest. The card reports how many are available if it reaches that limit. Spans longer than 8,192 segments show a cross only. Other spans also fall back to a cross when their combined trace budget of 65,536 segments runs out. The longest span has its own trace allowance. These are estimates of contact, and the printed result can still sag.
 
 On [bolt-rail.obj](examples/bolt-rail.obj) with Z up, layer 21 starts a smaller ring over a wider recess. **Min. opening** gives the minimum deposited clear diameters in the two adjoining sections, 8.388 → 4.393 mm. Filling the material around the opening more densely still leaves the opening empty. The label appears only when the checked span fits inside the measured opening below. Other gaps can have different causes, including a new wall over sparse infill.
 

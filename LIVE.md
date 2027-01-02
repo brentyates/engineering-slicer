@@ -98,6 +98,10 @@ For a checked plate with elevated support starts, read `support.start` in `check
 
 To inspect a finding in the window, read the current target and revision. Choose an ID from the result with a positive layer. Send a live step such as `{"action":"review-focus","value":"support"}`. Inspect again for `state.review_focus`, the layer range and `deposit_detail`. Focusing resets path filters and shows the relevant material, including the previous layer for wall and support contact. For `wipe`, read `motion_events.event` for the matching retraction. The finding's layer refers to the last deposition. The wipe can follow the change to the next layer with `after=0`. While selected, `state.deposit` counts completed extrusions and `deposit_detail` is empty. With no verified event, focus shows the source layer alone. The tip view marks a skipped section above the last deposited layer. The command only changes the view. A new edit, project or slice invalidates earlier findings. Always repeat inspection after a check.
 
+For isolated walls, read `state.wall_spans` after a checked Preview. Send `{"action":"wall-span","value":"2"}` with the current revision and target, or use `live wall-span 2 REVISION TARGET`. Numbers run from 1 through `available` in print order. If `total` exceeds 4,096, the first 4,095 and either the next or the longest remaining span are available, keeping the overall longest in the list.
+
+Read `selected` (zero outside wall review), `length_mm`, `role` and `highlighted` alongside the current layer and deposit. A cross alone indicates the gap start when the line exceeds the drawing budget. A zero deposit means there is no verified move or part for this span. Use `review-focus walls` to return to `longest`. The check report and its opening measurements always refer to that longest span.
+
 For an exact stock check, `acceleration_note` describes the first excess. Read `review.findings` for each `acceleration-<role>` warning. The suffix uses the keys from `acceleration.locations`. For example, send `{"action":"review-focus","value":"acceleration-outer"}` to select the audited peak in the acceleration color scheme. Check `selected_acceleration_mm_s2` against `measured`. For travel, `deposit` counts preceding extrusions and can be zero. Inspect the selected travel or lift under `motion_events.event`. Use `review-setting` with the same ID to reveal `enforce-acceleration`. Changing the switch requires a separate edit and a new check. A missing replacement measurement puts the prior warning in `review_delta.unavailable`.
 
 Use `{"action":"review-setting","value":"flow"}` to reveal the Speed controls. The IDs `wipe`, `support`, `support-separate`, `support-placement`, `walls` and `tip` also have Process destinations. Use IDs from current findings only. Read `state.review_setting` for the displayed setting key. A navigation step advances the live revision and preserves the checked input, selected move and undo history.
@@ -301,6 +305,7 @@ A processed request does not imply that project checks passed.
 | slice-start | Queue a fresh slice and return its job ID immediately. |
 | slice-cancel | Request cooperative cancellation of the active slice. |
 | interface-layer | Frame the next occupied top interface in Preview. No value required. |
+| wall-span | Inspect one isolated wall span by its one-based number. Requires the latest revision. |
 | review-focus | Select an ID from the current review with a verified layer. Requires the latest revision. |
 | review-setting | Reveal the related Process settings for a current finding ID. |
 | motion-limit | In Prepare set one flow or wipe limit on or off. |

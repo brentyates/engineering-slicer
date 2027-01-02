@@ -1,0 +1,108 @@
+namespace engineering_slicer
+
+// Local to the verified preview. The report and comparison baseline always
+// describe the longest span, regardless of what the operator is inspecting.
+struct IsolatedSite {
+    layer:u64,z_mm:f64,ordinal:u64,role:str,length_mm:f64,start:XY
+    trace:Vec<WallMark>=[],part:u64=0,deposit:u64=0
+}
+
+struct WallBrowser {
+    sites:Vec<IsolatedSite>=[],total:u64=0,segments:u64=0,longest:u64=0,selected:u64=0
+}
+
+fn remember_isolated(mut nav:WallBrowser,plane:WallPlane,r:Bearing,run:MissRun) {
+    if run.length_mm<=0.0 {return}
+    nav.total+=1
+    let best=nav.longest==0 || run.length_mm>nav.sites[nav.longest-1].length_mm
+    // Keep the first 4095 sites plus the record holder if it changes later.
+    if nav.sites.len()==4096 {
+        if !best {return}
+        nav.segments-=nav.sites[4095].trace.len()
+        nav.sites.truncate(4095)
+    }
+    let i=run.first_mark
+    let tag=plane.roles[i]
+    let site=IsolatedSite{layer:r.layer,z_mm:r.z_mm,length_mm:run.length_mm,
+        ordinal:if i<plane.ordinals.len() {plane.ordinals[i]} else {0u64},
+        role:if tag==1 {"Outer wall"} else if tag==2 {"Overhang wall"} else {"Inner wall"},
+        start:XY{x:run.start.x,y:run.start.y+2.0}}
+    if nav.segments+run.last_mark-i+1<=65536 {
+        site.trace=isolated_trace(plane.trace,run)
+        nav.segments+=site.trace.len()
+    }
+    nav.sites.push(move site)
+    if best {nav.longest=nav.sites.len()}
+}
+
+// Audit sites and deposits both arrive in emission order. Verify each
+// affected layer once before assigning any move or part from that layer.
+fn locate_sites(mut nav:WallBrowser,d:Desk,program:[u8]) {
+    if nav.sites.is_empty() {return}
+    let spans=layer_spans(program)
+    let first=0u64
+    while first<nav.sites.len() {
+        let layer=nav.sites[first].layer
+        let i=first
+        while first<nav.sites.len() && nav.sites[first].layer==layer {first+=1}
+        if aligned_in_spans(d,program,spans,layer,1,"").number==0 {continue}
+        let n=0u64
+        for obj in d.layers[layer-1].objects {
+            if i==first {break}
+            for line in obj.lines {
+                if i==first {break}
+                if line.dry {continue}
+                n+=1
+                let k=line.kind
+                while i<first && nav.sites[i].ordinal<=n {
+                    if nav.sites[i].ordinal==n && obj.part<d.plan.parts.len() &&
+                        (k==.Wall || k==.Inner || k==.Overhang || k==.Tip) &&
+                        (layer_z(d.plan,layer-1)-nav.sites[i].z_mm).abs()<=0.005 {
+                        nav.sites[i].part=obj.part+1
+                        nav.sites[i].deposit=n
+                    }
+                    i+=1
+                }
+            }
+        }
+    }
+}
+
+fn browsing_wall(d:Desk) -> bool {
+    let nav=d.review_marks.browser
+    nav.selected>0 && nav.selected<=nav.sites.len() && nav.selected!=nav.longest
+}
+
+fn wall_destination(f:ReviewFinding,nav:WallBrowser,n:u64) -> ReviewFinding {
+    let row=f.clone()
+    if n==0 || n>nav.sites.len() || n==nav.longest {return move row}
+    let site=nav.sites[n-1]
+    row.layer=site.layer
+    row.deposit=site.deposit
+    row.part=site.part
+    row.feature=site.role.clone()
+    row.measured=.Some(site.length_mm)
+    row.detail="${site.role}   ·   ${mm3dp(site.length_mm)} mm"
+    move row
+}
+
+@derive(std.Json)
+struct WallNavigation {
+    total:u64=0,available:u64=0,longest:u64=0,selected:u64=0
+    length_mm:f64=0.0,role:str="",highlighted:bool=false
+}
+
+fn wall_navigation(s:Workbench) -> WallNavigation {
+    let r=s.d.project_check
+    if !s.d.preview || !exact_review(r) || !r.walls.attention {return WallNavigation{}}
+    let nav=s.d.review_marks.browser
+    let info=WallNavigation{total:nav.total,available:nav.sites.len(),longest:nav.longest}
+    if nav.selected>0 && nav.selected<=nav.sites.len() && current_review(s)=="walls" {
+        let site=nav.sites[nav.selected-1]
+        info.selected=nav.selected
+        info.role=site.role.clone()
+        info.length_mm=site.length_mm
+        info.highlighted=if browsing_wall(s.d) {!site.trace.is_empty()} else {!s.d.review_marks.span.is_empty()}
+    }
+    move info
+}

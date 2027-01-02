@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 373
+## Evidence at Build 374
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Inspect isolated spans](wall_browser_checks.blood) from the native results card and through live commands. The headless tests reached all 12 spans across two rails, switched from layer 16 to 21 after scaling one rail, and verified unchanged checked G-code on the equal pair. | Check visual readability with a physical mouse, assess large plates at the trace limit and compare predictions with printed sag. |
 | [Add recovered plates](recovery_add_checks.blood) to an edited workspace. Retain both sides of moves and reuse prior checks. The CLI and MCP reproduced three program hashes after saving. [An interrupted save](recovery_staging_checks.blood) yielded a linked housing with 48 retained history steps alongside another edited project. | Measure memory while adding multiple different large meshes. Confirm the prompt and history controls with a physical mouse. |
 | [Single-plate recovery](recovery_plate_copy_checks.blood) writes an independent workspace without changing the open project or consuming the recovery copy. [An interrupted writer](recovery_staging_checks.blood) left a verified four-tab copy. The extracted linked housing kept 36 Undo and 12 Redo steps. | Measure larger saves on slow storage. Test the physical save panel and compare browsing while the writer runs. |
 | [Long object lists](object_scroll_checks.blood) follow a selection once and scroll while a dragged name rests near an edge. Headless scenes at 1120 and 1680 points reached rows 1 and 64. The [editable archive](BLOOD.md#build-372-long-object-lists) returned to its original bytes after two opposite moves. | Compare the edge timing with hardware gestures and test heavily annotated rows. |

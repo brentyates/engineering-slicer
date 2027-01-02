@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 373 coverage
+## Build 374 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -66,7 +66,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Preview | Two right-edge layer handles, horizontal move slider, single-layer mode, direct entry for layer, range, height and move, filters, color modes and whole-plate time by type | Time breakdown needs an X1C estimate | Physical trackpad comparison and saved review history |
 | Prepare → Objects or Preview → Isolated walls → Show | [Try flip on new plate](README.md#compare-a-flip-on-a-second-plate) keeps the original and marks both plates. Slice selected compares estimated time, PLA and longest isolated wall. | Ordinary single-spool projects and opposite poses. A pair compares whole plates. | Side-by-side 3D views and physical validation |
 | Slicing Result → [Motion warnings](README.md#follow-a-warning-to-process) | Show the peak wipe or stock acceleration, inspect the selected event or extrusion, then open Speed. Only edits change the process. | Wipes without a matching trace show the layer. Acceleration warnings cover ordinary single-spool stock checks. | Measured printer acceleration |
-| Slicing Result → Isolated walls | [Show](README.md#inspect-an-isolated-wall) locates the deposit, highlights the longest isolated span over the previous layer and identifies a measured step over a wider opening. | Cross only above 8,192 segments. Round vertical steps only. | Navigating each separate span and testing physical sag |
+| Slicing Result → Isolated walls | [Show](README.md#inspect-an-isolated-wall) locates the deposit, highlights the longest isolated span over the previous layer and identifies a measured step over a wider opening. | **Prev** and **Next** follow up to 4,096 spans in print order. Long traces may show only the start. Opening measurements cover round vertical steps at the longest span. | Testing physical sag |
 | Slicing Result → Time & PLA | [Select an object](README.md#estimate-time-and-pla-by-object), inspect model, support, adhesion and shared material, enter a price per kg, and compare time and grams by feature. | Labeled single-spool X1C estimates. The price is local to the window. | Physical calibration, energy and AMS purge costs |
 | Slicing Result → Color scheme | Object swatches and selection, Width with narrowest and widest moves, Height and Layer time with clickable grouped peaks | Layer times require an X1C estimate. Previous layers in angled views are sampled. | Physical comparison of gestures |
 | Preview → Plate and Seam | Click a path or ring on the current layer. Use Shift ← or Shift → to move between seam starts. The bottom slider and caption follow the selection. | Picking covers visible part extrusions on single-spool or matched two-slot plates. Traced events require one spool. Use All to restore clipped paths. | Verify dense overlapping paths by hand with both a mouse and a trackpad. |
@@ -296,6 +296,13 @@ Open the [two-plate fixture](validation/everyday218/README.md#import-both-studio
 Build 252 passed these clicks and native Save in a 1440 × 900 pt window. The project row also has compact and wide headless tests. A real three-tab assembly reopened with the same checked programs. An agent changed the second part on tab two. Only that tab needed a recheck. Undo restored all three programs. Human feedback on the choice labels and source numbering is still open.
 
 Build 262 exercised the [import report](README.md#review-a-studio-import) in the native 1440 × 900 pt Mac window using simulated clicks. One 12-plate source had five conflicting volumes across plates 7 and 8. Plate 7 offered no conversion. Plate 9 opened separately with one item from slot 4, now in PLA slot 1. The native check and independent CLI conversion agreed on all 50 layers' program bytes and the warning about four skipped wall loops starting at layer 40. Cancel on a separate file with paint, a modifier and a disabled item preserved the original input. [Headless checks](studio_report_checks.blood) cover compact and wide layouts. Human review and actual mouse and trackpad use remain open.
+
+## Inspect isolated wall spans
+
+1. Open [bolt-rail.obj](examples/bolt-rail.obj) with Z up on a SuperTack plate. Add a second copy and set its scale to 75%. Enable the flow and wipe limits under **Process → Speed**.
+2. Slice and check the plate. Open **Preview → Slicing Result → Isolated walls → Show**. The red mark begins at the longest span.
+3. Use **Prev** or **Next** to move through the spans. In the Build 374 headless check the small rail had gaps on layer 16 and the full-size rail on layer 21. The lower layer stays visible for comparison.
+4. Choose **Show longest** to return to the original finding and its flip options. No recheck is needed after browsing.
 
 ## Inspect a skipped loop
 
