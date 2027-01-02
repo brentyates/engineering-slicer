@@ -1,0 +1,113 @@
+namespace engineering_slicer
+
+fn overlap_span(lines:[Stroke],role:Kind) -> f64 {
+    let lo=1e9f64
+    let hi= -1e9f64
+    for p in lines {
+        if p.kind==role && !p.dry {
+            lo=lo.min(p.a.x).min(p.b.x)
+            hi=hi.max(p.a.x).max(p.b.x)
+        }
+    }
+    hi-lo
+}
+
+test "infill overlap moves grid and solid endpoints but holds wall positions and the top finish" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","y","--plate","supertack"])?)?
+        let grid=0.0f64
+        let skin=0.0f64
+        let wall=0.0f64
+        let face=0.0f64
+        for percent in ["0","15","22.5","50"] {
+            assert set_number(mut d,"infill-wall-overlap",percent)?
+            slice_plate(mut d)?
+            let rows=d.layers[19].objects[0].lines.view_of()
+            let span=overlap_span(rows,.Core)
+            let base=overlap_span(d.layers[0].objects[0].lines.view_of(),.Skin)
+            let outside=overlap_span(rows,.Wall)
+            let finish=overlap_span(d.layers[d.layers.len()-1].objects[0].lines.view_of(),.Skin)
+            std.sys.Stdio.eprintln("Infill overlap · $percent% · X span · grid $span · solid $base · outer $outside · top $finish")
+            assert span>grid && base>skin && outside>span && finish>0.0
+            if percent!="0" {assert outside==wall && finish==face}
+            grid=span
+            skin=base
+            wall=outside
+            face=finish
+        }
+    }
+}
+
+test "infill overlap setting in Strength rejects invalid drafts, clears approval and recovers both revisions" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        capture_process(mut s,"Opened plate")
+        let from=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert saved_job(from,false)?.infill_wall_overlap==15.0
+        let hits=process_results(s.d.job,"infill_wall_overlap")
+        assert hits.len()==1 && hits[0].tab==1 && hits[0].unit=="%" && hits[0].key=="infill-wall-overlap"
+        assert process_hit(s.d.job,"infill-wall-overlap",true).is_none()
+        let panel=workspace_root().child("work").child("settings")
+        window_command(mut s,LiveAction{action:"process-pick",value:"infill-wall-overlap"})
+        assert s.process_tab==1
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(9460,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(r)=scene.rect_of(panel.child("row-infill-wall-overlap").child("value-infill-wall-overlap")) else {assert false;return}
+            std.sys.Stdio.eprintln("Infill overlap · $width pt · field Y ${r.y} to ${r.y+r.h}")
+            assert r.x>0.0 && r.x+r.w<400.0 && r.y>0.0 && r.y+r.h<=height
+        }
+        s.d.project_check=ProjectCheck{checked_export_available:true}
+        for invalid in ["-1","50.01","NaN"] {
+            window_command(mut s,LiveAction{action:"number-field-infill-wall-overlap",value:invalid.clone()})
+            assert !s.number_warning.is_empty() && s.d.undo.is_empty() && s.d.job.infill_wall_overlap==15.0
+        }
+        window_command(mut s,LiveAction{action:"number-field-infill-wall-overlap",value:"23.5"})
+        window_command(mut s,LiveAction{action:"number-apply"})
+        assert s.d.job.infill_wall_overlap==23.5 && s.d.undo.len()==1 && global_change_count(s)==1
+        assert !s.d.project_check.checked_export_available && changed_numbers(s)[0].after=="23.5"
+        let saved=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert saved_job(saved,false)?.infill_wall_overlap==23.5 && project_version(s.d.board.items,s.d.job)==12
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==13
+        let recovered=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert recovered.job.infill_wall_overlap==23.5 && recovered.undo[0].job.infill_wall_overlap==15.0
+        window_command(mut s,LiveAction{action:"reset-setting",value:"infill-wall-overlap"})
+        assert global_change_count(s)==0 && model_archive(s.d.board,s.d.plan,s.d.job)?==from
+    }
+}
+
+test "infill overlap setting round trips in mixed preset shelves and selects Studio percentages" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("overlap-shelf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let j=studio_geometry_job("sample.3mf")?
+        let shelf=RecipeShelf{}
+        assert change_recipes(mut shelf,tmp.path(),j,1,false)?
+        j.infill_wall_overlap=28.75
+        assert change_recipes(mut shelf,tmp.path(),j,2,false)?
+        let saved=read_recipes(tmp.path())?
+        assert recipe_version(saved.entries)==10 && saved.entries[0].infill_wall_overlap.is_none()
+        set_recipe_values(mut j,saved.entries[0])
+        assert j.infill_wall_overlap==28.75
+        let raw=portable_data("Walls",saved.entries[1])
+        let .Some(portable)=parse_portable(raw) else {assert false;return}
+        assert portable.preset.infill_wall_overlap==.Some(28.75)
+        assert parse_portable(raw.replace("28.75","50.1")).is_none()
+        let bytes=studio_inventory_fixture(r#"{"infill_wall_overlap":"15%"}"#,"2","normal_part")?
+        let info=studio_index(zip.Archive.from_bytes(bytes)?,bytes)?
+        let r=studio_process_candidate(j,info.settings)
+        assert r.infill_wall_overlap==.Some(15.0)
+        assert selected_recipe(j,r,["infill-wall-overlap"]).infill_wall_overlap.is_none()
+        let next=selected_recipe(j,r,[])
+        assert next.infill_wall_overlap==.Some(15.0)
+        set_recipe_values(mut j,next)
+        assert j.infill_wall_overlap==15.0
+    }
+}

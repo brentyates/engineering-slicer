@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 379 coverage
+## Build 380 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -33,6 +33,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Bottom left of bed | Clickable view cube, adjacent faces, reset and orientation axes in Prepare and Preview | Cube yields space to nearby Move handles | User confirmation of camera gestures and shortcuts |
 | Process → Global | Five categories, local presets, search and individual resets for 49 numbers and fourteen choices | Changed compares with the opened plate or last applied settings | Region overrides and full process profiles |
 | Process → Global → Presets | Save a named file, search the [preset library](README.md#compare-and-share-process-presets), import or export presets, compare, apply selected changes and undo | [18 standard settings](validation/presets287/README.md) plus optional general speeds, overhang speeds and [nine acceleration limits](README.md#reuse-acceleration-limits). Find saved files in the Mac chooser. | Profile inheritance and material presets |
+| Process → Strength → Infill → Infill/Wall overlap | Search by name, enter a percentage, compare **Changed** and reset. | [Headless tests](infill_overlap_checks.blood) locate the field at both window sizes. [Case 102](validation/everyday218/overlap.blood) reads grid and surface extents from G-code. | Plate-wide on standard single-spool SuperTack. Physical bonding and fit remain untested. |
 | Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
 | Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. Drag a visible name to another plate or [reorder rows](README.md#reorder-objects) above or below another name. Dragging a selected member moves the whole selection. Hold near the top or bottom edge to scroll. The list reveals the active selection once. | Trackpad feel and multicolor reordering |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
@@ -149,6 +150,12 @@ Native tests used simulated Mac file dialogs with real temporary files and headl
 3. Change a setting, reslice and check again. Select the prior archive. Different G-code should be visible even if the images look identical. Close Device to return to the same plate and history.
 
 The [native tests](device_file_checks.blood) used a real temporary file, a simulated Mac file chooser and light headless scenes 1120 and 1440 points wide. They check which command a click sends, both image positions, file comparisons and the effect of dismissing a pending read. Physical card, printer and Bambu Connect checks remain open.
+
+## Check infill/wall overlap
+
+1. Open the [Post control](validation/everyday218/README.md#measure-infillwall-overlap) and choose **Strength**. Find **Infill/Wall overlap** beside the other infill controls.
+2. Enter **22.5** and apply. Check **Changed** for a single change from 15%. Slice and inspect the grid on layer 20.
+3. Undo and slice again. Check that the wall stays in place and the original grid returns. Compare the printed result only when a physical trial has been authorized.
 
 ## Build 285 walkthrough
 

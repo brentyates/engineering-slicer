@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v127`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-three fixture cases. With `--headless`, thirty-seven additional cases run for a total of 101.
+The runner reports one JSON record with corpus version `everyday218/v128`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-four fixture cases. With `--headless`, thirty-seven additional cases run for a total of 102.
 
 | Case | Pass condition |
 |---|---|
+| [Infill/Wall overlap](overlap.blood) | Case 102 checks default and explicit 15% project identity, 22.5% in CLI and MCP, measured spans on layers 1, 20 and 80, and the original checked program after native Undo. |
 | [Rotated panels](fit_copies.blood) | Case 101 locks a [panel](../../examples/PanelStrip.obj) at X 90, Y 128 mm. Both CLI and MCP must reject three fixed additions and five with rotation without writing a file. With `3:1:rotate` they must produce identical projects with only the last copy turned. Reopen all four positions, check the project and independently verify the archive. |
 | [Multiply on this plate](fit_copies.blood) | Case 100 locks two Z-up posts, rejects 63 additions without a file and adds six. Compare CLI and MCP project bytes. Reopen all eight placements and verify locks, source links and checked output. |
 | [Keep layout](obj_layout.blood) | Case 99 preserves the three centers and the common translation on import and reopen. Reject mismatched base Z, inadequate spacing and an oversized assembly via MCP without creating a file. CLI and MCP editable exports must match. The packaged program must match a separate explicit-offset control. |
@@ -98,6 +99,31 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Measure infill/wall overlap
+
+[Case 102](overlap.blood) holds the Post at Y up. Reproduce the editable projects with the same guards as the runner.
+
+```sh
+app=build/engineering-slicer
+out=$(mktemp -d)
+for pct in 15 22.5
+do
+    "$app" export examples/Post.obj --machine x1c --orientation y --plate supertack --limit-flow true --limit-wipes true --infill-wall-overlap "$pct" -o "$out/$pct.3mf"
+    "$app" check-project "$out/$pct.3mf" --plate supertack
+done
+```
+
+Inspect `cases[101].overlap` from the headless runner. Measurements use X endpoints of extruding commands from checked archives, in mm. Rounding to printer coordinates affects the last digit.
+
+| Layer and feature | 15% | 22.5% |
+|---|---:|---:|
+| 1 bottom surface | 13.714 | 13.783 |
+| 20 sparse grid | 14.100 | 14.158 |
+| 20 outer wall | 15.580 | 15.580 |
+| 80 top surface | 15.166 | 15.166 |
+
+The explicit stock project must match the omitted setting byte for byte. The custom CLI and MCP exports must agree. In the isolated native scene, check one percentage change under Strength and reproduce the complete stock program after Undo.
 
 ## Compare wall order and infill direction
 
@@ -1162,7 +1188,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 101 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 102 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

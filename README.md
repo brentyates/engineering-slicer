@@ -1034,7 +1034,7 @@ app=build/engineering-slicer
   jq '{exact, acceleration, acceleration_note}'
 ```
 
-The portable file uses recipe version 9 inside the existing version 1 envelope. MCP takes the file contents as a JSON object in `process_preset`. An acceleration preset requires SuperTack. Omit all nine separate acceleration flags when supplying that group. Ordinary speed overrides remain independent unless the preset also supplies those.
+This acceleration example uses recipe version 9 inside the existing version 1 envelope. MCP takes the file contents as a JSON object in `process_preset`. An acceleration preset requires SuperTack. Omit all nine separate acceleration flags when supplying that group. Ordinary speed overrides remain independent unless the preset also supplies those.
 
 Use **Presets** or **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers and minimum thicknesses, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
@@ -1059,6 +1059,14 @@ For smaller files on the single-spool X1C with a 0.4 mm nozzle, select Gyroid an
 [Compare the two tolerances](validation/gyroid289/README.md). At 0.012 mm, G-code was 46% smaller for the rail and 57% smaller for Post. Printer execution and part quality remain untested.
 
 [Reproduce the two-part evaluation](validation/gyroid288/README.md) or [use live control](LIVE.md#change-the-infill-pattern). The offline rail check still flags an isolated inner wall on layer 21. No strength or print qualification is implied.
+
+### Adjust infill/wall overlap
+
+In **Prepare → Process → Strength → Infill**, set **Infill/Wall overlap** between 0% and 50%. The default is 15%. A larger value extends fill toward the innermost wall. The percentage is relative to the average wall and solid fill pitch. Grid spacing, infill density and wall count have separate controls. **Changed** shows the prior value and lets you reset it.
+
+Use a standard single-spool X1C 0.4 mm Generic PLA plate with Classic walls and SuperTack. The setting applies across the plate. Slice again and check an interior layer and the bottom surface. The final top has separate edge treatment. A larger overlap can put extra material at a boundary. Verify the result on a part before relying on its fit or strength.
+
+On the [Post comparison](validation/everyday218/README.md#measure-infillwall-overlap), the layer 20 grid widens from 14.100 to 14.158 mm at 22.5%. Both outer walls span 15.580 mm in X. A saved nondefault value requires project version 12. Presets carrying overlap use recipe version 10. A preset saved at stock overlap omits the option, as do older presets, so applying those leaves the current value alone.
 
 ### Change wall order and infill direction
 

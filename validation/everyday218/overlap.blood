@@ -1,0 +1,110 @@
+namespace everyday_acceptance
+
+@derive(Copy,std.Json)
+struct OverlapSpans {grid_mm:f64,outer_mm:f64,top_mm:f64,bottom_mm:f64}
+
+@derive(std.Json)
+struct OverlapRun {
+    stock_sha256:str,stock:OverlapSpans,adjusted:OverlapSpans
+    percent:f64=22.5,mcp_identical:bool=false,undo_verified:bool=false
+}
+
+// Read the actual X endpoints of extruding commands. The rectangular Post
+// has straight grid, surface and perimeter segments on the selected layers.
+fn overlap_spans(path:str) -> OverlapSpans needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let lo=[300.0f64,300.0,300.0,300.0]
+    let hi=[0.0f64,0.0,0.0,0.0]
+    let index=4u64
+    let layer=0u64
+    let x=0.0f64
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {layer+=1;index=4;continue}
+        if line.starts_with("; FEATURE: ") {
+            index=if layer==20 && line=="; FEATURE: Sparse infill" {0u64}
+                else if layer==20 && line=="; FEATURE: Outer wall" {1u64}
+                else if layer==80 && line=="; FEATURE: Top surface" {2u64}
+                else if layer==1 && line=="; FEATURE: Bottom surface" {3u64} else {4u64}
+            continue
+        }
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let start=x
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if index<4 && e>0.0 && start!=x {
+            lo[index]=lo[index].min(start).min(x)
+            hi[index]=hi[index].max(start).max(x)
+        }
+    }
+    OverlapSpans{grid_mm:hi[0]-lo[0],outer_mm:hi[1]-lo[1],top_mm:hi[2]-lo[2],bottom_mm:hi[3]-lo[3]}
+}
+
+fn overlap_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"overlap")
+    std.sys.Fs.create_dir(dir)?
+    std.sys.Fs.write_atomic("$dir/Post.obj",std.sys.Fs.read("examples/Post.obj")?)?
+    outcome.reason="Omitted and explicit 15% settings should write identical projects."
+    for name in ["Default","Stock","Custom"] {
+        let args:Vec<str>=["export","$dir/Post.obj","--machine","x1c","--orientation","y","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","-o","$dir/$name.3mf"]
+        if name!="Default" {
+            args.push("--infill-wall-overlap")
+            args.push(if name=="Stock" {"15"} else {"22.5"})
+        }
+        let exported=run(app,move args)?
+        if !ready(exported) || measure(field(exported.value,"settings"),"infill_wall_overlap")!=(if name=="Custom" {22.5f64} else {15.0}) {return}
+    }
+    if std.sys.Fs.read("$dir/Default.3mf")?!=std.sys.Fs.read("$dir/Stock.3mf")? {return}
+    outcome.reason="CLI and MCP must agree on the custom overlap and reject invalid requests."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","machine":"x1c","orientation":"y","plate":"supertack","limit_flow":true,"limit_wipes":true,"infill_wall_overlap":22.5,"output":"Remote.3mf"}}}"#
+    for bad in ["-1","50.01",r#""22.5""#] {
+        let _=plate_tool(app,dir,request.replace("22.5",bad),true)?
+        if std.sys.Fs.exists("$dir/Remote.3mf")? {return}
+    }
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read("$dir/Custom.3mf")?!=std.sys.Fs.read("$dir/Remote.3mf")? {return}
+    let control=Case{name:"Stock 15% overlap"}
+    checked(app,"$dir/Default.3mf","$dir/Stock.gcode.3mf",mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    checked(app,"$dir/Custom.3mf","$dir/Custom.gcode.3mf",mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Measured grid and bottom spans should grow while the outer and top spans stay fixed."
+    let stock=overlap_spans("$dir/Stock.gcode.3mf")?
+    let adjusted=overlap_spans("$dir/Custom.gcode.3mf")?
+    outcome.overlap=.Some(OverlapRun{stock,adjusted,stock_sha256:control.program_sha256.clone(),mcp_identical:true})
+    if control.program_sha256==outcome.program_sha256 || (stock.grid_mm-14.099).abs()>0.002 ||
+        (adjusted.grid_mm-14.158).abs()>0.002 || stock.bottom_mm<13.0 || adjusted.bottom_mm<=stock.bottom_mm ||
+        stock.outer_mm!=adjusted.outer_mm || stock.outer_mm<15.5 || stock.top_mm!=adjusted.top_mm || stock.top_mm<15.0 {return}
+    if native {spawn_native(app,mut outcome,"$dir/Default.3mf","overlap")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_overlap(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(r)=outcome.overlap.clone() else {return}
+    outcome.reason="Overlap must be one Strength change and match the independently checked program."
+    if measure(initial,"infill_wall_overlap")!=15.0 {return}
+    let changed=process_edit(peer,initial,"set","infill-wall-overlap=22.5",1)
+    let page=process_page(peer,changed,1)
+    let row=field(page,"number_changes").at(0) ?? .Null
+    if measure(changed,"infill_wall_overlap")!=22.5 || text(row,"key")!="infill-wall-overlap" || text(row,"unit")!="%" ||
+        count(row,"tab")!=1 || text(row,"before")!="15.0" || text(row,"after")!="22.5" {return}
+    outcome.reason="Native overlap replay must reproduce the CLI and MCP program."
+    let checked=replay_layers(peer,changed,80,mut outcome)
+    if !yes(checked,"checked_export_available") || text(checked,"program_sha256")!=outcome.program_sha256 {return}
+    outcome.reason="Undo should restore the original 15% input and checked program."
+    let undo=edit(peer,checked,"undo")
+    if !unchecked(undo) || text(undo,"input_sha256")!=text(initial,"input_sha256") || measure(undo,"infill_wall_overlap")!=15.0 {return}
+    let back=replay_layers(peer,undo,80,mut outcome)
+    if !yes(back,"checked_export_available") || text(back,"program_sha256")!=r.stock_sha256 {return}
+    r.undo_verified=true
+    outcome.overlap=.Some(move r)
+    outcome.status="passed"
+    outcome.reason=""
+}

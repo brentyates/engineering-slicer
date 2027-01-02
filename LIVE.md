@@ -894,6 +894,18 @@ Use `filament-change` with the one-based change number and a fresh revision and 
 
 Use `spool-color` on ordinary editable single-spool projects. For a two-slot project use `filaments` instead. Protected imports keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
 
+## Adjust infill/wall overlap
+
+On a standard single-spool X1C PLA SuperTack plate inspect `state.infill_wall_overlap` and `process_fields`. Values are percentage points, from 0 through 50. Send the following edit with the inspected target and revision.
+
+```json
+{"action":"set","value":"infill-wall-overlap=22.5"}
+```
+
+Inspect `number_changes` for the Strength row, then slice and check the new revision. Use `reset-setting` with value `infill-wall-overlap` to restore the process reference, or Undo to reverse the edit. Changing the value clears any previous checked export approval.
+
+Offline CLI accepts `--infill-wall-overlap 22.5`. MCP takes the number `"infill_wall_overlap":22.5` for tools such as `export` or `prepare_project`. Omit the option to keep a saved value. Studio process review accepts a percentage string such as `"22.5%"`. A v10 recipe can carry this setting. Older presets preserve the current overlap. Keep custom overlap separate from reference comparisons.
+
 ## Set the perimeter sequence and infill direction
 
 Inspect the current target and revision. Read `state.inner_first`, `state.infill_direction`, `state.walls` and `state.infill`. To make both edits in one undo step, pass this steps array to a revision-bound atomic edit.
