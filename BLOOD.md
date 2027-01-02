@@ -2203,3 +2203,19 @@ All 23 focused tests passed in 6.01 s. Light in-memory scenes at 1120 and 1440 p
 Both the development executable and an ad hoc signed copy passed all 100 [headless workflows](validation/everyday218/README.md) in 84.15 s and 82.88 s respectively, with other tests running concurrently. In case 57 the client observed all 34 steps of layer 100 on each run. Resuming through the final step took 3,389 and 3,367 ms including polling. After enabling Across layers the timer advanced to layer 101 and the paused command matched the first motion in the archive. The 100 case names and program and archive hash fields matched Build 367 on both runs.
 
 The full uncached suite passed 1,950 tests in 164.43 s. All 25 offline validator tests and 31 kit checks passed. CLI-only execution passed 63 cases and skipped the 37 that use a scene. Missing profiles made all 100 unavailable. A damaged rail failed the seven expected CLI cases without archive hashes. The runs used no visible windows or printer connection. Physical controls, display timing and printed results remain unverified.
+
+## Build 369 Drag objects to any plate
+
+[Object name input](object_drag.blood) waits for five points of movement before treating a press as a drag. It holds the source target, revision and row bounds. The Objects panel keeps its visible controls during capture so a redraw does not move the pressed name. [Plate targets](plate_drop.blood) use measured rectangles including the numbered destinations added during capture. The release rechecks the source and destination before staging a transfer.
+
+Use pinned Blood 0.0.28, local X1C profiles and the Build 367 fixture setup. Look for four `Object row drag` lines and the existing full-destination refusal in the log.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'plate tab drop' -k 'object row' -k 'transfer' -k 'object menu' -k 'print participation' -k 'object visibility' -k 'named selection'
+```
+
+All 45 focused tests passed in 8.53 s. [Light in-memory scenes](object_drag_checks.blood) at 1120 and 1680 points showed 11 destinations from the sixth tab. Both runs moved two linked rails to plate 12, reopened the workspace and checked paired Undo and Redo. A short click, the adjacent print, visibility and selection buttons, Control-click, Escape, lost capture, a missed tab, Pause AI and stale releases were checked separately. The Option release test supplied the modifier to the Blood input handler and verified destination-only undo. Physical pointer and keyboard behavior remains untested.
+
+The development executable and ad hoc signed app each passed all 100 headless workflows in 83.88 s and 83.41 s respectively. The 84 program hashes, 58 archive hashes and linked post transfer results matched Build 368. That transfer workflow exercises the shared document operations. The pointer coverage comes from the separate scene tests. CLI alone passed 63 cases and skipped 37. Missing profiles made all 100 unavailable and a damaged rail failed the expected seven cases without producing archive hashes. The offline validator passed 25 tests and the kit passed 31 checks.
+
+The full uncached run passed 1,953 tests in 158.10 s. Timings overlap with other validation runs. No visible window or printer connection was used.
