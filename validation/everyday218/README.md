@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v112`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v113`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -391,11 +391,11 @@ With `--headless`, the runner focuses the first inner warning via `review-focus 
 
 ## Check Studio import diagnostics
 
-Generate two variants of the [linked Studio project](studio.blood). The [diagnostics case](studio_diagnostics.blood) runs in both modes. Inspect `cases[37].studio_diagnostics`.
+Generate three variants of the [linked Studio project](studio.blood). The [diagnostics case](studio_diagnostics.blood) runs in both modes. Inspect `cases[37].studio_diagnostics`.
 
 ```sh
 dir=$(mktemp -d)
-for variant in settings blocked; do
+for variant in settings blocked paint; do
   build/everyday-acceptance "--$variant-fixture" "$dir/$variant.3mf"
   build/engineering-slicer studio-parts "$dir/$variant.3mf" > "$dir/$variant.json"
   jq '{settings, process_changes, attributes, bridge: .items[2].reason, all_plates_block}' "$dir/$variant.json"
@@ -408,7 +408,18 @@ Expect `checked_placements` to be eight. Each marked post face maps to plate 2 i
 
 For the related native checks, run `blood test --engine native --frozen -k 'studio mark view'` at the source root. The [in-memory scene](../../studio_mark_view_checks.blood) exercises the chooser and the rendering checks separately from the corpus. On a deliberate manual run, open the generated blocked fixture and choose **Show source mesh**. Step through four marks on the two source objects. **Focus face** centers the selected triangle and **Show current plate** restores the bed. The blocked project must remain unavailable for conversion. The runner compares the complete listings from CLI and MCP, checks that both refuse plate 2 without writing an output and requires the MCP refusal to match the reason in the listing.
 
-The other archive can be converted. The review reports 0.12 mm as experimental and offers the global wall count. The CLI and MCP must preserve the report, leave the source untouched and write identical editable projects. Despite the source's 0.12 mm layer height and wall and infill overrides, those bytes must also match the earlier plate 2 control with no process settings. Both reopened projects must reproduce the same 30-layer program with exact replay.
+The paint variant contains the same marks with no modifier or disabled item. Check the marks before agreeing to omit them. With the paths above, run the following commands to create a fresh editable plate.
+
+```sh
+digest=$(jq -r .source_sha256 "$dir/paint.json")
+build/engineering-slicer studio-parts "$dir/paint.3mf" --source-plate 2 --whole-plate true \
+  --source-sha256 "$digest" --drop-paint true -o "$dir/copy.3mf"
+build/engineering-slicer check-project "$dir/copy.3mf" --plate supertack
+```
+
+Expect three objects, two meshes and a 30-layer program. Case 38 requires `paint_copy_identical` and `stale_paint_rejected`. Both CLI and MCP copies must be byte-identical to the settings control. Omitting the digest, using a stale one or attempting ordinary conversion must leave no output. Run `blood test --engine native --frozen -k 'studio paint copy'` for the separate native controls, stale review, cancellation and excluded mark types.
+
+The settings archive can be converted directly. The review reports 0.12 mm as experimental and offers the global wall count. The CLI and MCP must preserve the report, leave the source untouched and write identical editable projects. Despite the source's 0.12 mm layer height and wall and infill overrides, those bytes must also match the earlier plate 2 control with no process settings. Both reopened projects must reproduce the same 30-layer program with exact replay.
 
 To carry over only the five global walls, use the digest of the file whose settings you reviewed.
 

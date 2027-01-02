@@ -1,0 +1,181 @@
+namespace engineering_slicer
+
+fn painted_plate_fixture(issue:str="") -> Vec<u8> fails {zip.Error} {
+    let src=zip.Archive.from_bytes(studio_layout_fixture(issue)?)?
+    let xml=std.text.from_utf8(src.bytes("3D/3dmodel.model",zip.Options.default())?) ?? ""
+    let tag=if issue=="fuzzy" {r#" fuzzy_skin="1""#} else if issue=="property" {r#" p1="0""#} else {""}
+    let value=r#"v3="1" paint_supports="3""#
+    let marked=xml.replace(r#"v3="1""#,"$value$tag")
+    let out=zip.Archive.new()
+    out.put("3D/3dmodel.model",marked,.Deflated)?
+    out.put("Metadata/model_settings.config",src.bytes("Metadata/model_settings.config",zip.Options.default())?,.Deflated)?
+    out.to_bytes()
+}
+
+test "studio paint copy reviews the exact plate with real button events and preserves linked instances" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("paint-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Paint.3mf")
+        for width in [1080.0f32,1440.0f32] {
+            let raw=painted_plate_fixture("seam")?
+            std.sys.Fs.write_atomic(path,raw)?
+            let s=proposal_test_plate()?
+            let before=input_identity(s.d)
+            assert queue_import(mut s,[path.clone()],"open",false) && finish_test_trial(mut s)
+            let .Some(info)=pending_studio(s) else {assert false;return}
+            assert info.can_drop_paint && !info.reviewing_drop_paint && !info.whole_plate_block.is_empty()
+            assert !queue_import(mut s,[path.clone()],"studio-unpainted",false)
+            let scene=ui.Scene.open<WindowAction>(9353,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shell=ui.Window.headless(.Light)
+            let dialog=workspace_root().child("dialog")
+            for op in ["review-paint","paint-back","review-paint","studio-unpainted"] {
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let row=dialog.child(if op=="review-paint" {"plate-row"} else {"decision"})
+                let .Some(box)=scene.rect_of(row.child("-$op-")) else {assert false;return}
+                assert box.x>=0.0 && box.x+box.w<=width && box.y+box.h<690.0
+                if op!="review-paint" {
+                    for key in ["question","counts","effect"] {
+                        let .Some(line)=scene.rect_of(dialog.child(key)) else {assert false;return}
+                        assert line.x+line.w<=width && line.y+line.h<=box.y
+                    }
+                    assert !queue_import(mut s,[path.clone()],"studio-unpainted",true)
+                    window_command(mut s,LiveAction{action:"next-plate"})
+                    assert s.member==0
+                }
+                scene.input(mut s,.Down{x:box.x+4.0,y:box.y+4.0})
+                scene.input(mut s,.Up{x:box.x+4.0,y:box.y+4.0})
+                assert s.events.len()==1 && s.events[0].action==op
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert input_identity(s.d)==before
+                if op=="review-paint" {
+                    let .Some(current)=pending_studio(s) else {assert false;return}
+                    assert current.reviewing_drop_paint
+                }
+                if op=="paint-back" {assert !queue_import(mut s,[path.clone()],"studio-unpainted",false)}
+            }
+            assert importing(s) && finish_test_trial(mut s)
+            assert check_studio_layout(s.d) && s.saved_file.is_none() && s.studio_source==path
+            let r=s.d.studio_import
+            assert r.attributes.supports==1 && r.attributes.seam==3 && r.note.contains("Opened without paint")
+            assert std.sys.Fs.read(path)?==raw && r.source_sha256==hex_digest(std.crypto.sha256(raw))
+        }
+    }
+}
+
+test "studio paint copy never bypasses other assignments, geometry or source constraints" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for issue in ["clean","paint","modifier","disabled","mixed","missing","collision","lifted","wide","fuzzy","property","","seam"] {
+            let raw=if issue=="clean" {studio_layout_fixture()?} else {painted_plate_fixture(issue)?}
+            let archive=studio_source_archive(raw)?
+            let index=studio_index(archive,raw)?
+            let copy:Option<Desk>=try studio_plate(archive,index,4,false,true)
+            assert copy.is_some()==(issue.is_empty() || issue=="seam")
+            if issue=="clean" {continue}
+            let ordinary:Option<Desk>=try studio_plate(archive,index,4)
+            assert ordinary.is_none()
+        }
+    }
+}
+
+test "studio paint copy forgets approval on cancel or a stale selection and refuses changed bytes" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let original=input_identity(s.d)
+        for mode in ["cancel","stale","worker","changed"] {
+            load_document(mut s.d,Upload{name:"Paint.3mf",bytes:studio_layout_fixture("seam")?},false,false,false)?
+            window_command(mut s,LiveAction{action:"review-paint"})
+            assert s.d.choice.review_plate==4
+            if mode=="stale" {
+                s.member=4
+                assert !queue_import(mut s,["Paint.3mf"],"studio-unpainted",false)
+                s.member=0
+                s.d.choice.review_sha256=""
+                assert !queue_import(mut s,["Paint.3mf"],"studio-unpainted",false)
+            }
+            if mode=="changed" || mode=="worker" {
+                if mode=="changed" {s.d.choice.bytes=studio_layout_fixture()?}
+                window_command(mut s,LiveAction{action:"studio-unpainted"})
+                assert importing(s)
+                let worker=poll_slice(mut s,.None)
+                if mode=="worker" {assert cancel_slice(mut s,false)}
+                drain_test_import(mut s,move worker)
+                assert s.slice_job.phase!="completed" && s.d.choice.review_plate==0
+            }
+            window_command(mut s,LiveAction{action:"cancel"})
+            assert s.d.choice.bytes.is_empty() && input_identity(s.d)==original && s.d.undo.is_empty()
+        }
+    }
+}
+
+test "studio paint copy requires an explicit digest-bound single plate request without extra settings" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("paint-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.path.resolve(tmp.path())?
+        let raw=painted_plate_fixture()?
+        std.sys.Fs.write_atomic("$root/input.3mf",raw)?
+        let digest=hex_digest(std.crypto.sha256(raw))
+        let duplicate:Option<Options>=try arguments(["studio-parts","input.3mf","--drop-paint","true","--drop_paint=false"])
+        let other:Option<Options>=try arguments(["export","input.3mf","--drop-paint","true"])
+        assert duplicate.is_none() && other.is_none()
+        let opt=arguments(["studio-parts","input.3mf","--whole-plate","true","--source-plate","4","--source-sha256",digest.clone(),"--drop-paint","true"])?
+        let receipt=parts_command(opt,root)?
+        assert receipt.selected && !receipt.saved && receipt.plate_import.instances==4 && receipt.plate_import.attributes.supports==1
+        opt.data.insert("output","out.3mf")
+        for key in ["item","all_plates","refit","pose","studio_objects","studio_settings","whole_plate","drop_paint","source_sha256","source_plate"] {
+            let previous=opt.data.remove(key)
+            let value=match key {
+                "item"=>"1","pose"=>"saved","studio_objects"|"studio_settings"=>"walls","whole_plate"|"drop_paint"=>"false",
+                "source_sha256"=>"stale","source_plate"=>"8",_=>"true"
+            }
+            opt.data.insert(key.clone(),value.clone())
+            let refused:Option<StudioIndex>=try parts_command(opt,root)
+            assert refused.is_none()
+            let _=opt.data.remove(key)
+            if previous is .Some(v) {opt.data.insert(key.clone(),v.clone())}
+        }
+        for value in ["1","null","false",r#""true""#] {
+            let req=r#"{"model":"input.3mf","source_plate":4,"whole_plate":true,"source_sha256":"HASH","drop_paint":FLAG,"output":"out.3mf"}"#.replace("HASH",digest).replace("FLAG",value)
+            let result=call_tool("studio_parts",std.json.Value.parse(req)?,root)
+            assert result.contains(r#""isError":true"#)
+        }
+        assert std.sys.Fs.list(root)?.len()==1 && std.sys.Fs.read("$root/input.3mf")?==raw
+    }
+}
+
+test "studio paint copy matches the editable bytes of each unpainted source plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let original=if std.sys.Env.var("ENGINEERING_SLICER_LOCATOR_3MF") is .Some(path) {
+            std.sys.Fs.read(path)?
+        } else {studio_layout_fixture()?}
+        let archive=studio_source_archive(original)?
+        let clean=studio_index(archive,original)?
+        let raw=mark_first_mesh_faces(archive)?
+        let marked=studio_source_archive(raw)?
+        let index=studio_index(marked,raw)?
+        let ids=studio_plate_ids(clean)
+        assert !ids.is_empty() && ids==studio_plate_ids(index) && studio_paint_only(index)
+        let total=0u64
+        let baseline_ms=0u64
+        let copy_ms=0u64
+        for id in ids {
+            let timer=std.time.Timer.start()
+            let plain=studio_plate(archive,clean,id)?
+            let expected=model_archive(plain.board,plain.plan,plain.job)?
+            baseline_ms+=timer.elapsed_ms()
+            let clock=std.time.Timer.start()
+            let copy=studio_plate(marked,index,id,false,true)?
+            let actual=model_archive(copy.board,copy.plan,copy.job)?
+            copy_ms+=clock.elapsed_ms()
+            assert actual==expected && copy.studio_import.note.contains("Opened without paint")
+            total+=actual.len()
+        }
+        std.sys.Stdio.write_out("Paint control ${ids.len()} plates, ${index.attributes.triangles} triangles, $total bytes, $baseline_ms ms clean, $copy_ms ms copied\n")?
+    }
+}
