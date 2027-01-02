@@ -1649,3 +1649,21 @@ The [worker](replacement_patch.blood) indexes directed edges only when exact tri
 [Case 86](validation/everyday218/paint_transfer.blood) changed four support assignments to eight on linked copies while holding two displaced seam marks. Read `cases[85].elapsed_ms` in the headless report. Including startup and live communication, this took 189.44 ms on the development build and 220.07 ms on the separate ad hoc signed bundle. These are individual observations.
 
 All 1,787 native tests, 25 offline validator tests, 31 kit checks and 86 headless workflows on each executable passed. CLI-only passed 56 with 30 skips. Missing templates yielded 86 unavailable cases. The damaged rail produced the six expected failures with no archive digests. All 42 saved project reports matched Build 332 except for elapsed time, including 2,098,530 deposits and one held project. Nine benchmark runs per leg in order 332, 333, 333, 332 gave mixed plate medians of 31.988 and 32.064 ms and paired plate medians of 141.133 and 141.564 ms. All 72 program and archive comparisons matched. These timings cover slicing. No visible windows or physical prints were used.
+
+## Build 334 · Two PLA colors in Prepare
+
+The [project filament editor](project_filaments.blood) shares its validation and state changes between native controls, the live document, CLI and offline MCP. The planner and editable 3MF format already supported slot numbers. The missing work was an undoable edit path, directional flushing fields, review and evidence that the different entry points agree. A missing matrix remains distinct from two explicit zeros. A slot swap moves assignments and directed volumes with the colors.
+
+With Studio templates configured, run the [five focused tests](project_filaments_checks.blood) and then the full suite.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen -k 'project filaments'
+```
+
+The first layout passed the new interaction tests but failed three existing compact scene checks. A separate Add PLA row pushed the Gyroid, infill and object override controls too low. Moving the button into the Project Filaments header restored all three original checks. The headless scene clicked the slot, volume and change navigation buttons at 1120 × 720 and 1440 × 720 points. The paired text edits were delivered through window commands. Physical keyboard and mouse behavior remains unverified.
+
+[Case 87](validation/everyday218/filaments.blood) exercised the [two-rail example](README.md#preview-two-pla-colors). Its 40 changes requested 8,400 mm³. CLI project readback and offline MCP agreed on every direction, layer and volume. The live edit, inspection, stale request, undo, redo and preview checks ran in an isolated home. The entire case took 386.16 ms on the development executable and 344.69 ms on the ad hoc signed bundle, including process startup and I/O. In a separate signed run, replacing the second copy with `--add examples/Post.obj` gave 40 and 400 layers. The last change on layer 41 requested 120 mm³ from 1 to 2, for 8,520 mm³ total. Both examples use synthetic flushing values. These are planned volumes with no physical calibration.
+
+Checked packaging refused a two-color plate even with SuperTack selected. Combining explicit filament IDs and project slot edits also failed without an output file. Returning both rails to slot 1 and removing slot 2 reproduced the original printer instructions byte for byte. A mesh shared by objects assigned to different slots reopens as separate resources. Imported profiles, hardware tray mapping and printer operation still need separate qualification.
+
+All 1,792 native tests, 25 offline validator tests, 31 kit checks and 87 headless workflows on each executable passed. CLI-only passed 56 with 31 skips. Missing profiles reported 87 unavailable. A damaged rail triggered the six expected failures without archive digests. All 42 saved project reports matched Build 333 apart from time, including 2,098,530 deposits and one held project. Nine runs per leg in order 333, 334, 334, 333 gave mixed plate medians of 32.021 and 32.502 ms and paired plate medians of 141.956 and 141.428 ms. All 72 program and archive comparisons matched. No visible app windows or physical prints were used.

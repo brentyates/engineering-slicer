@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 333
+## Evidence at Build 334
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Two project PLA slots](README.md#preview-two-pla-colors) support per-object assignment, slot reorder and directed flushing. [Case 87](validation/everyday218/filaments.blood) checks the 40 changes on two rails and keeps checked output unavailable. | Preview only. Hardware mapping, actual waste, region painting, full independent replay and physical tests remain open. |
 | [Paint transfer](replacement_patch.blood) retains uniform marks across internal triangulation changes on axis-aligned patches. [Cases 85 and 86](validation/everyday218/paint_transfer.blood) hold a displaced seam for local review. [Headless checks](replacement_paint_checks.blood) verify identical X1C instructions on a ledge after a face reorder and a change from two triangles to four. | New boundary vertices, tilted patches and ambiguous assignments can require repainting. Bound engineering features still require separate handling. |
 | [Recover project](README.md#recover-an-editable-plate-from-a-sliced-file) rebuilds and rechecks a printed plate, preserves findings and offers a new editable file and a JSON record. [Case 84](validation/everyday218/recovered_plate.blood) checks exact recovery, altered settings, stale digests and existing destinations. | Source-only state such as excluded parts and locks is absent from printer files. Recovery of experimental or multi-spool archives remains open. |
 | [Device → Preview paths](archive_view.blood) reads verified single-spool files without their source. [Case 83](validation/everyday218/saved_paths.blood) compares a saved motion through CLI and MCP. [Headless input checks](device_file_checks.blood) exercise the native sliders and preserve the working plate. | Stacked and 3D views of saved files, reproducible source and profile records, and physical acceptance. |
@@ -245,10 +246,10 @@ Keep offline slicing independent of printer control. Qualify the manual file rou
 
 ## G · Multicolor on the X1C
 
-- [ ] **G1** Begin with two slots of compatible PLA. Preserve slot assignments, colors, object membership and directed purge amounts through edit, reorder, duplicate, save and reopen. Reject a missing or conflicting mapping.
-- [ ] **G2** Support color by object, part and layer, then region painting with fill, erase, isolation and undo. Reopen a two-color badge and an assembly without losing the region boundary.
+- [ ] **G1** Begin with two slots of compatible PLA. Preserve slot assignments, colors, object membership and directed purge amounts through edit, reorder, duplicate, save and reopen. Reject a missing or conflicting mapping. [Build 334](project_filaments_checks.blood) covers these edits on standard two-slot projects and rejects conflicting requests. Verify broader imports with missing or ambiguous slot data before closing this item.
+- [ ] **G2** [Build 334](filament_panel.blood) supports color by object or selected group. Add color by part and layer, then region painting with fill, erase, isolation and undo. Reopen a two-color badge and an assembly without losing the region boundary.
 - [ ] **G3** Determine the tool required for every deposition. Verify initial tool, same-layer changes, empty layers, asymmetric swaps, last-use masks, return paths and terminal state independently from the planner.
-- [ ] **G4** Show a swap timeline and model, tower, purge and waste amounts separately. Let the user compare schedules while preserving the color of every intended path.
+- [ ] **G4** [Build 334](filament_panel.blood) steps through planned changes by layer and shows requested flushing volumes. Add a full timeline and show model, tower, purge and waste amounts separately. Let the user compare schedules while preserving the color of every intended path.
 - [ ] **G5** Plan tower placement, foundation, walls, fill and transition clearance. Test a tight plate, a tall thin tower, one late swap and a layout where no valid tower fits. Keep the last case held.
 - [ ] **G6** Extend the existing [offline rehearsal](ams_rehearsal.blood) to independently checked full-cycle programs and archive replay with negative fixtures for missing changes, wrong tool, bad purge and tower collisions. Keep ordinary checked export restricted until this evidence exists.
 - [ ] **G7** Under separate authorization, evaluate two real colors with high contrast. Record contamination, boundaries, transition reliability, adhesion, tower stability, waste and time against preregistered limits and Studio controls. Publish the supported combinations.

@@ -1,0 +1,176 @@
+namespace engineering_slicer
+
+fn slot_rails() -> Workbench needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Random} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let f="examples/bolt-rail.obj"
+    let d=workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack","--copies","2"])?)?
+    Workbench{session_id:new_session_id()?,d:move d}
+}
+
+test "project filaments preserve per-object color and direction through swap, duplication, editable save and undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=slot_rails()?
+        let tmp=std.r#test.TempDir.with_prefix("slot-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"slots.3mf")
+        let initial=input_identity(s.d)
+        let x=s.d.plan.parts[0].center_x
+        let y=s.d.plan.parts[1].center_y
+        for value in ["add","assign,2,2","color,2,CF3746","flush,120.25,300"] {
+            assert desktop_action(mut s,LiveAction{action:"filaments",value:value.clone(),revision:s.revision},true)?
+        }
+        assert s.d.plan.parts[0].center_x==x && s.d.plan.parts[1].center_y==y
+        let info=project_filaments(s.d)
+        assert info.assignments==[1u64,2u64] && info.changes==40 && info.requested_mm3==.Some(8405.0)
+        assert s.d.undo.len()==4 && input_identity(s.d)!=initial
+        let before=input_identity(s.d)
+        assert desktop_action(mut s,LiveAction{action:"filaments",value:"swap"},false)?
+        let swapped=input_identity(s.d)
+        assert swapped!=before && s.d.job.palette.colours==["#CF3746","#335BEC"]
+        assert s.d.job.palette.matrix==[0.0,300.0,120.25,0.0]
+        assert project_filaments(s.d).assignments==[2u64,1u64]
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==swapped
+        assert desktop_action(mut s,LiveAction{action:"duplicate"},false)?
+        assert project_filaments(s.d).assignments==[2u64,1u64,2u64]
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(bytes,.Some(save_plate(s.d)))?
+        std.sys.Fs.write_atomic(file,bytes)?
+        let copy=workspace_for(file,arguments(["studio",file.clone()])?)?
+        assert std.json.encode(project_filaments(copy))==std.json.encode(project_filaments(s.d))
+        assert copy.plan.tools.changes[0].volume_mm3==300.0 && copy.plan.tools.changes[1].volume_mm3==120.25
+        assert edit_filaments(mut copy,"assign,1,1,3")? && !copy.plan.tools.preview_only
+        assert edit_filaments(mut copy,"remove")?
+        assert copy.job.palette.colours==["#CF3746"] && copy.job.palette.matrix.is_empty()
+        assert can_colour(copy)
+    }
+}
+
+test "project filaments refuse invalid commands, conflicting or locked assignments and stale revisions without touching the plan" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=slot_rails()?
+        for value in ["assign,0,1","assign,2,1,1","assign,2,","assign,1,01","assign,2,0","assign,3,1","color,0,123456",
+            "color,2,12345G","color,2,112233,","flush,1","flush,10001,2","flush,nan,1","flush,-1,70","flush,1,2,3","swap,"] {
+            assert !valid_filaments(value)
+        }
+        for value in ["swap","remove","color,2,FFAABB","assign,2,1","flush,150,200"] {
+            assert !edit_filaments(mut s.d,value)?
+        }
+        assert s.d.undo.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"filaments",value:"add"},false)?
+        assert desktop_action(mut s,LiveAction{action:"filaments",value:"assign,2,1"},false)?
+        assert s.d.plan.tools.preview_only && !s.d.plan.tools.priced
+        assert project_filaments(s.d).requested_mm3.is_none()
+        assert edit_filaments(mut s.d,"flush,0,0")? && project_filaments(s.d).requested_mm3==.Some(0.0)
+        assert edit_filaments(mut s.d,"clear-flush")? && !s.d.plan.tools.priced
+        assert !edit_filaments(mut s.d,"remove")?
+        let saved=input_identity(s.d)
+        assert !desktop_action(mut s,LiveAction{action:"filaments",value:"swap",revision:s.revision-1},true)?
+        assert !desktop_action(mut s,LiveAction{action:"filaments",value:"swap"},true)?
+        let past:Option<bool>=try edit_filaments(mut s.d,"assign,1,1,3")
+        assert past.is_none() && input_identity(s.d)==saved
+        s.d.board.items[1].edit_locked=true
+        assert !edit_filaments(mut s.d,"assign,1,all")? && !edit_filaments(mut s.d,"swap")?
+        assert s.d.board.items[0].filament==2 && s.d.undo.len()==4
+        s.d.studio_config="keep"
+        assert !edit_filaments(mut s.d,"color,1,999999")?
+        s.d.studio_config=""
+        s.d.job.palette.colours=[]
+        assert !project_filaments(s.d).editable && !edit_filaments(mut s.d,"add")?
+    }
+}
+
+test "project filaments headless sidebar edits both directions once and follows a predicted change in Preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=slot_rails()?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(935,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let work=workspace_root().child("work")
+            let panel=work.child("settings")
+            for id in [panel.child("add-slot").child("-filaments-add"),
+                       panel.child("assign").child("-filaments-assign,2,1"),
+                       panel.child("slot-tools").child("-flush-open-")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(r)=scene.rect_of(id) else {assert false;return}
+                assert r.x+r.w<366.0 && r.y+r.h<690.0
+                scene.input(mut s,.Down{x:r.x+5.0,y:r.y+5.0})
+                scene.input(mut s,.Up{x:r.x+5.0,y:r.y+5.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+            }
+            assert s.flush.pending && s.d.undo.len()==2
+            assert !desktop_action(mut s,LiveAction{action:"filaments",value:"swap",revision:s.revision},true)?
+            window_command(mut s,LiveAction{action:"flush-12",value:"90"})
+            window_command(mut s,LiveAction{action:"flush-21",value:"-1"})
+            window_command(mut s,LiveAction{action:"flush-apply"})
+            assert s.flush.pending && s.d.job.palette.matrix.is_empty()
+            window_command(mut s,LiveAction{action:"flush-21",value:"280"})
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(btn)=scene.rect_of(panel.child("volume-actions").child("-flush-apply-")) else {assert false;return}
+            assert btn.y+btn.h<690.0
+            scene.input(mut s,.Down{x:btn.x+6.0,y:btn.y+6.0})
+            scene.input(mut s,.Up{x:btn.x+6.0,y:btn.y+6.0})
+            assert s.events.len()==1
+            window_command(mut s,s.events[0].clone())
+            s.events.clear()
+            assert !s.flush.pending && s.d.undo.len()==3 && s.d.job.palette.matrix==[0.0,90.0,280.0,0.0]
+            assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+            assert s.d.preview && s.d.spool.is_empty() && s.d.shading=="filament" && !live_summary(s).checked_export_available
+            assert desktop_action(mut s,LiveAction{action:"layer",value:"1"},false)?
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(next)=scene.rect_of(work.child("slicing-result").child("changes").child("-layer-2")) else {assert false;return}
+            assert next.y+next.h<690.0 && next.x+next.w<width
+            scene.input(mut s,.Down{x:next.x+6.0,y:next.y+6.0})
+            scene.input(mut s,.Up{x:next.x+6.0,y:next.y+6.0})
+            assert s.events.len()==1
+            window_command(mut s,s.events[0].clone())
+            assert s.d.current==1 && s.d.undo.len()==3 && !live_summary(s).checked_export_available
+        }
+    }
+}
+
+test "project filaments roll back conflicting AI steps and record both directed amounts in a single history entry" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=slot_rails()?
+        let input=input_identity(s.d)
+        let steps=r#"[{"action":"filaments","value":"add"},{"action":"filaments","value":"assign,2,2"},{"action":"filaments","value":"flush,120,300"}]"#
+        let bad=atomic_test_request(s,steps.replace("flush,120,300","remove"))
+        assert !live_ok(atomic_reply(mut s,bad))
+        assert input_identity(s.d)==input && s.d.undo.is_empty()
+        let request=atomic_test_request(s,steps)
+        assert live_ok(atomic_reply(mut s,request)) && s.d.undo.len()==1 && s.d.plan.tools.preview_only
+        let .Some(t)=retained_detail(s.d,1) else {assert false;return}
+        assert step_value(t,0,"color-2")=="#EA722B" && step_value(t,2,"slot")=="2"
+        assert step_value(t,0,"flush-1")==std.json.encode(120.0f64) && step_value(t,0,"flush-2")==std.json.encode(300.0f64)
+        assert !live_ok(atomic_reply(mut s,request))
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==input
+        let rejected:Option<(Board,Job)>=try prepare_actions(s.d.board.clone(),s.d.job.clone(),steps,true)
+        assert rejected.is_none()
+    }
+}
+
+test "project filaments keep the original X1C instructions after removal and never package the dual preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=slot_rails()?
+        let scripts=x1c_scripts()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let original=checked_plate(preview_archive(s.d,scripts)?)?
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert edit_filaments(mut s.d,"add")? && edit_filaments(mut s.d,"assign,2,2")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let denied:Option<Vec<u8>>=try preview_archive(s.d,scripts)
+        assert denied.is_none() && s.d.spool.len()==0
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert edit_filaments(mut s.d,"assign,1,all")? && edit_filaments(mut s.d,"remove")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert std.bytes.eq(original,checked_plate(preview_archive(s.d,scripts)?)?)
+    }
+}

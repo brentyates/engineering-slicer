@@ -1,0 +1,79 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct SlotRun {
+    changes:u64,forward_mm3:f64,reverse_mm3:f64,requested_mm3:f64
+    project_reopened:bool,offline_mcp:bool,live_mcp:bool,preview_only:bool,undo_redo:bool,stale_refused:bool
+}
+
+fn planned_swaps(v:std.json.Value) -> bool {
+    let plan=field(v,"plan")
+    let tools=field(plan,"tools")
+    let parts=field(plan,"parts")
+    let swaps=field(tools,"changes")
+    if parts.len()!=2 || swaps.len()!=40 || !yes(tools,"preview_only") || !yes(tools,"priced") ||
+        measure(tools,"requested_mm3")!=8400.0 {return false}
+    for i in 0..2u64 {
+        if count(field(parts.at(i) ?? .Null,"item"),"filament")!=i+1 {return false}
+    }
+    for i in 0..swaps.len() {
+        let row=swaps.at(i) ?? .Null
+        let forward=i%2==0
+        if count(row,"layer")!=i+1 || count(row,"previous")!=1+i%2 || count(row,"next")!=2-i%2 ||
+            measure(row,"volume_mm3")!=(if forward {120.0} else {300.0}) {return false}
+    }
+    true
+}
+
+fn review_slots(app:str,dir:str,editable:str,peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.reason="The two-slot CLI project did not reopen with alternating directed volumes."
+    let actions=r#"[{"action":"filaments","value":"add"},{"action":"filaments","value":"assign,2,2"},{"action":"filaments","value":"color,2,CF3746"},{"action":"filaments","value":"flush,120,300"}]"#
+    let project=std.path.join(dir,"two-rails.3mf")
+    let saved=run(app,["export",editable.clone(),"--copies","2","--orientation","z","--plate","supertack",
+        "--plate-actions",actions.clone(),"-o",project.clone()])?
+    if !ready(saved) {return}
+    let reopened=run(app,["plan",project.clone()])?
+    if !ready(reopened) || !planned_swaps(reopened.value) {return}
+    let palette=field(field(reopened.value,"settings"),"palette")
+    if field(palette,"colours").encode()!=r##"["#335BEC","#CF3746"]"## {return}
+    outcome.reason="Offline MCP and the reopened project disagree about the 40 changes."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"Reload.obj","copies":2,"orientation":"z","plate":"supertack","plate_actions":ACTIONS}}}"#
+    let mcp=plate_tool(app,dir,request.replace("ACTIONS",actions))?
+    if !planned_swaps(mcp) {return}
+    outcome.reason="The isolated live peer could not edit project filaments in Prepare."
+    let current=initial.clone()
+    for value in ["add","assign,2,2","color,2,CF3746"] {
+        let updated=edit(peer,current,"filaments",value)
+        if !yes(updated,"ok") {return}
+        current=move updated
+    }
+    let msg=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slicer_live","arguments":{"action":"filaments","value":"flush,120,300","target":"TARGET","revision":REV}}}"#
+    let target=text(initial,"target")
+    let live=plate_tool(app,dir,msg.replace("TARGET",target).replace("REV","${count(current,"revision")}"),false,true)?
+    if !yes(live,"ok") || count(live,"undo")!=4 || yes(edit(peer,current,"filaments","swap"),"ok") {return}
+    let slots=field(field(edit(peer,live,"inspect","1"),"setup"),"filaments")
+    if !yes(slots,"preview_only") || field(slots,"assignments").encode()!="[1,2]" ||
+        field(slots,"colors").encode()!=field(palette,"colours").encode() ||
+        count(slots,"changes")!=40 || measure(slots,"requested_mm3")!=8400.0 {return}
+    outcome.reason="Slot reorder, undo or redo changed an object color or a purge direction."
+    let swapped=edit(peer,live,"filaments","swap")
+    let after=field(field(edit(peer,swapped,"inspect","1"),"setup"),"filaments")
+    if field(after,"assignments").encode()!="[2,1]" || measure(after,"flush_12_mm3")!=300.0 ||
+        measure(after,"flush_21_mm3")!=120.0 || field(after,"colors").encode()!=r##"["#CF3746","#335BEC"]"## {return}
+    let undo=edit(peer,swapped,"undo")
+    let redo=edit(peer,undo,"redo")
+    if !yes(redo,"ok") || text(undo,"input_sha256")!=text(live,"input_sha256") ||
+        text(redo,"input_sha256")!=text(swapped,"input_sha256") {return}
+    outcome.reason="Two-slot slicing must support layer review while withholding checked printer output."
+    let started=edit(peer,redo,"slice-start")
+    let sliced=wait_job(peer,target,count(job(started),"id"))
+    if text(job(sliced),"phase")!="completed" || text(sliced,"mode")!="preview" {return}
+    let layer=edit(peer,sliced,"layer","13")
+    if !yes(layer,"ok") || count(layer,"layer")!=13 || yes(layer,"checked_export_available") ||
+        !text(layer,"program_sha256").is_empty() {return}
+    outcome.slots=.Some(SlotRun{changes:40,forward_mm3:120.0,reverse_mm3:300.0,requested_mm3:8400.0,
+        project_reopened:true,offline_mcp:true,live_mcp:true,preview_only:true,undo_redo:true,stale_refused:true})
+    outcome.reason=""
+    outcome.status="passed"
+}

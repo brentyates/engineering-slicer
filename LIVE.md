@@ -326,6 +326,7 @@ A processed request does not imply that project checks passed.
 | setup-view | printer, filament or close in Prepare. Read setup and setup_panel from inspection. |
 | build-plate | supertack or textured-pei. Changes the bed and its temperature together while keeping the process. |
 | x1c-preset | supertack or textured-pei. Replaces global settings with X1 Carbon, 0.4 mm, Generic PLA and 0.20 mm Standard. |
+| filaments | Edit [two project PLA slots](#edit-project-filaments) in Prepare with a fresh revision. Slot 2 is preview only. |
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
 | filament | No value. Show the sliced paths by filament in Preview. |
 | wall-order | Use `inner-first` or `outer-first` for an explicit choice. Omit the value to toggle. Read `inner_first` in the status. |
@@ -491,7 +492,7 @@ Read `state.handle_preview` in inspection for the tool, proposed flag, drag stat
 
 ## Replay plate edits offline
 
-For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, align-parts, place, merge-objects, split-objects, object-process, grid, clone-near, clone-selection, delete-selection, layout, shift-inside, group-objects, ungroup-objects, print-objects, object-lock, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `object-lock`, `arrange-pin` and `align-parts` take explicit object numbers independent of selection. The first member of `align-parts` becomes active. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `mirror_pending`, `transform_pending`, `alignment_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
+For CLI plan and export, use `--plate-actions` with a JSON array of up to 32 ordered steps. For the equivalent headless MCP tools, supply the array as `plate_actions`. Start on part 1. Available actions are duplicate, arrange, select, filaments, rename-object, reset-object-name, flip-object, flip-linked, transform, resize, mirror, turn-parts, align-parts, place, merge-objects, split-objects, object-process, grid, clone-near, clone-selection, delete-selection, layout, shift-inside, group-objects, ungroup-objects, print-objects, object-lock, arrange-pin, auto-arrange, adhesion, fit-adhesion and remove. Headless `object-lock`, `arrange-pin` and `align-parts` take explicit object numbers independent of selection. The first member of `align-parts` becomes active. For an atomic live edit, select one object and pin its number before arranging. Invalid edits reject the job. A live batch keeps successful earlier steps. Check `mirror_pending`, `transform_pending`, `alignment_pending`, `grid_pending` and `recipes.pending` in live inspection and let the user finish those edits.
 
 ```sh
 steps='[{"action":"transform","value":"rotate=90,size-y=60"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"grid","value":"3,2,8"},{"action":"select","value":"5"},{"action":"object-process","value":"plate"}]'
@@ -739,7 +740,25 @@ Use `turn-parts` for a direct edit. A successful live turn selects the listed ob
 
 In Prepare inspect `setup` for effective machine, nozzle, plate, temperature, material, flow, motion limits, display color and early compatibility notes. Check `can_set_bed`, `can_set_standard` and `can_colour` before sending a new value. An empty notes list leaves the full project checks outstanding. The plate and preset actions clear an imported Studio header. They use one undo entry each and invalidate the previous check. The preset preserves per-part overrides, display color and existing wipe and flow limits. It refuses a change in pose or position. Applying it starts a new numeric comparison reference.
 
-Use `spool-color` on ordinary editable single-spool projects. Protected imports and AMS configurations keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
+### Edit project filaments
+
+Read `setup.filaments` from inspection. Check `editable` and `reason`, then compare `colors` and the one-based object list in `assignments` against the intended parts. The two-slot planner reports `preview_only`, `changes`, `flush_12_mm3`, `flush_21_mm3` and `requested_mm3`. Null volumes are unset. Zero represents a supplied zero. A pending local volume edit holds incoming changes.
+
+Send `filaments` with one value per action. Use the current revision and target for each edit.
+
+| Value | Effect |
+|---|---|
+| `add` | Add a second project PLA slot without changing any assignments. |
+| `assign,2,1,3` | Assign parts 1 and 3 to slot 2. Use `assign,1,all` to return every part to 1. Repeated, locked or missing numbers fail the entire edit. |
+| `color,2,CF3746` | Set the display RGB for slot 2. Review the flush amounts after a color change. |
+| `flush,120,300` | Set 1 → 2 and 2 → 1 in mm³ per change, respectively. Each accepts 0–10,000. |
+| `clear-flush` | Remove both estimates. |
+| `swap` | Reorder slots while keeping every part’s color and reversing the matrix. |
+| `remove` | Remove unused slot 2 and clear the matrix. |
+
+The same steps work in offline MCP `plan` and `export` through `plate_actions` or the [CLI example](README.md#preview-two-pla-colors). Start from a standard plate without external slot assignments. An `atomic` edit starting on a single-spool plate can set up both slots in one undo step. Comparison proposals stay single-spool. After slicing, use `layer` for a planned change. Preview does not authorize output or map hardware trays.
+
+Use `spool-color` on ordinary editable single-spool projects. For a two-slot project use `filaments` instead. Protected imports keep their own colors. A color edit requires a fresh review even though it only changes the display. The color scheme action `filament` leaves document content untouched.
 
 ## Set the perimeter sequence and infill direction
 

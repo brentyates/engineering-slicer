@@ -112,7 +112,7 @@ The native workspace defaults to light mode. The [everyday coverage table](FAMIL
 
 In **Prepare**, click the printer or plate at upper left. Pick a build plate to keep your process and update the bed temperature. The **Apply with** buttons replace global settings with X1 Carbon, 0.4 mm nozzle, Generic PLA and 0.20 mm Standard. Part overrides and previously applied wipe and flow limits stay in place. Undo restores the previous setup. Check any setup notes before slicing.
 
-Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. It does not assign an AMS slot or change temperatures.
+Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. For two colors on different objects, [add another PLA slot](#preview-two-pla-colors).
 
 Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 40 numbers and thirteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
@@ -131,6 +131,27 @@ Object overrides appear separately below the global changes. Select an object to
 **Speed** groups first-layer, other-layer and travel speeds. The standard single-spool X1C 0.4 mm SuperTack PLA process lets you change the outer wall, gap, support, interface and travel targets. In Preview choose **Speed**, then select **Low** or **Peak** under **G-code speeds** to find the first move at that rate. Flow and cooling can lower the commanded speed. Run **Check project** to verify output eligibility. [Try the two-part example](#set-and-inspect-speeds).
 
 **Move several parts together.** In Prepare, hold Command while clicking parts or use the checkboxes under **Objects**. Command-A selects all. Press **M** or click **Move**. Drag the red X or green Y arrow to constrain movement. Drag the center grip to move in both directions. The arrow keys move 1 mm along the plate axes. Shift-arrow moves 0.1 mm. The position fields apply to the anchor. A group move keeps relative spacing and takes one undo step. Press Escape to finish Move.
+
+### Preview two PLA colors
+
+1. Open a standard X1C 0.4 mm Generic PLA plate with two objects. In **Prepare → Project Filaments**, choose **+ Add PLA**. The new slot starts unused. If the button is missing, open **Generic PLA** to see the reason. Flow and wipe limiting, face painting and height ranges require a single spool.
+2. Select the object or group on the bed. Open a numbered swatch, then assign **PLA 1** or **PLA 2**. You can also assign the selection from **Process → Objects**. Choose the colors for each slot. **Swap slots** moves the colors, object assignments and both flushing directions together. Unlock objects before changing their assignments.
+3. Open **Flushing volumes…**. Enter the requested mm³ per change from 1 to 2 and from 2 to 1. **Apply** commits both together. **Clear** returns to unknown amounts. Review these values when changing colors.
+4. Choose **Slice plate → Preview → Filament**. Use **Previous** and **Next change** to follow the planned swaps by layer. The requested total covers the directed flush amounts. The tower, startup and actual waste require separate accounting.
+5. Save an editable 3MF. A shared mesh assigned to different slots reopens as one resource per filament. To return to a single spool, assign every object to PLA 1, then choose **Remove 2**. Undo restores assignments and flushing settings.
+
+**Slot 2 is for preview only.** The project slots describe intended colors. They have no hardware tray binding. Engineering Slicer withholds checked printer output while slot 2 is in use.
+
+Try the two-rail example from the repository root. These asymmetric values exercise the planner and have no physical calibration.
+
+```sh
+steps='[{"action":"filaments","value":"add"},{"action":"filaments","value":"assign,2,2"},{"action":"filaments","value":"color,2,CF3746"},{"action":"filaments","value":"flush,120,300"}]'
+build/development/engineering-slicer export examples/bolt-rail.obj --orientation z --plate supertack \
+  --copies 2 --plate-actions "$steps" -o two-rails.3mf
+build/development/engineering-slicer plan two-rails.3mf
+```
+
+Expect 40 changes in `plan.tools.changes`. Twenty changes in each direction give a requested 8,400 mm³.
 
 ### Multiply across plates
 

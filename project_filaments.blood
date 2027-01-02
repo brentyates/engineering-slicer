@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+// A project palette describes logical slots, never a binding to hardware.
+// Keep an absent purge matrix distinct from an explicitly entered zero.
+@derive(std.Json)
+struct ProjectFilaments {
+    editable:bool=false,reason:str="",preview_only:bool=false
+    colors:Vec<str>=[],assignments:Vec<u64>=[]
+    flush_12_mm3:Option<f64>=.None,flush_21_mm3:Option<f64>=.None
+    changes:u64=0,requested_mm3:Option<f64>=.None
+}
+
+fn filament_hold(d:Desk) -> str {
+    let j=d.job
+    if d.preview {return "Return to Prepare to edit slots."}
+    if d.board.items.is_empty() {return "Add a model to assign slots."}
+    if d.machine!="x1c" || j.nozzle_mm!=0.4 || !j.stock_pla || j.experimental ||
+        !can_compare_contact(j) || d.detail.passed || j.intent.review.confirmed || j.auto_backing ||
+        j.bridge_backing || j.preserve_support || d.plan.band.blocks>0 || j.support_base!="standard" ||
+        j.support_route!="local" {return "Use a standard X1C 0.4 mm PLA plate."}
+    if !d.studio_config.is_empty() || !d.change_script.is_empty() || !j.ams_profile.is_empty() ||
+        j.palette.colours.len()>2 || j.palette.multiplier!=1.0 {return "Imported filament settings are read-only."}
+    if j.limit_flow || j.limit_wipes {return "Flow and wipe limits need one slot."}
+    if j.thin_tips || shell_minima(j) || custom_motion_speeds(j) || custom_normal_support(j) ||
+        j.gyroid_arcs || custom_overhangs(j) {return "Reset single-spool process overrides first."}
+    for item in d.board.items {
+        if has_face_paint(item) || !item.height_ranges.is_empty() || item.print_excluded {
+            return "Check paint, height ranges and excluded parts."
+        }
+        if item.filament<1 || item.filament>2 || (item.filament==2 && j.palette.colours.len()!=2) {
+            return "Missing project slot. Check the imported palette."
+        }
+    }
+    if !j.palette.matrix.is_empty() && (j.palette.colours.len()!=2 || j.palette.matrix.len()!=4 ||
+        j.palette.matrix[0]!=0.0 || j.palette.matrix[3]!=0.0) {return "Check the imported flushing matrix."}
+    ""
+}
+
+fn project_filaments(d:Desk) -> ProjectFilaments {
+    let info=ProjectFilaments{reason:filament_hold(d),preview_only:d.plan.tools.preview_only,
+        changes:d.plan.tools.changes.len()}
+    info.editable=info.reason.is_empty()
+    let p=d.job.palette
+    if p.colours.is_empty() && !info.preview_only {info.colors=["#${spool_hex(d)}"]}
+    else {info.colors=p.colours.clone()}
+    for item in d.board.items {info.assignments.push(item.filament)}
+    if p.colours.len()==2 && p.matrix.len()==4 {
+        info.flush_12_mm3=.Some(p.matrix[1]*p.multiplier)
+        info.flush_21_mm3=.Some(p.matrix[2]*p.multiplier)
+        info.requested_mm3=.Some(d.plan.tools.requested_mm3)
+    }
+    move info
+}
+
+fn flush_volume(text:str) -> Option<f64> {
+    if !deposit_decimal(text) || text.starts_with("-") || text.starts_with("+") {return .None}
+    let x=std.num.parse_f64(text) ?? -1.0
+    if x>=0.0 && x<=10000.0 {.Some(x)} else {.None}
+}
+
+fn valid_filaments(value:str) -> bool {
+    if among(["add","remove","swap","clear-flush"],value) {return true}
+    if value.len()>201 || value.ends_with(",") || value.contains(",,") {return false}
+    if value.starts_with("assign,1,") || value.starts_with("assign,2,") {
+        let ids:Option<Vec<u64>>=try parse_group(value[9..],64)
+        return ids.is_some()
+    }
+    let fields=value.split(",")
+    if fields.len()!=3 {return false}
+    if fields[0]=="flush" {return flush_volume(fields[1]).is_some() && flush_volume(fields[2]).is_some()}
+    fields[0]=="color" && among(["1","2"],fields[1]) && rgb("#${fields[2]}").is_some()
+}
+
+fn edit_filaments(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.Malformed} {
+    if !valid_filaments(value) || !filament_hold(d).is_empty() {return false}
+    let state=snapshot(d)
+    let p=state.job.palette
+    let message="Project filaments"
+    if value=="add" {
+        if p.colours.len()>1 {return false}
+        p.colours=["#${spool_hex(d)}",if spool_hex(d)=="EA722B" {"#335BEC"} else {"#EA722B"}]
+        message="Added PLA 2 · Assign it to an object"
+    } else {
+        if p.colours.len()!=2 {return false}
+        let fields=value.split(",")
+        match fields[0] {
+            "assign"=>{
+                let slot=if fields[1]=="1" {1u64} else {2u64}
+                let ids=parse_group(value[9..],state.items.len())?
+                let changed=false
+                for n in ids {
+                    if state.items[n-1].edit_locked {return false}
+                    if state.items[n-1].filament!=slot {changed=true}
+                    state.items[n-1].filament=slot
+                }
+                if !changed {return false}
+                message="PLA $slot · ${ids.len()} object(s)"
+            }
+            "color"=>{
+                let k=if fields[1]=="1" {0u64} else {1u64}
+                let next="#${std.text.upper(fields[2])}"
+                if std.text.upper(p.colours[k])==next {return false}
+                p.colours[k]=next.clone()
+                message="PLA ${k+1} · $next"
+            }
+            "flush"=>{
+                let a=flush_volume(fields[1]) ?? 0.0
+                let b=flush_volume(fields[2]) ?? 0.0
+                if !p.matrix.is_empty() && p.matrix[1]==a && p.matrix[2]==b {return false}
+                p.matrix=[0.0,a,b,0.0]
+                message="Flushing volumes · 1 → 2 and 2 → 1"
+            }
+            "clear-flush"=>{
+                if p.matrix.is_empty() {return false}
+                p.matrix=[]
+                message="Flushing volumes unset"
+            }
+            "swap"=>{
+                for item in mut state.items {
+                    if item.edit_locked {return false}
+                    item.filament=3-item.filament
+                }
+                p.colours=[p.colours[1].clone(),p.colours[0].clone()]
+                if !p.matrix.is_empty() {p.matrix=[0.0,p.matrix[2],p.matrix[1],0.0]}
+                message="Swapped slots · Kept object colors"
+            }
+            "remove"=>{
+                for item in state.items {if item.filament!=1 {return false}}
+                p.colours.truncate(1)
+                p.matrix=[]
+                message="Removed PLA 2 and flushing volumes"
+            }
+            _=>{return false}
+        }
+    }
+    state.job.palette=move p
+    apply_change(mut d,move state,message,false,true)?
+    true
+}
+
+fn second_color(j:Job) -> str {
+    if j.palette.colours.len()<2 {"None"} else {j.palette.colours[1].clone()}
+}
+
+fn flush_label(j:Job,k:u64) -> str {
+    if j.palette.colours.len()!=2 || j.palette.matrix.len()!=4 {return "Unset"}
+    std.json.encode(j.palette.matrix[k]*j.palette.multiplier)
+}
