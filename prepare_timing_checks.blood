@@ -1,0 +1,82 @@
+namespace engineering_slicer
+
+// Keep this test portable to Build 361. The generated housing is the same
+// public input as the history test. No window, live session or file writes.
+@derive(std.Json)
+struct PrepareFrameRun {
+    scenario:str,faces:u64,workers:u64=0,median_ms:f64=0.0,p95_ms:f64=0.0,worst_ms:f64=0.0
+    samples_ms:Vec<f64>=[],rgba_ms:Vec<f64>=[]
+    hashes:Vec<str>=[],map_hashes:Vec<str>=[]
+}
+
+fn map_digest(ids:Vec<u32>) -> str {
+    let b=Vec.with_capacity<u8>(ids.len()*4)
+    for n in ids {
+        b.push((n>>24).to_u8())
+        b.push((n>>16).to_u8())
+        b.push((n>>8).to_u8())
+        b.push(n.to_u8())
+    }
+    hex_digest(std.crypto.sha256(b))
+}
+
+test "prepare frame timings on the public housing and rail" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let .Some(wanted)=std.sys.Env.var("ENGINEERING_SLICER_FRAME_SAMPLES") else {return}
+        let n=std.num.parse_u64(wanted) ?? 0
+        assert n>0 && n<=100
+        let .Some(housing)=std.sys.Env.var("ENGINEERING_SLICER_HISTORY_OBJ") else {assert false;return}
+        let prior=Vec.new<PrepareFrameRun>()
+        if std.sys.Env.var("ENGINEERING_SLICER_FRAME_CONTROL") is .Some(control) {
+            for line in std.sys.Fs.read_text(control)?.lines() {
+                if line.starts_with("PrepareFrame ") {prior.push(std.json.decode<PrepareFrameRun>(line[13..])?)}
+            }
+            assert prior.len()==4
+        }
+        let scenario=0u64
+        for model in ["rail","housing"] {
+            let path=if model=="rail" {"examples/bolt-rail.obj"} else {housing.clone()}
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+            let faces=s.d.board.assets[0].faces.len()
+            if model=="housing" {assert faces==81620}
+            for mode in ["orbit","brush"] {
+                let moving=mode=="orbit"
+                if !moving {assert seam_tool(mut s,"prefer");s.faces.radius=10}
+                let log=PrepareFrameRun{scenario:"$model-$mode",faces,workers:std.tasks.Tasks.width()}
+                for i in 0..=n {
+                    let j=if i==0 {0u64} else {i-1}
+                    let yaw=0.15+j.to_f64()*0.05
+                    s.d.camera=if !moving && j%5==0 {standard_camera("front")}
+                        else {Camera{orbit:true,yaw,tilt:0.41+j.to_f64()*0.013}}
+                    s.revision+=1
+                    let timer=std.time.Timer.start()
+                    let frame=brush_frame(mut s,moving)
+                    let draw=timer.elapsed_ns().to_f64()/1e6
+                    let bytes=canvas_rgba(frame)
+                    let elapsed=timer.elapsed_ns().to_f64()/1e6
+                    assert bytes.len()==(if moving {1555200u64} else {6220800u64})
+                    if i==0 {continue}
+                    log.samples_ms.push(elapsed)
+                    log.rgba_ms.push(elapsed-draw)
+                    log.hashes.push(hex_digest(std.crypto.sha256(bytes)))
+                    if !moving {
+                        assert s.brush_view.ids.len()==1555200
+                        log.map_hashes.push(map_digest(s.brush_view.ids))
+                    }
+                }
+                let times=log.samples_ms.clone()
+                let (_,median,p95)=bench_summary(mut times)
+                log.median_ms=median
+                log.p95_ms=p95
+                log.worst_ms=times[n-1]
+                if !prior.is_empty() {
+                    let old=prior[scenario]
+                    assert old.scenario==log.scenario && old.faces==faces
+                    assert old.hashes==log.hashes && old.map_hashes==log.map_hashes
+                }
+                scenario+=1
+                std.sys.Stdio.write_out("PrepareFrame ${std.json.encode(log)}\n")?
+            }
+        }
+    }
+}

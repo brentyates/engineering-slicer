@@ -2,6 +2,10 @@ namespace engineering_slicer
 
 // Desktop software canvas, RGB888. Pixel centers are at integer coordinates.
 struct Canvas {
+    // Worker canvases store just their rows, in global pixel coordinates.
+    row_step:u64=1, row_start:u64=0
+    // Only the settled paint view records the winning source triangle.
+    hits:Vec<u32>=[]
     width: i64, height: i64, pixels: Vec<u32>, depth: Vec<f64>
 }
 fn new_canvas(w: i64,h: i64) -> Canvas {
@@ -12,6 +16,12 @@ fn mix_channel(a: u32,b: u32,t: u32) -> u32 { ((a&255)*(255-t)+(b&255)*t+127)/25
 fn blend(a: u32,b: u32,t: u32) -> u32 {
     mix_channel(a,b,t) | (mix_channel(a >> 8,b >> 8,t) << 8) | (mix_channel(a >> 16,b >> 16,t) << 16)
 }
+// Count the rows owned by this worker before global row y.
+fn local_row(c:Canvas,y:u64) -> u64 {
+    if c.row_step==1 {return y}
+    (y+c.row_step-1-c.row_start)/c.row_step
+}
+
 fn dot_px(mut c: Canvas,x: i64,y: i64,color: u32,alpha: u32) {
     if x < 0 || y < 0 || x >= c.width || y >= c.height { return }
     let k = (y*c.width+x).to_u64()
@@ -26,7 +36,10 @@ fn stroke(mut c: Canvas, a: XY, b: XY, width: f64, color: u32) {
     let x1 = (a.x.max(b.x)+r+1.0).min(c.width.to_f64()).to_u64()
     let y0 = (a.y.min(b.y)-r).max(0.0).to_u64()
     let y1 = (a.y.max(b.y)+r+1.0).min(c.height.to_f64()).to_u64()
-    for y in y0..y1 {
+    let first=local_row(c,y0)
+    let end=local_row(c,y1)
+    for row in first..end {
+        let y=row*c.row_step+c.row_start
         let fy = y.to_f64()-a.y
         let mutlo = x0
         let muthi = x1
@@ -42,37 +55,69 @@ fn stroke(mut c: Canvas, a: XY, b: XY, width: f64, color: u32) {
             let ox = fx-t*dx
             let oy = fy-t*dy
             let alpha = r-(ox*ox+oy*oy).sqrt()
-            if alpha > 0.0 { dot_px(mut c,x.to_i64(),y.to_i64(),color,(alpha*255.0).to_u32()) }
+            if alpha > 0.0 { dot_px(mut c,x.to_i64(),row.to_i64(),color,(alpha*255.0).to_u32()) }
         }
     }
 }
 
-fn facet(mut c: Canvas, a: V, b: V, d: V, color: u32,striped:bool=false) {
+fn facet(mut c: Canvas, a: V, b: V, d: V, color: u32,striped:bool=false,face_id:u32=0) {
     let dy1 = b.y-a.y
     let dx1 = b.x-a.x
     let dy2 = d.y-a.y
     let dx2 = d.x-a.x
     let det = dx1*dy2-dy1*dx2
     if det.abs() < 1e-9 { return }
+    // Reject offscreen facets and narrow slivers between pixel
+    // columns. Keep a guard near integer edges for roundoff.
+    let min_x=a.x.min(b.x).min(d.x)-1e-7
+    let max_x=a.x.max(b.x).max(d.x)+1e-7
+    if max_x<0.0 || min_x>c.width.to_f64()-1.0 || min_x.ceil()>max_x.floor() {return}
     let ymin = a.y.min(b.y).min(d.y).ceil().max(0.0).to_u64()
     let ymax = a.y.max(b.y).max(d.y).min((c.height-1).to_f64()).floor().to_u64()
-    for y in ymin..=ymax {
+    if ymin>ymax {return}
+    let first=local_row(c,ymin)
+    let end=local_row(c,ymax+1)
+    for row in first..end {
+        let y=row*c.row_step+c.row_start
         let fy = y.to_f64()
         let left: f64 = 1e10
         let right: f64 = -1e10
-        let prev = d
-        for p in [a,b,d] {
-            if fy >= p.y.min(prev.y) && fy <= p.y.max(prev.y) && p.y != prev.y {
-                let x = prev.x+(fy-prev.y)*(p.x-prev.x)/(p.y-prev.y)
-                left = left.min(x)
-                right = right.max(x)
-            }
-            prev = p
+        // Preserve directed edge arithmetic and inclusive vertex
+        // ties without allocating a three-vertex array per scanline.
+        if fy>=a.y.min(d.y) && fy<=a.y.max(d.y) && a.y!=d.y {
+            let x=d.x+(fy-d.y)*(a.x-d.x)/(a.y-d.y)
+            left=left.min(x)
+            right=right.max(x)
         }
-        if right < 0.0 || right < left { continue }
-        let lo = left.ceil().max(0.0).to_u64()
-        let hi = right.floor().min((c.width-1).to_f64()).to_u64()
-        let base = y*c.width.to_u64()
+        if fy>=b.y.min(a.y) && fy<=b.y.max(a.y) && b.y!=a.y {
+            let x=a.x+(fy-a.y)*(b.x-a.x)/(b.y-a.y)
+            left=left.min(x)
+            right=right.max(x)
+        }
+        if fy>=d.y.min(b.y) && fy<=d.y.max(b.y) && d.y!=b.y {
+            let x=b.x+(fy-b.y)*(d.x-b.x)/(d.y-b.y)
+            left=left.min(x)
+            right=right.max(x)
+        }
+        // A tall sliver can cross hundreds of rows between pixel
+        // centers. Reject an empty row before converting its bounds.
+        let col=left.ceil()
+        if col>right || right<0.0 || col>=c.width.to_f64() {continue}
+        let lo=col.max(0.0).to_u64()
+        let hi=right.min((c.width-1).to_f64()).to_u64()
+        let base = row*c.width.to_u64()
+        // The bed lip, shadows and face-on triangles have a constant
+        // depth. Preserve the ordinary draw-order rule at equal depth.
+        if a.z==b.z && a.z==d.z && !striped {
+            for x in lo..=hi {
+                if a.z>=c.depth[base+x] {
+                    c.pixels[base+x]=color
+                    c.depth[base+x]=a.z
+                    if !c.hits.is_empty() {c.hits[base+x]=face_id}
+                }
+            }
+            continue
+        }
         for x in lo..=hi {
             let fx = x.to_f64()-a.x
             let u = (fx*dy2-(fy-a.y)*dx2)/det
@@ -81,6 +126,7 @@ fn facet(mut c: Canvas, a: V, b: V, d: V, color: u32,striped:bool=false) {
             if z >= c.depth[base+x] {
                 c.pixels[base+x] = if striped && (x+y)%12<3 {blend(color,0x23282e,105)} else {color}
                 c.depth[base+x] = z
+                if !c.hits.is_empty() {c.hits[base+x]=face_id}
             }
         }
     }

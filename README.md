@@ -298,6 +298,8 @@ To remove several objects at once, choose **Delete selection** in Objects or the
 
 ### Navigate the bed
 
+Prepare draws a smaller image while you orbit, then restores full resolution when you stop. With the brush active, the same pass records which triangles you can paint. See [headless frame timings](validation/prepare362/README.md) for the rail and housing.
+
 **Select several objects.** In Prepare, finish any open tool, then hold **⌘** and drag a box across the bed. Release to select every object whose projected surface touches the box. Parts behind other objects count. Hidden rows and empty space inside through-holes are skipped. Use the top view to separate overlapping parts.
 
 **⇧⌘-drag** adds to the selection and keeps the current anchor. **⌘-click** toggles one object. A new box starts with the first matching row in Objects, regardless of drag direction. Escape cancels the drag. An empty box leaves the selection alone.

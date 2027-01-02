@@ -1,0 +1,131 @@
+namespace engineering_slicer
+
+// Independent Build 361 scan converter. Keep the original edge loop
+// and barycentric depth calculation as an exact reference.
+fn scalar_facet(mut c: Canvas, a: V, b: V, d: V, color: u32,striped:bool=false) {
+    let dy1 = b.y-a.y
+    let dx1 = b.x-a.x
+    let dy2 = d.y-a.y
+    let dx2 = d.x-a.x
+    let det = dx1*dy2-dy1*dx2
+    if det.abs() < 1e-9 { return }
+    let ymin = a.y.min(b.y).min(d.y).ceil().max(0.0).to_u64()
+    let ymax = a.y.max(b.y).max(d.y).min((c.height-1).to_f64()).floor().to_u64()
+    for y in ymin..=ymax {
+        let fy = y.to_f64()
+        let left: f64 = 1e10
+        let right: f64 = -1e10
+        let prev = d
+        for p in [a,b,d] {
+            if fy >= p.y.min(prev.y) && fy <= p.y.max(prev.y) && p.y != prev.y {
+                let x = prev.x+(fy-prev.y)*(p.x-prev.x)/(p.y-prev.y)
+                left = left.min(x)
+                right = right.max(x)
+            }
+            prev = p
+        }
+        if right < 0.0 || right < left { continue }
+        let lo = left.ceil().max(0.0).to_u64()
+        let hi = right.floor().min((c.width-1).to_f64()).to_u64()
+        let base = y*c.width.to_u64()
+        for x in lo..=hi {
+            let fx = x.to_f64()-a.x
+            let u = (fx*dy2-(fy-a.y)*dx2)/det
+            let v = (dx1*(fy-a.y)-dy1*fx)/det
+            let z = a.z+u*(b.z-a.z)+v*(d.z-a.z)
+            if z >= c.depth[base+x] {
+                c.pixels[base+x] = if striped && (x+y)%12<3 {blend(color,0x23282e,105)} else {color}
+                c.depth[base+x] = z
+            }
+        }
+    }
+}
+
+test "prepare raster pixel depth and tie order match the scalar scanline reference" {
+    let points=[
+        V{x:0.0,y:0.0,z:0.0},V{x:70.0,y:0.0,z:0.0},V{x:0.0,y:48.0,z:0.0},
+        V{x:70.0,y:48.0,z:0.0},V{x:35.0,y:24.0,z:0.5},V{x:34.99999999999,y: -41.0,z: -1.0},
+        V{x:35.00000000001,y:71.0,z:1.0},V{x: -100.0,y:19.75,z:0.25},V{x:170.0,y:28.25,z:0.125},
+        V{x:19.99,y:0.025,z:34.0},V{x:19.25,y:55.5,z:4.0},V{x:19.333,y: -100.0,z:7.5}]
+    for i in 0..points.len() {
+        let reference=new_canvas(71,49)
+        let actual=new_canvas(71,49)
+        for j in 0..points.len() {
+            for k in 0..points.len() {
+                let ink=0x2d7880u32+(i*10000+j*100+k).to_u32()
+                let striped=(i+j+k)%3==1
+                scalar_facet(mut reference,points[i],points[j],points[k],ink,striped)
+                facet(mut actual,points[i],points[j],points[k],ink,striped)
+                assert actual.pixels==reference.pixels && actual.depth==reference.depth
+            }
+        }
+    }
+}
+
+test "prepare raster preserves global phase and covers every row on uneven worker counts" {
+    let a=V{x: -2.0,y: -4.0,z:7.0}
+    let b=V{x:43.0,y:3.0,z:7.0}
+    let z=V{x:7.0,y:51.0,z:7.0}
+    let ref=model_surface(39,41,false)
+    scalar_facet(mut ref,a,b,z,0x456789,true)
+    stroke(mut ref,XY{x: -7.0,y:2.0},XY{x:45.0,y:40.5},3.5,0xaa4321)
+    for workers in 1..=8u64 {
+        let total=0u64
+        for k in 0..workers {
+            let c=model_surface(39,41,true,workers,k)
+            facet(mut c,a,b,z,0x123456,false,7)
+            facet(mut c,a,b,z,0x456789,true,19)
+            stroke(mut c,XY{x: -7.0,y:2.0},XY{x:45.0,y:40.5},3.5,0xaa4321)
+            total+=c.pixels.len()
+            for i in 0..c.pixels.len() {
+                let j=((i/39)*workers+k)*39+i%39
+                assert c.pixels[i]==ref.pixels[j] && c.depth[i]==ref.depth[j]
+                assert c.hits[i]==(if ref.depth[j]==7.0 {19u32} else {0u32})
+            }
+        }
+        assert total==39*41
+    }
+}
+
+test "prepare raster matches the serial plate for draft movement resizing and rotation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=spaced_coupons()?
+        d.camera=Camera{orbit:true,yaw:0.5,tilt:0.8,pan_x:45.25,pan_y: -29.5}
+        let .Some(turn)=rotation_preview(d,"x",19.0) else {assert false;return}
+        let p=d.plan.parts[0]
+        let target=PartTarget{axis:p.axis,turns:0,scale:1.0,center:XY{x:p.center_x,y:p.center_y},
+            size:V{x:74.0,y:30.0,z:12.0},independent:true}
+        let drafts=[PlateDrag{},PlateDrag{members:[3,1]},
+            PlateDrag{number:1,moved:true,center:XY{x:98.0,y:72.0},members:[1,3]},
+            PlateDrag{number:1,moved:true,proposal:.Some(move target)},
+            PlateDrag{number:1,moved:true,rotation:.Some(move turn)}]
+        for drag in drafts {
+            let a=drag_canvas(d,true,drag)
+            let b=prepare_models(d,true,drag,BrushPass{})
+            assert a.pixels==b.pixels && a.depth==b.depth && b.hits.is_empty()
+        }
+        assert d.undo.is_empty()
+    }
+}
+
+test "prepare raster combines paint picking with the color pass for overlapping linked parts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/ledge.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support","--copies","2"])?)?
+        assert move_center(mut d,0,XY{x:128.0,y:76.0})? && move_center(mut d,1,XY{x:128.0,y:168.0})?
+        d.active=1
+        assert paint_support(mut d,"enforce@13")? && paint_seam(mut d,"avoid@1,2")?
+        assert set_print_members(mut d,"off:1")?
+        for view in ["front","bottom","iso","top","rear"] {
+            d.camera=standard_camera(view)
+            if view=="iso" {d.camera.zoom=2.4;d.camera.pan_y=27.0}
+            if view=="rear" {d.hidden=[1]}
+            let paint=BrushPass{enabled:true,seam:view!="bottom",erase:view=="top"}
+            let frame=prepare_models(d,false,PlateDrag{},paint)
+            let normal=view_canvas(d,false)
+            assert frame.pixels==normal.pixels && frame.depth==normal.depth
+            assert frame.hits==brush_map(d,paint.seam,paint.erase)
+            if view=="front" {for id in frame.hits {assert id==0}}
+        }
+    }
+}

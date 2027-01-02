@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 361
+## Evidence at Build 362
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Prepare rendering](validation/prepare362/README.md) matched 300 reference images and 150 brush maps. On the housing, CPU orbit time at p95 fell from 142.5 to 28.3 ms with eight workers. | Four workers took 35.6 ms at p95. Measure input through presentation and repeat under load. |
 | [Support and seam brushes](triangle_brush_checks.blood) paint visible triangles in one undoable stroke. [Case 71](validation/everyday218/brush.blood) checks seam corners and both triangular regions of a ledge in exported G-code. | Coarse meshes limit precision. Check pointer feel and large view refresh times on a physical Mac display. |
 | [Nozzle lift allowance](lift_clearance_checks.blood) in Prepare. [Three coupons](validation/everyday218/lifts.blood) fit the model envelope but fail motion replay. A single edit preserves the layout and clears the back edge. | A conservative estimate. Actual brims, supports and travel need a separate check. No physical verification. |
 | [Grouped contour search](grouped_nesting_checks.blood) fits two interlocking elbow assemblies with one locked post. [Case 64](validation/everyday218/grouped_nesting.blood) measures the gaps independently, compares checked programs and rejects an impossible internal gap. | Search limits and restricted adhesion settings. Physical clearance and on-screen handling remain untested. |
@@ -322,7 +323,7 @@ These are initial engineering targets for a recorded reference Mac. Establish th
 - [ ] **K1** [Build 326](validation/everyday218/README.md#compare-project-review-times) measures fresh-process checks on eight linked rails and 44 counterbores. Version a public performance set with a small rail, 44 repeated parts, a dense mixed plate, a supported cavity, an 800-layer model and a complex curved shell. Generate redistributable surrogates in Blood where private files were used.
 - [ ] **K2** Extend [benchmarking](benchmark.blood) across import, repair, sectioning, contours, infill, support, planning, emission, archive, reload, independent verification and viewport upload. Record median, p95, worst case, CPU time, peak resident memory and retained geometry.
 - [ ] **K3** Run 25 timed warm samples and separate fresh-process trials at 1, 4 and 8 workers where available. Pin machine, OS, power conditions, compiler, build, settings and inputs. Separate serial archive determinism from G-code byte determinism.
-- [ ] **K4** Target p95 input feedback under 100 ms, a 95th-percentile viewport frame under 33 ms on the agreed interactive set and cancellation acknowledged within 250 ms. Measure during a long slice and a live agent command.
+- [ ] **K4** [Build 362](validation/prepare362/README.md) measures CPU drawing and RGBA conversion for orbit and brush views. Target p95 input feedback under 100 ms, a 95th-percentile viewport frame under 33 ms on the agreed interactive set and cancellation acknowledged within 250 ms. Measure during a long slice and a live agent command.
 - [ ] **K5** Target median ordinary rail slice and verification under 0.5 s and mixed-plate review under 5 s on the reference Mac. Publish results for complex jobs even if slower. Investigate a repeatable p95 regression above 10%.
 - [ ] **K6** Cache reusable mesh indices, sections and local paths by dependency. Aim for a 3× median improvement for a wall edit on a 44-copy plate. Compare every cached run to a fresh slice after pose, support, profile, recipe and model changes.
 - [ ] **K7** Profile memory before optimizing. Bound preview storage, retained histories and cache size. Run a two-hour session alternating open, edit, slice, cancel and undo. Report high-water marks and check for growth after warm-up.

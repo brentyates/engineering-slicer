@@ -1,0 +1,92 @@
+namespace engineering_slicer
+
+@derive(Copy)
+struct BrushPass {enabled:bool=false,seam:bool=false,erase:bool=false}
+
+fn model_surface(w:i64,h:i64,brush:bool,step:u64=1,first:u64=0) -> Canvas {
+    let size=w.to_u64()*((h.to_u64()+step-1-first)/step)
+    Canvas{width:w,height:h,row_start:first,row_step:step,pixels:Vec.filled<u32>(size,0xeaeaea),depth:Vec.filled<f64>(size,-1e9),
+        hits:if brush {Vec.filled<u32>(size,0)} else {[]}}
+}
+
+fn placed_models(mut c:Canvas,d:Desk,cam:Viewport,drag:PlateDrag,pick:FacePick,form:CutForm,
+    reflected:[Placement],staged:[Mesh],tower:bool,paint:BrushPass) {
+    if !tower {view_tower(mut c,cam,d,1.0)}
+    let cut=if drag.number==0 && pick.face==0 {cut_tint(d,form)} else {CutTint{}}
+    for i in 0..d.plan.parts.len() {
+        if !tower && !form.pending && prepare_hidden(d,i) {continue}
+        let tint=spool_tint(d,d.plan.parts[i].item.filament)
+        let selected=if !drag.members.is_empty() {in_group(drag.members,i+1)} else if drag.number>0 {i+1==drag.number} else {i==d.active}
+        if !drag.members.is_empty() && !selected {tint=.Some(0x8793a4)}
+        if !reflected.is_empty() {
+            // The mirror draft numbers its meshes after the live pool.
+            // Borrow both pools so orbiting never copies their triangles.
+            let p=reflected[i]
+            let id=p.item.source
+            let base=d.board.assets.len()
+            if id<base {view_model(mut c,d.board.assets[id],p,cam,selected,tint)}
+            else {view_model(mut c,staged[id-base],p,cam,selected,tint)}
+        } else if drag.moved && i==d.active && drag.rotation is .Some(r) {
+            draw_rotation_preview(mut c,d.board.assets[d.plan.parts[i].item.source],r,cam,tint)
+        } else if drag.moved && selected {
+            let p=d.plan.parts[i].clone()
+            if drag.proposal is .Some(t) {
+                if t.independent {
+                    if !drag.warning.is_empty() {tint=.Some(0xff5647)}
+                    draw_dimensions(mut c,d.board.assets[p.item.source],p,t.size,cam,tint)
+                    continue
+                }
+                preview_transform(mut p,d.board.assets[p.item.source],t)
+            } else {
+                p.translation.x+=drag.center.x-d.plan.parts[drag.number-1].center_x
+                p.translation.y+=drag.center.y-d.plan.parts[drag.number-1].center_y
+            }
+            if !drag.warning.is_empty() {tint=.Some(0xff5647)}
+            view_model(mut c,d.board.assets[p.item.source],p,cam,true,tint)
+        } else {
+            view_model(mut c,d.board.assets[d.plan.parts[i].item.source],d.plan.parts[i],cam,selected,tint,
+                if i==d.active {cut} else {CutTint{}},false,if i==d.active {paint} else {BrushPass{}})
+        }
+    }
+    if pick.face>0 && drag.rotation.is_none() {face_overlay(mut c,d,cam,pick)}
+}
+
+fn draw_partition(mut c:Canvas,d:Desk,cam:Viewport,drag:PlateDrag,paint:BrushPass) {
+    draw_bed(mut c,cam,d.job.machine)
+    placed_models(mut c,d,cam,drag,FacePick{},CutForm{},[],[],false,paint)
+}
+
+// Interleave independent rows to balance tall narrow triangles. Every
+// worker sees the original triangle order, depth ties and stripe phase.
+fn prepare_models(d:Desk,moving:bool,drag:PlateDrag,paint:BrushPass) -> Canvas needs {std.tasks.Tasks} {
+    let w=if moving {720i64} else {1440i64}
+    let h=if moving {540i64} else {1080i64}
+    let cam=camera_projection(d)
+    if moving {cam.cx*=0.5;cam.cy*=0.5;cam.scale*=0.5}
+    let c=model_surface(w,h,paint.enabled)
+    let workers=std.num.min(8u64,std.tasks.Tasks.width())
+    if workers<2 {
+        draw_partition(mut c,d,cam,drag,paint)
+    } else {
+        let ids=Vec.new<u64>()
+        for i in 0..workers {ids.push(i)}
+        let images=std.tasks.par_map_dynamic(ids,1) { k =>
+            let band=model_surface(w,h,paint.enabled,workers,k)
+            draw_partition(mut band,d,cam,drag,paint)
+            move band
+        }
+        for band in images {
+            for row in 0..band.depth.len()/w.to_u64() {
+                let out=(row*workers+band.row_start)*w.to_u64()
+                let src=row*w.to_u64()
+                for x in 0..w.to_u64() {
+                    c.depth[out+x]=band.depth[src+x]
+                    c.pixels[out+x]=band.pixels[src+x]
+                    if paint.enabled {c.hits[out+x]=band.hits[src+x]}
+                }
+            }
+        }
+    }
+    orientation_marker(mut c,cam)
+    move c
+}
