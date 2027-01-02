@@ -615,6 +615,19 @@ The `motion_commands` field of live inspection follows the current selection in 
 3. Inspect `deposit_detail` for an extrusion or `motion_events.event` for an intervening motion. In G-code order, event 9 after extrusion 8 occupies position 17. The numbers count motions within the layer, excluding comments and setup lines.
 4. Use `full-layer` to keep the mode and clear the selection. Use `sequence-off` to keep the selection and overlays while returning to separate controls. These view changes preserve checked bytes and undo history.
 
+### Play the active layer
+
+In an idle single-spool X1C Preview, send `sequence-on` first. Use `slicer_live` or the live CLI with the latest target and revision. Read `sequence_rate` (default 5 steps per second), `sequence_playing`, `sequence_position` and `sequence_total` from status.
+
+| Action | Effect |
+|---|---|
+| `sequence-rate` | Supply the string `"1"`, `"5"` or `"10"` to change the review rate. During playback the new interval begins at the current step. |
+| `sequence-play` | Select the next visible command immediately. From All, select the first. Fails if already playing or no next step exists. |
+| `sequence-pause` | Hold the current command while running. |
+| `sequence-restart` | Begin again at the first visible command, including during playback. |
+
+Omit the value for play, pause and restart. Each automatic advance increments the window revision. Fetch status again before sending another command. If a revision becomes stale, check the target, layer and current step before deciding whether the action still applies. For precise inspection at a known position, use `sequence` instead. A manual scrub, layer change, Pause AI or an unrelated revision interrupts the timer. Playback stops on the last visible command of the current layer. The rate is local to the window. Automatic advances add no activity or Undo entries and leave the checked input intact.
+
 ## Follow motion commands
 
 Inspect the current target and revision before selecting an event. In single-spool X1C Preview, check `motion_events.ready` and read `total` for this layer. With no event selected, `selected` is zero and `event` is null. Send `event` with a one-based number. Use `event-next` or `event-prev` with the updated revision. At a boundary or on a filtered target, a rejected step preserves the selection. A change of layer, an extrusion jump or a process edit clears it.

@@ -1,0 +1,132 @@
+namespace engineering_slicer
+
+test "sequence playback advances exactly once per deadline and visits visible commands in both kinds of path" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert set_layer_interval(mut s.d,100,100)
+        assert sequence_command(mut s.d,"sequence-on",0)
+        let begin=live_summary(s)
+        let total=sequence_total(s.d)
+        assert total>10 && begin.check_passed && !begin.sequence_playing && begin.sequence_rate==5
+        let play=LiveAction{action:"sequence-play"}
+        let restart=LiveAction{action:"sequence-restart"}
+        assert playback_command(mut s,play,false,10) && sequence_position(s.d)==1
+        let rev=s.revision
+        let history=s.history.len()
+        assert !playback_command(mut s,play,false,20) && s.revision==rev
+        assert !advance_playback(mut s,200000009) && advance_playback(mut s,200000010)
+        assert sequence_position(s.d)==2 && s.revision==rev+1
+        assert advance_playback(mut s,5000000000) && sequence_position(s.d)==3
+        assert !advance_playback(mut s,5000000000)
+        for i in 4..=total {
+            assert playing(s) && advance_playback(mut s,s.playback.due_ns)
+            assert sequence_position(s.d)==i
+        }
+        assert s.revision==rev+total-1 && s.history.len()==history && !playing(s)
+        assert !advance_playback(mut s,std.u64.MAX) && !playback_command(mut s,play,false,1)
+        s.d.show_travel=false
+        s.d.show_retract=false
+        assert playback_command(mut s,restart,false,20)
+        let n=deposit_count(s.d)
+        for i in 1..=n {
+            if i>1 {assert advance_playback(mut s,s.playback.due_ns)}
+            assert s.d.cursor.number==i && selected_event(s.d)==0
+        }
+        assert !playing(s)
+        let last=sequence_position(s.d)
+        s.d.visibility=PathVisibility{walls:false,infill:false,skin:false,bridges:false,support:false,adhesion:false,other:false}
+        assert !playback_command(mut s,restart,false,30) && sequence_position(s.d)==last
+        let end=live_summary(s)
+        assert !s.dirty && s.d.undo.is_empty() && end.check_passed && begin.program_sha256==end.program_sha256
+        assert end.input_sha256==begin.input_sha256 && end.content_revision==begin.content_revision
+    }
+}
+
+test "sequence playback follows native controls at both widths and interrupts on scrubbing, jumps and Pause AI" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack"])?)?}
+        slice_for_review(mut s.d)?
+        assert set_layer_interval(mut s.d,100,100) && sequence_command(mut s.d,"sequence-on",0)
+        let root=workspace_root().child("work").child("stage").child("sequence-playback")
+        for width in [1120.0f32,1440.0] {
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(907,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for id in ["preview-sequence-play","rate-10-sequence-rate-10","preview-sequence-pause",
+                       "preview-sequence-restart","esc","rate-1-sequence-rate-1"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                if id=="esc" {scene.input(mut s,.Key{key:.Escape})}
+                else {
+                    let .Some(r)=scene.rect_of(root.child(id)) else {assert false;return}
+                    assert r.x>360.0 && r.x+r.w<width-318.0 && r.y+r.h<720.0
+                    scene.input(mut s,.Down{x:r.x+4.0,y:r.y+4.0})
+                    scene.input(mut s,.Up{x:r.x+4.0,y:r.y+4.0})
+                }
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                let old=s.revision
+                window_command(mut s,a)
+                assert s.revision==old+1 && sequence_position(s.d)==1
+                assert playing(s)==(id=="preview-sequence-play" || id=="preview-sequence-restart" || id=="rate-10-sequence-rate-10")
+                if id=="rate-10-sequence-rate-10" {assert s.playback.rate==10}
+            }
+            assert s.playback.rate==1
+            for op in ["scrub-deposit","jump-open","pause"] {
+                window_command(mut s,LiveAction{action:"sequence-restart"})
+                assert playing(s)
+                window_command(mut s,LiveAction{action:op.clone(),value:if op=="scrub-deposit" {"7"} else if op=="jump-open" {"sequence"} else {""}})
+                assert !playing(s) && !advance_playback(mut s,std.u64.MAX)
+                if op=="jump-open" {assert jumping(s);window_command(mut s,LiveAction{action:"jump-cancel"})}
+                if op=="pause" {assert !s.connected;window_command(mut s,LiveAction{action:"pause"})}
+                if op=="scrub-deposit" {assert sequence_position(s.d)==7}
+            }
+            window_command(mut s,LiveAction{action:"full-layer"})
+        }
+    }
+}
+
+test "sequence playback live commands respect revisions and abandon timers on navigation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack"])?)?}
+        let start=std.json.Value.parse(r#"{"action":"sequence-play"}"#)?
+        let rate=std.json.Value.parse(r#"{"action":"sequence-rate","value":"10"}"#)?
+        assert !desktop_action(mut s,parse_live_step(start,s.revision)?,true)?
+        slice_for_review(mut s.d)?
+        assert !desktop_action(mut s,parse_live_step(start,s.revision)?,true)?
+        assert desktop_action(mut s,LiveAction{action:"sequence-on",revision:s.revision},true)?
+        for raw in [r#"{"action":"sequence-rate","value":"0"}"#,r#"{"action":"sequence-pause","value":"5"}"#,
+                    r#"{"action":"sequence-rate","value":"50"}"#,r#"{"action":"sequence-rate"}"#] {
+            let bad:Option<LiveAction>=try parse_live_step(std.json.Value.parse(raw)?,s.revision)
+            assert bad.is_none()
+        }
+        let request=parse_live_step(start,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,request,true)?
+        s.connected=true
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        let old=s.revision
+        assert desktop_action(mut s,parse_live_step(rate,old)?,true)?
+        let end=live_summary(s)
+        assert end.sequence_rate==10 && end.sequence_playing && end.sequence_position==1
+        assert !desktop_action(mut s,LiveAction{action:"sequence-pause",revision:old},true)?
+        assert playing(s) && advance_playback(mut s,s.playback.due_ns)
+        assert sequence_position(s.d)==2
+        assert desktop_action(mut s,LiveAction{action:"sequence",value:"5",revision:s.revision},true)?
+        assert !playing(s) && !advance_playback(mut s,std.u64.MAX) && sequence_position(s.d)==5
+        assert desktop_action(mut s,LiveAction{action:"sequence-restart",revision:s.revision},true)?
+        assert desktop_action(mut s,LiveAction{action:"sequence-off",revision:s.revision},true)?
+        assert !playing(s) && !advance_playback(mut s,std.u64.MAX) && sequence_position(s.d)==1
+    }
+}

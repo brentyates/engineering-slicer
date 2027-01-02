@@ -1019,6 +1019,10 @@ With **Travel** or **Retract** visible you can click traced X1C motion too. If c
 
 Slice a single-spool X1C plate with the local machine profiles available. In **Preview**, click **G-code** beside the bottom slider. This turns on Travel and Retract. Drag the thumb, scroll over it, use **−** and **+**, or press **←** and **→**. Click the count to enter a step number. The line below the slider shows the motion and commanded feed.
 
+**Play a layer.** In G-code mode, choose **1**, **5** or **10 steps/s** just above the bottom slider. **Play** starts at the next visible motion. From **All**, it starts at the first. **Pause** or Escape holds the current step. Change speed during playback or choose **Restart** to play from the first visible motion. The slider stops on the last visible command. Scrubbing, jumping, changing the layer or using another view control also pauses playback.
+
+Try layer 100 of the [mixed plate](validation/everyday218/README.md#follow-the-nozzle-between-extrusions). Jump to step 16, set **1 step/s**, then choose **Play** and **Pause** to inspect the wipe at 17. The rate controls how many commands you review each second. A slow redraw can stretch the interval. It never skips a visible step to catch up. Use the feed caption for the commanded speed. Playback does not simulate firmware timing or send commands to the printer.
+
 **Slicing Result** shows five nearby commands, or fewer on a short layer. The selected command is green. Click a row to move the slider and highlight that motion on the plate. The list keeps filtered steps in place and marks them **Hidden**. With **All** selected, the list starts at step 1. The listing keeps the emitted numbers and omits comments. When a line has no F word, look below the slider for the inherited feed in mm/min.
 
 For example, step 17 of layer 100 on the mixed plate reads `G1 X176.99 Y102.538 E-.76`. The negative E retracts 0.76 mm of filament during the wipe. The active feed is 4,736 mm/min. In **Device → Preview paths**, use the command list in the left sidebar to check nearby steps directly from the saved file. Selecting a row there leaves the editable plate untouched.
