@@ -44,7 +44,7 @@ In **Preview**, open the **Color scheme** selector in **Slicing Result**. The le
 
 ## Start with an empty plate
 
-Launching the app or running `build/engineering-slicer studio` starts with an empty X1 Carbon plate, a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. **New** (⌘N) starts over in the same window. If you have unsaved work, cancel to save it first or confirm that you want to discard it across all plates. **Open sample** adds the bundled coupon.
+Launching the app or running `build/engineering-slicer studio` starts with an empty X1 Carbon plate, a 0.4 mm nozzle, Generic PLA and Cool Plate SuperTack. **New** (⌘N) starts over in the same window. For unsaved work, choose [Save & start new](#save-before-switching-projects), discard the changes across all plates or cancel. **Open sample** adds the bundled coupon.
 
 Choose **Add models** to bring in your first meshes together. You can set the process before importing. Blank settings are temporary until you add geometry. **Open** loads a document, including its saved settings where available. Preview, slicing, checking and project saves require geometry. In a single-plate session **Undo** can return to the empty bed and **Redo** restores the batch. A new workspace and crash recovery retain only steps with models.
 
@@ -440,6 +440,12 @@ Adding a second plate switches the save format to `.esplates` and prompts for a 
 
 If the file disappeared, changed or was replaced, Save leaves the document open with its unsaved edits. Use **Save** again and choose another name. **Save & close** uses the same checks and keeps the window open after a conflict or cancellation. The [local save tests](save_document_checks.blood) also cover a symbolic link in place of the selected file.
 
+### Save before switching projects
+
+Choose a single file in **Open** or **Open Experimental** first. If you have unsaved edits, check the filename and choose **Save & open** (⌘S), discard your changes and open, or cancel (Escape). The same choices appear when you open a recent file or replace the project with a file pasted from Finder. **New** offers **Save & start new** and closing the window offers **Save & close**. Saving a workspace includes all plates.
+
+If the save panel appears, choose a different destination from the file you are opening. Canceling the save or encountering a conflict keeps the current project and the prompt available. If you choose discard and the import fails or you cancel it, the current edits and Undo history stay in place.
+
 ### Review a recovery copy
 
 The native workspace opens in light mode. On supported plates the footer changes from **Saving recovery…** to **Recovery saved** after committed edits. An interruption before that can lose the latest changes. The next launch offers a preview. For a workspace, choose **Previous** or **Next** above the bed to check each plate. **Inspect history** also lets you select a plate by name. Use **Show changes** to see what changed in an earlier, current or redo step. The bed stays on the selected plate’s most recent saved recovery state as you read the comparisons.
@@ -464,7 +470,7 @@ Workspaces support ordinary single-spool X1C 0.4 mm plates in slot 1. The file i
 
 ### Assemble several files as plates
 
-From a clean empty bed, choose **Open** and select several files to start a new workspace. In an existing project choose **Plates → + Add plate…** to append several tabs in one operation. You can also [paste from Finder](#open-recent-files-and-paste-from-finder). Choose **Add to current plate** for several meshes on a shared bed or **Add N plates** for separate beds. The total limit is 12 tabs.
+From a clean empty bed, choose **Open** and select several files to start a new workspace. In an existing project with room for at least two more plates, select several supported files in **Open** or **Plates → + Add plate…**. This appends tabs and keeps the current edits. You can also [paste from Finder](#open-recent-files-and-paste-from-finder). Choose **Add to current plate** for several meshes on a shared bed or **Add N plates** for separate beds. The total limit is 12 tabs.
 
 Each selected file becomes an independent plate. Engineering Slicer 3MFs retain their saved process and placement. Raw STL and OBJ files in a batch start with fresh X1C SuperTack PLA defaults. Review orientation and speed limits before slicing. For Studio files that require a choice, open each separately. Exclude sliced archives, experimental projects and existing workspaces from the batch. If any file fails, the open project stays intact.
 

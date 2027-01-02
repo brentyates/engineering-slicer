@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+// Report the kind of decision only. Keep paths and labels out of Live.
+fn unsaved_prompt(s:Workbench) -> str {
+    if !s.dirty {return ""}
+    if s.finder.replace && s.finder.paths.len()==1 {return "finder"}
+    if s.recent.open && s.recent.confirm=="replace" {return "recent"}
+    if among(["new-project","close","open","experiment"],s.confirm) {return s.confirm.clone()}
+    ""
+}
+
+fn next_document_path(s:Workbench) -> str {
+    let op=unsaved_prompt(s)
+    if op=="finder" {return s.finder.paths[0].clone()}
+    if op=="recent" {
+        let n=recent_index(s,"")
+        if n>0 {return s.recent.files.paths[n-1].clone()}
+    }
+    if op=="open" || op=="experiment" {return s.next_file.clone()}
+    ""
+}
+
+// Saving can display a native panel. Cancellation, a conflict or a sync
+// failure keeps both the draft and the local decision available to retry.
+fn save_before_switch(mut s:Workbench) -> bool needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} {
+    if !s.dirty {return false}
+    s.notice="Save cancelled. Your project is still open."
+    save_document(mut s,false) catch {_=>{s.notice="Save failed. Choose a different destination."}}
+    if s.dirty {
+        s.save_problem=s.notice.clone()
+        s.revision+=1
+        return false
+    }
+    s.save_problem=""
+    true
+}
+
+fn switch_decision(mut s:Workbench,a:LiveAction)
+    needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    let op=unsaved_prompt(s)
+    if op.is_empty() || a.revision!=s.revision || a.value!=op || slice_active(s) {return}
+    let opening=op=="open" || op=="experiment"
+    if op!="new-project" && op!="close" && next_document_path(s).is_empty() {return}
+    if a.action=="save-next" {
+        if !save_before_switch(mut s) {return}
+    } else if a.action!="open-next" || !opening {return}
+
+    // Discard is provisional until the worker actually publishes the new
+    // document. A failed or cancelled Open leaves the original undo stack.
+    if opening {
+        let path=move s.next_file
+        s.next_file=""
+        s.confirm=""
+        s.save_problem=""
+        if !queue_import(mut s,[move path],op,false) {
+            s.notice="Could not start Open. Kept the current project."
+            s.revision+=1
+        }
+    } else if op=="new-project" {new_project(mut s,"new-confirm")}
+    else if op=="recent" {s.recent.confirm="";queue_recent(mut s)}
+    else if op=="finder" {finder_command(mut s,"finder-confirm")}
+    else if op=="close" {s.d.quit=true}
+}
+
+fn switch_save_button(mut v:ui.View<WindowAction>,op:str) {
+    let title=if op=="new-project" {"Save & start new"} else {"Save & open"}
+    action_button(mut v,"save-next",title,true,op)
+    v.key(.Char{ch:'s'},ui.Mods{cmd:true},.Command("save-next",op.clone()))
+}
+
+fn switch_warning(s:Workbench,mut v:ui.View<WindowAction>) {
+    if !s.save_problem.is_empty() {
+        caption(mut v,"save-problem",ellipsis(s.save_problem,65),12.0,0x974711)
+    }
+}
+
+fn switch_panel(s:Workbench,mut v:ui.View<WindowAction>) {
+    let op=s.confirm
+    let count=plate_count(s)
+    let scope=if count>1 {"all $count plates"} else {"the current plate"}
+    let action=if op=="new-project" {"starting a new project"} else if op=="close" {"closing"} else {"opening another file"}
+    v.col("save-question",ui.Box{gap:3.0}) {mut v =>
+        caption(mut v,"question","Save $scope before $action?")
+        if !s.next_file.is_empty() {
+            caption(mut v,"file",recent_name(s.next_file,48),13.0,0x374743)
+        }
+        switch_warning(s,mut v)
+    }
+    if op=="close" {
+        action_button(mut v,"save-close","Save & close",true)
+        v.key(.Char{ch:'s'},ui.Mods{cmd:true},.Command("save-close",""))
+        action_button(mut v,"discard-close","Discard changes")
+    } else {
+        switch_save_button(mut v,op)
+        if op=="new-project" {action_button(mut v,"new-confirm","Discard and start new")}
+        else {action_button(mut v,"open-next","Discard changes and open",false,op)}
+    }
+    v.key(.Escape,ui.Mods{},.Command("cancel",""))
+}

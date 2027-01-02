@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 342 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 343 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,11 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v104`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-six additional cases run for a total of 95.
+The runner reports one JSON record with corpus version `everyday218/v105`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-six additional cases run for a total of 95.
 
 | Case | Pass condition |
 |---|---|
-| [Save permissions](save_permissions.blood) | Case 95 opens two rails, makes a live edit and verifies that Save, Save As, Save & close, Save plate and Discard stay local. Each refused request must leave the file, target, revision and edited input intact. Undo must recover the original input. [Separate local tests](../../save_document_checks.blood) drive native controls with an in-memory file dialog. |
+| [Save permissions](save_permissions.blood) | Case 95 opens two rails, makes a live edit and tries ten local actions, including saving or discarding changes before a switch. Each refused request must leave the file, target, revision and edited input intact. Undo must recover the original input. [Separate local tests](../../save_document_checks.blood) and [switch tests](../../document_switch_checks.blood) drive native controls with an in-memory file dialog. |
 | [History after changing the list](history_rows.blood) | Case 94 removes one of two linked rails, renames the survivor, changes its walls, duplicates it and renames the new copy. Verify the old second row became #1, only it receives the wall comparison, and #2 is new. Compare the live and MCP responses. Undo restores the original input, reading the redo step preserves direction and Redo restores the edited input. Requires a headless or native session. |
 | [Enforce at defaults](default_limits.blood) | Case 93 checks stock wedge bytes, identical CLI and MCP projects with enforcement enabled, matching feed rates and a 5,000 mm/s² outer-wall peak. Headless mode seeks the 10,000 mm/s² move on layer 40, enables the switch, reslices and restores the stock program with Undo. |
 | [Studio acceleration](studio_limits.blood) | Case 92 lists seven fields, skips four ambiguous or invalid values, rejects an invalid combination atomically and selects two of three valid changes. CLI and MCP must produce the same linked plate. Verify Normal at 3,000, Outer at 1,300 and unchanged first layer and travel in the checked program. |

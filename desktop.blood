@@ -186,7 +186,7 @@ impl ui.App<WindowAction> for Workbench {
     fn draw(s:Workbench,mut v:ui.View<WindowAction>) {draw_desktop(s,mut v)}
     fn on(mut s:Workbench,msg:WindowAction,mut _cmds:ui.Cmds<WindowAction>) {
         match msg {
-            .Command(op,val) => s.events.push(LiveAction{action:op.clone(),value:val.clone(),revision:if among(["replacement-drop","apply-replacement","plate-delete-ask","plate-delete-confirm","open-context","plate-mark","plate-clear","result-page","slice-plates-start"],op) {s.revision} else {0u64}})
+            .Command(op,val) => s.events.push(LiveAction{action:op.clone(),value:val.clone(),revision:if among(["save-next","open-next","new-confirm","recent-confirm","finder-confirm","save-close","discard-close","replacement-drop","apply-replacement","plate-delete-ask","plate-delete-confirm","open-context","plate-mark","plate-clear","result-page","slice-plates-start"],op) {s.revision} else {0u64}})
             .Scrub(e,deposit) => {
                 if jumping(s) {return}
                 if s.guide.open {
@@ -324,6 +324,11 @@ fn mirror_available(s:Workbench) -> bool {
 
 fn window_command(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
     let op=a.action
+    if op=="save-next" || op=="open-next" {
+        switch_decision(mut s,a)
+        return
+    }
+    if a.revision!=0 && a.revision!=s.revision && among(["new-confirm","recent-confirm","finder-confirm","save-close","discard-close"],op) {return}
     if s.flush.pending || op.starts_with("flush-") {
         if op=="request-close" || op=="pause" {s.flush=FlushDraft{}}
         else {flush_command(mut s,a);return}
@@ -411,7 +416,7 @@ fn dispatch_window(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.
     }
     if op=="review-recovery" {review_kept_copy(mut s);return}
     if op=="new-project" || op=="new-confirm" {new_project(mut s,op);return}
-    if s.confirm=="new-project" && op!="cancel" && op!="request-close" && op!="pause" {return}
+    if among(["new-project","open","experiment"],s.confirm) && op!="cancel" && op!="request-close" && op!="pause" {return}
     if empty_plate(s) && !blank_window_command(op) && s.d.choice.bytes.is_empty() {
         s.notice="Add a model to the plate first."
         return
@@ -488,7 +493,7 @@ fn dispatch_window(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.
         s.revision+=1
         return
     }
-    if op=="cancel" {s.plates.adding=false;if !s.d.choice.bytes.is_empty() {s.revision+=1};s.confirm="";s.pending_adhesion="";s.d.choice=StudioChoice{};s.notice="Kept current plate";return}
+    if op=="cancel" {s.plates.adding=false;s.next_file="";s.save_problem="";if !s.d.choice.bytes.is_empty() || !s.confirm.is_empty() {s.revision+=1};s.confirm="";s.pending_adhesion="";s.d.choice=StudioChoice{};s.notice="Kept current plate";return}
     if !s.d.choice.bytes.is_empty() {
         let prior=s.member
         if op=="forward" {s.member=std.num.min(s.member+1,s.d.choice.index.items.len()-1)}
@@ -526,8 +531,7 @@ fn dispatch_window(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.
     if s.confirm=="close" {
         if op=="discard-close" {s.d.quit=true}
         if op=="save-close" {
-            file_dialog(mut s,"save") catch {_=>{s.notice="Save failed. Plate kept open.";return}}
-            if !s.dirty {s.d.quit=true}
+            if save_before_switch(mut s) {s.d.quit=true}
         }
         return
     }
@@ -727,9 +731,7 @@ fn dispatch_window(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.
         s.notice="Wait for the active job or cancel it first."
         return
     }
-    if op=="open" || op=="experiment" || op=="export" {
-        if s.dirty || op=="export" {s.confirm=op.clone();return}
-    }
+    if op=="export" {s.confirm=op.clone();return}
     if among(["profile","reference","match","wall-compare","viewer","confirm","open","experiment","save","save-as","plate-add","plate-save","add","replace","replace-source","preview-replace","preview-replace-source","export"],op) {
         let act=if op=="confirm" {s.confirm.clone()} else {op.clone()}
         s.confirm=""
@@ -799,11 +801,19 @@ fn file_dialog(mut s:Workbench,op:str) needs {ui.desktop.Host,std.sys.Clock,std.
             s.notice="Add plate requires an ordinary X1C plate and room for another tab."
             return
         }
-        let title=if op=="relink" {relink_title(s.d)} else if op=="plate-add" {"Add one tab per file · Meshes use SuperTack defaults"} else if op=="experiment" {"Open experimental 3MF"} else if swap {"Choose a revised mesh"} else if op=="add" {"Add models and arrange the plate"} else {"Choose a model"}
-        let types:Vec<str>=if swap {["stl","obj"]} else if op=="open" {["stl","obj","3mf","esplates"]} else {["stl","obj","3mf"]}
-        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some(title),allows_multiple:op=="add" || op=="plate-add" || (op=="open" && fresh_tab_target(s)),allowed_extensions:move types})?
+        let several=op=="open" && allow_open_batch(s)
+        let title=if several {"Open one file or select several to add separate plates"} else if op=="relink" {relink_title(s.d)} else if op=="plate-add" {"Add one tab per file · Meshes use SuperTack defaults"} else if op=="experiment" {"Open experimental 3MF"} else if swap {"Choose a revised mesh"} else if op=="add" {"Add models and arrange the plate"} else {"Choose a model"}
+        let types:Vec<str>=if swap {["stl","obj"]} else if op=="experiment" {["3mf"]} else if op=="open" {["stl","obj","3mf","esplates"]} else {["stl","obj","3mf"]}
+        let files=ui.desktop.open_files(ui.desktop.OpenFileOptions{title:.Some(title),allows_multiple:op=="add" || op=="plate-add" || several,allowed_extensions:move types})?
         if files is .Some(paths) {
             if paths.is_empty() {return}
+            if paths.len()==1 && s.dirty && (op=="open" || op=="experiment") {
+                s.next_file=paths[0].clone()
+                s.confirm=op.clone()
+                s.save_problem=""
+                s.revision+=1
+                return
+            }
             let batch=paths.len()>1 && (op=="plate-add" || op=="open")
             if !queue_import(mut s,paths,if batch {"plate-add-many"} else {op.clone()},false) {
                 s.notice=if batch {"Choose STL, OBJ or editable 3MF files. Up to 12 plates total."} else {"Could not start import. Check the selection and plate."}

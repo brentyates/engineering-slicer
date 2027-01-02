@@ -1797,3 +1797,20 @@ Run the mixed and paired package benchmarks in 341, 342, 342, 341 order with nin
 |---|---:|---:|---:|---:|
 | Mixed | 32.78 | 32.62 | 36.19 | 32.94 |
 | Pair | 142.98 | 143.54 | 144.28 | 144.55 |
+
+## Build 343 saving before a project switch
+
+[Document switching](document_switch.blood) keeps a pending file selection in the window while the user saves. A revision check rejects stale switch decisions. Choosing discard on Open keeps the current document until the import succeeds. The live status reports the kind of prompt and keeps the chosen path private.
+
+Run `blood test --engine native --frozen -k 'document switch'` with local profiles for the [six focused checks](document_switch_checks.blood). They exercise New, Open, Open Experimental, Recent, pasted Finder files and Close at 1120 and 1440 pt. They cover cancellation, external changes, protecting the incoming file, saving a workspace with an edited inactive tab and retaining preview, history and recovery after a failed Open. The panels use in-memory replies. Physical dialogs and on-screen interaction remain untested in this build.
+
+[Case 95](validation/everyday218/save_permissions.blood) refused ten save and discard requests after a live edit. The original file, edited input, revision, target and Undo remained intact. Launch and IPC included, this took 260.9 ms in development and 275.7 ms in the ad hoc signed app.
+
+All 1,836 uncached tests passed with four workers. Both executables passed 95 headless workflows in everyday218/v105 with the same program and archive hash fields as Build 342. The offline validator passed 25 tests and the kit passed 31 checks. CLI alone passed 59 and skipped 36. Removing profiles made all 95 unavailable. Damaging the rail failed seven cases with empty archive hashes. Across 42 saved projects, 153 objects and 2,098,530 deposits every check field except elapsed time matched, including one existing hold. The geometry test completed 100 replacements with 3,999,380 retained faces in 17,777 ms.
+
+Run the package benchmarks in 342, 343, 343, 342 order with nine runs in each batch. Every program and archive matched its warmup. These are packaging times in ms with 18 samples per build and plate. The nearest-rank p95 is the largest of 18 samples. The small median differences (−0.37 and −0.58 ms) do not establish a speedup. No printer was contacted.
+
+| Plate | 342 median | 343 median | 342 p95 | 343 p95 |
+|---|---:|---:|---:|---:|
+| Mixed | 32.77 | 32.40 | 37.92 | 32.77 |
+| Pair | 143.69 | 143.11 | 145.21 | 143.91 |

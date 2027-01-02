@@ -1,0 +1,273 @@
+namespace engineering_slicer
+
+fn save_switch(s:Workbench) -> LiveAction {
+    LiveAction{action:"save-next",value:unsaved_prompt(s),revision:s.revision}
+}
+
+test "document switch saves the dirty plate then opens exactly the selected file and refuses stale clicks" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("switch-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Pièce 兩.3mf"
+        let incoming="$root/Incoming.3mf"
+        let s=proposal_test_plate()?
+        let original=model_archive(s.d.board,s.d.plan,s.d.job)?
+        std.sys.Fs.write_atomic(incoming,original)?
+        let initial=input_identity(s.d)
+        let target=live_target(s)
+        assert move_fixture(mut s,"set","walls=4")?
+        let changed=input_identity(s.d)
+        let revision=s.revision
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        window_command(mut s,LiveAction{action:"open"})
+        assert s.confirm.is_empty() && s.dirty && !slice_active(s) && revision==s.revision
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([incoming.clone()]))
+        window_command(mut s,LiveAction{action:"open"})
+        let old=save_switch(s)
+        assert old.value=="open" && s.next_file==incoming && !slice_active(s)
+        assert live_summary(s).unsaved_prompt=="open" && !inspect_live(s,1).contains(root)
+        assert !move_fixture(mut s,"set","walls=5")?
+        assert !move_fixture(mut s,"save-next","open")?
+        window_command(mut s,LiveAction{action:"cancel"})
+        assert s.next_file.is_empty() && s.confirm.is_empty() && s.dirty && input_identity(s.d)==changed
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([incoming.clone()]))
+        window_command(mut s,LiveAction{action:"open"})
+        window_command(mut s,old)
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty() && !slice_active(s)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(incoming.clone()))
+        let same=save_switch(s)
+        window_command(mut s,same)
+        assert std.sys.Fs.read(incoming)?==original && s.save_problem.contains("different name")
+        assert s.dirty && live_target(s)==target && !slice_active(s)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        let cancel=save_switch(s)
+        window_command(mut s,cancel)
+        assert s.confirm=="open" && s.dirty && s.next_file==incoming && s.save_problem.contains("cancelled")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+        let retry=save_switch(s)
+        window_command(mut s,retry)
+        assert slice_active(s) && s.confirm.is_empty() && s.next_file.is_empty() && !s.dirty && s.saved_step==1
+        assert std.sys.Fs.read(path)?==model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert finish_test_trial(mut s) && live_target(s)!=target && s.project_path==incoming
+        assert input_identity(s.d)==initial && !can_save_in_place(s) && !s.dirty && s.d.undo.is_empty()
+        assert std.sys.Fs.read(incoming)?==original && std.sys.Fs.read(path)?!=original
+    }
+}
+
+test "document switch discards only after a successful Open and never discards to append multiple plates" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"set","walls=4")?
+        let input=input_identity(s.d)
+        let target=live_target(s)
+        let file=std.path.resolve("examples/step.obj")?
+        let original=std.path.resolve("examples/bolt-rail.obj")?
+        let tmp=std.r#test.TempDir.with_prefix("switch-cancel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        for op in ["open","experiment","open"] {
+            let cancel=s.slice_job.id==0
+            let path=if cancel {file.clone()} else {"$dir/missing.3mf"}
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+            window_command(mut s,LiveAction{action:op.clone()})
+            assert s.confirm==op && !slice_active(s)
+            window_command(mut s,LiveAction{action:"open-next",value:op.clone(),revision:s.revision})
+            assert s.dirty && slice_active(s) && s.slice_job.kind==op
+            if cancel {assert cancel_slice(mut s,false)}
+            assert !finish_test_trial(mut s) && s.dirty && live_target(s)==target
+            assert s.d.undo.len()==1 && input_identity(s.d)==input && s.next_file.is_empty()
+        }
+        assert allow_open_batch(s)
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone(),original.clone()]))
+        window_command(mut s,LiveAction{action:"open"})
+        assert s.confirm.is_empty() && s.slice_job.kind=="plate-add-many"
+        assert finish_test_trial(mut s) && s.dirty && plate_count(s)==3
+        assert move_fixture(mut s,"plate-select","1")? && input_identity(s.d)==input
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+        window_command(mut s,LiveAction{action:"open"})
+        window_command(mut s,LiveAction{action:"open-next",value:"open",revision:s.revision})
+        assert s.dirty && finish_test_trial(mut s) && !s.dirty && s.d.model=="step.obj"
+        assert plate_count(s)==1 && s.d.undo.is_empty()
+    }
+}
+
+test "document switch from Recent and Finder keeps the intended file through a save conflict and retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("switch-pickers")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let file=std.path.resolve("examples/step.obj")?
+        for kind in ["recent","finder"] {
+            let s=proposal_test_plate()?
+            s.recent_dir="$root/Recent-$kind"
+            let current="$root/$kind.3mf"
+            let copy="$root/$kind-copy.3mf"
+            save_window_file(mut s,"save",current)?
+            assert move_fixture(mut s,"set","walls=4")?
+            let changed=model_archive(s.d.board,s.d.plan,s.d.job)?
+            if kind=="recent" {
+                remember_document(s,file)
+                window_command(mut s,LiveAction{action:"open-recent"})
+                window_command(mut s,LiveAction{action:"recent-open",value:"1"})
+            } else {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_files([file.clone()])
+                window_command(mut s,LiveAction{action:"finder-paste"})
+                window_command(mut s,LiveAction{action:"finder-open"})
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_files([current.clone()])
+            }
+            assert unsaved_prompt(s)==kind && next_document_path(s)==file
+            std.sys.Fs.write_atomic(current,"replaced")?
+            let first=save_switch(s)
+            window_command(mut s,first)
+            assert s.dirty && choosing_file(s) && !slice_active(s) && next_document_path(s)==file
+            assert s.save_problem.contains("changed on disk") && s.d.undo.len()==1
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(copy.clone()))
+            let retry=save_switch(s)
+            window_command(mut s,retry)
+            assert !choosing_file(s) && slice_active(s) && s.import_source.paths==[file.clone()]
+            assert finish_test_trial(mut s) && s.d.model=="step.obj" && !s.dirty
+            assert std.sys.Fs.read(copy)?==changed && std.sys.Fs.read_text(current)?=="replaced"
+            assert read_recent(s.recent_dir).paths[0]==file
+        }
+    }
+}
+
+test "document switch saves every tab before New and starts clean without carrying the workspace destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("switch-new")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Pair.esplates"
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        save_window_file(mut s,"save",path)?
+        assert move_fixture(mut s,"set","walls=4")? && move_fixture(mut s,"plate-select","1")?
+        assert s.dirty && plate_changed(s,2) && !plate_changed(s,1)
+        window_command(mut s,LiveAction{action:"new-project"})
+        let command=save_switch(s)
+        assert command.value=="new-project"
+        window_command(mut s,command)
+        assert empty_plate(s) && s.project_path.is_empty() && !s.dirty && !can_save_in_place(s)
+        let (data,_)=open_plates_file(path)?
+        assert data.desks.len()==2 && data.desks[1].job.walls==4 && data.desks[0].job.walls==2
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+    }
+}
+
+test "document switch presents reachable native decisions and binds Save and Escape to each pending destination" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let file=std.path.resolve("examples/step.obj")?
+        let tmp=std.r#test.TempDir.with_prefix("switch-scene")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        for width in [1120.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            s.recent_dir="$root/Recent"
+            remember_document(s,file)
+            assert move_fixture(mut s,"plate-copy")?
+            let initial=input_identity(s.d)
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(943,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for op in ["open","experiment","new-project","recent","finder","close"] {
+                if op=="recent" {
+                    window_command(mut s,LiveAction{action:"open-recent"})
+                    window_command(mut s,LiveAction{action:"recent-open"})
+                } else if op=="finder" {
+                    ui.desktop.MemoryDesktopCtrl.set_clipboard_files([file.clone()])
+                    window_command(mut s,LiveAction{action:"finder-paste"})
+                    window_command(mut s,LiveAction{action:"finder-open"})
+                } else if op=="close" {window_command(mut s,LiveAction{action:"request-close"})}
+                else {
+                    if op!="new-project" {ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))}
+                    window_command(mut s,LiveAction{action:op.clone()})
+                }
+                assert unsaved_prompt(s)==op
+                let panel=if op=="recent" {ui.Id.root().child("recent").child("question")}
+                    else if op=="finder" {ui.Id.root().child("finder").child("buttons")} else {workspace_root().child("dialog")}
+                let primary=if op=="close" {"-save-close-"} else {"-save-next-$op"}
+                let discard=match op {
+                    "recent"=>"-recent-confirm-"
+                    "finder"=>"-finder-confirm-"
+                    "close"=>"-discard-close-"
+                    "new-project"=>"-new-confirm-"
+                    _=>"-open-next-$op"
+                }
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(save)=scene.rect_of(panel.child(primary)) else {assert false;return}
+                let .Some(drop)=scene.rect_of(panel.child(discard)) else {assert false;return}
+                for b in [save,drop] {
+                    assert b.x>=0.0 && b.x+b.w<=width && b.y>=0.0 && b.y+b.h<=720.0
+                }
+                assert save.x+save.w<=drop.x || save.y+save.h<=drop.y
+                scene.input(mut s,.Down{x:save.x+4.0,y:save.y+4.0})
+                scene.input(mut s,.Up{x:save.x+4.0,y:save.y+4.0})
+                scene.input(mut s,.Key{key:.Char{ch:'s'},mods:ui.Mods{cmd:true}})
+                assert s.events.len()==2 && s.events[0].action==s.events[1].action && s.events[0].value==s.events[1].value
+                let save_input=s.events[0].clone()
+                s.events.clear()
+                assert save_input.revision==s.revision
+                ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+                window_command(mut s,save_input)
+                assert unsaved_prompt(s)==op && s.save_problem.contains("cancelled") && !s.d.quit && s.dirty
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let note=if op=="finder" {ui.Id.root().child("finder")} else if op=="recent" {panel} else {panel.child("save-question")}
+                let .Some(msg)=scene.rect_of(note.child("save-problem")) else {assert false;return}
+                assert msg.x>=0.0 && msg.x+msg.w<=width && msg.y+msg.h<=720.0
+                scene.input(mut s,.Key{key:.Escape,mods:ui.Mods{}})
+                assert s.events.len()==1
+                let escape=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,escape)
+                if op=="recent" {window_command(mut s,LiveAction{action:"recent-close"})}
+                if op=="finder" {window_command(mut s,LiveAction{action:"finder-cancel"})}
+                assert unsaved_prompt(s).is_empty() && !choosing_file(s) && s.confirm.is_empty()
+                assert s.dirty && !slice_active(s) && input_identity(s.d)==initial && plate_count(s)==2
+            }
+        }
+    }
+}
+
+test "document switch keeps the checked preview and recovery after an unsuccessful replacement" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("switch-checked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let saved="$root/Original.3mf"
+        let s=proposal_test_plate()?
+        start_recovery(mut s,dir)
+        assert move_fixture(mut s,"set","walls=4")?
+        let pending=poll_recovery(mut s,.None)
+        assert pending.is_some()
+        close_recovery(move pending)
+        let checkpoint=read_recovery(dir)?
+        assert !checkpoint.is_empty()
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let checked=s.d.project_check.program_sha256.clone()
+        let target=live_target(s)
+        let input=input_identity(s.d)
+        for save in [false,true] {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["$root/Missing.3mf"]))
+            window_command(mut s,LiveAction{action:"open"})
+            let decision=save_switch(s)
+            if save {ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(saved.clone()))}
+            else {decision.action="open-next"}
+            window_command(mut s,decision)
+            assert !finish_test_trial(mut s) && s.dirty!=save
+            close_recovery(poll_recovery(mut s,.None))
+            assert s.d.preview && s.d.project_check.passed && s.d.project_check.program_sha256==checked
+            assert live_target(s)==target && input_identity(s.d)==input && s.d.undo.len()==1
+            if save {
+                assert read_recovery(dir)?.is_empty() && std.sys.Fs.read(saved)?==model_archive(s.d.board,s.d.plan,s.d.job)?
+            } else {assert read_recovery(dir)?==checkpoint}
+        }
+    }
+}
