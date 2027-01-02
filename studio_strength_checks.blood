@@ -1,0 +1,179 @@
+namespace engineering_slicer
+
+fn strength_fixture(problem:bool=false) -> Vec<u8> fails {zip.Error} {
+    let archive=zip.Archive.from_bytes(studio_settings_plates()?)?
+    let out=zip.Archive.new()
+    for path in ["3D/3dmodel.model","Metadata/project_settings.config"] {
+        out.put(path,archive.bytes(path,zip.Options.default())?,.Deflated)?
+    }
+    let xml=std.text.from_utf8(archive.bytes("Metadata/model_settings.config",zip.Options.default())?) ?? ""
+    xml=xml.replace(r#"value="Shoe"/>"#,r#"value="Shoe"/><metadata key="wall_loops" value="4"/><metadata key="sparse_infill_density" value="0%"/>"#)
+    xml=xml.replace(r#"value="Anchor"/>"#,r#"value="Anchor"/><metadata key="sparse_infill_density" value="32.75%"/>"#)
+    if problem {
+        xml=xml.replace(r#"value="32.75%"/>"#,r#"value="32.75%"/><metadata key="sparse_infill_density" value="private-value"/>"#)
+    }
+    out.put("Metadata/model_settings.config",xml,.Deflated)?
+    out.to_bytes()
+}
+
+test "Studio strength refuses duplicate values and volume flattening regardless of order" {
+    for bad in ["0","-2","4.0","17","1e1","99","secret"] {
+        let s=StudioObjectStrength{}
+        read_studio_strength(mut s,"wall_loops",bad,false)
+        read_studio_strength(mut s,"wall_loops","2",false)
+        assert s.walls==0 && !s.walls_problem.is_empty()
+    }
+    for bad in ["5","-1%","0.4.5%","1e-5%","101%","NaN%","secret"] {
+        let s=StudioObjectStrength{}
+        read_studio_strength(mut s,"sparse_infill_density",bad,false)
+        assert s.infill_percent<0.0 && !s.infill_problem.is_empty()
+    }
+    for first in [false,true] {
+        let s=StudioObjectStrength{}
+        read_studio_strength(mut s,"wall_loops","3",first)
+        read_studio_strength(mut s,"wall_loops","4",!first)
+        read_studio_strength(mut s,"sparse_infill_density","27.5%",false)
+        assert s.walls==0 && s.walls_problem.contains("Volume") && s.infill_percent==27.5
+        read_studio_strength(mut s,"sparse_infill_density","27.5%",false)
+        assert s.infill_percent<0.0 && s.infill_problem.contains("Duplicate")
+    }
+}
+
+test "Studio strength globals and explicit overrides survive two plates and rotated copies" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("strength")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=strength_fixture()?
+        let src=std.path.join(tmp.path(),"source.3mf")
+        std.sys.Fs.write_atomic(src,raw)?
+        let listing=parts_command(arguments(["studio-parts","source.3mf"])?,tmp.path())?
+        assert listing.items.len()==5 && listing.applied_objects.is_empty()
+        let o=arguments(["studio-parts","source.3mf","--all-plates","true","--refit","true","--source-sha256",
+            listing.source_sha256.clone(),"--studio-settings","walls,infill","--studio-objects","both","-o","result.esplates"])?
+        let result=parts_command(o,tmp.path())?
+        assert result.saved && result.applied_objects.len()==5 && result.applied_changes.len()==2
+        assert result.applied_objects[4].source_plate==9 && result.applied_objects[4].part==1
+        let tabs=decode_plates(std.sys.Fs.read(std.path.join(tmp.path(),"result.esplates"))?)?
+        assert tabs.desks.len()==2
+        for d in tabs.desks {
+            assert d.job.walls==5 && d.job.density==0.27
+            for i in 0..d.board.items.len() {
+                let row=instance_process(d,i)
+                if i==3 {assert row.walls==5 && !row.custom_walls && row.infill_percent==32.75}
+                else {assert row.walls==4 && row.custom_walls && row.infill_percent==0.0}
+                assert row.custom_infill && d.board.assets[d.board.items[i].source].studio_strength.is_none()
+            }
+        }
+        assert tabs.desks[0].board.items[0].source==tabs.desks[0].board.items[1].source
+        assert std.sys.Fs.read(src)?==raw
+    }
+}
+
+test "Studio strength blocks stale or ambiguous requests before writing and allows an unaffected item" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("strength-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let raw=strength_fixture(true)?
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(),"source.3mf"),raw)?
+        let digest=hex_digest(std.crypto.sha256(raw))
+        let dest=std.path.join(tmp.path(),"blocked.esplates")
+        let o=arguments(["studio-parts","source.3mf","--all-plates","true","--studio-objects","walls","-o","blocked.esplates"])?
+        let missing:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert missing.is_none()
+        o.data.insert("source_sha256","old")
+        let stale:Option<StudioIndex>=try parts_command(o,tmp.path())
+        assert stale.is_none()
+        o.data.insert("source_sha256",digest.clone())
+        for bad in ["both","infill","", "wall", "walls,infill"] {
+            o.data.insert("studio_objects",bad.clone())
+            let invalid:Option<StudioIndex>=try parts_command(o,tmp.path())
+            assert invalid.is_none() && !std.sys.Fs.exists(dest)?
+        }
+        let single=arguments(["studio-parts","source.3mf","--source-plate","4","--item","1","--pose","model","--studio-objects","both",
+            "--source-sha256",digest.clone(),"-o","one.3mf"])?
+        let report=parts_command(single,tmp.path())?
+        assert report.saved && report.applied_objects.len()==1 && !std.json.encode(report).contains("private-value")
+        let one=std.path.join(tmp.path(),"one.3mf")
+        let d=workspace_for(one,arguments(["studio",one.clone()])?)?
+        assert d.board.items[0].walls==4 && d.board.items[0].density==0.0
+        let twice:Option<Options>=try arguments(["studio-parts","source.3mf","--studio-objects","both","--studio_objects=infill"])
+        assert twice.is_none()
+    }
+}
+
+test "Studio strength live import binds source values to meshes and restores the entire batch in one undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("strength-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src=std.path.join(tmp.path(),"import.3mf")
+        std.sys.Fs.write_atomic(src,strength_fixture()?)?
+        let s=proposal_test_plate()?
+        assert queue_import(mut s,[src.clone()],"open",true) && finish_test_trial(mut s)
+        window_command(mut s,LiveAction{action:"studio-all"})
+        assert finish_test_trial(mut s) && plate_count(s)==2
+        let before=input_identity(s.d)
+        assert override_count(s.d,"walls")==0 && override_count(s.d,"infill")==0
+        assert inspect_live(s,1).contains("32.75") && live_tools().contains("studio-objects")
+        let cmd=parse_live_step(std.json.Value.parse(r#"{"action":"studio-objects","value":"both"}"#)?,s.revision)?
+        s.connected=false
+        assert !desktop_action(mut s,cmd,true)?
+        s.connected=true
+        assert desktop_action(mut s,cmd,true)? && !desktop_action(mut s,cmd,true)?
+        assert override_count(s.d,"walls")==3 && override_count(s.d,"infill")==4 && s.d.undo.len()==1
+        let after=input_identity(s.d)
+        assert after!=before && move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+        assert move_fixture(mut s,"undo")?
+        assert move_fixture(mut s,"select","2")? && move_fixture(mut s,"object-lock","on:2")?
+        let locked=input_identity(s.d)
+        assert !move_fixture(mut s,"studio-objects","both")? && input_identity(s.d)==locked
+        assert move_fixture(mut s,"undo")? && move_fixture(mut s,"select","1")? && move_fixture(mut s,"object-process","walls=6")?
+        let custom=input_identity(s.d)
+        assert !move_fixture(mut s,"studio-objects","both")? && input_identity(s.d)==custom
+        assert move_fixture(mut s,"studio-objects","infill")? && s.d.board.items[0].walls==6
+        assert move_fixture(mut s,"plate-select","2")? && override_count(s.d,"walls")==0
+        assert move_fixture(mut s,"studio-objects","walls")? && override_count(s.d,"walls")==1
+    }
+}
+
+test "Studio strength light sidebar can take one field then the remaining plate without replacing linked copies" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let raw=strength_fixture()?
+        let archive=zip.Archive.from_bytes(raw)?
+        let index=studio_index(archive,raw)?
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{page:2,d:studio_plate(archive,index,4)?}
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1324,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("settings").child("studio-strength")
+            for stage in 0..2u64 {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if stage==0 {root.child("from-walls").child("take-object-process-walls=4")}
+                    else {root.child("batch-studio-objects-both")}
+                let .Some(first)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..160u64 {
+                    if scene.rect_of(id) is .Some(button) && button.y+button.h<height-60.0 {break}
+                    scene.input(mut s,.Wheel{x:first.x+4.0,y:height-170.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=0.0 && button.x+button.w<=366.0 && button.y>=50.0 && button.y+button.h<height-40.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert s.d.undo.len()==stage+1 && s.d.board.items[0].walls==4 && s.d.board.assets.len()==3
+                assert s.d.board.items[0].source==s.d.board.items[1].source
+                assert override_count(s.d,"walls")==if stage==0 {1u64} else {3u64}
+                assert override_count(s.d,"infill")==if stage==0 {0u64} else {4u64}
+            }
+            assert move_fixture(mut s,"undo")? && override_count(s.d,"walls")==1 && override_count(s.d,"infill")==0
+        }
+    }
+}

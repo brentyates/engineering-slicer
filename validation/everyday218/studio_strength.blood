@@ -1,0 +1,47 @@
+namespace everyday_acceptance
+
+fn studio_strength_fixture() -> Vec<u8> fails {zip.Error} {
+    let source=zip.Archive.from_bytes(studio_fixture()?)?
+    let out=zip.Archive.new()
+    for entry in ["[Content_Types].xml","_rels/.rels","3D/3dmodel.model"] {
+        out.put(entry,source.bytes(entry,zip.Options.default())?,.Deflated)?
+    }
+    let xml=std.text.from_utf8(source.bytes("Metadata/model_settings.config",zip.Options.default())?) ?? ""
+    xml=xml.replace(r#"<object id="7">"#,r#"<object id="7"><metadata key="wall_loops" value="4"/><metadata key="sparse_infill_density" value="32.5%"/>"#)
+    xml=xml.replace(r#"<object id="8">"#,r#"<object id="8"><metadata key="sparse_infill_density" value="0%"/>"#)
+    out.put("Metadata/model_settings.config",xml,.Deflated)?
+    out.to_bytes()
+}
+
+fn studio_object_selection(app:str,dir:str,diagnostic:str,index:std.json.Value,mut outcome:Case) -> bool
+    needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=std.path.join(dir,"chosen.3mf")
+    outcome.reason="Object import must refuse part-level infill before writing."
+    let invalid=run(app,["studio-parts",diagnostic.clone(),"--source-plate","2","--whole-plate","true","--source-sha256",
+        text(index,"source_sha256"),"--studio-objects","both","-o",file.clone()])?
+    if invalid.code==0 || invalid.code>=254 || std.sys.Fs.exists(file)? {return false}
+
+    outcome.reason="Object conversion must give matching CLI and MCP changes for all three instances."
+    let input=std.path.join(dir,"strength.3mf")
+    let bytes=studio_strength_fixture()?
+    std.sys.Fs.write_atomic(input,bytes)?
+    let listing=run(app,["studio-parts",input.clone()])?
+    let digest=text(listing.value,"source_sha256")
+    if !ready(listing) || digest.len()!=64 {return false}
+    let cli=run(app,["studio-parts",input.clone(),"--source-plate","2","--whole-plate","true","--source-sha256",
+        digest.clone(),"--studio-objects","both","-o",file.clone()])?
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"strength.3mf","source_plate":2,"whole_plate":true,"source_sha256":HASH,"studio_objects":"both","output":"chosen-mcp.3mf"}}}"#.replace("HASH",std.json.encode(digest))
+    let remote=plate_tool(app,dir,request)?
+    if !ready(cli) || !yes(cli.value,"saved") || field(cli.value,"applied_objects").len()!=3 || remote.encode()!=cli.value.encode() ||
+        std.sys.Fs.read(file)?!=std.sys.Fs.read(std.path.join(dir,"chosen-mcp.3mf"))? || std.sys.Fs.read(input)?!=bytes {return false}
+
+    outcome.reason="Linked posts and the zero-infill bridge must match manual per-instance edits."
+    let manual=std.path.join(dir,"object-manual.3mf")
+    let actions=r#"[{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"select","value":"2"},{"action":"object-process","value":"walls=4,infill=32.5"},{"action":"select","value":"3"},{"action":"object-process","value":"infill=0"}]"#
+    let edited=run(app,["export",std.path.join(dir,"plate.3mf"),"--plate-actions",actions,"-o",manual.clone()])?
+    if !ready(edited) || std.sys.Fs.read(manual)?!=std.sys.Fs.read(file)? {return false}
+    outcome.reason="The object settings must survive reopen and reproduce a changed 30-layer program."
+    let check=run(app,["check-project",file,"--plate","supertack"])?
+    ready(check) && exact(check.value) && count(check.value,"layers")==30 &&
+        text(check.value,"program_sha256")!=outcome.program_sha256
+}

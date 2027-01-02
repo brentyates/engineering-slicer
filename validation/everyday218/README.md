@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v85`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
+The runner reports one JSON record with corpus version `everyday218/v86`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
 
 | Case | Pass condition |
 |---|---|
@@ -395,6 +395,20 @@ build/engineering-slicer check-project "$dir/selected.3mf" --plate supertack
 ```
 
 The runner compares the CLI and MCP projects with a manual five-wall edit of the control, byte for byte. It requires 30 layers at the original 0.20 mm height and exact replay of a changed program. Asking for `walls,infill` must fail on both interfaces without writing a file because the only infill value belongs to a part on the bridge.
+
+The same diagnostics case exercises [object settings](studio_strength.blood) on a separate synthetic source. Generate it and compare the two linked posts with the bridge.
+
+```sh
+build/everyday-acceptance --strength-fixture "$dir/strength.3mf"
+build/engineering-slicer studio-parts "$dir/strength.3mf" > "$dir/strength.json"
+jq '.items[].strength' "$dir/strength.json"
+build/engineering-slicer studio-parts "$dir/strength.3mf" --source-plate 2 \
+  --whole-plate true --source-sha256 "$(jq -r .source_sha256 "$dir/strength.json")" \
+  --studio-objects both -o "$dir/objects.3mf" | jq '.applied_objects'
+build/engineering-slicer check-project "$dir/objects.3mf" --plate supertack
+```
+
+The posts each use four walls and 32.5% infill. The bridge inherits its walls and has explicit 0% sparse infill. CLI and MCP must agree with manual edits byte for byte, retain the original source and replay a changed 30-layer program. The earlier settings fixture has a volume-specific infill value and must refuse this batch without writing a project.
 
 ## Measure two placed posts
 

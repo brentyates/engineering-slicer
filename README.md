@@ -382,6 +382,16 @@ jq '{process: .settings.process, process_changes}' review.json
 "$app" check-project reviewed.3mf --plate supertack
 ```
 
+## Review Studio object settings
+
+Open a Studio 3MF, then go to **Prepare → Process → Objects** and select a part. When the source specifies a wall count or sparse infill density, the green panel shows the Studio plate and object number. Opening the file alone keeps the new plate defaults.
+
+- **Use on part** copies one value to the selected instance. This lets two copies of the same mesh use different settings.
+- **Apply Studio settings** copies both available fields across the active plate in one undo step. Review any locks or conflicting overrides first. An explicit 0% means no sparse infill. Missing fields inherit the plate settings.
+- **Slice plate** to inspect the result. Saving retains the applied overrides. Reopen the original Studio file to see the suggestions again.
+
+The [importer](studio_strength.blood) accepts 1–16 wall loops and 0–100% sparse infill at the object level. Duplicate, invalid and per-volume values carry a reason. They block a batch that requests that field. Other valid fields remain available individually. [CLI, MCP and live control](LIVE.md#select-studio-object-values) can review and apply the same settings.
+
 ## Open all Studio plates
 
 In the running Mac app choose **Open** and select a multi-plate Studio 3MF. Use **Open all plates** to create a new unsaved workspace. Each source plate gets a tab in file order. Its label retains the Studio number and a short valid name when available. **Save project** writes an editable `.esplates` file. **Slice all** checks the result one plate at a time.
@@ -402,7 +412,7 @@ Use **Open** in the running app. For a Studio archive with multiple plates, choo
 
 If parts overlap or sit outside the printable area, try **Open & arrange** in the same chooser. It can shift the group, move individual parts or turn them in 90° steps around Z. It preserves scale, the face on the bed and links between copies. **Objects** shows how many parts moved or turned. If the search fails, you can still open one item or cancel.
 
-The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. By default it skips Studio process settings and G-code. [Review global process values](#review-studio-project-settings) separately. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
+The conversion uses X1C 0.4 mm, SuperTack and Generic PLA in slot 1 with flow and wipe limits. By default it skips Studio process settings and G-code. Review [global process values](#review-studio-project-settings) and [object settings](#review-studio-object-settings) separately. Whole plates need 1–64 items sharing one source slot, a common bed plane and adequate clearance. Unsupported modifiers, painted faces, mixed slots or invalid layouts can block import. Review the new slice before export.
 
 ```sh
 build/engineering-slicer studio-parts assembly.3mf

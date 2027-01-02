@@ -156,6 +156,14 @@ For offline CLI or MCP, list the file first. Each `settings.process` entry has a
 
 Pass the reviewed `source_sha256` and a comma-separated list of distinct available keys as `--studio-settings walls,infill` or the `studio_parts` string argument `studio_settings`. Choose one item, a whole plate or all plates. The same selection applies to every converted tab with `all_plates`. Any stale digest, missing key, rejected key or incompatible plate stops conversion before publishing a file. `selected_settings` echoes the selection. `applied_changes` lists the actual differences, omitting already matching values. With no selection both arrays are empty. Check the resulting project or workspace separately.
 
+### Select Studio object values
+
+List with `studio-parts` or MCP `studio_parts`. Read each nullable `items[].strength` by source plate and object ID. In this listing, `walls: 0` and `infill_percent: -1` are absent or unavailable. Check `walls_problem` and `infill_problem`. Explicit zero infill is valid. Per-volume changes cannot be applied across an entire object.
+
+Supply the listed `source_sha256` with `--studio-objects walls`, `infill` or `both` (MCP string `studio_objects`). This selection is independent of global `studio_settings`. It works with one item, one plate or all plates, including refit. Missing fields inherit. A selection with no matching changes, a stale digest or a problem on any requested field fails before publication. Check `selected_object_settings` and `applied_objects`. Each changed instance has a source plate, one-based destination part, object ID and nullable applied values. Recheck the output before export.
+
+For live control inspect `objects[].studio_strength` and `objects[].process` after the user opens the project. Send `studio-objects` with value `walls`, `infill` or `both` in Prepare using the current target and revision. The edit covers only the active plate and has one Undo. Locked changes and conflicting custom values block the batch. To change one instance, select it and use `object-process` with the reviewed value. Inspect again between actions. Only applied overrides survive a save and reopen.
+
 ### When a Studio archive needs a choice
 
 Check `studio_choice` after Open. If present, the previous document is still active. The user can browse plate and item numbers in the window. A nonempty `whole_plate_block` explains a known constraint. An empty value still requires the geometry checks. A failed whole-plate conversion leaves the chooser available for another selection. Read status again after the user acts. Accept a new document only after checking its new target and revision.
