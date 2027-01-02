@@ -544,9 +544,17 @@ Once you confirm closing, late results are discarded. You may see **Finishing ba
 
 The native workspace opens in light mode. On supported plates the footer changes from **Saving recovery…** to **Recovery saved** after committed edits. An interruption before that can lose the latest changes. The next launch offers a preview. For a workspace, choose **Previous** or **Next** above the bed to check each plate. **Inspect history** also lets you select a plate by name. Use **Show changes** to see what changed in an earlier, current or redo step. The bed stays on the selected plate’s most recent saved recovery state as you read the comparisons.
 
-**Save plate 2…** saves just the plate shown in the preview. The number on the button follows **Previous** and **Next**. Choose a new `.esplates` filename. The one-tab workspace keeps that plate’s name, geometry, settings, linked instances and the Undo and Redo counts shown beside the button. History stops at the nearest move between plates in each direction. Restore the full workspace to undo or redo those moves.
+**Save plate 2…** saves just the plate shown in the preview. The number on the button follows **Previous** and **Next**. Choose a new `.esplates` filename. The one-tab workspace keeps that plate’s name, geometry, settings, linked instances and the Undo and Redo counts shown beside the button. History stops at the nearest move between plates in each direction. To keep both sides of a move, use **Add linked plates** or restore the full workspace.
 
 You can browse other recovered plates and inspect history while the app verifies the new file. The save stays on the plate you chose. Your open project, including any unsaved edits, stays in place. The full recovery copy remains available. Choose **Keep for later** or **Back to current work** when you finish reviewing. Open the saved file from **Open Recent** and slice and check it before export.
+
+**Add plate** brings the previewed plate into the open project as a new tab. You can keep editing a project with unsaved changes. When a move in Undo or Redo connects the preview to another plate, **Add linked plates** lists the plates that have to travel together. **Add all** brings in the entire recovered workspace when there is room. The previewed tab becomes active. The limit is 12 plates in total, including blank tabs.
+
+With an empty startup window, **Open plate** or **Open linked plates** opens just that subset as an unsaved workspace. Use **Restore copy** for the entire workspace.
+
+After adding tabs, **Undo plate change** removes the group before saving if the added plates are still at their original history steps and have no new edits. The compact toolbar calls this **Undo plate**. Your existing checks stay with their plates. Slice and check the added tabs before export.
+
+**Save the combined workspace.** Adding tabs leaves the original recovery file intact and automatic recovery paused. To resume automatic recovery after saving, use **Review recovery** and discard the kept copy only when you no longer need it.
 
 **Restore copy** (⌘R) restores the whole workspace with its original active tab and undo and redo history. Previewing another plate leaves that choice intact. Save the unsaved copy to a new file, slice and check again.
 

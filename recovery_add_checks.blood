@@ -1,0 +1,244 @@
+namespace engineering_slicer
+
+fn recovery_add_request(s:Workbench,n:u64,all:bool=false) -> LiveAction {
+    LiveAction{action:if all {"recover-add-all"} else {"recover-add"},value:"$n",target:live_target(s),revision:s.revision}
+}
+
+test "recovery add click keeps unsaved edits and an independent undo and redo chain" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("recovered-tab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let dir="$home/Recovery"
+        let bytes=encode_plates(recovery_pair()?)?
+        write_recovery(dir,bytes)?
+        for width in [1120.0f32,1680.0f32] {
+            let s=mirror_test_plate()?
+            start_recovery(mut s,dir)
+            recovery_command(mut s,"recover-later")
+            assert move_fixture(mut s,"set","walls=5")?
+            let original=input_identity(s.d)
+            let original_target=live_target(s)
+            let step=s.d.mark.number
+            let saved=s.saved_step
+            review_kept_copy(mut s)
+            recovery_command(mut s,"recover-plate","1")
+            let revision=s.revision
+            let scene=ui.Scene.open<WindowAction>(1012,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            assert sh.host_handle()==0
+            let root=ui.Id.root().child("recover").child("recover-actions")
+            let preview=ui.Id.root().child("recover").child("recovery-preview")
+            let buttons=preview.child("add-tabs")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert scene.rect_of(root.child("restore-group").child("-recover-restore-")).is_none()
+            let .Some(one)=scene.rect_of(buttons.child("-recover-add-1")) else {assert false;return}
+            let .Some(all)=scene.rect_of(buttons.child("-recover-add-all-1")) else {assert false;return}
+            let .Some(bed)=scene.rect_of(preview.child("plate")) else {assert false;return}
+            assert one.x>=392.0 && one.x+one.w<all.x && all.x+all.w<=width && all.y>=0.0
+            assert all.y+all.h<=bed.y && bed.y+bed.h<=720.0
+            let hit=if width<1200.0 {one} else {all}
+            scene.input(mut s,.Down{x:hit.x+4.0,y:hit.y+4.0})
+            scene.input(mut s,.Up{x:hit.x+4.0,y:hit.y+4.0})
+            assert s.events.len()==1 && s.events[0].target==original_target && s.events[0].revision==revision
+            assert s.events[0].value=="1" && !live_refusal(s,s.events[0]).is_empty()
+            drop_test_events(mut s)
+            let count=if width<1200.0 {2u64} else {3u64}
+            assert plate_count(s)==count && current_plate(s)==2 && s.dirty && !s.plates.results
+            assert workspace_plate_label(s,2)=="Rails été" && s.d.undo.len()==1 && !s.d.project_check.passed
+            assert !recovery_prompt(s) && s.recovery.phase=="deferred" && s.revision==revision+1
+            assert live_target(s)!=original_target && s.recovery.workspace.is_none() && can_undo_plate(s)
+            let pending=poll_recovery(mut s,.None)
+            assert pending.is_none()
+            close_recovery(move pending)
+            assert read_recovery(dir)?==bytes
+            let .Some(copy)=plates_copy(s) else {assert false;return}
+            let reopened=decode_plates(encode_plates(copy)?)?
+            assert reopened.active==1 && reopened.desks.len()==count && input_identity(reopened.desks[0])==original
+            assert reopened.desks[1].undo.len()==1 && reopened.desks[0].mark.number==step
+            if count==3 {assert reopened.names[2]=="Housing post"}
+            assert move_fixture(mut s,"undo")? && !can_undo_plate(s) && s.d.redo.len()==1
+            assert move_fixture(mut s,"redo")? && can_undo_plate(s)
+            assert move_fixture(mut s,"plate-undo")?
+            assert !workspace_open(s) && input_identity(s.d)==original && s.saved_step==saved && s.d.mark.number==step
+            assert s.dirty && live_target(s)==original_target && read_recovery(dir)?==bytes
+            std.sys.Stdio.eprintln("Recovery add · width $width · $count total tabs · local click, reopen, independent history and original work")
+        }
+    }
+}
+
+test "recovery add preserves connected past and future moves across unrelated tabs and nonconsecutive keys" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("recovered-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        let source=proposal_test_plate()?
+        for _ in 0..3u64 {assert move_fixture(mut source,"plate-copy")?}
+        assert move_fixture(mut source,"plate-select","1")? && move_fixture(mut source,"plate-move","3:1")?
+        let center=input_identity(source.d)
+        assert move_fixture(mut source,"select","1")? && move_fixture(mut source,"plate-move","4:1")?
+        assert move_fixture(mut source,"undo")? && current_plate(source)==4
+        let .Some(w)=plates_copy(source) else {assert false;return}
+        let raw=encode_plates(w)?
+        write_recovery(dir,raw)?
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"plate-undo")?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"plate-select","1")?
+        assert move_fixture(mut s,"plate-move","2:1")? && paired_tab(s,true)==1
+        let prior=input_identity(s.d)
+        s.plates.rows[0].marked=true
+        let old_key=plate_key(s,2)
+        assert old_key>2
+        start_recovery(mut s,dir)
+        assert recovery_tabs_for(s.recovery,false).ids==[1u64,3,4]
+        recovery_command(mut s,"recover-plate","3")
+        let request=recovery_add_request(s,3)
+        add_recovered_plates(mut s,request)
+        assert current_plate(s)==4 && plate_count(s)==5 && input_identity(s.d)==center
+        assert marked_plates(s)==[1u64]
+        assert s.plates.links.len()==3 && plate_key(s,3)>old_key && paired_tab(s,true)==3 && paired_tab(s,false)==5
+        assert workspace_plate_label(s,3)=="Plate 1" && workspace_plate_label(s,5)=="Plate 4"
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let loaded=decode_plates(encode_plates(copy)?)?
+        assert loaded.links.len()==3 && loaded.active==3 && input_identity(loaded.desks[1])==prior
+        assert move_fixture(mut s,"plate-undo")? && current_plate(s)==2 && plate_count(s)==2
+        assert marked_plates(s)==[1u64] && s.plates.links.len()==1 && paired_tab(s,true)==1 && input_identity(s.d)==prior
+        install_plates(mut s,move loaded,false)
+        assert move_fixture(mut s,"undo")? && paired_tab(s,false)==3
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==center && paired_tab(s,false)==5
+        assert move_fixture(mut s,"redo")? && paired_tab(s,true)==5
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==center
+        assert move_fixture(mut s,"plate-select","2")? && paired_tab(s,true)==1 && input_identity(s.d)==prior
+        assert read_recovery(dir)?==raw
+        std.sys.Stdio.eprintln("Recovery add · noncontiguous tabs 1,3,4 · three independent move edges, replay and list undo")
+    }
+}
+
+test "recovery add a single checkpoint retains checked tabs and replays the combined workspace through CLI and MCP" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if (x1c_folder() ?? "").is_empty() {return}
+        let tmp=std.r#test.TempDir.with_prefix("recovery-merge-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let dir="$root/Recovery"
+        let file="$root/Combined.esplates"
+        let source=proposal_test_plate()?
+        assert move_fixture(mut source,"set","walls=4")?
+        assert move_fixture(mut source,"set","infill=23")? && move_fixture(mut source,"undo")?
+        let intended=input_identity(source.d)
+        let .Some(one)=recovery_copy(source.d) else {assert false;return}
+        let raw=encode_checkpoint(one)?
+        write_recovery(dir,raw)?
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        assert queue_all_plates(mut s,false) && finish_test_trial(mut s)
+        let prior=live_plates(s)
+        assert prior[0].checked && prior[1].checked
+        start_recovery(mut s,dir)
+        let request=recovery_add_request(s,1)
+        add_recovered_plates(mut s,request)
+        assert plate_count(s)==3 && current_plate(s)==3 && input_identity(s.d)==intended
+        let combined=live_plates(s)
+        assert combined[0].checked && combined[1].checked && !combined[2].checked && combined[2].program_sha256.is_empty()
+        assert combined[2].undo==1 && combined[2].redo==1 && !combined[2].export_available
+        save_window_file(mut s,"save",file)?
+        assert !s.dirty && !can_undo_plate(s) && s.project_path==file && recovery_status(s)=="deferred"
+        assert queue_all_plates(mut s,false) && s.slice_job.reused==2 && finish_test_trial(mut s)
+        let checked=live_plates(s)
+        let report=workspace_command(arguments(["check-workspace",file.clone()])?,"")?
+        assert report.passed && report.checked==3 && report.whole_workspace
+        for i in 0..3u64 {
+            assert checked[i].checked && report.plates[i].program_sha256==checked[i].program_sha256
+            if i<2 {assert checked[i].program_sha256==prior[i].program_sha256}
+        }
+        assert checked[0].program_sha256!=checked[2].program_sha256
+        let req=r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_workspace","arguments":{"model":"Combined.esplates"}}}"#
+        assert rpc(req,root).contains(std.json.encode(report))
+        assert read_recovery(dir)?==raw
+        std.sys.Stdio.eprintln("Recovery add · checked workspace · reused two verified plates · CLI and MCP matched ${checked[2].program_sha256}")
+    }
+}
+
+test "recovery add rejects stale, busy, over-capacity and unsupported requests without consuming a copy" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        let raw=encode_plates(recovery_pair()?)?
+        write_recovery(dir,raw)?
+        let s=proposal_test_plate()?
+        for _ in 1..11u64 {assert move_fixture(mut s,"plate-copy")?}
+        let base=input_identity(s.d)
+        start_recovery(mut s,dir)
+        let old=recovery_add_request(s,2)
+        recovery_command(mut s,"recover-later")
+        review_kept_copy(mut s)
+        let rev=s.revision
+        let stale=recovery_add_request(s,2)
+        window_command(mut s,old)
+        recovery_command(mut s,"recover-plate","1")
+        window_command(mut s,stale)
+        let current=recovery_add_request(s,1)
+        let wrong=current.clone()
+        wrong.target="wrong"
+        window_command(mut s,wrong)
+        recovery_command(mut s,"recover-discard")
+        window_command(mut s,current)
+        recovery_command(mut s,"recover-cancel")
+        s.recovery.copy_plate=1
+        window_command(mut s,current)
+        s.recovery.copy_plate=0
+        let all=recovery_add_request(s,1,true)
+        window_command(mut s,all)
+        s.d.job.experimental=true
+        window_command(mut s,current)
+        assert s.recovery.add_note.contains("No plates added")
+        s.d.job.experimental=false
+        assert s.revision==rev && s.confirm=="recover" && s.recovery.workspace.is_some()
+        assert input_identity(s.d)==base && plate_count(s)==11 && read_recovery(dir)?==raw
+        window_command(mut s,current)
+        assert plate_count(s)==12 && current_plate(s)==12 && can_undo_plate(s)
+        assert move_fixture(mut s,"set","walls=6")? && move_fixture(mut s,"undo")?
+        assert !can_undo_plate(s) && !move_fixture(mut s,"plate-undo")?
+        review_kept_copy(mut s)
+        let extra=recovery_add_request(s,2)
+        window_command(mut s,extra)
+        assert plate_count(s)==12 && recovery_prompt(s) && read_recovery(dir)?==raw
+        assert !live_tools().contains("recover-add") && !tools_list().contains("recover-add")
+        std.sys.Stdio.eprintln("Recovery add · stale preview, revision and target, busy save, capacity 12, unsupported history and edited branch")
+    }
+}
+
+test "recovery add opens a subset into a fresh window and preserves empty tabs in an edited project" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-blank")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.path.join(std.sys.Fs.resolve(tmp.path())?,"Recovery")
+        let source=proposal_test_plate()?
+        assert move_fixture(mut source,"plate-empty")? && move_fixture(mut source,"plate-rename","Reserved")?
+        let .Some(copy)=plates_copy(source) else {assert false;return}
+        let raw=encode_plates(copy)?
+        write_recovery(dir,raw)?
+        let s=blank_test_plate()?
+        start_recovery(mut s,dir)
+        let target=live_target(s)
+        let first=recovery_add_request(s,2)
+        add_recovered_plates(mut s,first)
+        assert workspace_open(s) && empty_plate(s) && plate_count(s)==1 && s.dirty
+        assert live_target(s)!=target && s.recovery.phase=="deferred" && workspace_plate_label(s,1)=="Reserved"
+        review_kept_copy(mut s)
+        recovery_command(mut s,"recover-plate","1")
+        let second=recovery_add_request(s,1)
+        add_recovered_plates(mut s,second)
+        assert current_plate(s)==2 && !empty_plate(s) && empty_tab_at(s,1)
+        let .Some(merged)=plates_copy(s) else {assert false;return}
+        let encoded=encode_plates(merged)?
+        assert encoded[8]==4 && decode_plates(encoded)?.desks.len()==2
+        assert move_fixture(mut s,"plate-undo")? && empty_plate(s) && workspace_open(s)
+        assert read_recovery(dir)?==raw
+        std.sys.Stdio.eprintln("Recovery add · fresh window, blank tab, repeated review and version 4 reopen")
+    }
+}

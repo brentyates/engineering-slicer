@@ -1,0 +1,158 @@
+namespace engineering_slicer
+
+fn recovery_add_action(op:str) -> bool {op=="recover-add" || op=="recover-add-all"}
+
+// One recovered tab can depend on both earlier and later moves. Include
+// the connected set on both sides of the history cursor, in file order.
+struct RecoveryTabs {preview:u64=1,total:u64=1,ids:Vec<u64>=[]}
+
+fn recovery_tabs_for(r:RecoveryUI,all:bool) -> RecoveryTabs {
+    let .Some(w)=r.workspace else {return RecoveryTabs{ids:if r.pending.is_some() {[1u64]} else {[]}}}
+    let total=w.desks.len()
+    let preview=preview_tab(r,w)+1
+    let picked=Vec.filled<bool>(total,all)
+    picked[preview-1]=true
+    if !all {
+        for _ in 0..total {
+            let changed=false
+            for p in w.links {
+                if picked[p.source-1]==picked[p.dest-1] {continue}
+                picked[p.source-1]=true
+                picked[p.dest-1]=true
+                changed=true
+            }
+            if !changed {break}
+        }
+    }
+    let ids=Vec.new<u64>()
+    for i in 0..total {if picked[i] {ids.push(i+1)}}
+    RecoveryTabs{preview,total,ids:move ids}
+}
+
+fn recovery_room(s:Workbench,n:u64) -> bool {
+    if n==0 || n>PLATE_LIMIT {return false}
+    if fresh_tab_target(s) {return true}
+    plate_count(s)+n<=PLATE_LIMIT && s.plates.changes.len()<256 &&
+        std.num.max(plate_count(s),s.plates.last_key)+n<=4294967295
+}
+
+fn recovery_add_controls(s:Workbench,mut v:ui.View<WindowAction>) {
+    let tabs=recovery_tabs_for(s.recovery,false)
+    let count=tabs.ids.len()
+    let n=tabs.preview
+    let fresh=fresh_tab_target(s)
+    if fresh && count==tabs.total {return}
+    if !recovery_room(s,count) {
+        let issue=if plate_count(s)+count>PLATE_LIMIT {"Need room for $count more plates. Limit 12."}
+            else {"Save and reopen the workspace to add plates."}
+        caption(mut v,"add-limit",issue,12.0,0x805300)
+    } else {
+        let verb=if fresh {"Open"} else {"Add"}
+        let label=if count==1 {"$verb plate $n"} else {"$verb $count linked plates"}
+        v.row("add-tabs",ui.Box{gap:8.0,align:.Center}) {mut v =>
+            action_button(mut v,"recover-add",label,false,"$n")
+            if !fresh && count<tabs.total && recovery_room(s,tabs.total) {
+                action_button(mut v,"recover-add-all","Add all ${tabs.total}",false,"$n")
+            }
+        }
+        if count>1 {caption(mut v,"add-links","Shared moves   ·   Plates ${selection_ids(tabs.ids)}",12.0,0x374743)}
+        caption(mut v,"add-note",if fresh {"Opens a new workspace. Keeps recovery paused."}
+            else {"Adds tabs to this project. Keeps recovery paused."},12.0,0x374743)
+    }
+    if !s.recovery.add_note.is_empty() {caption(mut v,"add-error",s.recovery.add_note,12.0,0x805300)}
+}
+
+// Check that the combined workspace can keep every retained edit before
+// moving any desk. Avoid retaining a second copy of every mesh at once.
+fn recovered_tab_bytes(d:Desk) -> Option<u64> {
+    let .Some(copy)=workspace_copy(d) else {return .None}
+    let size=checkpoint_metadata(copy.header).len()
+    if size>8388608 {return .None}
+    .Some(copy.used+size+2048)
+}
+
+fn recovery_fits(s:Workbench,tabs:RecoveryTabs) -> bool {
+    let reserved=0u64
+    if s.recovery.workspace is .Some(w) {
+        for n in tabs.ids {
+            let .Some(bytes)=recovered_tab_bytes(w.desks[n-1]) else {return false}
+            reserved+=bytes
+            if reserved>RECOVERY_PAYLOAD_LIMIT {return false}
+        }
+    } else if s.recovery.pending is .Some(d) {
+        let .Some(bytes)=recovered_tab_bytes(d) else {return false}
+        reserved=bytes
+    } else {return false}
+    if fresh_tab_target(s) {return reserved+65536<=RECOVERY_PAYLOAD_LIMIT}
+    copy_budget(s,[],reserved)
+}
+
+// The decoder validated the original link graph. Remap its one-based
+// tab numbers to fresh keys so existing moves in this window stay local.
+fn take_recovery_tabs(mut r:RecoveryUI,tabs:RecoveryTabs,first:u64) -> OpenPlates {
+    let out=OpenPlates{active:0,names:[],desks:[]}
+    let workspace=move r.workspace
+    r.workspace=.None
+    if move workspace is .Some(w) {
+        let keys=Vec.filled<u64>(tabs.total,0u64)
+        let i=0u64
+        for d in move w.desks {
+            i+=1
+            if !in_group(tabs.ids,i) {continue}
+            keys[i-1]=first+out.desks.len()
+            if i==tabs.preview {out.active=out.desks.len()}
+            out.names.push(w.names[i-1].clone())
+            out.desks.push(move d)
+        }
+        for p in w.links {
+            if keys[p.source-1]==0 {continue}
+            out.links.push(PlateLink{source:keys[p.source-1],departure:p.departure,dest:keys[p.dest-1],arrival:p.arrival})
+        }
+    } else {
+        let pending=move r.pending
+        r.pending=.None
+        if move pending is .Some(d) {
+            out.names.push("Recovered plate")
+            out.desks.push(move d)
+        }
+    }
+    move out
+}
+
+fn add_recovered_plates(mut s:Workbench,a:LiveAction) {
+    if !recovery_add_action(a.action) || s.confirm!="recover" || s.recovery.phase!="pending" ||
+        s.recovery.copy_plate>0 || s.d.quit || a.revision!=s.revision || a.target!=live_target(s) ||
+        !plate_action_ready(s) || s.button!=0 || !s.busy.is_empty() || cut_preview_visible(s.d) ||
+        !s.d.choice.bytes.is_empty() {return}
+    let all=a.action=="recover-add-all"
+    let tabs=recovery_tabs_for(s.recovery,all)
+    let count=tabs.ids.len()
+    let fresh=fresh_tab_target(s)
+    if a.value!="${tabs.preview}" || !recovery_room(s,count) || (fresh && count==tabs.total) {return}
+    if !recovery_fits(s,tabs) {
+        s.recovery.add_note="Cannot keep the full history. No plates added."
+        return
+    }
+    let first=if fresh {1u64} else {std.num.max(plate_count(s),s.plates.last_key)+1}
+    let data=take_recovery_tabs(mut s.recovery,tabs,first)
+    if fresh {
+        reset_workspace(mut s,empty_import_desk(data.desks[data.active]))
+        install_plates(mut s,move data,true)
+    } else {
+        let selected=plate_count(s)+data.active+1
+        let staged=Vec.new<ParkedPlate>()
+        for d in move data.desks {
+            let saved=d.mark.number
+            staged.push(ParkedPlate{id:first+staged.len(),d:move d,saved})
+        }
+        append_plate_group(mut s,move staged,data.names,"recover")
+        for p in move data.links {s.plates.links.push(move p)}
+        if selected!=current_plate(s) {let _=switch_plate(mut s,selected)}
+    }
+    // Keep the verified original on disk, even on a clean workspace save.
+    s.recovery.phase="deferred"
+    s.confirm=""
+    let detail=if count==1 {"Added recovered plate"} else {"Added $count recovered plates"}
+    record(mut s,false,detail)
+    s.notice="$detail   ·   Save workspace   ·   Recovery paused"
+}

@@ -2280,3 +2280,21 @@ Both the development executable and an ad hoc signed copy restored the original 
 The 225 focused tests passed in 32.87 s. All 100 [everyday workflows](validation/everyday218/README.md) passed with development in 83.92 s and the signed copy in 83.22 s. Program and archive hash fields and transfer results matched Build 371. These jobs overlapped other checks.
 
 The uncached suite passed 1,968 tests in 160.25 s. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 cases and skipped 37 scene cases. Missing profiles made all 100 unavailable. Damaging the rail fixture produced seven expected failures without archive hashes. All checks stayed headless and offline. No physical printer was involved.
+
+## Build 373 Add recovered tabs to an edited workspace
+
+[Recovery](recovery_add.blood) follows all retained move links from the previewed tab, including moves that can be redone. It checks the selected desks and open workspace against the save budget before transferring ownership. In file order, each incoming desk gets a new key. Paired moves refer to those keys and keep their step numbers. The list operation remembers the incoming serial and history cursor for each desk. Undoing a new edit leaves a new redo branch, so even a return to the original step cannot silently discard those edits through list Undo.
+
+Use the Build 367 temporary fixtures, release executable, public housing and X1C profiles with pinned Blood 0.0.28. Look for seven `Recovery add` lines. The writer interruption and three-plate replay need their fixtures to run.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'recovery' -k 'plate transfer' -k 'plate list' -k 'plate delete' -k 'workspace' -k 'plate copy' -k 'multiply' -k 'append' -k 'blank tab' -k 'live access' -k 'live identity' -k 'plate group' -k 'slice all'
+```
+
+[Native scene checks](recovery_add_checks.blood) used in-memory windows at 1120 and 1680 points wide. The initial sidebar placement pushed the detail pager below a 720-point viewport. Moving the actions above the preview restored access to the pager. Tests clicked both the one-plate and all-plate actions and checked the bounds of the buttons and bed. Additional cases joined tabs 1, 3 and 4 around a past move and a future move, preserved an unrelated pair and marked plate, and checked refusal at the tab limit and after a stale click. The original recovery file stayed byte-identical.
+
+A three-plate run preserved two verified results and sliced the recovered plate. The saved workspace replayed with matching program hashes through the CLI and MCP. The recovered plate produced `A120A9849767BD1664CEE69BFD3E66200852D862F676FA02E8398AD3BF22C22A`. This comparison checks agreement between the three interfaces on local output. Physical printing remains untested.
+
+In the [interrupted writer case](recovery_staging_checks.blood), an edited project gained the fourth tab of the last verified workspace. Reopening the combined file retained the original edit plus two instances sharing one 81,620-face housing. The recovered history reached both endpoints with 36 Undo and 12 Redo steps retained. The synchronous addition after the preview loaded took 3.16 ms in the focused run. This excludes checkpoint decoding and the later verified save. Larger groups of distinct meshes still need memory and latency measurements.
+
+The focused run passed 118 tests in 19.60 s and the full uncached run passed 1,973 in 158.92 s. The development and ad hoc signed executables passed all 100 [everyday workflows](validation/everyday218/README.md) in 84.16 s and 83.86 s. The recorded program and archive hashes and transfer results matched Build 372. The new recovery tests run separately from the unchanged everyday corpus. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 and skipped 37 scene cases. Missing profiles made 100 cases unavailable. A damaged rail produced seven expected failures without archive hashes. Runs overlapped and stayed headless.
