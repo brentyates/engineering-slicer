@@ -1523,3 +1523,23 @@ On this Mac the housing had 81,620 triangles and 40,810 vertices in one connecte
 With local fixtures, `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` passed 1,763 tests in 124.49 s under concurrent load. Use `-k 'mesh diagnosis'` for five focused cases, including clicks at 1,060 and 1,440 points in memory. The development executable and ad hoc signed app each passed all 79 [headless cases](validation/everyday218/README.md). All 25 offline validator tests and 31 kit checks passed. The CLI run passed 52 and skipped 27. With missing profiles 79 were unavailable. A damaged rail fixture produced five expected failures without archive hashes.
 
 All 42 saved project checks matched Build 326 after dropping elapsed time, including 2,098,530 deposits and one existing hold. With nine benchmark repeats in each leg of a 326, 327, 327, 326 sequence, median mixed plate time changed from 32.05 to 32.01 ms and paired plate time from 140.69 to 141.26 ms. All 72 program and archive comparisons matched. No physical window or printer test ran.
+
+## Build 328 · Surface checks on the selected object
+
+The [worker](mesh_worker.blood) copies one loaded resource. It reads no original file and never replaces the plate. The [surface pass](mesh_spatial.blood) follows successful local topology analysis. The local edge tables go out of scope before the bounding volume tree is built. Each face has a short in-plane axis perpendicular to its longest side. Projecting tree bounds and candidate triangles onto this axis removes many false candidates on thin radial faces. Signed volume is accumulated relative to a local vertex. Solid angles distinguish enclosed components from merely overlapping bounds. The screen reports a depth and expected direction only when the pair scan and containment checks finish without contact.
+
+Repeat the seven fresh-process checks from Build 327 on the generated history housing, `examples/bolt-rail.obj` and `examples/coupon.stl`. Compare `/usr/bin/time -p` wall times on the same machine.
+
+| Resource | Triangles | Candidate pairs | Build 327 local median | Build 328 local and spatial median |
+|---|---:|---:|---:|---:|
+| Housing | 81,620 | 579,845 | 0.03 s | 0.49 s |
+| Rail | 2,176 | 18,256 | 0.01 s | 0.01 s |
+| Coupon | 960 | 8,437 | Below 0.01 s | 0.01 s |
+
+Timing resolution was 0.01 s. Reports were byte identical across seven repetitions of each build and input. Local counts matched across builds. The first axis-aligned implementation reached two million pairs on the housing before finishing. With projected rejection and a 64 million node visit ceiling the same housing finished in 0.49–0.53 s. This additional cost applies to requested diagnostics, outside ordinary slicing. The full check runs on a worker. Snapshot and rendering delays have not been timed independently. The [limits and adjacency exclusions](README.md#check-an-object-on-the-plate) matter for damaged and highly tessellated parts.
+
+Run the Build 327 test command with the same fixtures and `ENGINEERING_SLICER_HISTORY_OBJ` set to the generated housing. The first full run caught a 684 pt context menu in a 672 pt space. Row sizing now allows for both commands and dividers. The final run passed 1,770 tests in 132.56 s under concurrent load. Use `-k 'surface screen'` for seven cases. Blood also rejected an early test with a fallible exit while it owned a worker handle. The test now handles command errors locally and drains the worker.
+
+Development and ad hoc signed builds each passed 80 [headless cases](validation/everyday218/README.md). The isolated live MCP check read the selected 960-triangle resource with the same geometry digest and surface report as the coupon file. Layer 10, deposit 2 and the checked program survived. All 25 validator tests and 31 kit checks passed. The CLI-only run passed 53 with 27 skipped. Missing profiles left 80 unavailable. A damaged rail produced the five expected failures with no archive hashes.
+
+The 42 saved reviews matched Build 327 except elapsed time, including one hold and 2,098,530 deposits. Nine benchmark repeats per leg in order 327, 328, 328, 327 produced mixed plate medians of 32.006 and 32.004 ms and paired plate medians of 140.672 and 140.664 ms. All 72 program and archive checks matched. This does not establish a slicing speedup. No physical window or printer tests ran.

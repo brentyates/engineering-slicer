@@ -1,0 +1,69 @@
+namespace engineering_slicer
+
+fn selected_mesh(s:Workbench) -> bool {
+    let d=s.d
+    !multi(s) && !empty_plate(s) && d.active<d.board.items.len() &&
+        d.board.items[d.active].source<d.board.assets.len() && !cut_preview_visible(d)
+}
+
+fn mesh_job_matches(s:Workbench) -> bool {
+    s.slice_job.kind!="mesh-check" || (selected_mesh(s) && s.slice_job.part==s.d.active+1)
+}
+
+fn queue_mesh_check(mut s:Workbench,part:str,ai:bool) -> bool needs {std.sys.Clock} {
+    if !selected_mesh(s) || part!="${s.d.active+1}" || slice_active(s) || document_draft(s) ||
+        !s.busy.is_empty() || !s.confirm.is_empty() || s.pending_group.is_some() || jumping(s) ||
+        !s.d.choice.bytes.is_empty() || (ai && !s.connected) {return false}
+    cache_input(mut s.d)
+    s.mesh_fault=MeshFault{}
+    s.slice_started=std.sys.Clock.now()
+    s.slice_job=SliceJob{id:s.slice_job.id+1,kind:"mesh-check",part:s.d.active+1,
+        value:leaf_name(s.d.board.items[s.d.active].name),phase:"queued",stage:"Checking surfaces",
+        target:live_target(s),input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai}
+    s.notice="Checking mesh for object $part"
+    s.revision+=1
+    true
+}
+
+// Check the resource as loaded, including unsaved edits. Never follow its
+// disk link. Placement, scale and linked copies do not affect this report.
+fn mesh_job_snapshot(d:Desk) -> Desk {
+    let copy=empty_import_desk(d)
+    let source=d.board.items[d.active].source
+    copy.board.assets.push(d.board.assets[source].clone())
+    move copy
+}
+
+fn run_mesh_worker(move req:SliceRequest) -> WorkerReply {
+    let SliceRequest{d,cancel,progress,..}=move req
+    defer std.tasks.CancelSource.close(move cancel)
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(move progress)
+    defer close_slice_progress(move signal)
+    if cancel.is_cancelled() || d.board.assets.len()!=1 {return WorkerReply{}}
+    let mesh=d.board.assets[0]
+    let report=inspect_mesh(mesh,signal) catch {_=>{return WorkerReply{}}}
+    if cancel.is_cancelled() {return WorkerReply{}}
+    if report.checked {report.geometry_sha256=mesh_digest(mesh)}
+    let f=MeshFault{lo:mesh.lo,hi:mesh.hi}
+    if !mesh.faces.is_empty() {
+        let stride=(mesh.faces.len()+4095)/4096
+        let i=0u64
+        while i<mesh.faces.len() {f.sample.push(mesh.faces[i]);i+=stride}
+    }
+    if cancel.is_cancelled() {return WorkerReply{}}
+    f.report=.Some(move report)
+    WorkerReply{fault:move f}
+}
+
+fn finish_mesh_check(mut s:Workbench,id:u64,move f:MeshFault) {
+    if id!=s.slice_job.id || s.slice_job.phase!="running" {return}
+    if !slice_matches(s) {finish_slice(mut s,"superseded","");return}
+    let .Some(report)=f.report else {finish_slice(mut s,"failed","Could not check the selected mesh.");return}
+    let title=report.summary.clone()
+    s.slice_job.mesh_check=f.report.clone()
+    s.mesh_fault=move f
+    finish_slice(mut s,"completed","Object ${s.slice_job.part} · $title")
+    if !s.slice_job.ai && mesh_review_available(s) && !s.guide.open && !s.recent.open && !choosing_file(s) && !jumping(s) {
+        s.confirm="mesh-check"
+    }
+}

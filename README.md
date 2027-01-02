@@ -254,6 +254,16 @@ The app compares the ordered triangles in the original model coordinates. If the
 
 If CAD has already changed the shape or reordered the triangles, use **Review mesh…** to compare the revision. A failed or canceled relink keeps the previous link.
 
+## Check an object on the plate
+
+In **Prepare → Process → Objects**, select one object and choose **Check mesh** next to **Split to objects**, or right-click the object and choose **Check mesh**. The background check reads the loaded mesh even if the original file has changed. Use **Cancel check** to stop. Return with Escape. The footer can reopen the latest **Mesh report** while the same object and document version are selected.
+
+The check uses the mesh before placement, scaling and duplication on the plate. A linked object is checked once. Inspect the separate local topology and surface results. A closed surface can still intersect itself or have the wrong orientation. On separated, closed surfaces, the report lists signed volume in mm³, nesting depth and the expected direction. Depth zero faces out. A cavity at depth one faces in. A separate solid inside it faces out again.
+
+For a crossing or contact, the orange face and the blue outline show the pair. Use **Next** to review examples. A red cross on a nested or reversed surface marks a representative face. A sampled background can omit detail. These overlays do not change the mesh, undo stack or checked output. To check an independent file, use [the CLI or offline MCP](LIVE.md#inspect-mesh-topology).
+
+The [surface check](mesh_spatial.blood) stops at 64 surfaces, 64 million tree visits, two million candidate pairs or four million solid-angle contributions. It skips deeper checks if distinct vertex positions coincide only after rounding. Inspect `spatial.pairs_checked` and `spatial.orientation_checked` before using the results. Triangle pairs that share an edge are skipped. For pairs that share a vertex the test looks for piercing only. Tangencies, coplanar overlap, near-degenerate geometry and features near floating-point precision can be ambiguous. This is a diagnostic aid. Review the actual slice separately.
+
 ## Inspect a rejected mesh
 
 If an STL or OBJ fails topology validation during Open, Add, or Replace, choose **Mesh issues** in the footer. For a batch, check the filename and position in the list. Use **Next** and **Previous** to step through examples. The orange triangle and red edge or vertex show through the model. Switch between Isometric, Top, Front and Right to locate the issue. The surrounding model may be sampled. Press Escape or **Back to plate** to return. Edit the original in CAD and retry the import. The failed import leaves the plate, checked preview and undo history intact.
@@ -267,7 +277,7 @@ build/engineering-slicer mesh-check examples/step.obj
 
 The pyramid has one missing side with three open edges. Step has one connected surface with no local issues. A successful command returns JSON even when it finds defects. Read `checked` first, then `topology_ok`. The check groups coordinates at 0.001 mm and counts surfaces connected by edges. It reports edges with one face, two faces running in the same direction or more than two faces. It also looks for separate groups of faces meeting at a single vertex. `skipped` includes both collapsed triangles and tiny triangles retained separately as `fine`.
 
-The [report](mesh_diagnosis.blood) includes up to three examples per category. Triangle numbers start at one in the retained triangulation. Coordinates refer to the original file in mm, before placement. The detail limit is 500,000 retained triangles. Files that fail parsing before validation can still give a generic error. This check does not detect all intersections, nesting or inward-facing shells, repair geometry, or establish printability.
+The [report](mesh_diagnosis.blood) includes up to three examples per category. Triangle numbers start at one in the retained triangulation. Coordinates refer to the original file in mm, before placement. The detail limit is 500,000 retained triangles. Files that fail parsing before validation can still give a generic error. For locally clean input see the separate [surface check](#check-an-object-on-the-plate). Neither step repairs geometry or establishes printability.
 
 ## Review a replacement mesh
 

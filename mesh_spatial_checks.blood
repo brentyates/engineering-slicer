@@ -1,0 +1,172 @@
+namespace engineering_slicer
+
+fn surface_test_report(m:Mesh) -> MeshCheck fails {std.Malformed} {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    inspect_mesh(m,signal)?
+}
+
+fn reverse_test_faces(mut m:Mesh,from:u64) {
+    for i in from..m.faces.len() {
+        let t=m.faces[i]
+        m.faces[i]=Tri{a:t.a,b:t.c,c:t.b}
+    }
+}
+
+test "surface screen distinguishes cavities and reversed shells at multiple depths" {
+    let m=topology_pair(V{x:0.4,y:0.4,z:0.4},0.4)
+    let bad=surface_test_report(m)?
+    assert bad.checked && bad.topology_ok && bad.spatial.orientation_checked
+    assert bad.spatial.nested==1 && bad.spatial.reversed==1 && bad.examples[0].face==5
+    assert bad.spatial.surfaces[1].direction=="out" && bad.spatial.surfaces[1].expected=="in"
+    reverse_test_faces(mut m,4)
+    for t in topology_tetra(V{x:0.55,y:0.55,z:0.55},0.1) {m.faces.push(t)}
+    let cavity=surface_test_report(m)?
+    assert cavity.spatial.orientation_checked && cavity.spatial.nested==2 && cavity.spatial.reversed==0
+    assert cavity.spatial.surfaces[1].signed_mm3<0.0 && cavity.spatial.surfaces[2].depth==2
+    assert cavity.spatial.surfaces[2].expected=="out" && cavity.examples[0].kind=="nested"
+    let single=topology_pair(V{x:8.0,y:1.0,z:0.0},0.5)
+    single.faces.truncate(4)
+    reverse_test_faces(mut single,0)
+    let flipped=surface_test_report(single)?
+    assert flipped.spatial.reversed==1 && flipped.spatial.nested==0
+    assert (flipped.spatial.surfaces[0].signed_mm3+64.0/6.0).abs()<1e-9
+}
+
+test "surface screen distinguishes crossing, tangency, disjoint and overlapping bounds" {
+    let cross_part=topology_pair(V{x:1.0,y:1.0,z:1.0},0.8)
+    let hit=surface_test_report(cross_part)?
+    assert hit.topology_ok && hit.spatial.pairs_checked && !hit.spatial.orientation_checked
+    assert hit.spatial.crossings==3 && hit.examples.len()==3 && hit.examples[0].kind=="crossing"
+    assert hit.examples[0].face==3 && hit.examples[0].other_face>4 && hit.examples[0].mate.len()==3
+    let image=mesh_fault_canvas(MeshFault{lo:origin3(),hi:V{x:5.0,y:5.0,z:5.0},view:"front"},hit)
+    let blue=0u64
+    for px in image.pixels {if px==0x0050b5 {blue+=1}}
+    assert blue>100
+    let tangent=surface_test_report(topology_pair(V{x:1.0,y:2.0,z:1.0},0.5))?
+    assert tangent.spatial.contacts==3 && tangent.spatial.crossings==0 && !tangent.spatial.orientation_checked
+    let apart=surface_test_report(topology_pair(V{x:1.8,y:1.8,z:1.8},0.25))?
+    assert apart.spatial.orientation_checked && apart.spatial.nested==0 && apart.spatial.reversed==0
+    assert apart.spatial.surfaces.len()==2 && apart.spatial.surfaces[1].first_face==5
+}
+
+test "surface screen explicitly defers ambiguous joins, excessive surfaces and open meshes" {
+    let m=topology_pair(V{x:7.0,y:0.0,z:0.0},1.0)
+    m.faces[0].a.x+=0.0002
+    let welded=surface_test_report(m)?
+    assert welded.topology_ok && welded.spatial.rounded_join && !welded.spatial.pairs_checked
+    m.faces=trial_tetrahedron()
+    for i in 1..65u64 {
+        for t in topology_tetra(V{x:i.to_f64()*6.0,y:0.0,z:0.0},1.0) {m.faces.push(t)}
+    }
+    let many=surface_test_report(m)?
+    assert many.components==65 && !many.spatial.orientation_checked && many.spatial.status.contains("64")
+    m.faces.truncate(7)
+    let open=surface_test_report(m)?
+    assert open.open_edges==3 && !open.topology_ok && !open.spatial.pairs_checked && open.spatial.pairs==0
+}
+
+test "surface screen handles the fine radial housing without exhausting the pair budget" {
+    provide {std.sys.Host} {
+        let .Some(path)=std.sys.Env.var("ENGINEERING_SLICER_HISTORY_OBJ") else {return}
+        let m=decode_model(path,std.sys.Fs.read(path)?)?
+        let r=surface_test_report(m)?
+        assert r.topology_ok && r.spatial.orientation_checked && r.spatial.reversed==0
+        assert r.spatial.pairs<2000000 && r.spatial.surfaces[0].signed_mm3>19000.0
+    }
+}
+
+test "surface screen keeps the checked preview and reports only selected resource coordinates" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let old=live_summary(s)
+        let n="${s.d.active+1}"
+        let a=parse_live_step(std.json.Value.parse(r#"{"action":"mesh-check-start","value":"1"}"#)?,s.revision)?
+        a.value=n.clone()
+        assert desktop_action(mut s,a,true)? && !desktop_action(mut s,a,true)?
+        assert finish_test_trial(mut s) && mesh_review_available(s) && s.confirm.is_empty()
+        let .Some(r)=s.slice_job.mesh_check else {assert false;return}
+        assert r.geometry_sha256==mesh_digest(s.d.board.assets[0]) && r.source_sha256.is_empty()
+        assert r.triangles==2176 && r.spatial.orientation_checked && r.spatial.surfaces.len()==1
+        let after=live_summary(s)
+        assert after.checked_export_available && after.program_sha256==old.program_sha256 && after.undo==old.undo
+        assert after.input_sha256==old.input_sha256 && after.mode==old.mode && after.target==old.target
+        assert s.mesh_fault.sample.len()==2176 && s.d.board.items.len()==2
+    }
+}
+
+test "surface screen rejects stale selections, cancellation races, wrong part and paused AI" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        for reason in ["selection","pause","cancel","edit"] {
+            let s=proposal_test_plate()?
+            let invalid=LiveAction{action:"mesh-check-start",value:"9",revision:s.revision}
+            assert !desktop_action(mut s,invalid,true)?
+            let a=LiveAction{action:"mesh-check-start",value:"${s.d.active+1}",revision:s.revision}
+            assert desktop_action(mut s,a,true)?
+            let worker=poll_slice(mut s,.None)
+            assert worker.is_some()
+            if reason=="selection" {s.d.active=1-s.d.active}
+            if reason=="pause" {s.connected=false}
+            if reason=="edit" {s.d.mark.number+=1}
+            if reason=="cancel" {
+                assert !(desktop_action(mut s,LiveAction{action:"slice-cancel",revision:s.revision},true) ?? true)
+                assert desktop_action(mut s,LiveAction{action:"mesh-check-cancel",revision:s.revision},true) ?? false
+            }
+            drain_test_import(mut s,move worker)
+            assert s.slice_job.phase==(if reason=="cancel" {"cancelled"} else {"superseded"})
+            assert s.slice_job.mesh_check.is_none() && s.mesh_fault.sample.is_empty() && s.confirm.is_empty()
+        }
+    }
+}
+
+test "surface screen opens from native Objects and the right click menu with no undo entry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory,ui.WindowHost} {
+        for width in [1060.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let original=input_identity(s.d)
+            window_command(mut s,LiveAction{action:"select",value:"2"})
+            s.page=2
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1093,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let tools=workspace_root().child("work").child("settings").child("shell-tools")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(tools.child("-mesh-check-start-2")) else {assert false;return}
+            let .Some(split)=scene.rect_of(tools.child("-split-objects-2")) else {assert false;return}
+            assert b.x>0.0 && b.y+b.h<720.0 && b.x+b.w<=split.x && split.x+split.w<=366.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1
+            let click=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,click)
+            assert finish_test_trial(mut s) && s.confirm=="mesh-check" && s.slice_job.part==2
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let panel=ui.Id.root().child("root").child("work").child("report")
+            assert scene.rect_of(panel.child("direction-0")).is_some()
+            window_command(mut s,LiveAction{action:"cancel"})
+            assert mesh_review_available(s)
+            window_command(mut s,LiveAction{action:"open-context",value:"1,500,210",revision:s.revision})
+            let row=context_row(s.context,"mesh-check-start")
+            assert row>0 && !mesh_review_available(s)
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let menu=ui.Id.root().child("workspace").child("context").child("anchor").child("strip").child("menu")
+            let .Some(pick)=scene.rect_of(menu.child("mesh-check-start")) else {assert false;return}
+            assert pick.y>40.0 && pick.y+pick.h<=712.0 && pick.h>=17.0
+            scene.input(mut s,.Down{x:pick.x+5.0,y:pick.y+5.0})
+            scene.input(mut s,.Up{x:pick.x+5.0,y:pick.y+5.0})
+            assert s.events.len()==1 && s.events[0].value=="$row"
+            let choice=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,choice)
+            assert finish_test_trial(mut s) && s.confirm=="mesh-check" && s.slice_job.part==1
+            assert input_identity(s.d)==original && !s.dirty && s.d.undo.is_empty()
+        }
+    }
+}

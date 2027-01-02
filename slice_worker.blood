@@ -28,7 +28,7 @@ fn slice_active(s:Workbench) -> bool {
 
 fn slice_matches(s:Workbench) -> bool {
     let j=s.slice_job
-    !s.d.quit && all_plates_match(s) && import_matches(s) && angle_matches(s) && reference_matches(s) && (j.kind!="check" || s.d.preview) && j.target==live_target(s) && j.content_revision==s.d.mark.number &&
+    !s.d.quit && mesh_job_matches(s) && all_plates_match(s) && import_matches(s) && angle_matches(s) && reference_matches(s) && (j.kind!="check" || s.d.preview) && j.target==live_target(s) && j.content_revision==s.d.mark.number &&
         !s.d.input_sha256.is_empty() && j.input_sha256==s.d.input_sha256 &&
         !document_draft(s) && s.confirm.is_empty() && (s.d.choice.bytes.is_empty() || (j.file_count>0 && studio_selection(j.kind))) && (!j.ai || s.connected)
 }
@@ -54,7 +54,7 @@ fn cancel_slice(mut s:Workbench,ai:bool) -> bool {
     s.slice_job.phase="cancelling"
     s.slice_job.stage="Cancelling"
     s.notice="Cancelling ${s.slice_job.kind}"
-    if importing(s) {s.revision+=1;return true}
+    if importing(s) || s.slice_job.kind=="mesh-check" {s.revision+=1;return true}
     record(mut s,ai,"Cancel ${s.slice_job.kind}",comparing(s))
     true
 }
@@ -69,6 +69,7 @@ fn finish_slice(mut s:Workbench,phase:str,note:str) {
 }
 
 fn run_plate_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
+    if req.kind=="mesh-check" {return run_mesh_worker(move req)}
     if !req.source.paths.is_empty() {return run_import_worker(move req)}
     WorkerReply{result:run_slice_worker(move req)}
 }
@@ -108,7 +109,7 @@ fn spawn_slice(mut s:Workbench) -> Option<SliceWorker> needs {std.sys.Threads,st
     let kind=s.slice_job.kind.clone()
     let trial= !trial_kind(kind).is_empty()
     let loading=importing(s)
-    let copy=if plate_batch(kind) {batch_snapshot(s)} else if loading {import_snapshot(mut s)} else if reference_job(kind) {reference_snapshot(s.d)} else if angle_job(kind) {angle_snapshot(s.d,!checking_angles(kind))} else if trial {trial_snapshot(s.d)} else if kind=="check" {review_snapshot(s.d)} else {slice_snapshot(s.d)}
+    let copy=if kind=="mesh-check" {mesh_job_snapshot(s.d)} else if plate_batch(kind) {batch_snapshot(s)} else if loading {import_snapshot(mut s)} else if reference_job(kind) {reference_snapshot(s.d)} else if angle_job(kind) {angle_snapshot(s.d,!checking_angles(kind))} else if trial {trial_snapshot(s.d)} else if kind=="check" {review_snapshot(s.d)} else {slice_snapshot(s.d)}
     if reference_job(kind) && s.d.reference_pick.selected>0 {
         copy.reference_pick=move s.d.reference_pick
         s.d.reference_pick=ReferencePick{}
@@ -116,8 +117,8 @@ fn spawn_slice(mut s:Workbench) -> Option<SliceWorker> needs {std.sys.Threads,st
     let source=if loading {s.import_source.clone()} else {ImportSource{}}
     let value=if reference_job(kind) {s.reference_path.clone()} else {s.slice_job.value.clone()}
     s.reference_path=""
-    let request=SliceRequest{source:move source,d:move copy,kind:kind.clone(),value:move value,scripts:if loading || kind=="nearby-angles" || kind=="wider-angles" {.None} else {preview_scripts(s.d)},cancel:cancel.share(),progress:progress.share()}
-    let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some(if loading {"Import"} else if trial {trial_title(kind)} else if kind=="check" {"Check project"} else {"Slice plate"})},{move arg => run_plate_worker(move arg)})
+    let request=SliceRequest{source:move source,d:move copy,kind:kind.clone(),value:move value,scripts:if loading || kind=="mesh-check" || kind=="nearby-angles" || kind=="wider-angles" {.None} else {preview_scripts(s.d)},cancel:cancel.share(),progress:progress.share()}
+    let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some(if loading {"Import"} else if kind=="mesh-check" {"Check mesh"} else if trial {trial_title(kind)} else if kind=="check" {"Check project"} else {"Slice plate"})},{move arg => run_plate_worker(move arg)})
     match move started {
         .Ok(thread)=>{
             s.slice_job.phase="running"
@@ -227,7 +228,7 @@ fn poll_slice(mut s:Workbench,move pending:Option<SliceWorker>) -> Option<SliceW
             if id==s.slice_job.id && s.slice_job.phase=="running" {
                 let n=worker.progress.with(|p| p.load(.Acquire))
                 let kind=s.slice_job.kind
-                if importing(s) {import_progress(mut s,n)} else if angle_job(kind) {angle_progress(mut s.slice_job,n)}
+                if kind=="mesh-check" {s.slice_job.stage="Checking surfaces"} else if importing(s) {import_progress(mut s,n)} else if angle_job(kind) {angle_progress(mut s.slice_job,n)}
                 else if reference_job(kind) {
                     s.slice_job.candidate=1
                     s.slice_job.stage=reference_stage(n)
@@ -240,14 +241,8 @@ fn poll_slice(mut s:Workbench,move pending:Option<SliceWorker>) -> Option<SliceW
         }
         let prior_document=s.document_number
         let WorkerReply{result,digest,problem,workspace,fault}=reap_slice(move worker)
-        if id==s.slice_job.id && s.slice_job.phase=="running" && importing(s) && slice_matches(s) &&
-            fault.report.is_some() && fault.file_index>0 && fault.file_index<=s.import_source.paths.len() {
-            s.slice_job.file_index=fault.file_index
-            s.slice_job.value=leaf_name(s.import_source.paths[fault.file_index-1])
-            s.slice_job.mesh_check=fault.report.clone()
-            s.mesh_fault=move fault
-        }
-        if studio_all_op(s.slice_job.kind) {
+        if s.slice_job.kind=="mesh-check" {finish_mesh_check(mut s,id,move fault)}
+        else if studio_all_op(s.slice_job.kind) {
             complete_studio_all(mut s,id,move workspace,move result,problem)
         } else if move workspace is .Some(data) {
             if id==s.slice_job.id && s.slice_job.phase=="running" && slice_matches(s) {
@@ -262,7 +257,16 @@ fn poll_slice(mut s:Workbench,move pending:Option<SliceWorker>) -> Option<SliceW
                 s.slice_job.stage=""
                 record(mut s,ai,"Open workspace")
             }
-        } else {complete_slice(mut s,id,move result,digest,problem)}
+        } else {
+            if id==s.slice_job.id && s.slice_job.phase=="running" && importing(s) && slice_matches(s) &&
+                fault.report.is_some() && fault.file_index>0 && fault.file_index<=s.import_source.paths.len() {
+                s.slice_job.file_index=fault.file_index
+                s.slice_job.value=leaf_name(s.import_source.paths[fault.file_index-1])
+                s.slice_job.mesh_check=fault.report.clone()
+                s.mesh_fault=move fault
+            }
+            complete_slice(mut s,id,move result,digest,problem)
+        }
         finish_recent_import(mut s,prior_document)
     }
     if s.slice_job.phase=="cancelling" {finish_slice(mut s,"cancelled","Cancelled. Previous work kept.")}
