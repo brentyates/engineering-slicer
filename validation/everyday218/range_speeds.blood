@@ -1,0 +1,188 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct BandSpeedRun {
+    cooled_baseline_sha256:str="",cooled_band_sha256:str="",cooled_neighbor_changes:u64=0,transition_changes:u64=0
+    baseline_sha256:str="",untouched:u64=0,neighbor:u64=0,outer:u64=0,inner:u64=0,sparse:u64=0
+    mcp_identical:bool=false,preview_moves:Vec<u64>=[],undo_verified:bool=false
+}
+
+struct BandMove {
+    layer:u64,part:u64,role:str,x:f64,y:f64,e:f64,feed:f64
+}
+
+// Read modal feeds from the two straight-sided Post programs. Keep the
+// machine object ID, not its position in the alternating traversal.
+fn band_moves(path:str) -> Vec<BandMove> needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let rows=Vec.new<BandMove>()
+    let layer=0u64
+    let part=0u64
+    let role=""
+    let feed=0.0f64
+    let x= -1.0f64
+    let y= -1.0f64
+    for line in code.lines() {
+        if line=="; MACHINE_END_GCODE_START" {break}
+        if line=="; CHANGE_LAYER" {layer+=1;continue}
+        if layer==0 {continue}
+        if line.starts_with("; OBJECT_ID: ") {part=std.num.parse_u64(line[13..]) ?? 0;continue}
+        if line.starts_with("; FEATURE: ") {role=line[11..].trim().clone();continue}
+        if !line.starts_with("G1 ") && !line.starts_with("G0 ") && !line.starts_with("G2 ") && !line.starts_with("G3 ") {continue}
+        let e=0.0f64
+        let planar=false
+        let body=line.split(";")
+        for word in body[0].split(" ") {
+            if word.starts_with("X") {x=std.num.parse_f64(word[1..]) ?? -1.0;planar=true}
+            if word.starts_with("Y") {y=std.num.parse_f64(word[1..]) ?? -1.0;planar=true}
+            if word.starts_with("F") {feed=std.num.parse_f64(word[1..]) ?? 0.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if !planar || e<=0.0 {continue}
+        if !line.starts_with("G1 ") || x<0.0 || y<0.0 || feed<=0.0 || (part!=15 && part!=30) || role.is_empty() {return []}
+        rows.push(BandMove{layer,part,role:role.clone(),x,y,e,feed})
+    }
+    if layer!=400 {return []}
+    move rows
+}
+
+fn verify_band(a:Vec<BandMove>,b:Vec<BandMove>,mut report:BandSpeedRun) -> bool {
+    if a.len()!=18092 || a.len()!=b.len() {return false}
+    let changed=Vec.filled<u64>(400,0)
+    for i in 0..a.len() {
+        let m=a[i]
+        let n=b[i]
+        if m.layer!=n.layer || m.part!=n.part || m.role!=n.role || m.x!=n.x || m.y!=n.y || m.e!=n.e {return false}
+        if n.part==30 {report.neighbor+=1}
+        if n.part==15 && n.layer>=21 && n.layer<=40 {
+            if n.feed==m.feed {return false}
+            if n.role=="Outer wall" && n.feed==1230.0 {report.outer+=1}
+            else if n.role=="Inner wall" && n.feed==1800.0 {report.inner+=1}
+            else if n.role=="Sparse infill" && n.feed==2400.0 {report.sparse+=1}
+            else {return false}
+            changed[n.layer-1]+=1
+        } else {
+            if n.feed!=m.feed {return false}
+            report.untouched+=1
+        }
+    }
+    for k in 20..40u64 {if changed[k]==0 {return false}}
+    report.outer==80 && report.inner==80 && report.sparse==260 && report.neighbor==9046 && report.untouched==17672
+}
+
+// The minimum layer time is shared by both copies. The end wipe and
+// layer-change travel are charged to the following plane. Check the
+// small change on layer 41 separately from the explicit 21–40 targets.
+fn verify_shared_time(a:Vec<BandMove>,b:Vec<BandMove>,mut report:BandSpeedRun) -> bool {
+    if a.len()!=18092 || a.len()!=b.len() {return false}
+    let local=0u64
+    for i in 0..a.len() {
+        let m=a[i]
+        let n=b[i]
+        if m.layer!=n.layer || m.part!=n.part || m.role!=n.role || m.x!=n.x || m.y!=n.y || m.e!=n.e {return false}
+        if n.layer>=21 && n.layer<=40 {
+            if n.part==15 {
+                let target=if n.role=="Outer wall" {1230.0} else if n.role=="Inner wall" {1800.0} else if n.role=="Sparse infill" {2400.0} else {0.0}
+                if n.feed!=target {return false}
+                local+=1
+            } else {
+                if n.feed<=m.feed {return false}
+                report.cooled_neighbor_changes+=1
+            }
+        } else if n.layer==41 {
+            if m.feed!=3433.0 || n.feed!=3450.0 {return false}
+            report.transition_changes+=1
+        } else if m.feed!=n.feed {return false}
+    }
+    local==420 && report.cooled_neighbor_changes==420 && report.transition_changes==42
+}
+
+fn band_speed_edit() -> str {"4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40"}
+
+fn band_speeds_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"band-speeds")
+    std.sys.Fs.create_dir(dir)?
+    let model="$dir/Post.obj"
+    std.sys.Fs.write_atomic(model,std.sys.Fs.read("examples/Post.obj")?)?
+    let args=options("export",model)
+    for arg in ["--add",model.clone(),"--cooling-seconds","0"] {args.push(arg.clone())}
+    let steps=r#"[{"action":"height-range","value":VALUE}]"#.replace("VALUE",std.json.encode(band_speed_edit()))
+    outcome.reason="Could not export both two-post plates."
+    for name in ["plain","band"] {
+        let cmd=args.clone()
+        if name=="band" {cmd.push("--plate-actions");cmd.push(steps.clone())}
+        cmd.push("-o")
+        cmd.push("$dir/$name.3mf")
+        if !ready(run(app,move cmd)?) {return}
+    }
+    outcome.reason="MCP should retain all three local speeds in the same editable project."
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"Post.obj","add":["Post.obj"],"orientation":"z","machine":"x1c","plate":"supertack","limit_flow":true,"limit_wipes":true,"cooling_seconds":0,"plate_actions":STEPS,"output":"remote.3mf"}}}"#.replace("STEPS",steps)
+    if !plate_tool(app,dir,request)?.is_object() || std.sys.Fs.read("$dir/band.3mf")?!=std.sys.Fs.read("$dir/remote.3mf")? {return}
+    let control=Case{name:"Two posts at global speeds"}
+    checked(app,"$dir/plain.3mf","$dir/plain.gcode.3mf",mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    checked(app,"$dir/band.3mf","$dir/band.gcode.3mf",mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="Only the 420 deposited moves on the selected post between layers 21 and 40 should change feed."
+    let report=BandSpeedRun{baseline_sha256:control.program_sha256.clone(),mcp_identical:true}
+    if !verify_band(band_moves("$dir/plain.gcode.3mf")?,band_moves("$dir/band.gcode.3mf")?,mut report) {return}
+    outcome.reason="Default cooling should share the time budget across the plate and account for the last wipe."
+    let cooled=options("export",model)
+    cooled.push("--add")
+    cooled.push(model.clone())
+    for name in ["global","local"] {
+        let cmd=cooled.clone()
+        if name=="local" {cmd.push("--plate-actions");cmd.push(steps.clone())}
+        cmd.push("-o")
+        cmd.push("$dir/$name.3mf")
+        if !ready(run(app,move cmd)?) {return}
+        let test_case=Case{name:"Shared cooling $name"}
+        checked(app,"$dir/$name.3mf","$dir/$name.gcode.3mf",mut test_case)?
+        if test_case.status!="passed" {outcome.reason=test_case.reason.clone();return}
+        if name=="global" {report.cooled_baseline_sha256=test_case.program_sha256.clone()}
+        else {report.cooled_band_sha256=test_case.program_sha256.clone()}
+    }
+    if !verify_shared_time(band_moves("$dir/global.gcode.3mf")?,band_moves("$dir/local.gcode.3mf")?,mut report) {return}
+    outcome.band_speeds=.Some(move report)
+    if native {spawn_native(app,mut outcome,"$dir/plain.3mf","band-speeds")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_band_speeds(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(report)=outcome.band_speeds.clone() else {return}
+    outcome.reason="The per-copy speed edit must be reversible with one undo."
+    let bad=edit(peer,initial,"height-range","4-8:outer-speed=25,sparse-speed=271")
+    if yes(bad,"ok") {return}
+    let changed=edit(peer,initial,"height-range",band_speed_edit())
+    if !yes(changed,"ok") || !unchecked(changed) || count(changed,"undo")!=1 {return}
+    let current=replay_layers(peer,changed,400,mut outcome)
+    if text(current,"program_sha256")!=outcome.program_sha256 || !yes(current,"checked_export_available") {return}
+    outcome.reason="Each speed jump should select the first matching extrusion and the local target."
+    let roles=["outer","inner","sparse"]
+    let rates=[20.5f64,30.0,40.0]
+    let moves=[5u64,1,9]
+    for i in 0..3u64 {
+        current=edit(peer,current,"range-speed","1,${roles[i]}")
+        let page=edit(peer,current,"inspect","1")
+        let detail=field(page,"speed_detail")
+        if !yes(current,"checked_export_available") || count(current,"layer")!=21 || count(detail,"part")!=1 ||
+            count(detail,"deposit")!=moves[i] || count(detail,"range_number")!=1 || text(detail,"setting")!="height-range" ||
+            measure(detail,"target_mm_s")!=rates[i] || measure(detail,"command_mm_s")!=rates[i] {return}
+        report.preview_moves.push(count(detail,"deposit"))
+        current=edit(peer,current,"speed-setting")
+        if !yes(current,"ok") || text(current,"program_sha256")!=outcome.program_sha256 || count(current,"undo")!=1 {return}
+    }
+    outcome.reason="Undo the range and reproduce the original printer program."
+    let undo=edit(peer,current,"undo")
+    if !unchecked(undo) || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,undo,400,mut outcome)
+    if !yes(restored,"checked_export_available") || text(restored,"program_sha256")!=report.baseline_sha256 {return}
+    report.undo_verified=true
+    outcome.band_speeds=.Some(move report)
+    outcome.status="passed"
+    outcome.reason=""
+}

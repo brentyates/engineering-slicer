@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+// Thousandths of mm/s, with zero reserved for an inherited field. These
+// targets belong to a single object's paths. First layer and support use
+// their own speeds even when the range also changes sparse infill.
+@derive(Copy,Eq,std.Json)
+struct HeightSpeeds {outer:u64=0,inner:u64=0,sparse:u64=0}
+
+fn has_range_speeds(s:HeightSpeeds) -> bool {s.outer>0 || s.inner>0 || s.sparse>0}
+
+fn valid_range_speeds(s:HeightSpeeds) -> bool {
+    (s.outer==0 || (s.outer>=5000 && s.outer<=200000)) &&
+    (s.inner==0 || (s.inner>=5000 && s.inner<=300000)) &&
+    (s.sparse==0 || (s.sparse>=5000 && s.sparse<=270000))
+}
+
+fn range_speed(raw:str,key:str) -> u64 fails {std.Malformed} {
+    let meta=process_number(key)
+    let v=modifier_value(raw,meta.hi)?
+    if !number_allowed(meta,v.to_f64()/1000.0) {fail std.Malformed{at:0}}
+    v
+}
+
+fn local_speed(s:HeightSpeeds,key:str) -> u64 {
+    match key {
+        "outer-speed"=>s.outer
+        "inner-speed"=>s.inner
+        "speed-limit"=>s.sparse
+        _=>0
+    }
+}
+
+fn speed_text(rate:u64) -> str {
+    if rate==0 {""} else {mm3dp(rate.to_f64()/1000.0)}
+}
+
+fn range_speed_text(s:HeightSpeeds) -> str {
+    let summary=""
+    if s.outer>0 {summary.push("Outer ${speed_text(s.outer)}")}
+    if s.inner>0 {
+        if !summary.is_empty() {summary.push(" · ")}
+        summary.push("Inner ${speed_text(s.inner)}")
+    }
+    if s.sparse>0 {
+        if !summary.is_empty() {summary.push(" · ")}
+        summary.push("Infill ${speed_text(s.sparse)}")
+    }
+    if !summary.is_empty() {summary.push(" mm/s")}
+    move summary
+}
+
+fn scoped_speed(s:HeightSpeeds,k:Kind) -> u64 {
+    if k==.Wall {s.outer} else if k==.Inner {s.inner} else if k==.Core {s.sparse} else {0}
+}
+
+fn range_speed_request(value:str) -> (u64,str) fails {std.Malformed} {
+    let fields=value.split(",")
+    if fields.len()!=2 || value.ends_with(",") || !among(["outer","inner","sparse"],fields[1]) {fail std.Malformed{at:0}}
+    (modifier_id(fields[0])?,fields[1].clone())
+}
+
+// Find the first matching extrusion on demand. A range can include skin
+// layers without sparse infill. Keep the prior cursor if none are present.
+fn show_range_speed(mut d:Desk,value:str) -> bool {
+    if !d.preview || d.active>=d.plan.parts.len() || d.plan.tools.preview_only {return false}
+    let (index,role)=range_speed_request(value) catch {_=>{return false}}
+    let p=d.plan.parts[d.active]
+    if index>p.item.height_ranges.len() || p.item.print_excluded {return false}
+    let r=p.item.height_ranges[index-1]
+    let kind:Kind=if role=="outer" {.Wall} else if role=="inner" {.Inner} else {.Core}
+    if scoped_speed(r.speeds,kind)==0 {return false}
+    let (first,last)=modifier_layers(d.plan,p.layers,r)
+    if last>d.layers.len() || first>last {return false}
+    for i in first-1..last {
+        if i==0 {continue}
+        let n=0u64
+        let plate=d.layers[i]
+        for k in 0..plate.objects.len() {
+            let obj=plate.objects[k]
+            for t in 0..obj.lines.len() {
+                let line=obj.lines[t]
+                if line.dry {continue}
+                n+=1
+                if line.kind!=kind || obj.part!=d.active || obj.range_speeds!=r.speeds {continue}
+                if n>plate.deposits {return false}
+                d.current=i
+                d.cursor=PreviewCursor{number:n,object_index:k,line_index:t}
+                d.range_view=LayerRange{floor:i+1,single:true}
+                d.visibility=PathVisibility{}
+                d.show_reference=false
+                d.show_travel=false
+                d.show_seams=false
+                d.show_retract=false
+                d.shading=if command_trace_ready(d) {"gcode-speed"} else {"speed"}
+                let _=frame_object(mut d,false)
+                d.status="Height range $index   ·   ${speed_name(role)}   ·   Layer ${i+1}, move $n"
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn range_target_varies(d:Desk,role:str) -> bool {
+    if role!="outer" && role!="inner" && role!="sparse" {return false}
+    let key=if role=="outer" {"outer-speed"} else if role=="inner" {"inner-speed"} else {"speed-limit"}
+    for p in d.plan.parts {
+        if p.item.print_excluded {continue}
+        for r in p.item.height_ranges {
+            let n=local_speed(r.speeds,key)
+            if n==0 || n.to_f64()/1000.0==speed_target(d.job,role) {continue}
+            let (_,last)=modifier_layers(d.plan,p.layers,r)
+            if last>1 {return true}
+        }
+    }
+    false
+}

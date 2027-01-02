@@ -335,7 +335,8 @@ A processed request does not imply that project checks passed.
 | fit-adhesion | In Prepare, use the same settings on a multi-part plate and let the app arrange the parts for those margins. Fixed rotations. Undo restores both the settings and positions. |
 | line-width, layer-height, layer-time, object-color | Choose a Preview color scheme. Requires the current target and revision. Time needs a complete X1C estimate. |
 | fan-speed, aux-fan | Color by commanded part or auxiliary fan PWM during extrusion. Requires single-spool X1C timing. |
-| speed-setting | Reveal the related global Process setting for the currently visible extrusion. Requires a current revision and target. No value. |
+| range-speed | In Preview, jump to the first matching extrusion on the selected copy. Supply the range number and feature, e.g. `1,outer`, `1,inner` or `1,sparse`. |
+| speed-setting | Reveal the related Process field or open Objects for a height range on the currently visible extrusion. Requires a current revision and target. No value. |
 | slowdown | Color visible paths by the percentage of planned speed lost to layer cooling on a single-spool X1C plate. |
 | slowest-layer | Switch to Layer time and show the first layer with the highest estimated duration. Clears the move cursor and keeps the visibility filters. |
 | peak-move | In Preview, choose `speed`, `flow`, `narrowest`, `widest` or `slowdown`. The selected move keeps its original extrusion number. Read `path_metrics` for ranges, units, peak move numbers and the selected move. |
@@ -706,7 +707,11 @@ Use `estimate` on the editable project for `stats.layer_seconds` and `stats.non_
 
 Select one unlocked, printable part and inspect its current target, revision and `objects[].height_ranges`. Each row has a one-based `number` in ascending Z order, `low_mm`, `high_mm`, inclusive `first_layer` and `last_layer`, effective `walls` and `infill_percent`, `custom_walls` and `custom_infill`. In Preview, `active` follows the upper layer slider. The part's ordinary settings remain under `process`.
 
-Use `height-range` to add or replace settings for a band. Supply heights in mm with up to three decimal places. The low limit includes the layer center and the high limit excludes it. Enter 1–16 wall loops or 0–100% infill. A missing field inherits from the part, including when replacing a range. Zero infill explicitly disables sparse fill. Existing ranges shift in the list when a lower range is inserted. Inspect again before editing by number.
+Use `height-range` to add or replace settings for a band. Supply heights in mm with up to three decimal places. The low limit includes the layer center and the high limit excludes it. Enter 1–16 wall loops, 0–100% infill or local speeds. A missing field inherits from the part, including when replacing a range. Zero infill explicitly disables sparse fill. Existing ranges shift in the list when a lower range is inserted. Inspect again before editing by number.
+
+For speed alone, send `height-range` with `4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40`. The three fields are independent, in mm/s, and accept 5–200, 5–300 and 5–270 respectively. Leave fields out to inherit. Inspect `outer_mm_s`, `inner_mm_s`, `sparse_mm_s` and the corresponding `custom_outer`, `custom_inner` and `custom_sparse` flags in the range row. First-layer settings still apply on layer 1. The [checked example](validation/everyday218/README.md#check-speed-overrides-on-one-post) measures the interaction with cooling.
+
+After slicing, send `range-speed` with `1,outer` and inspect `speed_detail`. For a local speed, `range_number` identifies its source and `global_mm_s` records the plate setting. Compare `target_mm_s` and `command_mm_s`. When `setting` is `height-range`, `speed-setting` opens Objects on that part. A later limit such as cooling can point to a different control. Each jump needs the current target and revision. If the feature has no matching extrusion, the cursor stays put.
 
 For the [post example](README.md#reinforce-a-height-range), send this array as the JSON string value of `atomic`, or review it first as a proposal. For offline commands use `--plate-actions` or the MCP `plate_actions` array.
 

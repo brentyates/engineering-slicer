@@ -4,7 +4,7 @@ namespace engineering_slicer
 // thousandths of a percent to preserve typed boundaries on round trips.
 // Zero wall loops and negative infill mean inherit from the part.
 @derive(Copy,Eq,std.Json)
-struct HeightModifier {low_um:u64=0,high_um:u64=0,walls:u64=0,infill_milli_percent:i64= -1}
+struct HeightModifier {low_um:u64=0,high_um:u64=0,walls:u64=0,infill_milli_percent:i64= -1,speeds:HeightSpeeds=HeightSpeeds{}}
 
 struct ModifierEdit {index:u64=0,remove:bool=false,range:HeightModifier=HeightModifier{}}
 
@@ -30,13 +30,14 @@ fn modifier_id(value:str) -> u64 fails {std.Malformed} {
 
 fn valid_modifier(r:HeightModifier) -> bool {
     r.high_um>r.low_um && r.high_um<=256000 && r.walls<=16 &&
-        r.infill_milli_percent>= -1 && r.infill_milli_percent<=100000 && (r.walls>0 || r.infill_milli_percent>=0)
+        r.infill_milli_percent>= -1 && r.infill_milli_percent<=100000 && valid_range_speeds(r.speeds) &&
+        (r.walls>0 || r.infill_milli_percent>=0 || has_range_speeds(r.speeds))
 }
 
 fn read_modifier(value:str) -> ModifierEdit fails {std.Malformed} {
     if value=="clear" {return ModifierEdit{remove:true}}
     if value.starts_with("delete,") {return ModifierEdit{index:modifier_id(value[7..])?,remove:true}}
-    if value.len()>96 || value.ends_with(":") || value.ends_with(",") {fail std.Malformed{at:0}}
+    if value.len()>160 || value.ends_with(":") || value.ends_with(",") {fail std.Malformed{at:0}}
     let pieces=value.split(":")
     if pieces.len()!=2 && pieces.len()!=3 {fail std.Malformed{at:0}}
     let index=if pieces.len()==3 {modifier_id(pieces[0])?} else {0u64}
@@ -50,6 +51,12 @@ fn read_modifier(value:str) -> ModifierEdit fails {std.Malformed} {
         if entry.starts_with("walls=") && r.walls==0 {r.walls=modifier_id(entry[6..])?}
         else if entry.starts_with("infill=") && r.infill_milli_percent<0 {
             r.infill_milli_percent=modifier_value(entry[7..],100.0)?.to_i64()
+        } else if entry.starts_with("outer-speed=") && r.speeds.outer==0 {
+            r.speeds.outer=range_speed(entry[12..],"outer-speed")?
+        } else if entry.starts_with("inner-speed=") && r.speeds.inner==0 {
+            r.speeds.inner=range_speed(entry[12..],"inner-speed")?
+        } else if entry.starts_with("sparse-speed=") && r.speeds.sparse==0 {
+            r.speeds.sparse=range_speed(entry[13..],"speed-limit")?
         } else {fail std.Malformed{at:0}}
     }
     if !valid_modifier(r) {fail std.Malformed{at:0}}
@@ -78,11 +85,14 @@ fn modifier_problem(plan:Plan,p:Placement,ranges:[HeightModifier]) -> str {
     if ranges.len()>16 {return "Use up to 16 height ranges per object."}
     let end=0u64
     for r in ranges {
-        if !valid_modifier(r) {return "Enter an increasing range with walls or infill."}
+        if !valid_modifier(r) {return "Enter an increasing range with walls, infill or speeds."}
         if r.low_um<end {return "Height ranges overlap. Edit the existing range or move a boundary."}
         end=r.high_um
         if end.to_f64()>(p.size.z*1000.0).ceil() {return "End the range at or below ${mm3dp(p.size.z)} mm."}
         let (first,last)=modifier_layers(plan,p.layers,r)
+        if last==1 && has_range_speeds(r.speeds) && r.walls==0 && r.infill_milli_percent<0 {
+            return "Layer 1 uses first-layer speeds. Include a later layer."
+        }
         if first>last {return "This range misses all layer centers. Widen it or change the layer height."}
     }
     ""
@@ -98,10 +108,19 @@ fn modifier_at(p:Piece,z:u64) -> Option<HeightModifier> {
 
 fn apply_modifier(mut job:Job,r:HeightModifier) {
     if r.walls>0 {job.walls=r.walls}
+    if r.speeds.outer>0 {job.outer_speed=r.speeds.outer.to_f64()/1000.0}
+    if r.speeds.inner>0 {job.inner_speed=r.speeds.inner.to_f64()/1000.0}
+    if r.speeds.sparse>0 {job.speed=r.speeds.sparse.to_f64()/1000.0}
     if r.infill_milli_percent>=0 {job.density=r.infill_milli_percent.to_f64()/100000.0}
 }
 
 fn modifier_text(r:HeightModifier) -> str {
+    let summary=modifier_strength_text(r)
+    if has_range_speeds(r.speeds) {summary.push(" · ${range_speed_text(r.speeds)}")}
+    move summary
+}
+
+fn modifier_strength_text(r:HeightModifier) -> str {
     let w=if r.walls==0 {"Part"} else {"${r.walls}"}
     let f=if r.infill_milli_percent<0 {"Part"} else {"${mm3dp(r.infill_milli_percent.to_f64()/1000.0)}%"}
     "${mm3dp(r.low_um.to_f64()/1000.0)}–${mm3dp(r.high_um.to_f64()/1000.0)} mm · W $w · I $f"
@@ -146,7 +165,7 @@ fn set_modifier(mut d:Desk,value:str) -> bool needs {std.sys.Stdio} fails {std.M
 
 fn modifier_error(d:Desk,value:str) -> str {
     if !modifier_allowed(d) {return "Choose an unlocked printable object on a standard X1C SuperTack plate."}
-    let request=read_modifier(value) catch {_=>{return "Use 4-8:walls=4,infill=35, delete,1 or clear."}}
+    let request=read_modifier(value) catch {_=>{return "Use 4-8:walls=4,outer-speed=35, delete,1 or clear."}}
     let ranges=Vec.new<HeightModifier>()
     let detail=modifier_update(d.plan,d.plan.parts[d.active],request,mut ranges)
     if detail.is_empty() {"Select one object and finish other edits first."} else {detail.clone()}
@@ -155,6 +174,7 @@ fn modifier_error(d:Desk,value:str) -> str {
 @derive(std.Json)
 struct HeightRangeInfo {
     number:u64,low_mm:f64,high_mm:f64,first_layer:u64,last_layer:u64
+    outer_mm_s:f64,inner_mm_s:f64,sparse_mm_s:f64,custom_outer:bool,custom_inner:bool,custom_sparse:bool
     walls:u64,infill_percent:f64,custom_walls:bool,custom_infill:bool,active:bool
 }
 
@@ -165,6 +185,10 @@ fn height_info(d:Desk,i:u64) -> Vec<HeightRangeInfo> {
     for r in part.item.height_ranges {
         let (first,last)=modifier_layers(d.plan,part.layers,r)
         rows.push(HeightRangeInfo{number:rows.len()+1,low_mm:r.low_um.to_f64()/1000.0,high_mm:r.high_um.to_f64()/1000.0,
+            outer_mm_s:if r.speeds.outer>0 {r.speeds.outer.to_f64()/1000.0} else {d.job.outer_speed},
+            inner_mm_s:if r.speeds.inner>0 {r.speeds.inner.to_f64()/1000.0} else {d.job.inner_speed},
+            sparse_mm_s:if r.speeds.sparse>0 {r.speeds.sparse.to_f64()/1000.0} else {d.job.speed},
+            custom_outer:r.speeds.outer>0,custom_inner:r.speeds.inner>0,custom_sparse:r.speeds.sparse>0,
             first_layer:first,last_layer:last,custom_walls:r.walls>0,custom_infill:r.infill_milli_percent>=0,
             active:d.preview && !part.item.print_excluded && d.current+1>=first && d.current+1<=last,
             walls:if r.walls>0 {r.walls} else {process.walls},

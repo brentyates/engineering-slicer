@@ -837,7 +837,7 @@ Check the shape on the bed and the dimensions on the left. **Apply** or Return c
 
 ### Reinforce a height range
 
-Select a single unlocked, printable part in **Prepare → Process → Objects** and choose **Add height range…** below the part settings. You can also right-click the part. Set **From** and **To** in mm above the bed. Enter wall loops, sparse infill percentage or both. Leave a field blank or press **Part** to inherit its current value. Review the layer numbers, then **Apply range**. Each range has **Edit** and **Remove** controls. Each change is undoable.
+Select a single unlocked, printable part in **Prepare → Process → Objects** and choose **Add height range…** below the part settings. You can also right-click the part. Set **From** and **To** in mm above the bed. Enter wall loops, sparse infill percentage or [local speeds](#change-speed-in-a-height-range). Leave a field blank or press **Part** or **Global** to inherit its current value. Review the layer numbers, then **Apply range**. Each range has **Edit** and **Remove** controls. Each change is undoable.
 
 The range includes layer centers at or above **From** and below **To**. Adjacent ranges can meet at one boundary. On a 0.20 mm plate, 4–8 mm covers layers 21–40. In Preview, select the object and click **Show L21–40** to set both layer sliders. Check the first new inner wall and the paths underneath it. The part keeps the same schedule of layer heights.
 
@@ -850,6 +850,22 @@ build/engineering-slicer export examples/Post.obj --machine x1c --plate supertac
 ```
 
 Use up to 16 nonoverlapping ranges per copy on a standard fixed-height 0.4 mm X1C SuperTack PLA plate. Z limits stay relative to the bed after transforms. Recheck them after resizing or changing orientation. Changes that leave a range above the part or without a layer center are refused. Remove ranges before cutting, splitting or merging the affected object. Build 315 or later retains ranges in editable projects, workspaces and recovery history. [Live commands](LIVE.md#edit-a-height-range) can apply several changes in one step.
+
+### Change speed in a height range
+
+To slow the outer wall around a shoulder, select its object and open **Process → Objects → Add height range…**. Enter **From** and **To** in mm above the bed. Clear the suggested wall count with **Part** if you only want to change speed. Under **Speed**, set **Outer wall** and leave the other fields blank. Choose **Apply range** and slice again.
+
+| Field | Target in mm/s |
+|---|---|
+| Outer wall | 5–200 |
+| Inner wall | 5–300 |
+| Sparse infill | 5–270 |
+
+Each field accepts up to three decimal places. **Global** removes that override. Keep at least one override or remove the entire range. Layer 1 uses the first-layer settings. Support, bridges and solid surfaces keep their own rules. The local targets are subject to flow limits, overhang slowdown and cooling. Minimum layer time is shared across the plate. Slowing one part can allow another part to move faster. The final wipe can also change the next layer’s cooling time.
+
+In Preview, choose the part under **Objects**. Use **Outer wall**, **Inner wall** or **Infill** below the range to jump to its first matching extrusion. The selected move shows the height range, global speed, local target and available G-code feed. A band inside a solid shell may have no sparse infill to show. Use **Changed → Effective settings → Speed** to compare the source at different layers.
+
+The [two-post example](validation/everyday218/README.md#check-speed-overrides-on-one-post) compares all deposits with shared cooling on and off. Editable projects containing these speeds require version 14 and recovery histories require version 15. Build 387 reads both. Older wall and infill ranges retain their previous encoding.
 
 ### Scale several objects together
 
@@ -1003,7 +1019,7 @@ In **Prepare → Process → Support**, turn on **Enable support** and clear **O
 
 Open the [stepped part](examples/support-step.obj) with Z up. At 0.20 mm layer height, use a bottom distance of 0.31 mm, two layers at each end and bottom spacing of 0.10 mm. **Preview → Slicing Result → Bottom interface → Show** frames the blue lines on layer 13. **Next** shows layer 14. The [checked example](validation/everyday218/README.md#check-support-above-a-shelf) leaves layers 11 and 12 clear of support. Check the first rows carefully. A larger gap can leave the base unsupported. Release and surface finish still need physical testing.
 
-Custom bottom settings use editable project version 13, recovery version 14 and preset recipe version 11. Older presets leave these settings alone. Projects without the three fields retain the original zero gap and zero bottom interface layers.
+Custom bottom settings require at least editable project version 13, recovery version 14 and preset recipe version 11. Older presets leave these settings alone. Projects without the three fields retain the original zero gap and zero bottom interface layers.
 
 In **Preview → Slicing Result**, use **Top interface → Show** and **Next** to inspect the teal lines in Line Type view. The Support filter controls the base and interface together. The interface follows individual roof regions and respects **On build plate only**. On narrow strips it can turn along the strip. Some roofs leave room only for the support perimeter. In that case no interface lines appear. [Inspect the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to compare spacing and check the layer above the last support. Crossed lines can increase the measured support gaps. Inspect them before considering a print.
 

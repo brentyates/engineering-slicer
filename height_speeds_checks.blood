@@ -1,0 +1,198 @@
+namespace engineering_slicer
+
+test "height speeds validate exact limits and inherit each unspecified field" {
+    let input="2:1.325-9.125:walls=3,infill=16.375,outer-speed=5.001,inner-speed=300,sparse-speed=270"
+    let op=read_modifier(input)?
+    assert op.index==2 && op.range.speeds==HeightSpeeds{outer:5001,inner:300000,sparse:270000}
+    assert modifier_input(range_draft(op.range,2))==input
+    for raw in ["outer-speed=4.999","outer-speed=200.001","outer-speed=1e2","inner-speed=300.1",
+        "inner-speed=0","sparse-speed=270.01","sparse-speed=-5","sparse-speed=20.0001",
+        "outer-speed=20,outer-speed=25","inner-speed=10,inner-speed=10","sparse-speed=5,sparse-speed=25",
+        "sparse-speed=","speed=55","inner-speed=+10","outer-speed=NaN","inner-speed=30,"] {
+        let parsed:Option<ModifierEdit>=try read_modifier("2-4:$raw")
+        assert parsed.is_none()
+    }
+    for value in ["0,outer","01,inner","1,fill","1,outer,","inner,1","1,outer,inner","17,sparse"] {
+        let parsed:Option<(u64,str)>=try range_speed_request(value)
+        assert parsed.is_none()
+    }
+    assert !valid_modifier(HeightModifier{high_um:5000,speeds:HeightSpeeds{outer:1}})
+    let simple=read_modifier("0-1:inner-speed=44")?
+    assert simple.range.speeds==HeightSpeeds{inner:44000} && simple.range.walls==0 && simple.range.infill_milli_percent== -1
+}
+
+test "height speeds round trip in projects checkpoint history and replacement edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        let before=input_identity(s.d)
+        let invalid:Option<bool>=try set_modifier(mut s.d,"0-0.2:inner-speed=40")
+        assert invalid.is_none() && s.d.undo.is_empty()
+        assert move_fixture(mut s,"height-range","4-8:walls=3")?
+        let control=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert project_version(s.d.board.items,s.d.job)==9
+        assert move_fixture(mut s,"height-range","1:4-8:walls=3,inner-speed=45.125")?
+        let hash=input_identity(s.d)
+        let raw=model_archive(s.d.board,s.d.plan,s.d.job)?
+        assert project_version(s.d.board.items,s.d.job)==14 && hash!=before
+        validate_editable_save(raw,.Some(save_plate(s.d)))?
+        let restored=project_info(zip.Archive.from_bytes(raw)?)?
+        assert restored.items[0].height_ranges[0].speeds.inner==45125
+        let info=height_info(s.d,0)[0]
+        assert info.custom_inner && !info.custom_outer && info.inner_mm_s==45.125 && info.outer_mm_s==s.d.job.outer_speed
+        assert move_fixture(mut s,"undo")?
+        assert model_archive(s.d.board,s.d.plan,s.d.job)?==control
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==15
+        let d=decode_checkpoint(encode_checkpoint(copy)?)?
+        history(mut d,false)?
+        assert input_identity(d)==hash && d.board.items[0].height_ranges[0].speeds.inner==45125
+        copy.header.version=14
+        let invalid_checkpoint:Option<Desk>=try decode_checkpoint(encode_checkpoint(copy)?)
+        assert invalid_checkpoint.is_none()
+        assert set_modifier(mut d,"1:4-8:walls=3")?
+        assert model_archive(d.board,d.plan,d.job)?==control
+    }
+}
+
+test "height speeds target selected deposits and retain checked review across navigation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--add",path.clone(),"--orientation","z",
+            "--plate","supertack","--cooling-seconds","0","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert move_fixture(mut s,"height-range","4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40")?
+        assert !show_range_speed(mut s.d,"1,outer")
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let before=live_summary(s)
+        assert before.checked_export_available && range_target_varies(s.d,"outer")
+        assert !desktop_action(mut s,LiveAction{action:"range-speed",value:"1,outer",revision:s.revision+1},true)?
+        assert !desktop_action(mut s,LiveAction{action:"range-speed",value:"2,outer",revision:s.revision},true)?
+        let roles=["outer","inner","sparse"]
+        let keys=["outer-speed","inner-speed","speed-limit"]
+        let speeds=[20.5f64,30.0,40.0]
+        for k in 0..roles.len() {
+            assert desktop_action(mut s,LiveAction{action:"range-speed",value:"1,${roles[k]}",revision:s.revision},true)?
+            let .Some(info)=selected_speed_detail(s.d) else {assert false;return}
+            assert info.layer==21 && info.range_number==1 && info.part==1 && info.setting=="height-range"
+            assert info.target_mm_s==speeds[k] && info.command_mm_s==speeds[k] && info.planned_mm_s==speeds[k]
+            assert info.global_mm_s==process_number_value(s.d.job,keys[k]) && info.global_mm_s!=speeds[k]
+            let field=effective_test_field(effective_process(s),keys[k])
+            assert field.source=="height-range" && field.range_value==field.value && field.value!=field.global_value
+            assert desktop_action(mut s,LiveAction{action:"speed-setting",revision:s.revision},true)?
+            assert s.page==2 && s.d.active==0 && !document_draft(s)
+            let now=live_summary(s)
+            assert now.checked_export_available && now.program_sha256==before.program_sha256 && now.undo==before.undo
+        }
+        assert find_live("range-speed").contains("sparse")
+        for i in [19u64,20,39,40] {
+            s.d.current=i
+            for obj in s.d.layers[i].objects {
+                assert has_range_speeds(obj.range_speeds)==(obj.part==0 && i>=20 && i<40)
+            }
+        }
+        s.d.active=1
+        assert !show_range_speed(mut s.d,"1,outer")
+    }
+}
+
+test "height speeds honor first layer and flow cooling and leave support on its own target" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"height-range","0-4:outer-speed=12,inner-speed=300,sparse-speed=31")?
+        slice_for_review(mut s.d)?
+        let speeds=s.d.layers[1].objects[0].range_speeds
+        assert speeds.outer==12000 && speeds.inner==300000 && speeds.sparse==31000
+        assert !has_range_speeds(s.d.layers[0].objects[0].range_speeds)
+        let line=Stroke{kind:.Support,a:XY{x:0.0,y:0.0},b:XY{x:1.0,y:1.0}}
+        let ordinary=wall_rate(s.d.job,line,1,0.2,400,0.0)
+        let scoped=wall_rate(s.d.job,line,1,0.2,400,0.0,speeds)
+        assert ordinary.requested==scoped.requested && ordinary.nominal==scoped.nominal
+        assert show_range_speed(mut s.d,"1,inner")
+        let .Some(inner)=selected_speed_detail(s.d) else {assert false;return}
+        assert inner.target_mm_s==300.0 && inner.flow_mm_s>0.0 && inner.flow_mm_s<300.0
+        assert inner.planned_mm_s<=inner.flow_mm_s+0.001 && inner.range_number==1
+        assert show_range_speed(mut s.d,"1,outer")
+        let .Some(outer)=selected_speed_detail(s.d) else {assert false;return}
+        assert outer.layer==2 && outer.target_mm_s==12.0 && outer.planned_mm_s<=12.0
+        assert show_range_speed(mut s.d,"1,sparse") && s.d.current>=3
+        let n=s.d.cursor.number
+        assert !show_range_speed(mut s.d,"1,bogus") && s.d.cursor.number==n
+    }
+}
+
+test "height speeds edit and reset in compact Objects without touching the global targets" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=repeat_fixture("examples/Post.obj")?
+        s.page=2
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(1025,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        window_command(mut s,LiveAction{action:"edit-height"})
+        window_command(mut s,LiveAction{action:"plate-walls"})
+        window_command(mut s,LiveAction{action:"range-outer",value:"2.5"})
+        let (error,_)=modifier_feedback(s.d,s.draft)
+        assert error.contains("200") && s.d.undo.is_empty()
+        window_command(mut s,LiveAction{action:"range-outer",value:"20.5"})
+        window_command(mut s,LiveAction{action:"range-inner",value:"30"})
+        window_command(mut s,LiveAction{action:"range-sparse",value:"40"})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let editor=workspace_root().child("work").child("height-editor")
+        for role in ["outer","inner","sparse"] {
+            let .Some(field)=scene.rect_of(editor.child("range-$role").child(role)) else {assert false;return}
+            assert field.y>0.0 && field.y+field.h<720.0 && field.x+field.w<=366.0
+        }
+        let .Some(apply)=scene.rect_of(editor.child("submit").child("-apply-process-")) else {assert false;return}
+        assert apply.y+apply.h<720.0
+        scene.input(mut s,.Down{x:apply.x+5.0,y:apply.y+5.0})
+        scene.input(mut s,.Up{x:apply.x+5.0,y:apply.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="apply-process"
+        let commit=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,commit)
+        assert s.d.undo.len()==1 && !s.draft.pending && height_info(s.d,0)[0].outer_mm_s==20.5
+        window_command(mut s,LiveAction{action:"edit-height",value:"1"})
+        assert s.draft.sparse_rate=="40" && s.draft.walls.is_empty() && s.draft.infill.is_empty()
+        window_command(mut s,LiveAction{action:"inherit-sparse"})
+        window_command(mut s,LiveAction{action:"apply-process"})
+        let info=height_info(s.d,0)[0]
+        assert !info.custom_sparse && info.sparse_mm_s==s.d.job.speed && info.custom_inner && info.custom_outer
+    }
+}
+
+test "height speeds keep global targets on the adjacent post and next layer under shared cooling" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--add",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        let next_limit=s.d.layers[41].cooling_feed
+        assert s.d.layers[40].cooling_feed==3433 && next_limit==3388
+        assert move_fixture(mut s,"height-range","4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40")?
+        slice_for_review(mut s.d)?
+        assert s.d.layers[40].cooling_feed==3450 && s.d.layers[41].cooling_feed==next_limit
+        for i in [20u64,39,40,41] {
+            s.d.current=i
+            let seen=0u64
+            let n=0u64
+            for obj in s.d.layers[i].objects {
+                for line in obj.lines {
+                    if line.dry {continue}
+                    n+=1
+                    if line.kind!=.Wall {continue}
+                    assert seek_deposit(mut s.d,n)
+                    let .Some(reading)=selected_speed_detail(s.d) else {assert false;return}
+                    if obj.part==0 && i<40 {
+                        assert reading.range_number==1 && reading.target_mm_s==20.5
+                    } else {
+                        assert reading.range_number==0 && reading.target_mm_s==s.d.job.outer_speed
+                        if i==40 {assert reading.cooling_mm_s==57.5}
+                    }
+                    seen+=1
+                }
+            }
+            assert seen==8
+        }
+    }
+}

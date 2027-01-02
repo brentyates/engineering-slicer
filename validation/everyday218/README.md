@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 386 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 387 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v134`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-nine fixture cases. With `--headless`, thirty-seven additional cases run for a total of 107.
+The runner reports one JSON record with corpus version `everyday218/v135`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus seventy fixture cases. With `--headless`, thirty-seven additional cases run for a total of 108.
 
 | Case | Pass condition |
 |---|---|
+| [Height range speeds](range_speeds.blood) | Case 108 checks both posts under two cooling settings and follows three speed overrides into Preview. |
 | [Support above a shelf](bottom_support.blood) | Case 107 reads both interface stacks and checks the bottom gap, live navigation and three undos. |
 | [Outer brims with support](brim_support.blood) | Case 106 checks three mixed plate archives, computes support clearance from deposited segments, and rechecks after a live edit and Undo. |
 | [First-layer footprint changes](trial_bed.blood) | Case 105 checks the ledge in both directions, counts first-layer support deposits in each archive, and switches between overlays with `--headless`. |
@@ -104,6 +105,33 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Check speed overrides on one post
+
+Run from the source root. Both instances of [Post.obj](../../examples/Post.obj) stand upright. The edit applies to the first.
+
+```sh
+app="$PWD/build/engineering-slicer"
+dir="$(mktemp -d)"
+steps='[{"action":"height-range","value":"4-8:outer-speed=20.5,inner-speed=30,sparse-speed=40"}]'
+set -- examples/Post.obj --add examples/Post.obj --machine x1c --orientation z \
+  --plate supertack --limit-flow true --limit-wipes true
+"$app" export "$@" --cooling-seconds 0 -o "$dir/base.3mf"
+"$app" export "$@" --cooling-seconds 0 --plate-actions "$steps" -o "$dir/band.3mf"
+"$app" export "$@" -o "$dir/global.3mf"
+"$app" export "$@" --plate-actions "$steps" -o "$dir/local.3mf"
+for name in base band global local
+do
+  "$app" check-project "$dir/$name.3mf" --plate supertack
+  "$app" estimate "$dir/$name.3mf" --plate supertack
+done
+```
+
+Read `cases[107].band_speeds`. The [reader](range_speeds.blood) follows modal F, object IDs and feature comments in the four checked programs. It compares XY and extrusion amount for all 18,092 deposits per program. With minimum layer time disabled, exactly 80 outer wall, 80 inner wall and 260 sparse infill feeds change on layers 21–40 of object 15. All 9,046 deposits on object 30 retain their feeds. The edited project must match the MCP export byte for byte.
+
+With default cooling, the slower post gives its neighbor more time. All 420 deposits on the other post within the band run faster. The wipe at the end of layer 40 changes the next cooling calculation. Layer 41 uses F3450 instead of F3433 on 42 deposits. From layer 42 onward both objects match the control. The [native tests](../../height_speeds_checks.blood) check the underlying targets on both sides of that boundary.
+
+In the headless scene, inspect `range-speed` on the first object using `1,outer`, `1,inner` and `1,sparse`. These select moves 5, 1 and 9 on layer 21. Each selected move must carry its local target and matching commanded speed. Undo recovers the original checked program.
 
 ## Check support above a shelf
 
@@ -1262,7 +1290,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 107 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 108 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
