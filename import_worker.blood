@@ -2,7 +2,7 @@ namespace engineering_slicer
 
 // Only basenames and progress go into the live job. Paths stay inside the app.
 struct ImportSource {
-    approved:Vec<ImportFacts>=[],ask_units:bool=false
+    approved:Vec<ImportFacts>=[],ask_units:bool=false,local:bool=false
     paths:Vec<str>=[],part:u64=0,base:u64=0,member:u64=0
 }
 
@@ -56,7 +56,8 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
     cache_input(mut s.d)
     s.slice_started=std.sys.Clock.now()
     s.mesh_fault=MeshFault{}
-    s.import_source=ImportSource{paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
+    s.import_source=ImportSource{local:!ai,ask_units:!ai && s.review_units && replacing_mesh(op) && !reload_op(op),
+        paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
     s.slice_job=SliceJob{id:s.slice_job.id+1,kind:op.clone(),value:leaf_name(paths[0]),phase:"queued",stage:"Preparing",
         target:live_target(s),input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,file_index:1,file_count:paths.len()}
     if studio_all_op(op) {s.slice_job.plate_count=s.d.choice.index.plates}
@@ -125,16 +126,39 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
         import_step(progress,cancel,1)?
         let bytes=std.sys.Fs.read(path)?
         import_step(progress,cancel,2)?
-        let candidate=decode_model_control(std.text.lower(path),bytes,signal)?
-        import_step(progress,cancel,3)?
-        if !matching_source(d.board.assets[0],candidate,signal)? {fail std.Malformed{at:0}}
         let hash=hex_digest(std.crypto.sha256(bytes))
+        let info=ImportFacts{name:leaf_name(path),sha256:hash.clone()}
+        if !batch.approved.is_empty() {
+            let prior=batch.approved[0]
+            if prior.name!=info.name || prior.sha256!=hash {
+                fault.message="The file changed after review. Choose the original again."
+                fail std.Malformed{at:0}
+            }
+            info.units=prior.units.clone()
+        }
+        let candidate=read_unit_mesh(bytes,signal,mut info)?
+        import_step(progress,cancel,3)?
+        let original=d.board.assets[0]
+        if !matching_source(original,candidate,signal)? {
+            if !batch.approved.is_empty() {fail std.Malformed{at:0}}
+            let unit=matching_unit(original,info,bytes,signal)?
+            if unit.is_empty() {fail std.Malformed{at:0}}
+            info.units=move unit
+            batch.pending=true
+        }
+        batch.rows.push(move info)
         import_step(progress,cancel,4)?
         return move hash
     }
     let digest=""
     let state=snapshot(d)
-    let audit=reviewable_import(op)
+    let revision=replacing_mesh(op) && !reload_op(op)
+    let audit=reviewable_import(op) || revision
+    let previous=if revision {d.board.assets[d.board.items[d.active].source].disk.units.clone()} else {"mm"}
+    if revision {
+        batch.ask=batch.ask || previous!="mm"
+        batch.check_small=source.local
+    }
     for i in 0..source.paths.len() {
         let path=source.paths[i]
         import_step(progress,cancel,i*4+1)?
@@ -168,7 +192,10 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
             let hash=if disk.path.is_empty() {hex_digest(std.crypto.sha256(bytes))} else {disk.sha256.clone()}
             decoded=reviewed_mesh(mut batch,name,hash,bytes,signal,mut fault)?
             if !disk.path.is_empty() {disk.units=batch.rows[i].units.clone()}
-            if batch.pending {continue}
+            if batch.pending {
+                if revision {batch.rows[i].units=previous.clone()}
+                continue
+            }
         } else if reload_op(op) {
             disk.units=d.board.assets[d.board.items[d.active].source].disk.units.clone()
             let info=ImportFacts{name:name.clone(),sha256:disk.sha256.clone(),units:disk.units.clone()}
@@ -293,7 +320,8 @@ fn install_import(mut s:Workbench,move result:Desk,digest:str) {
     import_progress(mut s,end)
     if op=="relink" {
         let id=s.d.board.items[s.d.active].source
-        s.d.board.assets[id].disk=MeshDisk{path:move source,sha256:digest.clone()}
+        let info=s.slice_job.files[0]
+        s.d.board.assets[id].disk=MeshDisk{path:move source,sha256:digest.clone(),units:info.units.clone(),receipt:.Some(info.clone())}
         finish_slice(mut s,"completed","Source linked for this session. Geometry unchanged.")
         return
     }

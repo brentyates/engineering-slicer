@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+test "mesh units revision relinks exact converted geometry after reopening without changing history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-relink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let path="$dir/Part.obj"
+        let project="$dir/Part.3mf"
+        for unit in ["cm","in","m"] {
+            let span=if unit=="m" {"0.02"} else {"1"}
+            std.sys.Fs.write_atomic(path,unit_block(span))?
+            let s=blank_test_plate()?
+            assert queue_import(mut s,[path.clone()],"open",false) && !finish_test_trial(mut s)
+            choose_import(mut s,"import-unit",unit)
+            choose_import(mut s,"import-apply")
+            assert finish_test_trial(mut s)
+            save_window_file(mut s,"save",project)?
+            assert queue_import(mut s,[project.clone()],"open",false) && finish_test_trial(mut s)
+            let before=live_summary(s)
+            assert !before.reload.available
+            for step in 0..4 {
+                std.sys.Fs.write_atomic(path,unit_block(span))?
+                assert queue_import(mut s,[path.clone()],"relink",false) && !finish_test_trial(mut s)
+                assert s.confirm=="import-units" && s.slice_job.files[0].units==unit
+                assert !reload_info(s.d).available && !s.dirty
+                if step==0 {choose_import(mut s,"units-cancel");continue}
+                if step==1 {choose_import(mut s,"import-unit","mm")}
+                if step==2 {std.sys.Fs.write_atomic(path,"${unit_block(span)}# changed\n")?}
+                choose_import(mut s,"import-apply")
+                assert finish_test_trial(mut s)==(step==3)
+                assert reload_info(s.d).available==(step==3)
+            }
+            let after=live_summary(s)
+            assert after.reload.units==unit && after.reload.receipt.is_some()
+            assert after.input_sha256==before.input_sha256 && after.target==before.target && after.undo==0 && !s.dirty
+            assert !live_state(s).contains(dir)
+            std.sys.Fs.write_atomic(path,unit_block(if unit=="m" {"0.04"} else {"2"}))?
+            let request=test_reload_request(s)
+            assert desktop_action(mut s,request,true)? && finish_test_trial(mut s)
+            assert s.replacement.pending && s.replacement.units==unit
+            assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+            assert reload_info(s.d).units==unit && live_summary(s).input_sha256!=before.input_sha256
+            assert move_fixture(mut s,"undo")? && live_summary(s).input_sha256==before.input_sha256
+        }
+    }
+}
+
+test "mesh units revision preserves linked copies until local approval and across undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-replace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Pair.obj")
+        std.sys.Fs.write_atomic(path,unit_block("1"))?
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        assert queue_import(mut s,[path.clone()],"preview-replace-source",false) && !finish_test_trial(mut s)
+        assert s.confirm=="import-units" && !s.replacement.pending
+        choose_import(mut s,"import-unit","cm")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && s.replacement.pending && s.replacement.units=="cm"
+        assert s.replacement.diff.copies==2 && input_identity(s.d)==before
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        let after=input_identity(s.d)
+        assert after!=before && reload_info(s.d).copies==2 && reload_info(s.d).units=="cm"
+        assert s.d.board.assets[s.d.board.items[0].source].hi.x==10.0
+        std.sys.Fs.write_atomic(path,unit_block("12"))?
+        assert queue_import(mut s,[path.clone()],"replace",true) && !finish_test_trial(mut s)
+        assert s.confirm=="import-units" && s.slice_job.files[0].units=="cm"
+        choose_import(mut s,"import-unit","mm")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && reload_info(s.d).copies==1 && reload_info(s.d).units=="mm"
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==after && reload_info(s.d).units=="cm"
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        window_command(mut s,LiveAction{action:"review-units"})
+        assert s.review_units && queue_import(mut s,[path.clone()],"replace-source",false)
+        assert !finish_test_trial(mut s) && s.confirm=="import-units"
+        choose_import(mut s,"units-cancel")
+        assert input_identity(s.d)==before
+    }
+}
+
+test "mesh units explicit startup keeps the source receipts and rejects ambiguous scales" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"Part.obj")
+        let other=std.path.join(tmp.path(),"Other.obj")
+        std.sys.Fs.write_atomic(path,unit_block("1"))?
+        std.sys.Fs.write_atomic(other,unit_block("0.02"))?
+        let o=arguments(["studio",path.clone(),"--model-units=in","--add",other.clone(),"--add-units",r#"["m"]"#])?
+        let d=workspace_for(path,o)?
+        assert d.board.assets.len()==2 && d.board.assets[1].hi.x==20.0
+        assert (d.board.assets[0].hi.x-25.4).abs()<0.00001
+        for i in 0..2 {
+            let disk=d.board.assets[i].disk
+            let .Some(info)=disk.receipt else {assert false;return}
+            assert info.sha256==disk.sha256 && info.sha256.len()==64 && info.units==disk.units
+        }
+        for value in ["[]",r#"["m","cm"]"#,r#"["embedded"]"#,r#"[""]"#,r#"["ft"]"#] {
+            let bad=arguments(["plan",path.clone(),"--add",other.clone(),"--add-units",value.clone()])?
+            let rejected1:Option<Board>=try open_board(path,bad,"")
+            assert rejected1.is_none()
+        }
+        let rejected2:Option<Options>=try arguments(["plan",path.clone(),"--model-units=in","--model_units","m"])
+        assert rejected2.is_none()
+        let rejected3:Option<Options>=try arguments(["compare",path.clone(),"--model-units=in"])
+        assert rejected3.is_none()
+        let rejected4:Option<Options>=try arguments(["plan",path.clone(),"--add-units=[]"])
+        assert rejected4.is_none()
+        let rejected5:Option<Board>=try open_board("Project.3mf",o,"")
+        assert rejected5.is_none()
+    }
+}
+
+test "mesh units workspace converts independent tabs and leaves embedded settings intact" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-tabs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.sys.Fs.resolve(tmp.path())?
+        let path="$root/Part.obj"
+        std.sys.Fs.write_atomic(path,unit_block("1"))?
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--model-units","cm","--walls","5"])?)?
+        std.sys.Fs.write_atomic("$root/Saved.3mf",model_archive(d.board,d.plan,d.job)?)?
+        let o=arguments(["assemble-workspace","Part.obj","--model-units","in","--add","Part.obj","--add","Saved.3mf",
+            "--add-units",r#"["cm","embedded"]"#,"-o","All.esplates"])?
+        let report=assemble_workspace(o,root)?
+        assert report.saved && report.plates.len()==3 && report.plates[0].source_sha256==report.plates[1].source_sha256
+        assert report.plates[0].input_sha256!=report.plates[1].input_sha256
+        let (data,_)=open_plates_file("$root/All.esplates")?
+        assert (data.desks[0].board.assets[0].hi.x-25.4).abs()<0.00001
+        assert data.desks[1].board.assets[0].hi.x==10.0 && data.desks[2].board.assets[0].hi.x==10.0
+        assert data.desks[2].job.walls==5 && !reload_info(data.desks[0]).available
+    }
+}

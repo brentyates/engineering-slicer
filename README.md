@@ -59,7 +59,20 @@ In the running window, ordinary **Open**, **Add** and new plate imports bring up
 * The worker verifies each file against its reviewed bytes before applying changes. If an input changes or a plate cannot be arranged, the current project stays intact.
 * In **Prepare → Objects**, select an editable source-linked mesh and choose **Import details** near **Reload from disk**. Compare imported and placed sizes, orientation, scale, center, plate and filament. Reload uses the same conversion for a revised file. Saved projects retain the millimeter geometry. The source link and report last only for the current session.
 
-Direct startup paths, CLI mesh inputs, Replace and Relink still assume millimeters. Convert the CAD export to millimeters before using those paths. The mesh must be readable at its initial scale. The report covers recognized attributes and does not validate every STL or OBJ extension.
+### Revise a part exported in other units
+
+In **Prepare → Objects**, choose **Review mesh…** for one part or **Review all** for its linked copies. **Revision units · Auto** prompts for a small file chosen locally, detected attribute loss or a source previously linked in inches, centimeters or meters. It starts with the prior unit. Click the control to switch to **Always ask** before selecting a larger unitless mesh. Review the converted dimensions, then choose **Compare mesh** to see the changes. **Replace mesh…** goes straight from unit approval to replacement for unpainted parts. Use **Reload from disk** when the original file changed in the same units.
+
+After reopening a saved project, use **Relink source…** with the original CAD export. When the millimeter interpretation differs, the app can suggest another unit if every ordered triangle matches after conversion. **Verify and link** checks the file again. A changed file or a wrong choice leaves the existing link and project intact. For a design change use **Review mesh…** instead. Interactive review needs a readable initial mesh. The report covers recognized attributes and does not validate every STL or OBJ extension.
+
+### Set source units in scripts
+
+```sh
+engineering-slicer export Block.obj --model-units cm --add Insert.stl \
+  --add-units '["in"]' --machine x1c --plate supertack -o Assembly.3mf
+```
+
+Use `--model-units` with `studio` startup, `plan`, `estimate`, `export`, `slice`, `package`, `benchmark`, `prepare-project` and `assemble-workspace`. Supply `mm`, `in`, `cm` or `m` for STL and OBJ. The default is millimeters. Omit it for a primary 3MF. For commands that accept `--add`, `--add-units` takes one JSON array in input order, with `embedded` for each added 3MF. Offline MCP uses `model_units` and a JSON array named `add_units`. Keep reference comparisons and primary opposed-face cleanup separate from explicit conversion. These options set geometry before placement. A saved project already contains millimeter geometry.
 
 ## Open recent files and paste from Finder
 

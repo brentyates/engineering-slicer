@@ -1863,3 +1863,20 @@ Run nine packaging iterations per batch in 344, 345, 345, 344 order. All program
 |---|---:|---:|---:|---:|
 | Mixed | 32.48 | 32.58 | 32.92 | 33.25 |
 | Pair | 142.84 | 142.93 | 143.57 | 143.41 |
+
+## Build 346 CAD revisions and scripted source units
+
+A source link belongs to an in-memory mesh. Saved geometry uses millimeters. [Relink](mesh_relink.blood) now uses the largest extent to skip implausible conversions after a millimeter mismatch. Even a plausible conversion must match every ordered triangle, including fine faces. The approval pass checks the digest and geometry again. Relink leaves history alone. Replacement can change one object or all instances of an asset and stays undoable. Repeated decoding on a converted relink costs extra time and memory. Large converted relinks have no separate performance measurement yet.
+
+Run the Build 345 mesh units filter again. All 12 checks passed, including [four new cases](revision_units_checks.blood) covering wrong units, a changed file, cancellation, approval, subsequent Reload, linked revisions, desktop startup options and a workspace with mixed sources. During development Blood refused a test that tried to infer one error type for a call with multiple failures. Explicit optional results fixed the test. The workflow compiler also caught a moved output path before the acceptance run.
+
+[Case 97](validation/everyday218/units.blood) changed a 20 × 20 × 50 mm block into a 2 × 2 × 5 cm source and kept a 12 × 12 × 10 mm insert. CLI and MCP export matched the original project byte for byte. Four invalid arrays produced no output files. The checked archive replayed 250 layers and 9,519 moves. Case time including child processes was 193.3 ms on the development build and 245.6 ms on the signed app during concurrent validation.
+
+With the same compiler and profiles, all 1,854 uncached Blood tests passed in 136.6 s. The 100-replacement check took 17,841 ms with 3,999,380 retained faces. Both headless runs passed 97/97 and matched prior program and archive hash fields across cases 1–96. CLI alone passed 60 and skipped 37. Missing profiles made all 97 unavailable. The damaged rail failed seven cases without archive hashes. All 25 validator tests and 31 kit checks passed. The 42 saved-project reports matched Build 345 apart from elapsed time, including one held project and six stock warnings.
+
+Repeat the packaging test in 345, 346, 346, 345 order with nine runs per batch. All 72 programs and archives matched their warmup. Median times differed by less than 0.04 ms. This measures packaging of saved projects. It does not measure source conversion. All testing used offline tools or isolated headless hosts. Native file dialogs and physical prints remain untested.
+
+| Plate | 345 median ms | 346 median ms | 345 p95 ms | 346 p95 ms |
+|---|---:|---:|---:|---:|
+| Mixed | 32.57 | 32.61 | 33.92 | 32.83 |
+| Pair | 143.32 | 143.28 | 146.57 | 144.29 |
