@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v84`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
+The runner reports one JSON record with corpus version `everyday218/v85`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
 
 | Case | Pass condition |
 |---|---|
@@ -484,6 +484,8 @@ Expect `missing_planes` to remain zero because the two piers set the overall bou
 The [contact checks](contacts.blood) compare the CLI, headless MCP `check_project` and live `inspect`. Both projects must retain their Build 246 program digests under the pinned machine templates. Each entry in `outline.contacts` must have complete measurements at 0.04 mm row spacing and a map available. The source area must equal the covered area plus the missing area. The planned model footprint must equal the covered area plus the excess area. Brim, skirt and support deposits do not count toward this geometric estimate.
 
 Each patch's covered and excess areas must add up to its footprint. Summing them must reproduce the object totals on these fixtures. Check the cutter gap against distances from the nearest box corner and the sampled point. Live `contact-patch` must select the same ranked row as the CLI report. A stale request or a rank beyond the end must preserve focus and revision. Switching back to a part or a layer clears the focused row.
+
+The [bed paths checks](bed_paths.blood) use the skirted rail and supported ledge. The rail has 296 model, 304 brim and four skirt deposits in the first layer. Both ledge interface variants retain 22 support strokes. Check each role against the archived feed ranges. On these disjoint footprints the extra area must equal the brim or support area alone. Verify the cutter gap from the nearest plate point after subtracting 2 mm from Y. The live cases isolate each available role and reject stale and unavailable requests without changing focus or the checked program.
 
 On the tapered feet, the source area is 2 × (6 + 0.2) × 8 = 99.20 mm². The two broad piers must remain disconnected at layer one. At least 3.20 mm² must be missing. First-layer compensation can increase that difference. The smallest patch marker must land inside one of the two piers. On the turned assembly, all three footprints have 240 mm² of source area. Each must have exactly one patch and the marker must fall inside the corresponding transformed part.
 

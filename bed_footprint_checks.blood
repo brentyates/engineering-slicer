@@ -1,0 +1,160 @@
+namespace engineering_slicer
+
+test "bed footprints union repeated and overlapping roles while excluding dry moves and skirt" {
+    provide {std.sys.Host} {
+        let job=studio_geometry_job("bed.obj")?
+        job.first_width=0.5
+        let a=XY{x:40.0,y:48.02}
+        let b=XY{x:50.0,y:48.02}
+        let c=XY{x:55.0,y:48.02}
+        let d=XY{x:45.0,y:48.02}
+        let layer=Layer{part:0,lines:[
+            Stroke{a,b,kind:.Wall},Stroke{a:b,b:a,kind:.Wall},
+            Stroke{a:d,b:c,kind:.Brim},Stroke{a:c,b:d,kind:.Brim},
+            Stroke{a,b:c,kind:.Support},Stroke{a,b:XY{x:78.0,y:48.02},kind:.Skirt},
+            Stroke{a,b:XY{x:5.0,y:10.0},kind:.Support,dry:true},Stroke{a,b:a,kind:.Brim}
+        ],arcs:[],angle:0.0,lost:false}
+        let model=sweep_rows([],layer,job,1)
+        let .Some(r)=measure_bed_footprints(model,layer,job,1) else {assert false;return}
+        assert r.roles.len()==4 && r.roles[0].strokes==2 && r.roles[1].strokes==2 && r.roles[2].strokes==1
+        assert r.roles[3].strokes==1 && r.roles[3].area_mm2>r.combined_mm2
+        assert (r.roles[0].area_mm2-r.roles[1].area_mm2).abs()<1e-8
+        assert (r.combined_mm2-r.roles[2].area_mm2).abs()<1e-8
+        // 13 sampled strips, 5 extra mm along each one. Round ends cancel.
+        assert (r.added_mm2-5.0*13.0*CONTACT_PITCH).abs()<1e-8
+        assert measure_bed_footprints(model,layer,job,1,20).is_none()
+        assert measure_bed_footprints(model,layer,job,1,50).is_none()
+        layer.lines[4].arc=1
+        assert measure_bed_footprints(model,layer,job,1).is_none()
+        assert measure_contact_rows(model,1).report.complete
+    }
+}
+
+test "bed footprints convert cutter and edge distances to the X1C frame and keep the nearest plate point" {
+    let rows=SweepRows{complete:true,rows:Vec.filled<SweepRow>(CONTACT_ROWS,SweepRow{})}
+    rows.rows[850].model.push(XY{x:21.0,y:22.0})
+    rows.rows[900].model.push(XY{x:10.0,y:16.0})
+    let .Some(p)=footprint_summary(rows,1,2) else {assert false;return}
+    // (21,34) is (21,32) on the machine. The bounding box would say 4 mm.
+    assert (p.machine_cutter_gap_mm-5.0).abs()<1e-8
+    assert p.nearest_plate_mm.x==21.0 && p.nearest_plate_mm.y==34.0 && p.machine_edge_gap_mm==6.0
+    rows.rows[740].model.push(XY{x:17.0,y:18.0})
+    rows.rows[543].model.push(XY{x:249.0,y:250.75})
+    let .Some(q)=footprint_summary(rows,3,4) else {assert false;return}
+    assert q.machine_cutter_gap_mm==0.0 && q.machine_edge_gap_mm== -0.75
+    assert q.nearest_plate_mm.x==17.0 && (q.nearest_plate_mm.y-29.6).abs()<1e-8
+    rows.rows[541].model.push(XY{x:45.0,y:55.0})
+    rows.rows[6230].model.push(XY{x:50.0,y:59.0})
+    rows.rows[541].model[0].x=3.0
+    let .Some(t)=footprint_summary(rows,2,7) else {assert false;return}
+    assert t.machine_edge_gap_mm== -1.0
+}
+
+test "bed footprints sweep curved supports with the same radius as a model bead" {
+    provide {std.sys.Host} {
+        let job=studio_geometry_job("bed.obj")?
+        job.first_width=0.5
+        let a=XY{x:102.0,y:100.02}
+        let b=XY{x:98.0,y:100.02}
+        let layer=Layer{part:0,lines:[Stroke{a,b,kind:.Support,arc:1},Stroke{a,b,kind:.Wall,arc:1}],
+            arcs:[Bend{offset:XY{x: -2.0,y:0.0},sweep:std.f64.PI,radius:2.0,error_mm:0.0,segments:12}],angle:0.0,lost:false}
+        let rows=sweep_rows([],layer,job,1)
+        let .Some(r)=measure_bed_footprints(rows,layer,job,1) else {assert false;return}
+        assert r.roles.len()==2 && r.roles[1].role=="support"
+        assert (r.combined_mm2-std.f64.PI*1.0625).abs()<0.015
+        assert r.added_mm2<1e-9 && r.roles[1].bounds.ymax>102.2
+        assert r.roles[0].area_mm2==r.roles[1].area_mm2
+    }
+}
+
+test "bed footprints light preview fits and isolates rail roles and preserves the checked document" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--brim-type","outer_only","--brim-width","4","--skirts","1","--skirt-distance","19",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        contact_overview(mut s.d)
+        let .Some(all)=footprint_bounds(s.d.stats.outline.contacts[0],5) else {assert false;return}
+        let overview=camera_projection(s.d)
+        let left=screen_point(overview,all.xmin,all.ymin)
+        let right=screen_point(overview,all.xmax,all.ymax)
+        assert left.x>0.0 && left.y<1080.0 && right.x<1440.0 && right.y>0.0
+        let saved=s.d.spool.clone()
+        let depth=s.d.undo.len()
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1323,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("slicing-result").child("contact-report")
+            assert focus_coverage(mut s.d,1,false)
+            for k in [5u64,2,4,1,0] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if k==5 {root.child("paths-contact-role-1,all")}
+                    else if k==0 {root.child("map-mode").child("model-contact-map-1")}
+                    else {root.child("role-$k").child("fit-contact-role-1,${footprint_name(k)}")}
+                let .Some(first)=scene.rect_of(id) else {assert false;return}
+                for _ in 0..160u64 {
+                    if scene.rect_of(id) is .Some(visible) && visible.y+visible.h<height-55.0 {break}
+                    scene.input(mut s,.Wheel{x:first.x+4.0,y:height-170.0,dy:28.0})
+                    let _=scene.step(s,mut sh,ui.OutlineText{})
+                }
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=width-380.0 && button.x+button.w<=width && button.y>=60.0 && button.y+button.h<height-40.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert coverage_part(s.d)==1 && s.d.camera.contact_role==k
+                if k==0 {continue}
+                let .Some(b)=footprint_bounds(s.d.stats.outline.contacts[0],k) else {assert false;return}
+                let cam=camera_projection(s.d)
+                let lo=screen_point(cam,b.xmin,b.ymin)
+                let hi=screen_point(cam,b.xmax,b.ymax)
+                assert lo.x>0.0 && lo.y<1080.0 && hi.x<1440.0 && hi.y>0.0
+                let canvas=view_canvas(s.d,false)
+                let seen=[false,false,false,false,false]
+                for pixel in canvas.pixels {
+                    if pixel==0x60d5bf {seen[1]=true}
+                    if pixel==0xf0ac3f {seen[2]=true}
+                    if pixel==0x729afb {seen[3]=true}
+                    if pixel==0xd488eb {seen[4]=true}
+                }
+                for j in 1..5u64 {assert seen[j]==(j==k || (k==5 && j!=3))}
+            }
+        }
+        assert s.d.undo.len()==depth && std.bytes.eq(saved.view_of(),s.d.spool.view_of())
+    }
+}
+
+test "bed footprints live commands reject missing roles and stale edits without losing focus" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/ledge.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support"])?)?}
+        for value in ["1","0,skirt","1,brims","1,brim,model","1,","1,All","01,model"] {
+            assert parse_contact_role(value).is_none()
+        }
+        assert !focus_contact_role(mut s.d,"1,support")
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let a=parse_live_step(std.json.Value.parse(r#"{"action":"contact-role","value":"1,support"}"#)?,s.revision)?
+        assert desktop_action(mut s,a,true)?
+        let active=inspect_live(s,1)
+        assert !desktop_action(mut s,a,true)?
+        for value in ["1,brim","1,skirt","2,support"] {assert !focus_contact_role(mut s.d,value)}
+        assert s.d.camera.contact_role==3 && active==inspect_live(s,1)
+        assert focus_coverage(mut s.d,1,true)
+        assert s.d.camera.contact_role==0 && focused_patch(s.d).is_some()
+        assert focus_contact_role(mut s.d,"1,all")
+        assert focused_patch(s.d).is_none()
+        assert desktop_action(mut s,LiveAction{action:"layer",value:"2"},false)?
+        assert coverage_part(s.d)==0 && s.d.camera.contact_role==0
+    }
+}

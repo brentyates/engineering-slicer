@@ -448,11 +448,21 @@ Choose **Coverage** beside **First layer** to compare the first source section o
 
 Try [ContactComb.obj](examples/ContactComb.obj) upright with Z up. Its twelve feet are deliberately out of order. Choose **Smallest**, then go back once to jump to the largest. The crosshair marks a sampled point on the selected footprint. **Bounds** gives the width and depth of its box. **On source** and **Outside source** divide its contact area into the portions inside and outside the original first-layer section. The patch count excludes feet with no bead at all. Look under **missing** for those.
 
-**Cutter zone** gives the shortest estimated distance from this footprint to the 18 × 28 mm front-left corner reserved in Prepare. Zero means the footprint touches or enters the zone. This uses the nominal model bead strips. It excludes machine shifts, nozzle travel and adhesion paths. Use **Check project** for motion checks. Preview can browse the smallest 4,096 patches per part and shows a notice if there are more.
+**Prepare cutter** gives the shortest estimated distance from this footprint to the 18 × 28 mm front-left corner reserved in Prepare. Zero means the footprint touches or enters the zone. This uses the nominal model bead strips. It excludes machine shifts, nozzle travel and adhesion paths. Use **Check project** for motion checks. Preview can browse the smallest 4,096 patches per part and shows a notice if there are more.
 
 To [compare settings](validation/everyday218/README.md#measure-planned-first-layer-contact), check the plate, change **Quality → Elephant foot**, slice and check again. The comparison with the previous checked step includes the change in model contact summed over parts. On the two-foot example, removing 0.15 mm of compensation increases estimated contact by 8.36 mm² while leaving both missing feet. Undo, slice and check to restore the control. The 0.04 mm sample spacing can miss narrow features. Coverage is an estimate of the planned shape and does not certify adhesion.
 
 A **Missing first-layer island** warning means a positive contour’s bounding box misses every individual model bead box on that object. A long diagonal or arc can hide a gap because its box covers empty space. A missing edge distance measures something different and can be much larger than the island. Use **Check project** for a full review. The wall probe above checks outer walls only. Adhesion remains unverified.
+
+### Inspect brim, support and skirt
+
+In **Preview → Slicing Result → Coverage**, choose **Bed paths**. The map fits the selected object's layer-one paths. Teal shows model beads, amber shows brim, blue shows support and purple shows skirt. Choose a role to isolate it. **All paths** brings them back. **Coverage** returns to the model and source comparison. The part arrows switch objects and return to that comparison.
+
+**Combined** measures the union of model, brim and support footprints for this object. **Beyond model** is the extra footprint from brim and support. Both ignore the skirt. Each individual row measures its own footprint, so two rows can include the same area. Measurements describe the planned line widths on the bed. They cannot tell you how strongly a brim is attached or how easily support will come away.
+
+On an isolated role, the crosshair marks the point on the sampled strips nearest the X1C cutter zone. **Machine gaps** uses the exporter's 2 mm Y shift. **Cutter** measures the distance to the 18 × 28 mm machine corner. Zero includes overlap. **Edge** is the smallest signed margin to X 4–250 or Y 20–247 mm in machine coordinates. A negative margin means part of the planned bead footprint crosses the boundary. These estimates exclude travel, startup lines and command rounding. Use **Check project** to inspect the program.
+
+Try [the skirted rail](validation/everyday218/README.md#compare-first-layer-speeds) to compare model and brim, or [the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to isolate support. The normal outer brim setting requires a single convex outline without supports. A missing role means that object has no measured paths of that type. If the additional paths exceed the measurement budget, the role breakdown is unavailable and the model map stays separate.
 
 The [public example](validation/everyday218/README.md) builds a two-plate fixture. Omit the output option for an inspection without saving.
 

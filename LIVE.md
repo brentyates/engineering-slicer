@@ -272,6 +272,7 @@ A processed request does not imply that project checks passed.
 | reference-walls | Toggle the purple wall centerlines when overlay_available is true. |
 | wall-extent, wall-increase | Focus the farther wall endpoint on the layer with the largest span change, or jump to the greatest increase in isolated wall length. Both require a paired target and a passing placement check. |
 | contact-map | Show estimated coverage for one part using its one-based number from outline.contacts. |
+| contact-role | Fit one part’s first-layer paths using `part,all` or a measured role such as `2,brim` or `1,support`. |
 | contact-patch | Fit the smallest measured patch with `part` or a specific one with `part,rank`. |
 | first-island | Focus a numbered missing first-layer contour and switch to layer one in Preview. |
 | outline-point | Use a one-based outline.locations number to focus that part, layer and XY location when known. |
@@ -380,6 +381,10 @@ After a wall comparison, inspect `wall_reference.extent_layer` and `extent_refer
 ### Estimate first-layer coverage
 
 After slicing a standard single-spool X1C plate, read `outline.contacts` in live inspection or in the CLI and headless MCP project check. A complete row reports `source_mm2`, `model_mm2`, their intersection `covered_mm2`, and the two differences `missing_mm2` and `excess_mm2`. Divide the intersection by a positive source area for coverage. `patches` counts connected model deposits in the sampled footprint. The smallest has an area, a point on a sampled interval and bounds in plate coordinates. Patches belong to individual objects. No partial scan contributes a total.
+
+For the [bed paths](README.md#inspect-brim-support-and-skirt) view, read `outline.contacts[].bed_paths`. Use the row's part number, including when earlier objects have been excluded. Each entry in `roles` reports `role`, `strokes`, `area_mm2`, plate `bounds`, `nearest_plate_mm`, `machine_cutter_gap_mm` and signed `machine_edge_gap_mm`. The two gaps use the X1C Y shift. A zero cutter distance includes overlap. The point is the closest sampled strip corner in plate coordinates. Per-part `combined_mm2` measures model, brim and support together, counting overlap once. `added_mm2` subtracts the model. Both exclude skirt. A null `bed_paths` means there is no measured breakdown. The original model summary can remain complete.
+
+Send `contact-role` with `"1,all"` to fit all these paths on part 1, then inspect again and use `"1,skirt"` if the skirt row exists. Check `contact_part` and `contact_role` in live inspection. Absent roles and stale commands leave the view unchanged. Use `contact-map` to restore the model comparison. Outside the bed paths view `contact_role` is empty.
 
 Read `patch_details` for the first eight footprints in order of increasing area. Exact ties follow the first sampled row and then X. Each has a one-based `rank`, an `at` point on a model interval, `bounds`, `area_mm2`, `covered_mm2`, `excess_mm2` and `cutter_gap_mm`. The gap uses sampled strips and the 18 × 28 mm Prepare exclusion, without nozzle offsets or adhesion paths. A zero gap includes contact and overlap. Full totals include all patches even when the compact list ends.
 

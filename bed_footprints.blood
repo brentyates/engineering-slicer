@@ -1,0 +1,100 @@
+namespace engineering_slicer
+
+// Per-object footprints on the first planned layer. The skirt is shown
+// separately and never contributes to the model + brim + support union.
+@derive(std.Json)
+struct BedFootprints {
+    combined_mm2:f64=0.0, added_mm2:f64=0.0
+    roles:Vec<BedFootprint>=[]
+}
+
+@derive(std.Json)
+struct BedFootprint {
+    role:str, strokes:u64, area_mm2:f64=0.0, bounds:TowerBox=TowerBox{}
+    machine_cutter_gap_mm:f64=0.0, nearest_plate_mm:XY=XY{x:0.0,y:0.0}
+    machine_edge_gap_mm:f64=0.0
+}
+
+fn footprint_kind(k:Kind) -> u64 {
+    match k {.Brim=>2, .Support=>3, .Skirt=>4, _=>1}
+}
+
+fn footprint_name(role:u64) -> str {
+    match role {1=>"model",2=>"brim",3=>"support",4=>"skirt",5=>"all",_=>""}
+}
+
+// The emitted X1C coordinates use Y - 2 mm. Convert the nozzle limits
+// back to plate coordinates before comparing with each sampled strip.
+// This is a nominal footprint estimate, independent of the motion audit.
+fn footprint_summary(rows:SweepRows,role:u64,count:u64) -> Option<BedFootprint> {
+    let r=BedFootprint{role:footprint_name(role),strokes:count}
+    let least=1e9f64
+    for i in 0..rows.rows.len() {
+        if rows.rows[i].model.is_empty() {continue}
+        let y=i.to_f64()*CONTACT_PITCH
+        let dy=(y-30.0).max(0.0)
+        for span in rows.rows[i].model {
+            r.area_mm2+=(span.y-span.x)*CONTACT_PITCH
+            tower_include(mut r.bounds,XY{x:span.x,y},0.0)
+            tower_include(mut r.bounds,XY{x:span.y,y:y+CONTACT_PITCH},0.0)
+            let dx=(span.x-18.0).max(0.0)
+            let gap=dx*dx+dy*dy
+            if gap<least {
+                least=gap
+                r.nearest_plate_mm=XY{x:span.x,y}
+            }
+        }
+    }
+    if r.area_mm2<=0.0 {return .None}
+    r.machine_cutter_gap_mm=least.sqrt()
+    let b=r.bounds
+    r.machine_edge_gap_mm=(b.xmin-4.0).min(250.0-b.xmax).min(b.ymin-22.0).min(249.0-b.ymax)
+    .Some(move r)
+}
+
+fn measure_bed_footprints(model:SweepRows,obj:Layer,job:Job,layers:u64,budget:u64=1500000) -> Option<BedFootprints> {
+    if !model.complete || model.rows.len()!=CONTACT_ROWS || layers==0 || job.machine!="x1c" {return .None}
+    let counts=[0u64,0,0,0,0]
+    for line in obj.lines {
+        if line.dry || (line.arc==0 && line.a.x==line.b.x && line.a.y==line.b.y) {continue}
+        counts[footprint_kind(line.kind)]+=1
+    }
+    let r=BedFootprints{}
+    let original=0.0f64
+    if counts[1]>0 {
+        let .Some(p)=footprint_summary(model,1,counts[1]) else {return .None}
+        original=p.area_mm2
+        r.roles.push(move p)
+    }
+    let left=budget
+    let merged=Vec.new<Vec<XY>>()
+    for role in 2..5u64 {
+        if counts[role]==0 {continue}
+        // A separate shared budget for auxiliaries leaves the original
+        // coverage map intact if a dense support or arc cannot be swept.
+        let sweep=SweepRows{rows:Vec.filled<SweepRow>(CONTACT_ROWS,SweepRow{})}
+        for line in obj.lines {
+            if line.dry || footprint_kind(line.kind)!=role {continue}
+            if !sweep_contact_stroke(mut sweep,obj,line,job,layers,mut left) {return .None}
+        }
+        for row in mut sweep.rows {sweep_union(mut row.model)}
+        let .Some(p)=footprint_summary(sweep,role,counts[role]) else {return .None}
+        r.roles.push(move p)
+        if role==4 {continue}
+        if merged.is_empty() {merged=Vec.filled<Vec<XY>>(CONTACT_ROWS,[])}
+        for i in 0..CONTACT_ROWS {
+            for span in sweep.rows[i].model {merged[i].push(span)}
+        }
+    }
+    if r.roles.is_empty() {return .None}
+    if merged.is_empty() {r.combined_mm2=original}
+    else {
+        for i in 0..CONTACT_ROWS {
+            for span in model.rows[i].model {merged[i].push(span)}
+            sweep_union(mut merged[i])
+            for p in merged[i] {r.combined_mm2+=(p.y-p.x)*CONTACT_PITCH}
+        }
+        r.added_mm2=(r.combined_mm2-original).max(0.0)
+    }
+    .Some(move r)
+}
