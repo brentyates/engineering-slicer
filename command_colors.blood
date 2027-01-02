@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+fn command_colors(mode:str) -> bool {mode=="gcode-speed" || mode=="gcode-acceleration"}
+
+fn command_trace_ready(d:Desk) -> bool {
+    if !trace_ready(d) || d.stats.x1c_motion.checked_layers!=d.layers.len() {return false}
+    // The planner has a startup acceleration even without a model M204.
+    // Refuse to present that default as an observed command.
+    let audit=d.stats.x1c_motion.acceleration
+    if audit.missing!=0 || audit.deposits!=d.stats.strokes {return false}
+    for i in 0..d.planes.len() {
+        let p=d.planes[i]
+        if p.print_feed.len()!=d.layers[i].deposits || p.counts.deposits!=p.print_feed.len() ||
+            p.print_acceleration.len()!=p.print_feed.len() {return false}
+    }
+    true
+}
+
+// Keep a single plate-wide scale across Z, object filters and the move
+// scrubber. Include travel and lifts in the range only when requested.
+fn command_scale(d:Desk,mode:str) -> PreviewScale {
+    let peak=0.0f64
+    if !command_trace_ready(d) {return PreviewScale{}}
+    for p in d.planes {
+        if mode=="gcode-speed" {
+            peak=peak.max(p.peak_feed.to_f64()/60.0)
+            if d.show_travel {peak=peak.max(p.travel_feed.to_f64()/60.0)}
+        } else {
+            peak=peak.max(p.peak_accel.to_f64())
+            if d.show_travel {peak=peak.max(p.travel_accel.to_f64())}
+        }
+    }
+    PreviewScale{high:peak}
+}
+
+fn traced_speed(d:Desk) -> f64 {
+    if !command_trace_ready(d) {return 0.0}
+    let p=d.planes[d.current]
+    if d.cursor.event!=0 {
+        if d.cursor.event>p.events.len() {return 0.0}
+        let e=p.events[d.cursor.event-1]
+        if e.kind==1 || e.kind==5 {return e.feed.to_f64()/60.0}
+        return 0.0
+    }
+    let n=d.cursor.number
+    if n==0 || n>p.print_feed.len() {return 0.0}
+    p.print_feed[n-1].to_f64()/60.0
+}
+
+fn command_ink(s:PreviewScale,value:f64) -> u32 {
+    if s.high<=0.0 || value<=0.0 {return 0x90999e}
+    scale_color(s,value)
+}
+
+fn deposit_command_ink(d:Desk,i:u64,n:u64,s:PreviewScale) -> u32 {
+    if s.high<=0.0 || i>=d.planes.len() || n==0 {return 0x90999e}
+    let p=d.planes[i]
+    if n>p.print_feed.len() || n>p.print_acceleration.len() {return 0x90999e}
+    let value=if d.shading=="gcode-speed" {p.print_feed[n-1].to_f64()/60.0} else {p.print_acceleration[n-1].to_f64()}
+    command_ink(s,value)
+}
+
+fn event_command_ink(mode:str,s:PreviewScale,e:ProgramEvent) -> u32 {
+    if !command_colors(mode) || (e.kind!=1 && e.kind!=5) {return event_ink(e.kind)}
+    command_ink(s,if mode=="gcode-speed" {e.feed.to_f64()/60.0} else {e.acceleration.to_f64()})
+}
+
+fn command_color_key(mut v:ui.View<WindowAction>,d:Desk) {
+    if !command_colors(d.shading) || coverage_part(d)>0 {return}
+    let speed=d.shading=="gcode-speed"
+    let scale=command_scale(d,d.shading)
+    if scale.high<=0.0 {caption(mut v,"trace-unavailable","No matching G-code trace",12.0,0x94500c);return}
+    let m=path_metrics(d)
+    let units=if speed {"mm/s"} else {"mm/s²"}
+    let peak=if speed {m.command_speed_move} else {m.command_acceleration_move}
+    let value=if speed {m.command_speed_max_mm_s} else {m.command_acceleration_max_mm_s2.to_f64()}
+    v.col("command-key",ui.Box{gap:4.0}) {mut v =>
+        heading(mut v,"title",if speed {"G-code feed   /   mm/s"} else {"M204 acceleration   /   mm/s²"})
+        scheme_scale(mut v,scale,false)
+        v.row("scope",ui.Box{align:.Center,gap:4.0}) {mut v =>
+            caption(mut v,"range",if d.show_travel {"Extrusions + travel"} else {"Extrusions only"},12.0,0x435750)
+            v.spacer("space",.Fill,.Hug)
+            action_button(mut v,"travel","Travel",d.show_travel)
+        }
+        if peak>0 {
+            caption(mut v,"layer","Layer ${d.current+1}   ·   ${m.deposits} extrusions",12.0,0x435750)
+            action_button(mut v,"peak-move","Print peak   ${mm3dp(value)} $units",false,d.shading)
+        } else {caption(mut v,"empty","No matching extrusions",12.0,0x94500c)}
+        if d.cursor.event!=0 || d.cursor.number!=0 {
+            let selected=if speed {traced_speed(d)} else {selected_acceleration(d).to_f64()}
+            let which=if d.cursor.event!=0 {"Event ${d.cursor.event}"} else {"Move ${d.cursor.number}"}
+            if selected>0.0 {
+                caption(mut v,"selected","$which   ·   ${mm3dp(selected)} $units",12.0,0x16633f)
+                if speed && m.selected_move!=0 {caption(mut v,"plan","Planned   ${mm3dp(m.selected.speed_mm_s)} mm/s",12.0,0x435750)}
+            } else {caption(mut v,"missing","$which   ·   No path value",12.0,0x435750)}
+        }
+        caption(mut v,"note","Commands only   ·   Gray if unknown",11.0,0x435750)
+    }
+}

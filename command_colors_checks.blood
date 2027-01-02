@@ -1,0 +1,201 @@
+namespace engineering_slicer
+
+test "command colors follow modal feed and separate print and travel acceleration through arcs and a lift" {
+    let code="G90\nM83\n; CHANGE_LAYER\nM204 P800 T2400\nG0 X10 Y20 Z.2 F9000\nG1 F1500.5\nG1 X15 E.1\nG2 I2 J0 E.2\n; CHANGE_LAYER\nG1 Z.4 F12000\nM204 S1400\nG1 X18 E.1 F3900\nG1 E-.8 F1800\n"
+    let schedule=predict_tools(code,false,false,true)
+    let first=schedule.planes[0]
+    assert first.print_feed.len()==2 && first.print_feed[0]==1500.5 && first.print_feed[1]==1500.5
+    assert first.peak_accel==800 && first.travel_accel==2400 && first.travel_feed==9000.0
+    let next=schedule.planes[1]
+    assert next.print_feed.len()==1 && next.print_feed[0]==3900.0 && next.peak_accel==1400
+    assert next.travel_accel==2400 && next.travel_feed==12000.0
+    let lift=next.events[0]
+    assert lift.kind==5 && lift.acceleration==2400
+    assert event_command_ink("gcode-speed",PreviewScale{high:200.0},lift)==0xff765d
+    assert event_command_ink("gcode-acceleration",PreviewScale{high:4800.0},lift)==0x56dbac
+    assert event_command_ink("gcode-speed",PreviewScale{high:200.0},next.events[1])==event_ink(2)
+    assert command_ink(PreviewScale{},30.0)==0x90999e
+    let plain=predict_tools(code,false,false)
+    assert plain.planes.is_empty() && schedule.total==plain.total && schedule.layer_seconds==plain.layer_seconds
+}
+
+test "command colors preserve original ordinals when filtering a second object with a dry segment" {
+    provide {std.sys.Host} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--copies","2"])?)?
+        d.preview=true
+        d.current=0
+        d.active=1
+        d.visibility=PathVisibility{object:true,support:false}
+        let a=XY{x:10.0,y:30.0}
+        let b=XY{x:30.0,y:30.0}
+        let c=XY{x:50.0,y:30.0}
+        let e=XY{x:70.0,y:30.0}
+        let left=Layer{part:0,lines:[Stroke{a,b,kind:.Wall}],arcs:[],angle:0.0,lost:false}
+        let right=Layer{part:1,lines:[Stroke{a:b,b:b,kind:.Wall,dry:true},Stroke{a:b,b:c,kind:.Support},
+            Stroke{a:c,b:e,kind:.Wall}],arcs:[],angle:0.0,lost:false}
+        d.layers=[PlateLayer{deposits:3,objects:[left,right]}]
+        d.stats.strokes=3
+        d.stats.x1c_motion.checked_layers=1
+        d.stats.x1c_motion.acceleration.deposits=3
+        d.stats.event_counts=EventCounts{deposits:3}
+        d.planes=[MotionPlane{counts:d.stats.event_counts,print_feed:[3000.0,4500.0,6000.0],
+            print_acceleration:[2000,1000,500],peak_feed:6000.0,peak_accel:2000,travel_feed:18000.0,travel_accel:7000}]
+        d.show_travel=false
+        let cam=Viewport{cx:0.0,cy:100.0,scale:1.0,s:0.0,c:1.0,st:1.0,ct:0.0,half:0.0}
+        for mode in ["gcode-speed","gcode-acceleration"] {
+            d.shading=mode.clone()
+            let s=command_scale(d,mode)
+            assert s.high==(if mode=="gcode-speed" {100.0f64} else {2000.0})
+            let image=new_canvas(101,101)
+            let ordinal=0u64
+            for k in 0..2u64 {view_layer(mut image,k,d.layers[0].objects[k],cam,d,s.high,s,mut ordinal)}
+            assert ordinal==3
+            assert image.pixels[70*101+20]==0x172128 && image.pixels[70*101+40]==0x172128
+            assert image.pixels[70*101+60]==(if mode=="gcode-speed" {0xff765du32} else {0x50c9f2})
+            assert seek_deposit(mut d,1)
+            assert peak_move(mut d,mode) && d.cursor.number==3 && d.cursor.object_index==1 && d.cursor.line_index==2
+            assert selected_acceleration(d)==500 && traced_speed(d)==100.0
+            let m=path_metrics(d)
+            assert m.deposits==1 && m.command_trace && m.command_acceleration_move==3 && m.command_speed_move==3
+            d.visibility.walls=false
+            assert !peak_move(mut d,mode) && d.cursor.number==3
+            d.visibility.walls=true
+        }
+        d.show_travel=true
+        assert command_scale(d,"gcode-speed").high==300.0 && command_scale(d,"gcode-acceleration").high==7000.0
+        d.stats.x1c_motion.acceleration.missing=1
+        assert !command_trace_ready(d) && command_scale(d,"gcode-acceleration").high==0.0
+        d.stats.x1c_motion.acceleration.missing=0
+        d.planes[0].print_feed.clear()
+        assert !command_trace_ready(d) && !peak_move(mut d,"gcode-speed") && !peak_move(mut d,"gcode-acceleration")
+        assert traced_speed(d)==0.0 && !path_metrics(d).command_trace
+    }
+}
+
+test "command colors click through both native legends and match the rail audit without changing the checked document" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--process-preset","examples/Rail-acceleration.esprocess"])?)?}
+        assert !desktop_action(mut s,LiveAction{action:"gcode-speed"},false)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let hash=input_identity(s.d)
+        let target=live_target(s)
+        for width in [1120.0f32,1440.0f32] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(9354,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shell=ui.Window.headless(.Light)
+            let result=workspace_root().child("work").child("slicing-result")
+            for mode in ["gcode-speed","gcode-acceleration"] {
+                for op in ["scheme-menu",mode.clone()] {
+                    scene.invalidate()
+                    let _=scene.step(s,mut shell,ui.OutlineText{})
+                    let target_id=if op=="scheme-menu" {result.child("scheme").child("-scheme-menu-")}
+                        else {result.child("schemes").child("command-scheme").child("-$mode-")}
+                    let .Some(b)=scene.rect_of(target_id) else {assert false;return}
+                    assert b.x>=width-318.0 && b.x+b.w<=width-72.0 && b.y>0.0 && b.y+b.h<height
+                    scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+                    scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+                    assert s.events.len()==1 && s.events[0].action==op
+                    let event=s.events[0].clone()
+                    s.events.clear()
+                    window_command(mut s,event)
+                }
+                assert !s.scheme_open && s.d.shading==mode
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(key)=scene.rect_of(result.child("command-key").child("swatches")) else {assert false;return}
+                assert key.x+key.w<=width && key.y+key.h<height
+                let .Some(travel)=scene.rect_of(result.child("command-key").child("scope").child("-travel-")) else {assert false;return}
+                assert travel.x+travel.w<=width-72.0 && travel.y+travel.h<height
+                let before=s.d.show_travel
+                scene.input(mut s,.Down{x:travel.x+5.0,y:travel.y+5.0})
+                scene.input(mut s,.Up{x:travel.x+5.0,y:travel.y+5.0})
+                assert s.events.len()==1 && s.events[0].action=="travel"
+                let toggle=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,toggle)
+                assert s.d.show_travel!=before && s.d.shading==mode
+            }
+            assert desktop_action(mut s,LiveAction{action:"type"},false)?
+        }
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        for mode in ["gcode-speed","gcode-acceleration"] {
+            let action=LiveAction{action:mode.clone(),revision:s.revision}
+            assert desktop_action(mut s,action,true)?
+            assert !desktop_action(mut s,action,true)?
+            for key in ["outer","travel"] {
+                let op=if mode=="gcode-speed" {"speed-peak"} else {"acceleration-peak"}
+                assert desktop_action(mut s,LiveAction{action:op.clone(),value:key.clone(),revision:s.revision},true)?
+                let audit=s.d.stats.x1c_motion
+                assert s.d.shading==mode && s.d.show_travel==(key=="travel")
+                if mode=="gcode-speed" {
+                    let sample=speed_sample(audit.speeds,key)
+                    assert (traced_speed(s.d)-sample.peak_mm_s).abs()<0.00003
+                } else {
+                    let (_,peak)=acceleration_peak(audit.acceleration,key)
+                    assert selected_acceleration(s.d)==peak
+                }
+                let page=std.json.Value.parse(inspect_live(s,1))?
+                assert page.get("selected_command_speed_mm_s")?.as_f64()==.Some(traced_speed(s.d))
+                assert s.d.project_check.exact && s.d.undo.is_empty() && !s.dirty && live_target(s)==target && input_identity(s.d)==hash
+            }
+        }
+    }
+}
+
+test "command colors render the same sparse layer in both units and keep the legend stable under isolation" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--process-preset","examples/Rail-acceleration.esprocess","--cooling-seconds","0","--outer-speed","55"])?)?
+        slice_for_review(mut d)?
+        assert frame_object(mut d,true)
+        d.range_view=LayerRange{single:true,floor:d.current+1}
+        d.show_seams=false
+        d.show_travel=false
+        d.show_retract=false
+        let previous=Vec.new<u8>()
+        let payload=0u64
+        for plane in d.planes {payload+=4*plane.print_feed.len()}
+        assert payload==4*4364
+        for mode in ["gcode-speed","gcode-acceleration"] {
+            command(mut d,mode)?
+            let scale=command_scale(d,mode)
+            assert scale.high>0.0 && d.shading==mode
+            let clock=std.time.Timer.start()
+            let pixels=view_canvas(d,false)
+            let ms=clock.elapsed_ms()
+            let ink=Set.new<u32>()
+            let n=0u64
+            for obj in d.layers[d.current].objects {
+                for line in obj.lines {
+                    if line.dry {continue}
+                    n+=1
+                    let _=ink.insert(deposit_command_ink(d,d.current,n,scale))
+                }
+            }
+            let seen=Set.new<u32>()
+            for p in pixels.pixels {if ink.contains(p) {let _=seen.insert(p)}}
+            std.sys.Stdio.write_out("Palette $mode ${ink.len()} traced, ${seen.len()} rendered\n")?
+            assert seen.len()>=2
+            let png=canvas_png(move pixels)
+            assert previous!=png
+            if std.sys.Env.var("ENGINEERING_SLICER_COMMAND_IMAGES") is .Some(dir) {
+                let file=std.path.join(dir,"$mode.png")
+                if !std.sys.Fs.exists(file)? {std.sys.Fs.write_atomic(file,png)?}
+            }
+            previous=move png
+            assert visibility_action(mut d,"solo=walls")
+            assert peak_move(mut d,mode) && command_scale(d,mode).high==scale.high
+            assert visible_cursor(d)
+            assert visibility_action(mut d,"all") && step_deposit(mut d,"full-layer",0)
+            std.sys.Stdio.write_out("Command colors $mode L${d.current+1}, $n deposits, ${seen.len()} colors, ${scale.high} maximum, $payload feed bytes, $ms ms\n")?
+        }
+    }
+}

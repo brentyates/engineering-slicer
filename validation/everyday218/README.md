@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v113`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v114`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -919,6 +919,10 @@ Choose **Preview → Speed** and find **G-code speeds**. The Low and Peak button
 | Travel | 500 | 180 | 4,528 | 1 | After 4 |
 
 The [audit](../../x1c_audit.blood) follows modal feeds after machine wrapping is removed. The separate first-layer rows account for 123 deposits on the adjusted plate. Support and gap fill both reach 50 mm/s on the bed. Later overhang walls range from 10 to 50 mm/s, while all twelve floating shell moves use 50 mm/s. The lowest outer wall rate is 29.533 mm/s on layer 160, deposit 5. The [independent reader](feed_ranges.blood) checks all 10,565 deposits across 15 rows. It reads the stored G-code directly, including a feed with an adjacent comment on layer 175. The headless scene visits both extremes of each row. The travel row includes known XY moves without extrusion from layer one. Pure Z lifts, wipes and primes do not enter that row. The [sequence check](../../x1c_sequence.blood) also verifies lift and inherited transfer feed limits. Check `cases[60].speed_review` for the native selection and undo evidence. Support gaps on layer 2 and an isolated wall on layer 161 remain warnings. This is an offline comparison only.
+
+For **G-code speed**, cases 61, 68 and 69 select the low and peak commands of every present print feature. The [reader](feed_ranges.blood) compares the live feed at each selected extrusion with the modal F word in the archive to 0.00003 mm/s. Expect 30, 20 and 20 `speed_review.trace_selections` respectively. Each case then checks the selected layer’s Print peak against `layer_peak_mm_s`. Case 61 also checks the feed of the selected travel event. [Case 91](acceleration.blood) selects **Acceleration**, visits nine M204 peaks including both travel rows and checks a filtered-layer peak. These operations must preserve the checked program and history.
+
+For a repeatable image comparison, set `ENGINEERING_SLICER_COMMAND_IMAGES` to an empty directory and run `blood test --engine native --frozen --show-output -k 'command colors'` with X1C profiles available. The [renderer test](../../command_colors_checks.blood) uses the rail preset with a 55 mm/s outer wall and the cooling time target set to zero to separate the feeds. The two PNGs cover the same layer before filtering. Existing PNGs are left alone.
 
 ### Clone and delete a linked selection
 
