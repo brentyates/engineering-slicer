@@ -4,12 +4,14 @@ struct RecoveryUI {
     dir:str="",phase:str="off",attempt:str="",has_file:bool=false
     interrupted:bool=false
     preview_plate:u64=0,detail_step:u64=0,detail_page:u64=0
+    copy_plate:u64=0,copy_path:str="",copy_note:str="",close_after_copy:bool=false
     pending:Option<Desk>=.None,workspace:Option<OpenPlates>=.None,inspect:bool=false
 }
 
 enum RecoverySnapshot { Single(RecoveryCopy), Workspace(PlatesCopy) }
 struct RecoveryRequest {dir:str,copy:RecoverySnapshot}
-struct RecoveryWorker {thread:std.sys.Thread<bool>}
+enum RecoveryResult { Checkpoint(bool), Plate(EditableSave), Failed }
+struct RecoveryWorker {thread:std.sys.Thread<RecoveryResult>}
 
 fn recovery_prompt(s:Workbench) -> bool {s.confirm=="recover" || s.confirm=="discard-recovery"}
 
@@ -82,6 +84,10 @@ fn defer_recovery(mut s:Workbench) {
 }
 
 fn recovery_command(mut s:Workbench,op:str,value:str="") needs {std.sys.Fs} {
+    if s.recovery.copy_plate>0 {
+        if op=="request-close" {s.recovery.close_after_copy=true}
+        if !among(["recover-plate","recover-inspect","step-details","step-more","step-back"],op) {return}
+    }
     if op=="request-close" {
         if s.dirty {defer_recovery(mut s);request_close(mut s)}
         else {s.d.quit=true}
@@ -110,6 +116,7 @@ fn recovery_command(mut s:Workbench,op:str,value:str="") needs {std.sys.Fs} {
         if s.recovery.workspace is .Some(w) {
             if n==0 || n>w.desks.len() || "$n"!=value || n-1==preview_tab(s.recovery,w) {return}
             s.recovery.preview_plate=n-1
+            s.recovery.copy_note=""
             s.recovery.detail_step=0
             s.recovery.detail_page=0
         }
@@ -199,12 +206,19 @@ fn clear_checkpoint(mut s:Workbench) needs {std.sys.Fs} {
 // removing a checkpoint, so a late completion cannot resurrect a saved plate.
 fn poll_recovery(mut s:Workbench,move pending:Option<RecoveryWorker>) -> Option<RecoveryWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio} {
     if move pending is .Some(worker) {
-        if !worker.thread.is_finished() && s.dirty && !s.d.quit {return .Some(move worker)}
-        if join_recovery(move worker) {
-            s.recovery.phase="protected"
-            s.recovery.interrupted=false
-        } else {s.recovery.phase="failed"}
+        if !worker.thread.is_finished() && (s.dirty || s.recovery.copy_plate>0) && !s.d.quit {return .Some(move worker)}
+        match join_recovery(move worker) {
+            .Checkpoint(ok)=>{
+                if ok {
+                    s.recovery.phase="protected"
+                    s.recovery.interrupted=false
+                } else {s.recovery.phase="failed"}
+            }
+            .Plate(result)=>finish_recovery_plate(mut s,.Some(result))
+            .Failed=>finish_recovery_plate(mut s,.None)
+        }
     }
+    if s.recovery.copy_plate>0 {return start_recovery_plate(mut s)}
     if s.recovery.dir.is_empty() || recovery_prompt(s) || s.recovery.phase=="deferred" {return .None}
     if !s.dirty || s.d.quit {
         if s.recovery.attempt!="clear" && s.recovery.phase!="ready" {clear_checkpoint(mut s)}
@@ -215,7 +229,7 @@ fn poll_recovery(mut s:Workbench,move pending:Option<RecoveryWorker>) -> Option<
     s.recovery.attempt=move key
     if recovery_snapshot(s) is .Some(copy) {
         let req=RecoveryRequest{dir:s.recovery.dir.clone(),copy:move copy}
-        let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Recover plate")},{move arg => write_checkpoint(move arg)})
+        let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Recover plate")},{move arg => RecoveryResult.Checkpoint(write_checkpoint(move arg))})
         match move started {
             .Ok(thread)=>{
                 s.recovery.phase="saving"
@@ -228,7 +242,7 @@ fn poll_recovery(mut s:Workbench,move pending:Option<RecoveryWorker>) -> Option<
     .None
 }
 
-fn join_recovery(move worker:RecoveryWorker) -> bool {
+fn join_recovery(move worker:RecoveryWorker) -> RecoveryResult {
     let RecoveryWorker{thread}=move worker
     std.sys.Thread.join(move thread)
 }

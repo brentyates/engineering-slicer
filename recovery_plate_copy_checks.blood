@@ -1,0 +1,217 @@
+namespace engineering_slicer
+
+fn finish_copy_test(mut s:Workbench,move pending:Option<RecoveryWorker>)
+    needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock} {
+    let timer=std.time.Timer.start()
+    let worker=move pending
+    while worker.is_some() && timer.elapsed_ms()<30000 {
+        std.sys.Clock.sleep(std.time.millis(2))
+        worker=poll_recovery(mut s,move worker)
+    }
+    close_recovery(move worker)
+    assert s.recovery.copy_plate==0 && s.recovery.copy_path.is_empty()
+}
+
+test "recovery plate copy keeps the independent history between a past and future shared move" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-moves")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let dir="$home/Recovery"
+        let source=proposal_test_plate()?
+        assert move_fixture(mut source,"plate-copy")? && move_fixture(mut source,"plate-copy")?
+        assert move_fixture(mut source,"plate-select","1")? && move_fixture(mut source,"select","1")?
+        assert move_fixture(mut source,"plate-move","2:1")?
+        assert move_fixture(mut source,"plate-rename","Équerres")?
+        let earlier=input_identity(source.d)
+        assert move_fixture(mut source,"set","walls=4")?
+        let intended=input_identity(source.d)
+        assert move_fixture(mut source,"set","infill=32")?
+        let later=input_identity(source.d)
+        assert move_fixture(mut source,"select","1")? && move_fixture(mut source,"plate-move","3:1")?
+        assert move_fixture(mut source,"undo")? && move_fixture(mut source,"plate-select","2")?
+        assert move_fixture(mut source,"undo")? && input_identity(source.d)==intended
+        assert source.d.undo.len()==2 && source.d.redo.len()==2 && source.plates.links.len()==2
+        assert move_fixture(mut source,"plate-select","3")?
+        let .Some(workspace)=plates_copy(source) else {assert false;return}
+        let raw=encode_plates(workspace)?
+        write_recovery(dir,raw)?
+        for width in [1120.0f32,1440.0f32] {
+            let s=blank_test_plate()?
+            let target=live_target(s)
+            let rev=s.revision
+            start_recovery(mut s,dir)
+            assert s.recovery.preview_plate==2
+            recovery_command(mut s,"recover-plate","2")
+            let .Some(w)=s.recovery.workspace else {assert false;return}
+            let keep=independent_history(w,1)
+            assert keep.undo==1 && keep.redo==1
+            assert independent_history(w,0).undo==0 && independent_history(w,2).redo==0
+            let scene=ui.Scene.open<WindowAction>(1011,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            assert sh.host_handle()==0
+            let panel=ui.Id.root().child("recover").child("recovery-preview")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(hit)=scene.rect_of(panel.child("plate-copy").child("-recover-save-plate-2")) else {assert false;return}
+            assert hit.x>=392.0 && hit.x+hit.w<=width && hit.y>=0.0 && hit.y+hit.h<=720.0
+            assert scene.rect_of(panel.child("boundary")).is_some()
+            scene.input(mut s,.Down{x:hit.x+5.0,y:hit.y+5.0})
+            scene.input(mut s,.Up{x:hit.x+5.0,y:hit.y+5.0})
+            assert s.events.len()==1 && s.events[0].revision==rev && s.events[0].value=="2"
+            let action=s.events[0].clone()
+            s.events.clear()
+            let file="$home/Équerres $width.esplates"
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+            window_command(mut s,action)
+            let worker=poll_recovery(mut s,.None)
+            assert worker.is_some() && s.recovery.copy_plate==2
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert scene.rect_of(panel.child("writing")).is_some() && scene.rect_of(panel.child("plate-copy")).is_none()
+            window_command(mut s,action)
+            recovery_command(mut s,"recover-discard")
+            recovery_command(mut s,"recover-later")
+            recovery_command(mut s,"recover-restore")
+            assert s.confirm=="recover" && s.recovery.copy_plate==2
+            finish_copy_test(mut s,move worker)
+            assert s.recovery.copy_note.contains("Saved plate 2") && s.revision==rev && live_target(s)==target
+            assert recovery_prompt(s) && empty_plate(s) && !s.dirty && s.project_path.is_empty() && read_recovery(dir)?==raw
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(note)=scene.rect_of(panel.child("copy-status")) else {assert false;return}
+            let .Some(bed)=scene.rect_of(panel.child("plate")) else {assert false;return}
+            assert note.y>=hit.y+hit.h && note.x+note.w<=width && bed.y>=note.y+note.h && bed.y+bed.h<=720.0
+            let (opened,_)=open_plates_file(file)?
+            assert opened.names==["Équerres"] && opened.active==0 && opened.links.is_empty()
+            let one=blank_test_plate()?
+            install_plates(mut one,move opened,false)
+            assert input_identity(one.d)==intended && one.d.undo.len()==1 && one.d.redo.len()==1
+            assert one.d.board.items.len()==3 && !one.d.preview && !one.d.project_check.checked_export_available
+            assert move_fixture(mut one,"undo")? && input_identity(one.d)==earlier && !move_fixture(mut one,"undo")?
+            assert move_fixture(mut one,"redo")? && input_identity(one.d)==intended
+            assert move_fixture(mut one,"redo")? && input_identity(one.d)==later && !move_fixture(mut one,"redo")?
+            recovery_command(mut s,"recover-restore")
+            assert current_plate(s)==3 && s.plates.links.len()==2 && s.dirty
+            assert move_fixture(mut s,"plate-select","2")?
+            assert move_fixture(mut s,"undo")? && paired_tab(s,true)==1
+            assert move_fixture(mut s,"undo")? && s.d.board.items.len()==2
+            for _ in 0..3 {assert move_fixture(mut s,"redo")?}
+            assert paired_tab(s,false)==3 && move_fixture(mut s,"redo")? && s.d.board.items.len()==2
+            assert read_recovery(dir)?==raw
+            std.sys.Stdio.eprintln("Recovery plate copy · width $width · 1 undo and 1 redo · both shared moves replayed in the original")
+        }
+    }
+}
+
+test "recovery plate copy protects a dirty open document, the kept copy and existing files through cancellation and retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-choice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let dir="$home/Recovery"
+        let file="$home/Current.esplates"
+        let raw=encode_plates(recovery_pair()?)?
+        write_recovery(dir,raw)?
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        save_window_file(mut s,"save",file)?
+        let saved=std.sys.Fs.read(file)?
+        assert can_save_in_place(s) && !s.dirty
+        start_recovery(mut s,dir)
+        let old=LiveAction{action:"recover-save-plate",revision:s.revision,value:"2"}
+        recovery_command(mut s,"recover-later")
+        assert move_fixture(mut s,"set","walls=5")? && s.dirty
+        let current=input_identity(s.d)
+        let target=live_target(s)
+        review_kept_copy(mut s)
+        assert s.confirm=="recover" && s.dirty
+        let rev=s.revision
+        let wrong=LiveAction{action:"recover-save-plate",revision:rev,value:"2"}
+        window_command(mut s,old)
+        recovery_command(mut s,"recover-plate","1")
+        window_command(mut s,wrong)
+        let action=LiveAction{action:"recover-save-plate",revision:rev,value:"1"}
+        recovery_command(mut s,"recover-discard")
+        window_command(mut s,action)
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty() && s.confirm=="discard-recovery"
+        recovery_command(mut s,"recover-cancel")
+        let doubled="$home/Spare.esplates.esplates"
+        let out="$home/Spare.esplates"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        window_command(mut s,action)
+        let calls=ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert calls.len()==2 && calls[0].default_name==.Some("Recovered plate 1") && calls[0].allowed_extensions==["esplates"]
+        assert calls[1].default_name==.Some("Spare") && calls[1].directory==.Some(home.clone())
+        assert !std.sys.Fs.exists(out)? && !std.sys.Fs.exists(doubled)? && s.recovery.copy_note.contains("Cancelled")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+        window_command(mut s,action)
+        assert s.recovery.copy_note.contains("open project") && std.sys.Fs.read(file)?==saved
+        let busy="$home/Other.esplates"
+        std.sys.Fs.write_atomic(busy,"Existing document")?
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(busy.clone()))
+        window_command(mut s,action)
+        assert s.recovery.copy_note.contains("exists") && std.sys.Fs.read_text(busy)?=="Existing document"
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("$home/missing/Spare.esplates"))
+        window_command(mut s,action)
+        let worker=poll_recovery(mut s,.None)
+        finish_copy_test(mut s,move worker)
+        assert s.recovery.copy_note.contains("Could not save") && read_recovery(dir)?==raw
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(doubled.clone()))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(out.clone()))
+        window_command(mut s,action)
+        let retry=poll_recovery(mut s,.None)
+        finish_copy_test(mut s,move retry)
+        assert s.recovery.copy_note.contains("Saved plate 1") && !std.sys.Fs.exists(doubled)?
+        let (opened,_)=open_plates_file(out)?
+        assert opened.names==["Rails été"] && opened.desks.len()==1 && opened.desks[0].undo.len()==1
+        let .Some(step)=retained_detail(opened.desks[0],1) else {assert false;return}
+        assert step.fields.len()==7 && step_value(step,2,"name")=="Drive rail & guide"
+        assert s.revision==rev && s.confirm=="recover" && live_target(s)==target && s.dirty
+        assert s.project_path==file && can_save_in_place(s) && input_identity(s.d)==current && s.d.undo.len()==1
+        recovery_command(mut s,"recover-later")
+        assert s.recovery.phase=="deferred" && s.dirty && input_identity(s.d)==current && read_recovery(dir)?==raw
+        assert std.sys.Fs.read(file)?==saved && !among(live_actions(),"recover-save-plate")
+        std.sys.Stdio.eprintln("Recovery plate copy · cancel, conflicts and failed write preserved the dirty workspace and original checkpoint")
+    }
+}
+
+test "recovery plate copy holds close for a verified file and refuses a destination created after selection" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("recovery-close")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home=std.sys.Fs.resolve(tmp.path())?
+        let dir="$home/Recovery"
+        let raw=encode_plates(recovery_pair()?)?
+        write_recovery(dir,raw)?
+        for mode in ["changed","clean","dirty"] {
+            let s=proposal_test_plate()?
+            if mode=="dirty" {assert move_fixture(mut s,"set","walls=5")?}
+            let before=input_identity(s.d)
+            start_recovery(mut s,dir)
+            let path="$home/$mode.esplates"
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+            window_command(mut s,LiveAction{action:"recover-save-plate",value:"2",revision:s.revision})
+            assert s.recovery.copy_plate==2
+            if mode=="changed" {std.sys.Fs.write_atomic(path,"Other work")?}
+            window_command(mut s,LiveAction{action:"request-close"})
+            assert !s.d.quit && s.recovery.close_after_copy && s.confirm=="recover"
+            let worker=poll_recovery(mut s,.None)
+            assert worker.is_some()
+            finish_copy_test(mut s,move worker)
+            assert input_identity(s.d)==before && read_recovery(dir)?==raw && !s.recovery.close_after_copy
+            if mode=="changed" {
+                assert !s.d.quit && s.confirm=="recover" && s.recovery.copy_note.contains("changed")
+                assert std.sys.Fs.read_text(path)?=="Other work"
+            } else {
+                let (opened,_)=open_plates_file(path)?
+                assert opened.names==["Housing post"]
+                if mode=="clean" {assert s.d.quit && recovery_prompt(s)}
+                else {assert !s.d.quit && s.dirty && s.confirm=="close" && s.recovery.phase=="deferred"}
+            }
+        }
+    }
+}

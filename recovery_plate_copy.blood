@@ -1,0 +1,105 @@
+namespace engineering_slicer
+
+// A single-tab workspace cannot represent either half of a shared move.
+// Keep exactly the contiguous edits around the cursor that can be replayed
+// without another tab. The complete recovery workspace is never shortened.
+struct IndependentHistory {undo:u64,redo:u64}
+
+fn independent_history(w:OpenPlates,i:u64) -> IndependentHistory {
+    let d=w.desks[i]
+    let now=d.undo.len()
+    let keep=IndependentHistory{undo:now,redo:d.redo.len()}
+    for pair in w.links {
+        if pair.source!=i+1 && pair.dest!=i+1 {continue}
+        let step=if pair.source==i+1 {pair.departure} else {pair.arrival}
+        let edge=history_edge(d,step)
+        if edge<=now {keep.undo=std.num.min(keep.undo,now-edge)}
+        else {keep.redo=std.num.min(keep.redo,edge-now-1)}
+    }
+    keep
+}
+
+fn recovery_copy_controls(r:RecoveryUI,w:OpenPlates,mut v:ui.View<WindowAction>) {
+    let i=preview_tab(r,w)
+    if r.copy_plate>0 {
+        caption(mut v,"writing","Saving and verifying plate ${r.copy_plate}…",13.0,0x00783d)
+        return
+    }
+    let keep=independent_history(w,i)
+    let coupled=keep.undo<w.desks[i].undo.len() || keep.redo<w.desks[i].redo.len()
+    v.row("plate-copy",ui.Box{gap:10.0,align:.Center}) {mut v =>
+        action_button(mut v,"recover-save-plate","Save plate ${i+1}…",false,"${i+1}")
+        caption(mut v,"history-kept","New .esplates file   ·   ${keep.undo} undo   ·   ${keep.redo} redo",13.0,0x374743)
+    }
+    if coupled {caption(mut v,"boundary","The copy’s history stops at moves between plates.",12.0,0x805300)}
+    if !r.copy_note.is_empty() {caption(mut v,"copy-status",r.copy_note,13.0,0x374743)}
+}
+
+struct RecoveryPlateRequest {path:str,plate:PlatesCopy}
+
+fn write_recovery_plate(move request:RecoveryPlateRequest) -> RecoveryResult needs {std.sys.Fs,std.sys.Stdio} {
+    let data=encode_plates(request.plate) catch {_=>{return .Failed}}
+    let result=publish_verified_save(request.path,data,"",.None,true,true) catch {_=>{return .Failed}}
+    .Plate(result)
+}
+
+// This is the same single writer as automatic recovery. The prompt owns
+// the immutable source until completion and can display other tabs.
+fn start_recovery_plate(mut s:Workbench) -> Option<RecoveryWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio} {
+    let n=s.recovery.copy_plate
+    if s.recovery.workspace is .Some(w) && n>0 && n<=w.desks.len() {
+        let keep=independent_history(w,n-1)
+        if workspace_copy(w.desks[n-1],keep.undo,keep.redo) is .Some(copy) {
+            let req=RecoveryPlateRequest{path:s.recovery.copy_path.clone(),plate:PlatesCopy{active:0,
+                names:[w.names[n-1].clone()],copies:[move copy]}}
+            let started=std.sys.Thread.spawn(move req,std.sys.Thread.Options{name:.Some("Save recovered plate")},
+                {move arg => write_recovery_plate(move arg)})
+            if move started is .Ok(thread) {return .Some(RecoveryWorker{thread:move thread})}
+        }
+    }
+    finish_recovery_plate(mut s,.None)
+    .None
+}
+
+fn finish_recovery_plate(mut s:Workbench,result:Option<EditableSave>) needs {std.sys.Fs} {
+    let n=s.recovery.copy_plate
+    let close=s.recovery.close_after_copy
+    s.recovery.copy_plate=0
+    s.recovery.close_after_copy=false
+    let path=move s.recovery.copy_path
+    s.recovery.copy_path=""
+    if result is .Some(saved) {
+        if saved is .Durable {
+            remember_document(s,path)
+            s.recovery.copy_note="Saved plate $n. The full recovery copy is still here."
+            if close {recovery_command(mut s,"request-close")}
+        } else if saved is .Changed {s.recovery.copy_note="Destination changed. Choose a new name."}
+        else {s.recovery.copy_note="File verified but folder sync failed. Save to a new name."}
+    } else {s.recovery.copy_note="Could not save the plate. Recovery copy kept."}
+}
+
+// Only a click in the recovery prompt can invoke a save panel. A queued
+// click must still refer to the same preview, even after Keep for later.
+fn save_recovery_plate(mut s:Workbench,a:LiveAction) needs {ui.desktop.Host,std.sys.Fs,std.sys.Stdio} {
+    if s.confirm!="recover" || s.recovery.phase!="pending" || s.recovery.copy_plate>0 || a.revision!=s.revision {return}
+    let .Some(w)=s.recovery.workspace else {return}
+    let i=preview_tab(s.recovery,w)
+    if a.value!="${i+1}" {return}
+    let reply=choose_save_path("workspace","Recovered plate ${i+1}.esplates") ?? .Invalid("Could not open the save panel.")
+    match move reply {
+        .Cancelled=>s.recovery.copy_note="Cancelled. No file written."
+        .Invalid(note)=>s.recovery.copy_note=move note
+        .Chosen(path)=>{
+            // A single recovered plate must never replace another workspace.
+            if !s.project_path.is_empty() && (same_save_destination(s.project_path,path) ?? true) {
+                s.recovery.copy_note="Choose a new name to keep the open project."
+            } else if (save_destination(path) ?? .None).is_some() {
+                s.recovery.copy_note="That file exists. Choose a new name."
+            } else {
+                s.recovery.copy_note=""
+                s.recovery.copy_path=move path
+                s.recovery.copy_plate=i+1
+            }
+        }
+    }
+}
