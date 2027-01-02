@@ -4,7 +4,7 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 371 coverage
+## Build 372 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
@@ -34,7 +34,7 @@ The table describes the native desktop for the first X1C workflow. **Working** m
 | Process → Global | Five categories, local presets, search and individual resets for 49 numbers and fourteen choices | Changed compares with the opened plate or last applied settings | Region overrides and full process profiles |
 | Process → Global → Presets | Save a named file, search the [preset library](README.md#compare-and-share-process-presets), import or export presets, compare, apply selected changes and undo | [18 standard settings](validation/presets287/README.md) plus optional general speeds, overhang speeds and [nine acceleration limits](README.md#reuse-acceleration-limits). Find saved files in the Mac chooser. | Profile inheritance and material presets |
 | Process → Quality and Strength | Order of walls beside Clockwise walls, Infill direction below Sparse infill pattern. Both appear in Changed and new presets. | Plate-wide settings. Use the first two wall starts and a middle layer to verify their effect. | Per-region angles and further wall sequences |
-| Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. Drag a visible name to another plate or [reorder rows](README.md#reorder-objects) above or below another name. Dragging a selected member moves the whole selection. | Auto-scroll during drag and multicolor reordering |
+| Process → Objects | Hide or Show in each row, Isolate, Show all and Copy to new plate for a selection. The same actions are in the right-click menus. | Hide leaves print status alone. Drag a visible name to another plate or [reorder rows](README.md#reorder-objects) above or below another name. Dragging a selected member moves the whole selection. Hold near the top or bottom edge to scroll. The list reveals the active selection once. | Trackpad feel and multicolor reordering |
 | Print status in Objects | Exclude and Include by row, selection or right-click. Stripes on the bed and an included count under the bed and in Slicing Result. | Single-spool X1C. Excluded parts still occupy space. | Multicolor exclusion and a separate parking area |
 | [Clone and delete selection](README.md#clone-or-delete-a-selection) | ⌘D, multi-selection actions in Objects, Clone on the wide toolbar and right-click actions. Copies keep their relative positions and stay selected. | Standard single-spool X1C. Interlocking shapes can fit with supports and skirts off and Auto or no brim. | Automatic overflow while cloning |
 | [Multiply on this plate](README.md#multiply-on-this-plate) | Prepare → Objects or right-click → Multiply… → This plate. Preview additional copies around locked originals, apply together and undo. | Select a whole named group for rigid copies. Unplaced counts block Apply. | Rotation search and mixed materials |
@@ -252,6 +252,8 @@ The Build 248 Mac run used a 1440 × 900 pt window, live commands and synthesize
 Open **Process → Objects** with three parts. Select #3 and then #1. Drag #1 over the top half of #2. Check the up arrow, then press Escape and verify that #3 remains the anchor. Repeat and release. The list should now read original #1, #3, #2. Check that the selected rows are #2 and #1 in that anchor order. Verify the bed positions, Undo and then try a drop below the second name.
 
 [Build 371](object_order_checks.blood) ran this gesture in memory at 1120 and 1680 points and reopened a rail and a step with their order reversed. Hardware mouse and trackpad feel remain untested.
+
+On a [64-part plate](BLOOD.md#build-372-long-object-lists), hold the first name near the lower edge of the sidebar until the last row appears. Verify the arrow follows the pointer. Drop below #64, then drag the same part back to the top. Repeat with two members, move away from the edge to stop and press Escape. Select a distant part on the bed and check that you can scroll away again. [Build 372](object_scroll_checks.blood) covers both directions, cancellation, stale selections and a transfer to a blank plate in memory. Check the speed with a mouse and trackpad on a Mac.
 
 ## Move a selection between plates
 

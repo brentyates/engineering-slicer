@@ -33,12 +33,13 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 371
+## Evidence at Build 372
 
 | Demonstrated offline | What is still open |
 |---|---|
 | [Single-plate recovery](recovery_plate_copy_checks.blood) writes an independent workspace without changing the open project or consuming the recovery copy. [An interrupted writer](recovery_staging_checks.blood) left a verified four-tab copy. The extracted linked housing kept 36 Undo and 12 Redo steps. | Measure larger saves on slow storage. Test the physical save panel and compare browsing while the writer runs. |
-| [Reorder in Objects](object_order_checks.blood) above and below a name. Linked selections retain the anchor, bed geometry and settings. A two-shape workspace reopens with reversible order. | Test longer lists, scrolling and trackpad drops on a Mac. |
+| [Long object lists](object_scroll_checks.blood) follow a selection once and scroll while a dragged name rests near an edge. Headless scenes at 1120 and 1680 points reached rows 1 and 64. The [editable archive](BLOOD.md#build-372-long-object-lists) returned to its original bytes after two opposite moves. | Compare the edge timing with hardware gestures and test heavily annotated rows. |
+| [Reorder in Objects](object_order_checks.blood) above and below a name. Linked selections retain the anchor, bed geometry and settings. A two-shape workspace reopens with reversible order. | Check trackpad drops and scroll speed on a Mac. |
 | [Empty plates](blank_tabs_checks.blood) persist through save, recovery, first import and Undo. [Linked transfers](validation/everyday218/transfers.blood) exercise a reserved tab, skipped batch checks and paired history. | Verify the + New target by hand and measure responsiveness with a large linked assembly. |
 | [Drag from Objects or the bed](README.md#transfer-parts-between-plates) to an existing plate or + New. [Object row tests](object_drag_checks.blood) cover 11 destinations, linked parts, locks, Option, cancellation and paired undo after reopening. [Bed tests](plate_drop_checks.blood) also exercise a full destination. | Compare mouse and trackpad gestures. Check numbered targets with long names on screen. |
 | [Pause and immediate Resume](pause_jobs_checks.blood) now discard a queued Open and a finished AI result before the next poll. A 12-rail plate retained its checked program through an interrupted angle check, a fresh mesh check, close during a local comparison and a new session. | Test larger jobs under sustained memory pressure. Physical window handling remains untested in this round. |

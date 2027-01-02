@@ -404,7 +404,11 @@ Saved exclusions require Build 268 or newer. Older versions reject these editabl
 
 In **Prepare → Process → Objects**, drag a visible name onto the upper or lower half of another name. **↑** inserts above that row and **↓** inserts below. Press Escape to cancel. The Plates strip can stay closed.
 
-Dragging a selected member moves the selection together in its current list order. Dragging an unselected name moves just that part. The first member you selected stays the anchor. Use a visible, unlocked selection on a standard single-spool X1C plate. For a long list, the destination must be on screen during the drop.
+Dragging a selected member moves the selection together in its current list order. Dragging an unselected name moves just that part. The first member you selected stays the anchor. Use a visible, unlocked selection on a standard single-spool X1C plate.
+
+For a long list, hold the pointer just inside the top or bottom edge of the sidebar. Scrolling starts after a short pause and speeds up closer to the edge. Move back toward the middle to stop. Watch for the arrow on the destination name before releasing. The list stops at the first or last name.
+
+Opening **Objects** brings the active name into view. With **Objects** open, clicking a part on the bed or selecting a part through AI also reveals it. For a group, look for the anchor. You can scroll elsewhere after the selection.
 
 The parts keep their bed positions and settings. Check the new row numbers before your next edit. Reordering changes the document and clears the previous slice and check. It does not select sequential printing. Use **Undo** to restore the prior order. Workspaces and recovery copies with a reorder in their retained history need Build 371 or later.
 

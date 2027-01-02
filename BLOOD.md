@@ -2255,3 +2255,28 @@ The release and ad hoc signed executables wrote identical editable archives, SHA
 The 194 focused tests passed in 17.81 s. Development and signed copies passed all 100 [everyday workflows](validation/everyday218/README.md) headlessly in 84.06 s and 83.11 s. The program and archive hash fields and transfer results matched Build 370 for every case. The new order checks run in the Blood suite separately from that unchanged corpus.
 
 The uncached suite passed 1,964 tests in 156.89 s. Validation jobs overlapped. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 cases and skipped 37 scene cases. Missing profiles returned 100 unavailable results. Damaging the rail fixture produced the seven expected failures without archive hashes. The tests used in-memory windows and temporary files throughout. Physical gestures, auto-scrolling and printer behavior remain unverified.
+
+## Build 372 Long object lists
+
+[Scrolling](object_scroll.blood) uses the presented sidebar bounds and the Blood scene's precise wheel input. Pointer capture can report the original rectangle after a name leaves the viewport. While visible, the captured name can also move by the measured scroll offset. The handler checks the panel size and position and retains the target and revision guards. Scroll ticks refresh the insertion arrow without scheduling a new bed render. Explicit selection queues one request to reveal the anchor after layout.
+
+Run with pinned Blood 0.0.28, the Build 367 fixtures, local X1C profiles and the current release. Use a fresh directory for the three archives. Look for seven `Object scroll` lines in the test output.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'object order' -k 'object row' -k 'history' -k 'plate tab drop' -k 'visibility' -k 'object menu' -k 'selection' -k 'workspace' -k 'assembly edits' -k 'plate transfer' -k 'blank tab' -k 'object scroll' -k 'box selection' -k 'navigation' -k 'drag' -k 'pause barrier'
+app=build/development/engineering-slicer
+dir=$(mktemp -d)
+steps='[{"action":"rename-object","value":"First step"},{"action":"select","value":"64"},{"action":"rename-object","value":"Last step"}]'
+"$app" export examples/step.obj --copies 64 --orientation z --plate supertack --machine x1c --limit-flow true --limit-wipes true --plate-actions "$steps" -o "$dir/original.3mf"
+"$app" export "$dir/original.3mf" --plate-actions '[{"action":"object-order","value":"64:1"}]' -o "$dir/reordered.3mf"
+"$app" export "$dir/reordered.3mf" --plate-actions '[{"action":"object-order","value":"1:64"}]' -o "$dir/restored.3mf"
+cmp "$dir/original.3mf" "$dir/restored.3mf"
+```
+
+The [in-memory tests](object_scroll_checks.blood) moved #1 below #64 and back. With a simulated 40 ms clock step, the 1120-point window needed 64 scroll frames down and 50 up. At 1680 points with the Plates strip open, the counts were 65 and 52. These counts describe the input simulation. Actual scrolling speed and trackpad feel on a Mac remain unmeasured. The tests also covered direction changes, capture loss, Escape, Pause AI, stale targets, selection follow and a paired transfer after scrolling.
+
+Both the development executable and an ad hoc signed copy restored the original archive exactly. Reopening each file with `plan` confirmed a single shared source and unchanged centers, translations, angles, axes, sizes, scales and turns across all 64 instances. The initial and restored SHA-256 was `a71cd2dc73955fc3a70834685aa55c5ab7f824f296a1116922eb7b64ba39e30f`. The intermediate file yielded `33d85f1aa92d062a0a8319d7322386d71e3e90ca240768f3375f68bfd9d88345`.
+
+The 225 focused tests passed in 32.87 s. All 100 [everyday workflows](validation/everyday218/README.md) passed with development in 83.92 s and the signed copy in 83.22 s. Program and archive hash fields and transfer results matched Build 371. These jobs overlapped other checks.
+
+The uncached suite passed 1,968 tests in 160.25 s. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 cases and skipped 37 scene cases. Missing profiles made all 100 unavailable. Damaging the rail fixture produced seven expected failures without archive hashes. All checks stayed headless and offline. No physical printer was involved.
