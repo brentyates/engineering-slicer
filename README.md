@@ -188,7 +188,26 @@ Using the rail and post above, keep Studio order and try the following.
 
 Read `plan.tools.tower_site` for the coordinates, status, path bounds and total return distance in mm. To set coordinates directly, use `tower,150.25,218.5`. The 41-change example moves from X 15 to 156 at Y 220. Modeled return travel drops from 6,466 to 1,938 mm. This is a one-time project edit. The separate automatic edge correction option must be off.
 
-This planar check covers the modeled tower paths including brim and arc extrema, object rectangles with placement margins and a common skirt envelope when present. It cannot verify actual support extents, the trip out to the chute, toolhead clearance in Z or physical operation. Two-slot projects remain preview only.
+Prepare checks tower paths including brim and arc extrema against object rectangles with placement margins and a common skirt envelope when present. For automatic brims it sections the base to include the planned brim in the margin. Slice again after moving a part or changing the process.
+
+### Inspect a tower overlap
+
+Open **Preview → Filament → Prime tower**. Select **First contact** to see a same-layer bead overlap. The view isolates the layer, selects the object deposit and marks the conflicting tower bead in red. Select **Model**, **Support** or **Adhesion** beside **box** or **return** to inspect a closest approach. The box encloses the full tower across all heights. The blue line is a modeled return from the chute that has yet to occur at the selected deposit. It may be on a later layer. These overlays are for measurement and can extend past the move slider.
+
+To reproduce an overlap, position the tower before moving the narrow post. This preserves a reviewable project even though the final object move puts the automatic brim in the tower.
+
+```sh
+app=build/development/engineering-slicer
+steps='[{"action":"place","value":"50,80"},{"action":"filaments","value":"add"},{"action":"filaments","value":"assign,2,2"},{"action":"filaments","value":"tower,116,184"},{"action":"select","value":"2"},{"action":"place","value":"128,170"}]'
+"$app" export examples/bolt-rail.obj --add examples/BrimPost.obj --orientation z \
+  --plate supertack --plate-actions "$steps" -o overlap.3mf
+"$app" plan overlap.3mf
+"$app" plan overlap.3mf --plate-actions '[{"action":"filaments","value":"tower,auto"}]'
+```
+
+The first plan reports 141 brim deposits inside the tower box. Of these, 120 touch modeled tower beads on the same layer. The first is part 2, layer 1, move 329. Return to Prepare and use **Position… → Find space → Apply**. Slice again to confirm all 20 brim loops remain with zero contacts. Directly positioning the tower at the occupied location is refused.
+
+Read `stats.tower_clearance` for the path counts, first contact and closest gaps. `bead_overlap` identifies modeled contact on the same layer. `review_xy` flags an envelope overlap or projected return crossing. `separate` means the checked paths have positive projected gaps. `unavailable` means insufficient evidence. Distances use planned widths, with zero-width centerlines for returns. A negative gap means overlap in the model. No result verifies the trip out to the chute, toolhead clearance in Z, material spread or physical operation. Two-slot projects remain preview only.
 
 ### Multiply across plates
 

@@ -326,6 +326,7 @@ A processed request does not imply that project checks passed.
 | setup-view | printer, filament or close in Prepare. Read setup and setup_panel from inspection. |
 | build-plate | supertack or textured-pei. Changes the bed and its temperature together while keeping the process. |
 | x1c-preset | supertack or textured-pei. Replaces global settings with X1 Carbon, 0.4 mm, Generic PLA and 0.20 mm Standard. |
+| tower-gap | Select a measured object path by ID in [tower clearance](#edit-project-filaments). |
 | filament-change | Select the incoming object move for a change number in a matched two-slot preview. |
 | filaments | Edit [two project PLA slots](#edit-project-filaments) in Prepare with a fresh revision. Slot 2 is preview only. |
 | spool-color | Six RGB hex digits without a leading # for the single-spool project display color |
@@ -763,6 +764,8 @@ Send `filaments` with one value per action. Use the current revision and target 
 The same steps work in offline MCP `plan` and `export` through `plate_actions` or the [CLI example](README.md#preview-two-pla-colors). Start from a standard plate without external slot assignments. An `atomic` edit starting on a single-spool plate can set up both slots in one undo step. Comparison proposals stay single-spool. The CLI flag `--ams-order auto` and offline MCP field `ams_order` also select the experiment. Keep Studio reference comparisons on `studio`.
 
 Read `setup.filaments.tower_site` before and after [tower placement](README.md#position-the-prime-tower). Coordinates are in mm. A clear site reports `return_mm` across all changes. A blocked return reports the first affected layer and one-based object number when known. Zero indicates no particular object. The check covers modeled XY paths only. Placement requires both slots and automatic edge correction off. A local tower draft sets `tower_pending` and holds live edits until Apply or Cancel.
+
+After slicing, inspect `setup.filaments.clearance` for the [path review](README.md#inspect-a-tower-overlap). Use `tower-gap` with a current revision, target and a decimal ID from `closest` or `contact`. Model, support and adhesion use IDs 1–2, 3–4 and 5–6 respectively. The first number in each pair refers to the full tower box. The second refers to a return that occurs after that deposit. ID 7 is present only for a same-layer bead overlap. Missing IDs and stale requests fail. The jump changes the view and selects the exact deposit without adding an undo step. Confirm `deposit_detail.tower_gap` and the layer, part and ordinal. The reported `return_layer` can be later than the selected layer. For a contact, `leg` counts material-bearing tower moves in shell then wipe order within that layer.
 
 Inspect `setup.filaments.order` to compare `studio` with `alternate`. Read the active `policy`, the selected and recommended starting slots and the reason. Only use requested volumes when `priced` is true. After slicing, check `setup.filaments.paths.matched`. On a mismatch, inspect `issue`, `issue_layer`, `issue_part` and `issue_deposit`. Zero means no individual location is available.
 

@@ -1,0 +1,97 @@
+namespace engineering_slicer
+
+// Only material-bearing shell, brim and wipe moves occupy a layer.
+// Test the rounded scheduled centerlines recovered from the tower writer.
+struct TowerBeads {
+    lines:Vec<Stroke>=[],arcs:Vec<Bend>=[],bounds:Vec<TowerBox>=[]
+}
+
+fn tower_layer_beads(plan:Plan,job:Job,index:u64) -> TowerBeads {
+    let t=plan.tools.tower
+    let course=tower_course(job,t,plan.tools.changes[index])
+    let out=TowerBeads{}
+    for wipe in [false,true] {
+        let steps=tower_steps(job,t,course,index,wipe)
+        for step in steps {
+            if step.stationary || step.filament<=0.0 {continue}
+            let s=Stroke{a:step.a,b:step.b,kind:.Wall}
+            if step.offset.x!=0.0 || step.offset.y!=0.0 {
+                let sweep=directed_sweep(step.a,step.b,step.offset,step.clockwise)
+                let r=(step.offset.x*step.offset.x+step.offset.y*step.offset.y).sqrt()
+                out.arcs.push(Bend{offset:step.offset,sweep,radius:r,error_mm:0.0,segments:1})
+                s.arc=out.arcs.len().to_u32()
+            }
+            let box=TowerBox{}
+            tower_extent(mut box,step.a,step.b,step.offset,step.clockwise,0.0)
+            out.bounds.push(box)
+            out.lines.push(s)
+        }
+    }
+    move out
+}
+
+fn tower_on_arc(a:XY,b:Bend,p:XY) -> bool {
+    bead_dist2(a,p)<1e-18 || directed_sweep(a,p,b.offset,b.sweep<0.0).abs()<=b.sweep.abs()+1e-12
+}
+
+// For two finite arcs, also consider intersections and stationary
+// radius pairs along the center axis. Concentric sweeps with common
+// angles have at least one endpoint whose radial projection suffices.
+fn tower_bead_pair(a:Stroke,left:Vec<Bend>,b:Stroke,right:Vec<Bend>) -> TowerPair {
+    if b.arc==0 {return tower_nearest(a,left,b.a,b.b)}
+    if a.arc==0 {
+        let hit=tower_nearest(b,right,a.a,a.b)
+        return TowerPair{p:hit.q,q:hit.p,squared:hit.squared}
+    }
+    let hit=TowerPair{p:a.a,q:b.a,squared:1e30}
+    for p in [a.a,a.b] {tower_pair(mut hit,p,skipped_center(p,b,right))}
+    for q in [b.a,b.b] {tower_pair(mut hit,skipped_center(q,a,left),q)}
+    let u=left[a.arc.to_u64()-1]
+    let v=right[b.arc.to_u64()-1]
+    let m=XY{x:a.a.x+u.offset.x,y:a.a.y+u.offset.y}
+    let n=XY{x:b.a.x+v.offset.x,y:b.a.y+v.offset.y}
+    let d=dist(m,n)
+    if d<1e-12 {return hit}
+    let x=(n.x-m.x)/d
+    let y=(n.y-m.y)/d
+    let r=dist(a.a,m)
+    let s=dist(b.a,n)
+    let along=(r*r-s*s+d*d)/(2.0*d)
+    let h2=r*r-along*along
+    for sign in [-1.0f64,1.0f64] {
+        if h2>=0.0 {
+            let h=sign*h2.sqrt()
+            let p=XY{x:m.x+x*along-y*h,y:m.y+y*along+x*h}
+            if tower_on_arc(a.a,u,p) && tower_on_arc(b.a,v,p) {return TowerPair{p,q:p,squared:0.0}}
+        }
+        let p=XY{x:m.x+sign*x*r,y:m.y+sign*y*r}
+        if tower_on_arc(a.a,u,p) {
+            for other in [-1.0f64,1.0f64] {
+                let q=XY{x:n.x+other*x*s,y:n.y+other*y*s}
+                if tower_on_arc(b.a,v,q) {tower_pair(mut hit,p,q)}
+            }
+        }
+    }
+    hit
+}
+
+fn tower_bead_contact(mut report:TowerClearance,paths:TowerBeads,obj:Layer,line:Stroke,width:f64,
+    box:TowerBox,layer:u64,deposit:u64,tower_width:f64) {
+    let combined=0.5*(width+tower_width)
+    let best=(combined+1e-9)*(combined+1e-9)
+    let found=false
+    for j in 0..paths.lines.len() {
+        if tower_box_distance(box,paths.bounds[j])>best {continue}
+        let hit=tower_bead_pair(line,obj.arcs,paths.lines[j],paths.arcs)
+        if hit.squared>best {continue}
+        best=hit.squared
+        found=true
+        if report.contact.is_none() {
+            let group=if line.kind==.Support {"support"} else if line.kind==.Brim || line.kind==.Skirt {"adhesion"} else {"model"}
+            report.contact=.Some(TowerGap{id:7,group:move group,target:"bead",part:obj.part+1,layer,deposit,
+                feature:stroke_label(line),width_mm:width,leg:j+1,center:hit.p,nearest:hit.q,gap_mm:best.sqrt()-combined})
+        }
+        break
+    }
+    if found {report.bead_hits+=1}
+}

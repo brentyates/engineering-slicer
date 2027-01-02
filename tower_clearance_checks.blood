@@ -1,0 +1,143 @@
+namespace engineering_slicer
+
+fn brim_post_plate() -> Workbench needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Random} fails {std.Malformed,std.json.Bad,zip.Error,std.sys.IoError} {
+    let f="examples/bolt-rail.obj"
+    let d=workspace_for(f,arguments(["studio",f.clone(),"--add","examples/BrimPost.obj","--orientation","z","--plate","supertack"])?)?
+    assert move_center(mut d,0,XY{x:50.0,y:80.0})?
+    assert edit_filaments(mut d,"add")? && edit_filaments(mut d,"assign,2,2")?
+    assert edit_filaments(mut d,"tower,116,184")?
+    assert move_center(mut d,1,XY{x:128.0,y:170.0})?
+    Workbench{session_id:new_session_id()?,d:move d}
+}
+
+test "tower clearance catches auto brim before slicing and resolves the occupied site without moving parts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=brim_post_plate()?
+        let .Some(site)=s.d.plan.tools.tower_site else {assert false;return}
+        assert site.status=="collision" && site.part==2 && s.d.plan.tools.tower_brims[1]>9.26
+        let identity=input_identity(s.d)
+        assert tower_edit(s.d,"tower,116,185").status=="collision"
+        assert !edit_filaments(mut s.d,"tower,116,185")? && input_identity(s.d)==identity
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(r)=s.d.stats.tower_clearance else {assert false;return}
+        assert r.status=="bead_overlap" && r.deposits==14118 && r.model==13071 && r.arcs==237
+        assert r.adhesion==1047 && r.envelope_hits==141 && r.bead_hits==120 && r.return_hits==0
+        let .Some(hit)=r.contact else {assert false;return}
+        assert hit.feature=="Brim" && hit.layer==1 && hit.part==2 && hit.deposit==329 && hit.leg==196
+        assert (dist(hit.center,hit.nearest)-0.5-hit.gap_mm).abs()<1e-8 && hit.gap_mm< -0.11
+        let original=std.json.encode(s.d.stats.slot_review)
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        assert edit_filaments(mut s.d,"tower,auto")?
+        assert s.d.job.palette.tower.x==156.0 && s.d.job.palette.tower.y==220.0
+        assert !edit_filaments(mut s.d,"tower,116,184")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(clean)=s.d.stats.tower_clearance else {assert false;return}
+        assert clean.status=="separate" && clean.bead_hits==0 && clean.contact.is_none()
+        assert clean.closest.len()==4 && clean.closest[2].gap_mm>36.6 && s.d.stats.brim_loops==20
+        assert std.json.encode(s.d.stats.slot_review)==original && !select_tower_gap(mut s.d,7)
+    }
+}
+
+test "tower clearance includes real support and skirt paths and selects every limiting move" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let f="examples/ledge.obj"
+        let d=workspace_for(f,arguments(["studio",f.clone(),"--add","examples/bolt-rail.obj","--support","--orientation","z","--plate","supertack","--skirts","1"])?)?
+        assert edit_filaments(mut d,"add")? && edit_filaments(mut d,"assign,2,2")?
+        let s=Workbench{session_id:new_session_id()?,d:move d}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        let .Some(report)=project_filaments(s.d).clearance else {assert false;return}
+        assert report.closest.len()==6 && report.deposits==15507 && report.model==10858 && report.support==4641
+        assert report.adhesion==8 && report.arcs==504 && report.status=="separate"
+        let before=input_identity(s.d)
+        let rev=s.revision
+        for row in report.closest {
+            assert desktop_action(mut s,LiveAction{action:"tower-gap",value:"${row.id}",revision:s.revision},true)?
+            let .Some(path)=deposit_info(s.d) else {assert false;return}
+            assert path.tower_gap==row.id && path.feature==row.feature && path.width_mm==row.width_mm
+            assert path.number==row.deposit && path.part==row.part && s.d.current+1==row.layer && s.d.range_view.single
+            assert (dist(row.center,row.nearest)-path.width_mm*0.5-row.gap_mm).abs()<1e-7
+            if row.id==4 {assert row.feature=="support" && row.layer==2 && row.deposit==9 && row.return_layer==3}
+            if row.id==5 {assert row.feature=="Skirt" && row.layer==1}
+        }
+        assert !desktop_action(mut s,LiveAction{action:"tower-gap",value:"1",revision:rev},true)?
+        assert !desktop_action(mut s,LiveAction{action:"tower-gap",value:"7"},false)?
+        assert input_identity(s.d)==before && s.d.undo.len()==2
+        assert step_deposit(mut s.d,"deposit-prev",0) && s.d.cursor.tower_gap==0
+    }
+}
+
+test "tower clearance clips future returns to actual deposition order including repeated routes" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        let t=tower_track(s.d.plan)
+        let a=XY{x:100.0,y:50.0}
+        let b=XY{x:100.0,y:70.0}
+        t.edges.clear()
+        add_tower_leg(mut t,a,b,1,1)
+        add_tower_leg(mut t,b,a,1,2)
+        let line=Stroke{kind:.Support,a:XY{x:95.0,y:60.0},b:XY{x:105.0,y:60.0}}
+        let obj=Layer{part:0,lines:[line],arcs:[],angle:0.0,lost:false}
+        let _=survey_tower_path(mut t,obj,line,0.5,1,1,2,4)
+        assert t.report.return_hits==0 && t.rows[3].layer==0
+        let _=survey_tower_path(mut t,obj,line,0.5,1,2,2,5)
+        assert t.report.return_hits==1 && t.rows[3].return_layer==5 && t.rows[3].deposit==2
+        assert t.rows[3].gap_mm== -0.25
+        assert tower_next_route(2,2)==2 && tower_next_route(2,3)==6 && tower_next_route(2,40)==42
+        let report=finish_tower_survey(move t,SlotReview{})
+        assert report.status=="unavailable" && report.closest.is_empty()
+    }
+}
+
+test "tower clearance finite arcs handle tangency intersections and excluded sweeps without chord substitution" {
+    let a=Stroke{kind:.Wall,a:XY{x:1.0,y:0.0},b:XY{x: -1.0,y:0.0},arc:1}
+    let arcs:Vec<Bend>=[Bend{offset:XY{x: -1.0,y:0.0},radius:1.0,sweep:std.f64.PI,error_mm:0.0,segments:12}]
+    let hit=tower_nearest(a,arcs,XY{x: -2.0,y:1.25},XY{x:2.0,y:1.25})
+    assert (hit.squared-0.0625).abs()<1e-10 && hit.p.y==1.0
+    assert tower_nearest(a,arcs,XY{x: -2.0,y:0.6},XY{x:2.0,y:0.6}).squared<1e-15
+    assert tower_nearest(a,arcs,XY{x:0.0,y:0.0},XY{x:0.0,y: -2.0}).squared==1.0
+    let lower=arcs.clone()
+    lower[0].sweep= -std.f64.PI
+    assert tower_nearest(a,lower,XY{x:0.0,y:0.0},XY{x:0.0,y: -2.0}).squared==0.0
+    let b=Stroke{kind:.Wall,a:XY{x:1.0,y:2.25},b:XY{x: -1.0,y:2.25},arc:1}
+    assert (tower_bead_pair(a,arcs,b,lower).squared-0.0625).abs()<1e-10
+    b.a.y=1.0
+    b.b.y=1.0
+    assert tower_bead_pair(a,arcs,b,lower).squared==0.0
+    assert tower_bead_pair(a,arcs,b,arcs).squared>0.1
+}
+
+test "tower clearance native contact link marks both deposits on the headless plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=brim_post_plate()?
+            assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+            assert desktop_action(mut s,LiveAction{action:"layer",value:"12"},false)?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(937,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=workspace_root().child("work").child("slicing-result")
+            let id=root.child("-tower-gap-7")
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(initial)=scene.rect_of(id) else {assert false;return}
+            for _ in 0..70u64 {
+                if scene.rect_of(id) is .Some(box) && box.y+box.h<681.0 {break}
+                scene.input(mut s,.Wheel{x:initial.x+5.0,y:520.0,dy: -1.0})
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+            }
+            let .Some(button)=scene.rect_of(id) else {assert false;return}
+            assert button.y>0.0 && button.y+button.h<681.0 && button.x+button.w<width
+            scene.input(mut s,.Down{x:button.x+5.0,y:button.y+5.0})
+            scene.input(mut s,.Up{x:button.x+5.0,y:button.y+5.0})
+            assert s.events.len()==1
+            let cmd=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,cmd)
+            assert s.d.cursor.tower_gap==7 && s.d.current==0 && s.d.cursor.number==329
+            let frame=desktop_frame(s,true)
+            let red=0u64
+            for p in frame.pixels {if p==0xc52c12 {red+=1}}
+            assert red>40
+        }
+    }
+}

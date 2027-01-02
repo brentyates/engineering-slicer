@@ -1,0 +1,227 @@
+namespace engineering_slicer
+
+// XY only. Compare swept object beads with the complete tower envelope
+// and with return centerlines that have yet to run. No estimate of Z
+// clearance, the outbound motion or the toolhead body.
+@derive(std.Json)
+struct TowerGap {
+    id:u64,group:str,target:str
+    layer:u64=0,deposit:u64=0,part:u64=0,feature:str="",width_mm:f64=0.0
+    return_layer:u64=0,leg:u64=0
+    gap_mm:f64=0.0,center:XY=XY{x:0.0,y:0.0},nearest:XY=XY{x:0.0,y:0.0}
+}
+
+@derive(std.Json)
+struct TowerClearance {
+    status:str="unavailable",deposits:u64=0,arcs:u64=0
+    model:u64=0,support:u64=0,adhesion:u64=0
+    envelope_hits:u64=0,return_hits:u64=0,bead_hits:u64=0,contact:Option<TowerGap>=.None
+    closest:Vec<TowerGap>=[]
+}
+
+@derive(Copy)
+struct TowerLeg {
+    a:XY,b:XY,phase:u64,leg:u64,box:TowerBox
+}
+
+struct TowerTrack {
+    bounds:TowerBox=TowerBox{},edges:Vec<TowerLeg>=[]
+    rows:Vec<TowerGap>=[],report:TowerClearance=TowerClearance{}
+}
+
+fn add_tower_leg(mut t:TowerTrack,a:XY,b:XY,phase:u64,leg:u64) {
+    let box=TowerBox{}
+    tower_include(mut box,a,0.0)
+    tower_include(mut box,b,0.0)
+    t.edges.push(TowerLeg{a,b,phase,leg,box})
+}
+
+fn tower_track(plan:Plan) -> TowerTrack {
+    let t=TowerTrack{}
+    if !plan.tools.order.available {return move t}
+    let .Some(site)=plan.tools.tower_site else {return move t}
+    let .Some(b)=site.bounds else {return move t}
+    let tower=plan.tools.tower
+    if tower.status!="preview" || tower.layers==0 || tower.layers!=plan.tools.changes.len() ||
+        tower.return_paths.len()!=std.num.min(tower.layers,4u64) {return move t}
+    t.bounds=b
+    let points=[XY{x:b.xmin,y:b.ymin},XY{x:b.xmax,y:b.ymin},XY{x:b.xmax,y:b.ymax},XY{x:b.xmin,y:b.ymax}]
+    for k in 0..4u64 {add_tower_leg(mut t,points[k],points[(k+1)%4],0,k+1)}
+    for k in 0..tower.return_paths.len() {
+        let path=tower.return_paths[k]
+        if path.len()<2 || plan.tools.changes[k].layer!=k+1 {return TowerTrack{}}
+        for j in 1..path.len() {add_tower_leg(mut t,path[j-1],path[j],k+1,j)}
+    }
+    for category in ["model","support","adhesion"] {
+        for target in ["envelope","return"] {
+            t.rows.push(TowerGap{id:t.rows.len()+1,group:category.clone(),target:target.clone()})
+        }
+    }
+    move t
+}
+
+@derive(Copy)
+struct TowerPair {p:XY,q:XY,squared:f64}
+
+fn tower_pair(mut hit:TowerPair,p:XY,q:XY) {
+    let sq=bead_dist2(p,q)
+    if sq<hit.squared {hit=TowerPair{p,q,squared:sq}}
+}
+
+fn tower_project(p:XY,a:XY,b:XY) -> XY {
+    let norm=bead_dist2(a,b)
+    if norm==0.0 {return a}
+    let u=((p.x-a.x)*(b.x-a.x)+(p.y-a.y)*(b.y-a.y))/norm
+    tower_between(a,b,u.clamp(0.0,1.0))
+}
+
+// For a straight segment the interior minimum is an intersection or a
+// parallel tie. For an arc also test the two normals to the line and
+// both intersections of its supporting circle with the finite segment.
+fn tower_nearest(line:Stroke,arcs:Vec<Bend>,a:XY,b:XY) -> TowerPair {
+    let hit=TowerPair{p:line.a,q:a,squared:1e30}
+    for p in [line.a,line.b] {tower_pair(mut hit,p,tower_project(p,a,b))}
+    for q in [a,b] {tower_pair(mut hit,skipped_center(q,line,arcs),q)}
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let n=dx*dx+dy*dy
+    if n==0.0 || hit.squared==0.0 {return hit}
+    if line.arc==0 {
+        let vx=line.b.x-line.a.x
+        let vy=line.b.y-line.a.y
+        let det=vx*dy-vy*dx
+        if det!=0.0 {
+            let x=a.x-line.a.x
+            let y=a.y-line.a.y
+            let t=(x*dy-y*dx)/det
+            let u=(x*vy-y*vx)/det
+            if t>=0.0 && t<=1.0 && u>=0.0 && u<=1.0 {
+                let p=tower_between(line.a,line.b,t)
+                return TowerPair{p,q:p,squared:0.0}
+            }
+        }
+        return hit
+    }
+    let arc=arcs[line.arc.to_u64()-1]
+    let c=XY{x:line.a.x+arc.offset.x,y:line.a.y+arc.offset.y}
+    let r2=bead_dist2(c,line.a)
+    let u=((c.x-a.x)*dx+(c.y-a.y)*dy)/n
+    let foot=tower_between(a,b,u)
+    let rem=r2-bead_dist2(c,foot)
+    let scale=(r2/n).sqrt()
+    for sign in [-1.0f64,1.0f64] {
+        if rem>=0.0 {
+            let v=u+sign*(rem/n).sqrt()
+            if v>=0.0 && v<=1.0 {
+                let p=tower_between(a,b,v)
+                if directed_sweep(line.a,p,arc.offset,arc.sweep<0.0).abs()<=arc.sweep.abs()+1e-12 {
+                    return TowerPair{p,q:p,squared:0.0}
+                }
+            }
+        }
+        if u>=0.0 && u<=1.0 {
+            let p=XY{x:c.x-sign*dy*scale,y:c.y+sign*dx*scale}
+            if directed_sweep(line.a,p,arc.offset,arc.sweep<0.0).abs()<=arc.sweep.abs()+1e-12 {
+                tower_pair(mut hit,p,foot)
+            }
+        }
+    }
+    hit
+}
+
+fn tower_box_distance(a:TowerBox,b:TowerBox) -> f64 {
+    let x=(a.xmin-b.xmax).max(b.xmin-a.xmax).max(0.0)
+    let y=(a.ymin-b.ymax).max(b.ymin-a.ymax).max(0.0)
+    x*x+y*y
+}
+
+// Pick the first occurrence of the periodic route at or after the next
+// transition. An incoming deposit never precedes its own return.
+fn tower_next_route(phase:u64,earliest:u64) -> u64 {
+    if phase>=earliest {return phase}
+    phase+4*((earliest-phase+3)/4)
+}
+
+fn survey_tower_path(mut t:TowerTrack,obj:Layer,line:Stroke,width:f64,layer:u64,deposit:u64,earliest:u64,last:u64) -> TowerBox {
+    let k=0u64
+    t.report.deposits+=1
+    if line.kind==.Support {k=2;t.report.support+=1}
+    else if line.kind==.Brim || line.kind==.Skirt {k=4;t.report.adhesion+=1}
+    else {t.report.model+=1}
+    let radius=width*0.5
+    let box=TowerBox{}
+    if line.arc==0 {
+        tower_include(mut box,line.a,0.0)
+        tower_include(mut box,line.b,0.0)
+    } else {
+        t.report.arcs+=1
+        let bend=obj.arcs[line.arc.to_u64()-1]
+        tower_extent(mut box,line.a,line.b,bend.offset,bend.sweep<0.0,0.0)
+    }
+    let inside=line.a.x>=t.bounds.xmin && line.a.x<=t.bounds.xmax &&
+        line.a.y>=t.bounds.ymin && line.a.y<=t.bounds.ymax
+    let used=0u64
+    for edge in t.edges {
+        let lane=if edge.phase==0 {0u64} else {1u64}
+        let at=if lane==0 {0u64} else {tower_next_route(edge.phase,earliest)}
+        if at>last {continue}
+        let row=k+lane
+        // A global minimum cannot hide another overlap. Still visit
+        // possible contacts so each deposit is counted once per target.
+        let limit=if t.rows[row].layer==0 {1e12f64} else {radius+t.rows[row].gap_mm.max(0.0)+1e-9}
+        let internal=inside && lane==0
+        if !internal && tower_box_distance(box,edge.box)>limit*limit {continue}
+        let hit=if internal {TowerPair{p:line.a,q:line.a,squared:0.0}} else {tower_nearest(line,obj.arcs,edge.a,edge.b)}
+        let gap=hit.squared.sqrt()-radius
+        let flag=1u64<<lane
+        if gap<=1e-9 && (used & flag)==0 {
+            used|=flag
+            if lane==0 {t.report.envelope_hits+=1} else {t.report.return_hits+=1}
+        }
+        if t.rows[row].layer==0 || gap<t.rows[row].gap_mm {
+            t.rows[row].gap_mm=gap
+            t.rows[row].center=hit.p
+            t.rows[row].nearest=hit.q
+            t.rows[row].part=obj.part+1
+            t.rows[row].feature=stroke_label(line)
+            t.rows[row].width_mm=width
+            t.rows[row].return_layer=at
+            t.rows[row].leg=if internal {0} else {edge.leg}
+            t.rows[row].layer=layer
+            t.rows[row].deposit=deposit
+        }
+    }
+    box
+}
+
+fn survey_tower_layer(mut t:TowerTrack,plan:Plan,job:Job,plate:PlateLayer,review:SlotReview,index:u64) {
+    if t.rows.is_empty() || !review.summary.issue.is_empty() {return}
+    let ordinal=0u64
+    let last=plan.tools.tower.layers
+    let beads=TowerBeads{}
+    for obj in plate.objects {
+        for line in obj.lines {
+            if line.dry {continue}
+            ordinal+=1
+            let earliest=index+1
+            if index<review.timeline.len() && ordinal>=review.timeline[index].deposit {earliest+=1}
+            let width=stroke_width(job,line.kind,index,plan.parts[obj.part].layers,path_width(line,obj.solid_width))
+            let prior=t.report.envelope_hits
+            let box=survey_tower_path(mut t,obj,line,width,index+1,ordinal,earliest,last)
+            if index<last && t.report.envelope_hits>prior {
+                if beads.lines.is_empty() {beads=tower_layer_beads(plan,job,index)}
+                tower_bead_contact(mut t.report,beads,obj,line,width,box,index+1,ordinal,plan.tools.tower.line)
+            }
+        }
+    }
+}
+
+fn finish_tower_survey(move t:TowerTrack,review:SlotReview) -> TowerClearance {
+    let report=t.report
+    if !review.summary.matched || t.rows.is_empty() || report.deposits!=review.summary.deposits {return move report}
+    for row in move t.rows {
+        if row.layer>0 {report.closest.push(move row)}
+    }
+    report.status=if report.bead_hits>0 {"bead_overlap"} else if report.envelope_hits>0 || report.return_hits>0 {"review_xy"} else {"separate"}
+    move report
+}
