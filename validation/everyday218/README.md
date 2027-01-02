@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v123`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v124`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -130,6 +130,8 @@ The [motion case](motion_events.blood) reads the saved mixed plate G-code indepe
 The same case then selects **G-code** on the bottom slider. Compare `checked_steps` with the 34 entries in `sequence`. These entries come directly from the archive in file order. For the 21 deposited moves, verify the G1/G2/G3 command, endpoint after the 2 mm Y correction and modal feed. For each other motion, verify the event and its preceding extrusion count. Check rejection past the last step, reverse one step and jump to 17. Switching back must keep wipe 9 selected with the same checked document.
 
 The runner restarts at one step per second, pauses on the first motion and rejects a stale play request. It resumes at ten steps per second and polls the scene. Expect `playback_paused` to be true and `playback_last` to be 34. Each observed position must agree with the saved deposit count and advance the window revision once per command. The runner compares the selected final line with the archive before stepping back. `playback_observed` counts distinct positions sampled by the client. Polling can miss intermediate states on a busy machine. `playback_ms` covers the request to resume through observation of the last motion, including polling overhead.
+
+The runner then enables **Across layers**, plays step 34 again and waits for the timer to advance to layer 101. It pauses on the first step and compares the command text with the first motion parsed from that layer in the saved file. Look for `crossed_layer` equal to 101 and the matching `next_layer_line`. It restores single-layer playback and returns to step 34 on layer 100.
 
 Check `verified_lines == 170` and `archive_window_match == true`. Each of the 34 selections checks five rows from the motion listing, including the original numeric spelling and the active feed. The first and last selections shift the five rows towards the interior of the layer. The window around step 17 must agree across live inspection, CLI archive inspection and offline MCP. Run `blood test --engine native --frozen --show-output -k 'command window'` for a second comparison that reads all 400 layers.
 

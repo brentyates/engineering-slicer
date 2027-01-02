@@ -2187,3 +2187,19 @@ Two interruption tests exercised the release executable in private homes. After 
 The initial synchronous extraction took 1,517 ms before control returned to the window. The background version took 0.24 ms to queue the same copy, including the in-memory panel reply. The test then clicked Previous, opened history and drew the other housing preview with the writer still running. That frame completed 121.95 ms after the save request. The verified file completed at 1,534 ms. These single observations measure when the window could respond. They exclude human interaction, native presentation, slow disks and physical power loss.
 
 The full uncached run passed 1,948 tests in 152.17 s. That run queued the housing in 0.24 ms and drew the second preview at 122.91 ms while the worker was active. Verification finished at 1,553 ms. The development executable and the temporary ad hoc signed copy passed 100 headless workflows apiece in 82.01 s and 82.61 s. All case names and hash fields matched Build 366, including 84 program hashes and 58 archive hashes. CLI alone passed 63 cases and skipped 37. Missing profiles returned 100 unavailable cases. A damaged rail failed the expected seven cases without an archive hash. The offline validator passed 25 tests and the kit passed 31 checks. Runs overlapped. No visible window or printer was used.
+
+## Build 368 G-code playback across layers
+
+[Playback](sequence_playback.blood) keeps one upcoming layer and motion in the window. At the end of a layer it can look for the next visible command using the existing motion trace and path filters. The selection changes only on a timer tick or an explicit command. No merged plate-wide motion list is built. Looking through a long run of fully hidden layers still takes synchronous work. Its worst-case latency remains unmeasured.
+
+Use the same pinned compiler, profiles and fixtures as Build 367. Run the following from the checkout and look for four `Layer playback` messages. The tests with real sliced geometry return early if the profiles are missing.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'playback' -k 'sequence' -k 'motion event' -k 'layer slider' -k 'preview jump' -k 'live inspection' -k 'layer range'
+```
+
+All 23 focused tests passed in 6.01 s. Light in-memory scenes at 1120 and 1440 points exercised the new toggle alongside Pause, Play, Restart, Escape and the speed controls. [Deterministic timer tests](playback_layers_checks.blood) checked a hidden support layer, an incomplete trace, a delayed frame, Pause AI and two boundaries on a checked post. The fixed lower handle stayed at 88 on the first crossing. Single followed the second crossing to layer 102. The checked program, content revision and undo depth stayed unchanged.
+
+Both the development executable and an ad hoc signed copy passed all 100 [headless workflows](validation/everyday218/README.md) in 84.15 s and 82.88 s respectively, with other tests running concurrently. In case 57 the client observed all 34 steps of layer 100 on each run. Resuming through the final step took 3,389 and 3,367 ms including polling. After enabling Across layers the timer advanced to layer 101 and the paused command matched the first motion in the archive. The 100 case names and program and archive hash fields matched Build 367 on both runs.
+
+The full uncached suite passed 1,950 tests in 164.43 s. All 25 offline validator tests and 31 kit checks passed. CLI-only execution passed 63 cases and skipped the 37 that use a scene. Missing profiles made all 100 unavailable. A damaged rail failed the seven expected CLI cases without archive hashes. The runs used no visible windows or printer connection. Physical controls, display timing and printed results remain unverified.

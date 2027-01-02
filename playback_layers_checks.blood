@@ -1,0 +1,85 @@
+namespace engineering_slicer
+
+test "sequence playback crosses filtered layers without exposing hidden paths or skipping damaged traces" {
+    provide {std.sys.Host} {
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--copies","2"])?)?
+        d.preview=true
+        d.current=0
+        let a=XY{x:10.0,y:30.0}
+        let b=XY{x:30.0,y:30.0}
+        let wall=Layer{part:0,lines:[Stroke{a,b,kind:.Wall}],arcs:[],angle:0.0,lost:false}
+        let support=Layer{part:1,lines:[Stroke{a,b,kind:.Support}],arcs:[],angle:0.0,lost:false}
+        d.layers=[PlateLayer{deposits:1,objects:[wall.clone()]},PlateLayer{deposits:1,objects:[support.clone()]},
+            PlateLayer{deposits:2,objects:[support,wall]}]
+        d.stats.strokes=4
+        d.stats.event_counts=EventCounts{deposits:4,lift:1}
+        let plain=MotionPlane{counts:EventCounts{deposits:1},print_feed:[600.0]}
+        d.planes=[plain.clone(),plain,MotionPlane{counts:EventCounts{deposits:2,lift:1},
+            print_feed:[600.0,600.0],events:[ProgramEvent{kind:5}]}]
+        assert sequence_command(mut d,"sequence-on",0)
+        d.visibility.support=false
+        let s=Workbench{d,play_across:true}
+        let play=LiveAction{action:"sequence-play"}
+        assert playback_command(mut s,play,false,1) && s.d.current==0 && sequence_position(s.d)==1
+        assert playing(s) && s.playback.next.layer==2 && s.playback.next.step.position==3
+        assert !advance_playback(mut s,200000000) && s.d.current==0
+        assert advance_playback(mut s,200000001) && s.d.current==2 && s.d.cursor.object_index==1
+        assert s.d.range_view.floor==1 && sequence_position(s.d)==3 && !playing(s)
+        assert !playback_command(mut s,play,false,3) && s.d.current==2
+        assert set_layer_interval(mut s.d,1,1)
+        s.d.planes[1].counts.lift=1
+        assert playback_command(mut s,play,false,4) && !playing(s)
+        assert !playback_command(mut s,play,false,5) && sequence_position(s.d)==1 && s.d.current==0
+        std.sys.Stdio.eprintln("Layer playback · skipped hidden support · stopped at incomplete trace")
+    }
+}
+
+test "sequence playback observes scope, pauses, stale requests and single layer lock on a checked plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/Post.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert set_layer_interval(mut s.d,88,100) && sequence_command(mut s.d,"sequence-on",0)
+        let begin=live_summary(s)
+        assert begin.sequence_scope=="layer" && begin.sequence_next_layer==0 && begin.check_passed
+        let total=sequence_total(s.d)
+        assert sequence_command(mut s.d,"sequence",total-1)
+        let play=LiveAction{action:"sequence-play"}
+        let scope=std.json.Value.parse(r#"{"action":"sequence-scope","value":"plate"}"#)?
+        for raw in [r#"{"action":"sequence-scope"}"#,r#"{"action":"sequence-scope","value":"all"}"#] {
+            let bad:Option<LiveAction>=try parse_live_step(std.json.Value.parse(raw)?,s.revision)
+            assert bad.is_none()
+        }
+        let request=parse_live_step(scope,s.revision)?
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert playback_command(mut s,play,false,1)
+        let last=live_summary(s)
+        assert last.sequence_next_layer==101 && last.sequence_scope=="plate" && last.sequence_position==total
+        assert s.d.current==99 && !advance_playback(mut s,200000000)
+        assert playback_command(mut s,LiveAction{action:"sequence-scope",value:"layer"},false,2)
+        assert !playing(s) && !advance_playback(mut s,300000000) && !playback_command(mut s,play,false,3)
+        assert s.d.current==99 && sequence_position(s.d)==total
+        assert desktop_action(mut s,parse_live_step(scope,s.revision)?,true)?
+        assert playback_command(mut s,play,false,4) && s.d.current==100 && sequence_position(s.d)==1
+        assert s.d.range_view.floor==88
+        assert playback_command(mut s,LiveAction{action:"sequence-pause"},false,5)
+        assert layer_view(mut s.d,"single") && sequence_command(mut s.d,"sequence",sequence_total(s.d)-1)
+        assert playback_command(mut s,play,false,6) && playing(s)
+        window_command(mut s,LiveAction{action:"pause"})
+        assert !playing(s) && !advance_playback(mut s,999999999) && s.d.current==100
+        window_command(mut s,LiveAction{action:"pause"})
+        assert sequence_command(mut s.d,"sequence",sequence_total(s.d)-1)
+        assert playback_command(mut s,play,false,7) && playing(s)
+        let rev=s.revision
+        assert advance_playback(mut s,999999999) && !advance_playback(mut s,999999999)
+        assert s.revision==rev+1 && s.d.current==101 && s.d.range_view.floor==102 && sequence_position(s.d)==1
+        let end=live_summary(s)
+        assert end.check_passed && end.program_sha256==begin.program_sha256 && end.content_revision==begin.content_revision
+        assert !s.dirty && s.d.undo.is_empty()
+        std.sys.Stdio.eprintln("Layer playback · 100 through 102 · pinned floor 88 and Single · Pause AI · unchanged program ${end.program_sha256}")
+    }
+}

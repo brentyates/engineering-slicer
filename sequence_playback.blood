@@ -4,15 +4,15 @@ namespace engineering_slicer
 // The window owns this timer. No worker, saved document or undo entry.
 struct SequencePlayback {
     rate:u64=5,revision:u64=0,layer:u64=0,position:u64=0,due_ns:u64=0
-    next:SequenceMove=SequenceMove{}
+    next:PlaybackTarget=PlaybackTarget{}
 }
 
 fn playback_action(op:str) -> bool {
-    op=="sequence-play" || op=="sequence-pause" || op=="sequence-restart" || op=="sequence-rate"
+    op=="sequence-play" || op=="sequence-pause" || op=="sequence-restart" || op=="sequence-rate" || op=="sequence-scope"
 }
 
 fn playing(s:Workbench) -> bool {
-    s.playback.next.position>0 && s.playback.revision==s.revision &&
+    s.playback.next.step.position>0 && s.playback.revision==s.revision &&
         s.playback.layer==s.d.current && sequence_active(s.d) &&
         s.playback.position==sequence_position(s.d)
 }
@@ -23,8 +23,47 @@ fn playback_available(s:Workbench) -> bool {
         s.d.choice.bytes.is_empty() && !choosing_file(s) && !s.context.open && s.button==0
 }
 
+struct PlaybackTarget { layer:u64=0,step:SequenceMove=SequenceMove{} }
+
+// Borrow the existing layer trace and visibility rules. Looking ahead must
+// leave the displayed layer, cursor, camera and range unchanged.
+fn playback_target(mut d:Desk,across:bool,restart:bool) -> PlaybackTarget {
+    let start=d.current
+    let step=sequence_target(d,if restart {"sequence-restart"} else {"sequence-next"},0)
+    if step.position>0 || !across {return PlaybackTarget{layer:start,step}}
+    let target=PlaybackTarget{}
+    for layer in start+1..d.layers.len() {
+        d.current=layer
+        if !sequence_complete(d) {break}
+        let first=sequence_target(d,"sequence-restart",0)
+        if first.position>0 {
+            target=PlaybackTarget{layer,step:first}
+            break
+        }
+    }
+    d.current=start
+    move target
+}
+
+fn select_playback(mut d:Desk,target:PlaybackTarget) -> bool {
+    if target.step.position==0 || target.layer>=d.layers.len() {return false}
+    if target.layer==d.current {return select_sequence(mut d,target.step)}
+    let old=d.current
+    let cursor=d.cursor
+    let camera=d.camera.clone()
+    seek_view_layer(mut d,target.layer)
+    if !select_sequence(mut d,target.step) {
+        d.current=old
+        d.cursor=cursor
+        d.camera=move camera
+        return false
+    }
+    clamp_layer_view(mut d)
+    true
+}
+
 fn arm_playback(mut s:Workbench,now:u64) {
-    s.playback.next=sequence_target(s.d,"sequence-next",0)
+    s.playback.next=playback_target(mut s.d,s.play_across,false)
     s.playback.revision=s.revision
     s.playback.layer=s.d.current
     s.playback.position=sequence_position(s.d)
@@ -36,6 +75,15 @@ fn playback_command(mut s:Workbench,a:LiveAction,ai:bool,now:u64) -> bool {
     if !playback_available(s) || (ai && a.revision==0) {return false}
     let running=playing(s)
     let op=a.action
+    if op=="sequence-scope" {
+        if !among(["layer","plate"],a.value) {return false}
+        let across=a.value=="plate"
+        if across==s.play_across {return false}
+        s.play_across=across
+        record(mut s,ai,if across {"Play across layers"} else {"Play this layer only"})
+        if running {arm_playback(mut s,now)}
+        return true
+    }
     if op=="sequence-rate" {
         if !among(["1","5","10"],a.value) {return false}
         let rate=std.num.parse_u64(a.value) ?? 0
@@ -54,9 +102,9 @@ fn playback_command(mut s:Workbench,a:LiveAction,ai:bool,now:u64) -> bool {
     }
     let restart=op=="sequence-restart"
     if !restart && (op!="sequence-play" || running) {return false}
-    let next=sequence_target(s.d,if restart {"sequence-restart"} else {"sequence-next"},0)
-    if !select_sequence(mut s.d,next) {return false}
-    record(mut s,ai,if restart {"Restart layer playback"} else {"Play layer"})
+    let next=playback_target(mut s.d,s.play_across,restart)
+    if !select_playback(mut s.d,next) {return false}
+    record(mut s,ai,if restart {"Restart layer playback"} else if s.play_across {"Play across layers"} else {"Play layer"})
     arm_playback(mut s,now)
     true
 }
@@ -64,7 +112,7 @@ fn playback_command(mut s:Workbench,a:LiveAction,ai:bool,now:u64) -> bool {
 // Render one motion at most per pass through the event loop. A slow draw
 // stretches the interval instead of skipping commands to catch up.
 fn advance_playback(mut s:Workbench,now:u64) -> bool {
-    if s.playback.next.position==0 {return false}
+    if s.playback.next.step.position==0 {return false}
     if !playing(s) || !playback_available(s) {
         let changed=s.revision==s.playback.revision
         s.playback=SequencePlayback{rate:s.playback.rate}
@@ -73,9 +121,9 @@ fn advance_playback(mut s:Workbench,now:u64) -> bool {
     }
     if now<s.playback.due_ns {return false}
     let step=move s.playback.next
-    s.playback.next=SequenceMove{}
+    s.playback.next=PlaybackTarget{}
     s.revision+=1
-    if select_sequence(mut s.d,step) {arm_playback(mut s,now)}
+    if select_playback(mut s.d,step) {arm_playback(mut s,now)}
     true
 }
 
@@ -90,8 +138,9 @@ fn playback_bar(s:Workbench,width:f32,mut v:ui.View<WindowAction>) {
             action_button(mut v,"sequence-rate","$rate",active,"$rate","rate-$rate")
         }
         caption(mut v,"units","steps/s",12.0,0x41544a)
-        if width>=550.0 {
-            caption(mut v,"play-hint",if run {"Esc to pause"} else {"Visible motions on this layer"},12.0,0x52665d)
+        action_button(mut v,"sequence-scope","Across layers",s.play_across,if s.play_across {"layer"} else {"plate"},"scope")
+        if width>=600.0 {
+            caption(mut v,"play-hint",if run {"Esc to pause"} else if s.play_across {"To last visible motion"} else {"This layer only"},12.0,0x52665d)
         }
     }
 }
