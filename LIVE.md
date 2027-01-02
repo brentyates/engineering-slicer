@@ -755,10 +755,14 @@ Send `filaments` with one value per action. Use the current revision and target 
 | `flush,120,300` | Set 1 → 2 and 2 → 1 in mm³ per change, respectively. Each accepts 0–10,000. |
 | `clear-flush` | Remove both estimates. |
 | `order,studio` or `order,auto` | Use the original slot 1 start or minimize planned changes and then requested flushing. Requires printable objects on both slots. |
+| `tower,auto` | Find a clear position on a 2 mm grid by total modeled return travel. Move only the tower. |
+| `tower,150.25,218.5` | Set the project's wipe tower X and Y in mm. A collision, edge violation, blocked return or unchanged position refuses the edit. |
 | `swap` | Reorder slots while keeping every part’s color and reversing the matrix. |
 | `remove` | Remove unused slot 2 and clear the matrix. |
 
 The same steps work in offline MCP `plan` and `export` through `plate_actions` or the [CLI example](README.md#preview-two-pla-colors). Start from a standard plate without external slot assignments. An `atomic` edit starting on a single-spool plate can set up both slots in one undo step. Comparison proposals stay single-spool. The CLI flag `--ams-order auto` and offline MCP field `ams_order` also select the experiment. Keep Studio reference comparisons on `studio`.
+
+Read `setup.filaments.tower_site` before and after [tower placement](README.md#position-the-prime-tower). Coordinates are in mm. A clear site reports `return_mm` across all changes. A blocked return reports the first affected layer and one-based object number when known. Zero indicates no particular object. The check covers modeled XY paths only. Placement requires both slots and automatic edge correction off. A local tower draft sets `tower_pending` and holds live edits until Apply or Cancel.
 
 Inspect `setup.filaments.order` to compare `studio` with `alternate`. Read the active `policy`, the selected and recommended starting slots and the reason. Only use requested volumes when `priced` is true. After slicing, check `setup.filaments.paths.matched`. On a mismatch, inspect `issue`, `issue_layer`, `issue_part` and `issue_deposit`. Zero means no individual location is available.
 

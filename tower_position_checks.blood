@@ -1,0 +1,189 @@
+namespace engineering_slicer
+
+test "tower position reviews all returns and preserves the entire object plan through undo redo and 3MF" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        let before=input_identity(s.d)
+        let parts=std.json.encode(s.d.plan.parts)
+        let changes=std.json.encode(s.d.plan.tools.changes)
+        let prior=project_filaments(s.d).tower_site
+        let .Some(first)=prior else {assert false;return}
+        assert first.status=="clear" && (first.return_mm ?? 0.0)>6465.0
+        assert desktop_action(mut s,LiveAction{action:"filaments",value:"tower,auto",revision:s.revision},true)?
+        let moved=input_identity(s.d)
+        let .Some(site)=s.d.plan.tools.tower_site else {assert false;return}
+        assert site.x==156.0 && site.y==220.0 && site.status=="clear" && moved!=before
+        assert std.json.encode(s.d.plan.parts)==parts && std.json.encode(s.d.plan.tools.changes)==changes
+        let sum=0.0f64
+        for i in 0..41u64 {
+            let route=s.d.plan.tools.tower.return_paths[i%4]
+            for k in 1..route.len() {sum+=dist(route[k-1],route[k])}
+        }
+        assert (sum-(site.return_mm ?? 0.0)).abs()<1e-7 && sum<1938.0
+        assert !edit_filaments(mut s.d,"tower,auto")?
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+        assert desktop_action(mut s,LiveAction{action:"redo"},false)? && input_identity(s.d)==moved
+        assert edit_filaments(mut s.d,"tower,150.25,218.5")?
+        let tmp=std.r#test.TempDir.with_prefix("tower-position")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"placed.3mf")
+        let bytes=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(bytes,.Some(save_plate(s.d)))?
+        std.sys.Fs.write_atomic(file,bytes)?
+        let copy=workspace_for(file,arguments(["studio",file.clone()])?)?
+        assert copy.job.palette.tower.x==150.25 && copy.job.palette.tower.y==218.5
+        assert std.json.encode(s.d.plan.tools)==std.json.encode(copy.plan.tools)
+    }
+}
+
+test "tower position rejects edge object and return conflicts atomically" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        let before=input_identity(s.d)
+        for value in ["tower,","tower,auto,1","tower,nan,4","tower,1,-1","tower,20,257","tower,1,2,3","tower,1e2,50"] {
+            assert !valid_filaments(value)
+        }
+        let crossing=tower_edit(s.d,"tower,30.5,50")
+        assert crossing.status=="return_blocked" && crossing.layer==3 && crossing.part==1
+        assert tower_edit(s.d,"tower,110,110").status=="collision"
+        assert tower_edit(s.d,"tower,1,2").status=="outside"
+        assert tower_edit(s.d,"tower,15,222").status=="edge"
+        for value in ["tower,30.5,50","tower,110,110","tower,1,2","tower,15,222","tower,15,220"] {
+            assert !edit_filaments(mut s.d,value)?
+            assert input_identity(s.d)==before
+        }
+        s.d.job.ams_fit_tower=true
+        assert !edit_filaments(mut s.d,"tower,auto")?
+        s.d.job.ams_fit_tower=false
+        s.d.preview=true
+        assert !edit_filaments(mut s.d,"tower,auto")?
+        let single=slot_rails()?
+        assert !edit_filaments(mut single.d,"tower,auto")?
+    }
+}
+
+test "tower position finds room with the default site occupied and refuses a full bed" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=schedule_plate()?
+        let parts=s.d.plan.parts.clone()
+        let changes=s.d.plan.tools.changes
+        let job=s.d.job
+        parts[1].center_x=29.0
+        parts[1].center_y=232.0
+        assert prime_plan(job,parts,changes).status=="collision"
+        let .Some(pos)=find_tower_position(job,parts,changes) else {assert false;return}
+        job.palette.tower.x=pos.x
+        job.palette.tower.y=pos.y
+        let proposed=prime_plan(job,parts,changes)
+        assert review_tower(job,parts,changes,proposed).status=="clear"
+        parts[0].center_y=128.0
+        parts[0].size.x=246.0
+        parts[0].size.y=246.0
+        assert find_tower_position(job,parts,changes).is_none()
+    }
+}
+
+test "tower position checks grazing segments common skirts and unavailable patterns" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let box=TowerBox{xmin:5.0,xmax:7.0,ymin:5.0,ymax:9.0}
+        assert tower_crosses(XY{x:2.0,y:5.0},XY{x:8.0,y:5.0},box)
+        assert tower_crosses(XY{x:7.0,y:10.0},XY{x:7.0,y:9.0},box)
+        assert !tower_crosses(XY{x:6.0,y:4.0},XY{x:6.0,y:3.0},box)
+        assert !tower_crosses(XY{x:4.99,y:10.0},XY{x:4.99,y:0.0},box)
+        let s=schedule_plate()?
+        let parts=s.d.plan.parts.clone()
+        let job=s.d.job
+        parts[0].center_x=45.0
+        parts[1].center_x=205.0
+        let mid=TowerBox{xmin:100.0,xmax:140.0,ymin:100.0,ymax:140.0}
+        assert tower_blocker(tower_obstacles(job,parts),mid)==0
+        job.skirts=1
+        assert tower_blocker(tower_obstacles(job,parts),mid)==3
+        let changes=s.d.plan.tools.changes.clone()
+        changes.truncate(1)
+        let t=prime_plan(job,parts,changes)
+        assert t.layers==1 && review_tower(job,parts,changes,t).status=="clear"
+        t.return_paths.clear()
+        assert review_tower(job,parts,changes,t).status=="missing_return"
+        changes[0].layer=37
+        assert find_tower_position(job,parts,changes).is_none()
+    }
+}
+
+test "tower position native fields show a proposed position before one undoable commit" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1440.0f32] {
+            let s=schedule_plate()?
+            let before=input_identity(s.d)
+            let n=s.d.undo.len()
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(936,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=workspace_root().child("work").child("settings")
+            for id in [panel.child("tower-position").child("-flush-open-tower"),
+                       panel.child("tower-buttons").child("-flush-find-"),
+                       panel.child("tower-buttons").child("-flush-apply-")] {
+                assert input_identity(s.d)==before
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(r)=scene.rect_of(id) else {assert false;return}
+                assert r.x+r.w<366.0 && r.y+r.h<702.0
+                scene.input(mut s,.Down{x:r.x+5.0,y:r.y+5.0})
+                scene.input(mut s,.Up{x:r.x+5.0,y:r.y+5.0})
+                assert s.events.len()==1
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                if a.action=="flush-open" {
+                    assert s.flush.pending && s.flush.tower
+                    assert !desktop_action(mut s,LiveAction{action:"filaments",value:"tower,auto",revision:s.revision},true)?
+                    window_command(mut s,LiveAction{action:"flush-x",value:"110"})
+                    window_command(mut s,LiveAction{action:"flush-y",value:"110"})
+                    window_command(mut s,LiveAction{action:"flush-apply"})
+                    assert s.flush.pending && s.flush.review.is_some()
+                }
+            }
+            assert !s.flush.pending && s.d.undo.len()==n+1 && s.d.job.palette.tower.x==156.0
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)? && input_identity(s.d)==before
+            window_command(mut s,LiveAction{action:"flush-open",value:"tower"})
+            assert s.flush.pending
+            window_command(mut s,LiveAction{action:"flush-find"})
+            window_command(mut s,LiveAction{action:"flush-cancel"})
+            assert !s.flush.pending && input_identity(s.d)==before
+        }
+    }
+}
+
+test "tower position plate click draws the candidate and blocked return without changing the document" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=schedule_plate()?
+        let before=input_identity(s.d)
+        let cam=projection(plate_camera(),s.d.job,s.d.plan,false)
+        let start=desktop_frame(s,true)
+        window_command(mut s,LiveAction{action:"flush-open",value:"tower"})
+        for x in [100.0f64,150.0f64] {
+            let y=if x==100.0 {60.0f64} else {220.0f64}
+            let p=screen_point(cam,x+12.3,y+12.0)
+            context_test_input(mut s,.Down{button:.Left,clicks:1},p.x.to_f32()/2.0,p.y.to_f32()/2.0)
+            context_test_input(mut s,.Up{button:.Left},p.x.to_f32()/2.0,p.y.to_f32()/2.0)
+            assert s.events.len()==1
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            let .Some(site)=s.flush.review else {assert false;return}
+            assert site.x==x && site.y==y && input_identity(s.d)==before
+            let frame=desktop_frame(s,true)
+            let count=0u64
+            for pixel in frame.pixels {
+                if pixel==(if x==100.0 {0xc13b25u32} else {0x1776b5u32}) {count+=1}
+            }
+            assert count>40
+            if x==100.0 {assert site.status=="return_blocked" && site.layer==1}
+            else {assert site.status=="clear"}
+        }
+        window_command(mut s,LiveAction{action:"flush-cancel"})
+        let restored=desktop_frame(s,true)
+        assert restored.pixels==start.pixels && input_identity(s.d)==before
+    }
+}

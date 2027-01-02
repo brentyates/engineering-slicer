@@ -1,0 +1,205 @@
+namespace engineering_slicer
+
+// X/Y are Studio's wipe_tower settings, not the internal shell origin.
+// This is a planar screen of the modeled return from the chute. It
+// cannot qualify nozzle clearance in Z or the trip out to the chute.
+@derive(std.Json)
+struct TowerSite {
+    x:f64,y:f64,status:str,part:u64=0,layer:u64=0
+    bounds:Option<TowerBox>=.None,return_mm:Option<f64>=.None
+}
+
+fn tower_obstacles(job:Job,parts:Vec<Placement>) -> Vec<TowerBox> {
+    let boxes=Vec.new<TowerBox>()
+    let span=TowerBox{}
+    let extra=margin_mm(job)
+    for p in parts {
+        let dx=p.size.x*0.5+extra
+        let dy=p.size.y*0.5+extra
+        let b=TowerBox{xmin:p.center_x-dx,xmax:p.center_x+dx,ymin:p.center_y-dy,ymax:p.center_y+dy}
+        boxes.push(b)
+        span.xmin=span.xmin.min(b.xmin)
+        span.xmax=span.xmax.max(b.xmax)
+        span.ymin=span.ymin.min(b.ymin)
+        span.ymax=span.ymax.max(b.ymax)
+    }
+    // A common skirt can span the gap between disconnected objects.
+    if job.skirts>0 && parts.len()>1 {boxes.push(span)}
+    move boxes
+}
+
+// Clip the finite segment along both axes. Tangency counts as contact.
+fn tower_crosses(a:XY,b:XY,box:TowerBox) -> bool {
+    let start=0.0f64
+    let end=1.0f64
+    for vertical in [false,true] {
+        let p=if vertical {a.y} else {a.x}
+        let delta=(if vertical {b.y} else {b.x})-p
+        let low=if vertical {box.ymin} else {box.xmin}
+        let high=if vertical {box.ymax} else {box.xmax}
+        if delta.abs()<1e-12 {
+            if p<low || p>high {return false}
+        } else {
+            let u=(low-p)/delta
+            let v=(high-p)/delta
+            start=start.max(u.min(v))
+            end=end.min(u.max(v))
+            if start>end {return false}
+        }
+    }
+    true
+}
+
+fn tower_blocker(boxes:Vec<TowerBox>,box:TowerBox) -> u64 {
+    for k in 0..boxes.len() {
+        let b=boxes[k]
+        if box.xmax>=b.xmin && box.xmin<=b.xmax && box.ymax>=b.ymin && box.ymin<=b.ymax {return k+1}
+    }
+    0
+}
+
+fn check_returns(mut site:TowerSite,t:PrimeTower,boxes:Vec<TowerBox>,count:u64) {
+    if t.layers==0 || t.return_paths.len()!=std.num.min(t.layers,4u64) {site.status="missing_return";return}
+    let total=0.0
+    for k in 0..t.return_paths.len() {
+        let path=t.return_paths[k]
+        if path.len()<2 {site.status="missing_return";return}
+        let length=0.0
+        for i in 1..path.len() {
+            let a=path[i-1]
+            let b=path[i]
+            for n in 0..boxes.len() {
+                if tower_crosses(a,b,boxes[n]) {
+                    site.status="return_blocked"
+                    if n<count {site.part=n+1}
+                    site.layer=k+1
+                    return
+                }
+            }
+            length+=dist(a,b)
+        }
+        total+=length*((t.layers+3-k)/4).to_f64()
+    }
+    site.return_mm=.Some(total)
+    site.status="clear"
+}
+
+fn review_tower(job:Job,parts:Vec<Placement>,changes:Vec<Swap>,t:PrimeTower) -> TowerSite {
+    let site=TowerSite{x:job.palette.tower.x+t.shift_mm.x,y:job.palette.tower.y+t.shift_mm.y,status:t.status.clone()}
+    if t.status!="preview" {return move site}
+    let box=planned_tower_box(job,t,changes)
+    site.bounds=.Some(box)
+    if !tower_inside(box) || !tower_inside(t.first_layer_box) {site.status="edge";return move site}
+    let boxes=tower_obstacles(job,parts)
+    for envelope in [box,t.first_layer_box,tower_estimate(job,t)] {
+        let hit=tower_blocker(boxes,envelope)
+        if hit>0 {
+            site.status="collision"
+            if hit<=parts.len() {site.part=hit}
+            return move site
+        }
+    }
+    check_returns(mut site,t,boxes,parts.len())
+    move site
+}
+
+fn shifted_site(b:TowerBox,x:f64,y:f64) -> TowerBox {
+    TowerBox{xmin:b.xmin+x,xmax:b.xmax+x,ymin:b.ymin+y,ymax:b.ymax+y}
+}
+
+// One geometry build at a neutral position. Rank a 2 mm grid by the
+// total length of all actual repeating return routes, not the straight
+// distance to the tower center. Rebuild and recheck the winner before
+// any document change. Never translate objects or silently alter a job.
+fn find_tower_position(j:Job,parts:Vec<Placement>,changes:Vec<Swap>) -> Option<XY> {
+    if changes.is_empty() || parts.is_empty() || j.bed!=256.0 {return .None}
+    let job=j.clone()
+    job.palette.tower.x=100.0
+    job.palette.tower.y=100.0
+    let t=prime_plan(job,[],changes)
+    if t.status!="preview" {return .None}
+    let bounds=planned_tower_box(job,t,changes)
+    let reserve=tower_estimate(job,t)
+    let boxes=tower_obstacles(job,parts)
+    let wall=tower_wall(t,0,job.arc_fitting)
+    let loops=tower_brims(wall,job,t,0)
+    let points=if loops.is_empty() {wall.contour.clone()} else {loops[loops.len()-1].contour.clone()}
+    if points.is_empty() {return .None}
+    let lo=points[0]
+    let hi=lo
+    for p in points {
+        lo.x=lo.x.min(p.x)
+        lo.y=lo.y.min(p.y)
+        hi.x=hi.x.max(p.x)
+        hi.y=hi.y.max(p.y)
+    }
+    let best=1e30
+    let pick:Option<XY>=.None
+    let layers=changes.len().to_f64()
+    for row in 0..129u64 {
+        let y=256.0-2.0*row.to_f64()
+        let dy=y-100.0
+        if layers*(258.0-(bounds.ymax+dy))>best+0.01 {break}
+        for col in 0..129u64 {
+            let x=2.0*col.to_f64()
+            let dx=x-100.0
+            let box=shifted_site(bounds,dx,dy)
+            if !tower_inside(box) || !tower_inside(shifted_site(t.first_layer_box,dx,dy)) {continue}
+            let gap=(box.xmin-165.0).max(165.0-box.xmax).max(0.0)
+            let rise=258.0-box.ymax
+            if layers*(gap*gap+rise*rise).sqrt()>best+0.01 {continue}
+            let pad=shifted_site(reserve,dx,dy)
+            if pad.xmin<0.0 || pad.ymin<0.0 || pad.xmax>job.bed || pad.ymax>job.bed ||
+                (pad.xmin<18.0 && pad.ymin<28.0) || tower_blocker(boxes,pad)!=0 || tower_blocker(boxes,box)!=0 {continue}
+            let trial=t.clone()
+            trial.return_paths.clear()
+            trial.origin=XY{x:(x.to_f32()-wall.min_x.to_f32()).to_f64(),y:(y.to_f32()-wall.min_y.to_f32()).to_f64()}
+            let base=XY{x:x-wall.min_x.to_f32().to_f64(),y:y-wall.min_y.to_f32().to_f64()}
+            tower_routes(mut trial,lo,hi,base,job.bed,parts,changes)
+            if tower_blocker(boxes,trial.first_layer_box)!=0 {continue}
+            let site=TowerSite{x,y,status:""}
+            check_returns(mut site,trial,boxes,parts.len())
+            if site.return_mm is .Some(cost) {
+                if cost<best {best=cost;pick=.Some(XY{x,y})}
+            }
+        }
+    }
+    pick
+}
+
+fn tower_input_mm(text:str) -> Option<f64> {
+    let .Some(x)=flush_volume(text) else {return .None}
+    if x<=256.0 {.Some(x)} else {.None}
+}
+
+fn tower_edit(d:Desk,value:str) -> TowerSite {
+    let bad=TowerSite{x:0.0,y:0.0,status:"unavailable"}
+    let tools=d.plan.tools
+    if !tools.order.available || !d.job.palette.tower.enabled || d.job.ams_fit_tower {return move bad}
+    let job=d.job.clone()
+    if value=="tower,auto" {
+        let .Some(pos)=find_tower_position(job,d.plan.parts,tools.changes) else {
+            bad.status="no_space"
+            return move bad
+        }
+        job.palette.tower.x=pos.x
+        job.palette.tower.y=pos.y
+    } else {
+        let fields=value.split(",")
+        if fields.len()!=3 || fields[0]!="tower" {return move bad}
+        let .Some(x)=tower_input_mm(fields[1]) else {return move bad}
+        let .Some(y)=tower_input_mm(fields[2]) else {return move bad}
+        job.palette.tower.x=x
+        job.palette.tower.y=y
+    }
+    let t=prime_plan(job,d.plan.parts,tools.changes)
+    if t.status=="collision" {
+        // Recover the footprint and first blocking part for the draft.
+        // Keep the rejection even if the coarse box is more conservative.
+        let shape=prime_plan(job,[],tools.changes)
+        let site=review_tower(job,d.plan.parts,tools.changes,shape)
+        site.status="collision"
+        return move site
+    }
+    review_tower(job,d.plan.parts,tools.changes,t)
+}

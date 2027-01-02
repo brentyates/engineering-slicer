@@ -173,6 +173,23 @@ app=build/development/engineering-slicer
 
 On these models, starting with PLA 2 leaves it loaded when the rail finishes. This removes a change on layer 41. The two plans request 8,520 and 8,400 mm³ respectively. Neither plan is qualified for printing.
 
+### Position the prime tower
+
+With a part on each PLA slot, open **Prepare → Project Filaments → Prime tower → Position…**. Click the plate to center the tower near that point, enter X and Y in mm and choose **Check XY**, or use **Find space**. The top view shows the previous footprint in gray, the proposed footprint in green and the modeled returns from the chute in blue. A blocked return appears in red with its layer and object in the panel. **Apply** moves only the tower in one undoable edit. **Cancel** leaves the document and camera alone.
+
+X and Y are the project's wipe tower coordinates. The brim can extend beyond them. Find space ranks a 2 mm grid by total XY return travel over the planned changes. It applies the same placement check as a manual edit and never moves a model. A grid miss can still leave room for a manual position between samples. A later object move can invalidate a site. Check the panel again after editing.
+
+Using the rail and post above, keep Studio order and try the following.
+
+```sh
+"$app" export rail-post.3mf --plate-actions '[{"action":"filaments","value":"tower,auto"}]' -o placed.3mf
+"$app" plan placed.3mf
+```
+
+Read `plan.tools.tower_site` for the coordinates, status, path bounds and total return distance in mm. To set coordinates directly, use `tower,150.25,218.5`. The 41-change example moves from X 15 to 156 at Y 220. Modeled return travel drops from 6,466 to 1,938 mm. This is a one-time project edit. The separate automatic edge correction option must be off.
+
+This planar check covers the modeled tower paths including brim and arc extrema, object rectangles with placement margins and a common skirt envelope when present. It cannot verify actual support extents, the trip out to the chute, toolhead clearance in Z or physical operation. Two-slot projects remain preview only.
+
 ### Multiply across plates
 
 In **Prepare → Objects**, select the parts in priority order. Choose **Multiply across plates…** there or in the right-click menu. The quantities are additional copies. Your original plate stays in place.

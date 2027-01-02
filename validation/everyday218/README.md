@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 335 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 336 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v97`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-five fixture cases. With `--headless`, thirty-two additional cases run for a total of 88.
+The runner reports one JSON record with corpus version `everyday218/v98`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-five fixture cases. With `--headless`, thirty-three additional cases run for a total of 89.
 
 | Case | Pass condition |
 |---|---|
+| [Prime tower placement](tower_position.blood) | Case 89 reopens a CLI placement, compares all return paths with offline MCP and checks live MCP placement, refusal and undo. The 41 changes, object placements and deposit review must survive. Return travel on the sample plate falls from about 6,466 to 1,938 mm. |
 | [Two-slot schedules](slot_order.blood) | Case 88 pairs a short rail with a 400-layer post. Verify 41 Studio and 40 Auto changes on CLI and offline MCP. Compare all incoming directions, tower volumes and 13,410 part moves. In the isolated app edit order, undo, redo, slice and use live MCP to select change 1. Verify deposit 90, then change 40 at deposit 313 on layer 40. Reject change 41 and machine-event inspection. |
 | [Project filaments](filaments.blood) | Case 87 reopens the [two-rail CLI example](../../README.md#preview-two-pla-colors) and compares all 40 planned changes to offline MCP. In the isolated app use live MCP for the volume pair, reject a stale request, swap slots, undo, redo and inspect layer 13. Require a preview with no checked printer output. |
 | [Retriangulated painted underside](paint_transfer.blood) | Case 86 inserts a center vertex into the underside of both linked ledges. Verify four support marks become eight across the two copies. Two seam marks survive, two on the displaced wall require review and neither removal nor Apply is available to the live caller. |
@@ -1067,7 +1068,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 88 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 89 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1098,4 +1099,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 88 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, six failed cases, 50 passing cases and 32 skipped live cases. None of the six failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 89 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, six failed cases, 50 passing cases and 33 skipped live cases. None of the six failures should carry an archive digest.
