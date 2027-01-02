@@ -1,0 +1,90 @@
+namespace engineering_slicer
+
+// Index only the model motions actually accepted by the trace. Keep the
+// emitter's decimal spelling, including omitted modal F and signed E.
+// Never retain the file header, machine scripts or comments here.
+struct MotionText {
+    data:std.bytes.Bytes=std.bytes.Bytes.new()
+    ends:Vec<u32>=[]
+    incomplete:bool=false
+}
+
+fn capture_motion_text(mut text:MotionText,row:[u8]) {
+    if text.incomplete {return}
+    let stop=std.num.min(row.len(),std.bytes.find(row,0,row.len(),";"))
+    while stop>0 && row[stop-1]<=32 {stop-=1}
+    if stop<2 || stop>192 || text.data.len()+stop>std.u32.MAX.to_u64() {
+        text.incomplete=true
+        return
+    }
+    text.data.push_bytes(row[..stop])
+    text.ends.push(text.data.len().to_u32())
+}
+
+fn motion_text_at(text:MotionText,n:u64) -> str {
+    if text.incomplete || n==0 || n>text.ends.len() {return ""}
+    let start=if n==1 {0u64} else {text.ends[n-2].to_u64()}
+    let end=text.ends[n-1].to_u64()
+    if start>=end || end>text.data.len() {return ""}
+    std.text.from_utf8_slice(text.data.view_of()[start..end]) ?? ""
+}
+
+@derive(std.Json)
+struct MotionRow {
+    number:u64,kind:str,line:str,feed_mm_min:f64,hidden:bool=false
+}
+
+@derive(std.Json)
+struct MotionWindow {
+    layer:u64,total:u64,selected:u64,rows:Vec<MotionRow>=[]
+}
+
+// Show two motions on either side when possible. At the layer edges
+// shift the window so none of the five slots is needlessly empty.
+fn first_motion_row(total:u64,n:u64) -> u64 {
+    if total<=5 || n<=3 {return 1}
+    std.num.min(n-2,total-4)
+}
+
+fn preview_commands(d:Desk) -> Option<MotionWindow> {
+    let total=sequence_total(d)
+    if total==0 {return .None}
+    let plane=d.planes[d.current]
+    if plane.text.incomplete || plane.text.ends.len()!=total {return .None}
+    let selected=sequence_position(d)
+    if selected==0 && (d.cursor.number!=0 || d.cursor.event!=0) {return .None}
+    let result=MotionWindow{layer:d.current+1,total,selected}
+    let start=first_motion_row(total,selected)
+    let filtered=filtered_paths(d.visibility)
+    let paths=if filtered {motion_path_mask(d)} else {Vec.new<bool>()}
+    if filtered && paths.len()!=deposit_count(d)+2 {return .None}
+    let end=std.num.min(start+5,total+1)
+    for n in start..end {
+        let t=unfiltered_step(d,n)
+        let line=motion_text_at(plane.text,n)
+        if line.is_empty() {return .None}
+        if t.event>0 {
+            let e=plane.events[t.event-1]
+            let hidden= !event_enabled(d,e) || (filtered && !event_path_visible(paths,e))
+            result.rows.push(MotionRow{number:n,kind:event_kind(e.kind),line:move line,feed_mm_min:e.feed.to_f64(),hidden})
+        } else {
+            if t.deposit==0 || t.deposit>plane.print_feed.len() {return .None}
+            result.rows.push(MotionRow{number:n,kind:"deposit",line:move line,feed_mm_min:plane.print_feed[t.deposit-1].to_f64(),
+                hidden:filtered && !paths[t.deposit]})
+        }
+    }
+    .Some(move result)
+}
+
+fn saved_commands(src:[u8],paths:SavedLayer,selected:u64) -> MotionWindow {
+    let total=paths.moves.len()
+    let result=MotionWindow{layer:paths.number,total,selected}
+    let start=first_motion_row(total,selected)
+    let end=std.num.min(start+5,total+1)
+    for n in start..end {
+        let m=paths.moves[n-1]
+        let kind=if m.event.kind==0 {"deposit"} else {event_kind(m.event.kind)}
+        result.rows.push(MotionRow{number:n,kind:move kind,line:saved_command(src,m),feed_mm_min:m.event.feed.to_f64()})
+    }
+    move result
+}

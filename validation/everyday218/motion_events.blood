@@ -10,12 +10,14 @@ struct SavedPosition {x:f64=0.0,y:f64=0.0,z:f64=0.0}
 
 @derive(std.Json)
 struct SavedEvent {
+    line:str=""
     number:u64,kind:str,after:u64,command:str,feed_mm_min:f64,extrusion_mm:f64
     from_mm:SavedPosition,to_mm:SavedPosition,i_mm:f64,j_mm:f64
 }
 
 @derive(std.Json)
 struct MotionEventsRun {
+    verified_lines:u64=0,archive_window_match:bool=false
     sequence:Vec<SavedEvent>=[],checked_steps:u64=0
     material:Vec<SavedMaterial>=[]
     program:SavedCounts=SavedCounts{},layer:u64=100,counts:SavedCounts=SavedCounts{}
@@ -81,7 +83,8 @@ fn saved_motion_events(path:str) -> MotionEventsRun needs {std.sys.Fs} fails {st
         add_saved_count(mut r.program,kind)
         if layer==r.layer {
             let number=if kind=="deposit" {r.counts.deposits+1} else {r.events.len()+1}
-            let entry=SavedEvent{number,kind:kind.clone(),after:r.counts.deposits,
+            let literal=line.split(";")
+            let entry=SavedEvent{number,line:literal[0].trim().clone(),kind:kind.clone(),after:r.counts.deposits,
                 command:words[0].clone(),feed_mm_min:feed,extrusion_mm:e,from_mm:at,to_mm:dest,i_mm:i,j_mm:j}
             if kind!="deposit" {r.events.push(entry.clone())}
             r.sequence.push(move entry)
@@ -129,13 +132,20 @@ fn check_native_events(app:str,project:str,peer:NativePeer,initial:std.json.Valu
         r.events[8].after!=8 || (r.events[8].extrusion_mm+0.76).abs()>1e-6 {return}
     outcome.reason="Native, CLI and audited archive event counts must match the commands in the saved program."
     let cli=run(app,["estimate",project.clone(),"--plate","supertack"])?
-    let inspected=run(app,["inspect",path,"--x1c-audit","true","--event-layer","100"])?
+    let inspected=run(app,["inspect",path.clone(),"--x1c-audit","true","--event-layer","100"])?
     let list=field(inspected.value,"motion_events")
     let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"model":"mixed.gcode.3mf","x1c_audit":true,"event_layer":100}}}"#
     let via=plate_tool(app,std.path.parent(project) ?? "",request)?
     if count(list,"layer")!=100 || count(list,"total")!=13 || field(list,"events").len()!=13 ||
         field(via,"motion_events").encode()!=list.encode() || !saved_counts_match(r.counts,field(list,"counts")) {return}
     r.archive_mcp_identical=true
+    outcome.reason="CLI and MCP must agree on the five archived motions around wipe 9."
+    let archive=run(app,["inspect",path,"--handoff","true","--archive-layer","100","--archive-move","17"])?
+    let window=field(field(archive.value,"archive_preview"),"motion_commands")
+    let query=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"model":"mixed.gcode.3mf","handoff":true,"archive_layer":100,"archive_move":17}}}"#
+    let remote=plate_tool(app,std.path.parent(project) ?? "",query)?
+    if !ready(archive) || count(window,"selected")!=17 || field(window,"rows").len()!=5 ||
+        field(field(remote,"archive_preview"),"motion_commands").encode()!=window.encode() {return}
     let saved=field(inspected.value,"x1c_audit")
     let current=edit(peer,base,"layer","100")
     r.initial_revision=count(base,"revision")
@@ -195,6 +205,21 @@ fn check_native_events(app:str,project:str,peer:NativePeer,initial:std.json.Valu
         if !same_review(base,next,rev,100,marker) || !yes(next,"sequence_mode") ||
             count(next,"sequence_position")!=step || count(next,"sequence_total")!=34 {return}
         let inspect=edit(peer,next,"inspect","1")
+        let commands=field(inspect,"motion_commands")
+        let rows=field(commands,"rows")
+        if count(commands,"layer")!=100 || count(commands,"total")!=34 || count(commands,"selected")!=step || rows.len()!=5 {return}
+        let start=if step<4 {1u64} else if step>31 {30u64} else {step-2}
+        for j in 0..rows.len() {
+            let row=rows.at(j) ?? .Null
+            let expected=r.sequence[start+j-1]
+            if count(row,"number")!=start+j || text(row,"kind")!=expected.kind || text(row,"line")!=expected.line ||
+                yes(row,"hidden") || (measure(row,"feed_mm_min")-expected.feed_mm_min).abs()>0.001 {return}
+            r.verified_lines+=1
+        }
+        if step==17 {
+            if commands.encode()!=window.encode() {return}
+            r.archive_window_match=true
+        }
         let point=field(inspect,"deposit_detail")
         let event=field(inspect,"motion_events")
         if deposited {

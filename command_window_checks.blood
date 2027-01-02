@@ -1,0 +1,136 @@
+namespace engineering_slicer
+
+test "command window preserves exact words and modal feed across layers while excluding scripts and comments" {
+    provide {std.sys.Host} {
+        let code="G1 X999 F500\nM83\n; CHANGE_LAYER\nG1 X10 Y5 Z.2 F3000\nG1 X12 E.05 F840\n; CHANGE_LAYER\n G1 Z.35 ; approach\n; FEATURE: Outer wall\nG2 X14 I1 J0 E.0600\n; WIPE_START\nG1 Y6 E-.1\n; WIPE_END\n; MACHINE_END_GCODE_START\nG1 X200 Y200 E.3\n"
+        let src=std.bytes.of_str(code)
+        let trace=predict_tools(src,false,false,true,0,true)
+        let paths=saved_layer(src,trace.marks,2)?
+        let saved=archive_detail(src,paths,2)?
+        let text=trace.planes[1].text
+        assert text.ends.len()==3 && trace.planes[0].text.ends.len()==2
+        assert motion_text_at(text,1)=="G1 Z.35" && motion_text_at(text,2)=="G2 X14 I1 J0 E.0600" && motion_text_at(text,3)=="G1 Y6 E-.1"
+        assert motion_text_at(text,0).is_empty() && motion_text_at(text,4).is_empty()
+        assert saved.motion_commands.selected==2 && saved.motion_commands.rows.len()==3 && saved.motion_commands.rows[1].line==saved.line
+        for row in saved.motion_commands.rows {
+            assert row.feed_mm_min==840.0 && row.line==motion_text_at(text,row.number)
+        }
+        assert predict_tools(src,false,false,false).planes.is_empty()
+        let bad=predict_tools("; CHANGE_LAYER\nG1 X10 Y5 Z.2 F3000\nG1 X12 E.05 private\n",false,false,true)
+        assert bad.planes[0].text.incomplete && motion_text_at(bad.planes[0].text,1).is_empty()
+        let words=command_lines("G3 X142.317 Y205.02 I-18.13 J-2.65 E.03132 F245.67",23)
+        assert words.len()>=3 && std.text.join(words," ")=="G3 X142.317 Y205.02 I-18.13 J-2.65 E.03132 F245.67"
+        for word in words {assert word.len()<=23}
+    }
+}
+
+test "command window selects actual motions with native clicks in compact and wide Preview" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/coupon.stl"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert preview_commands(s.d).is_none()
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert set_layer_interval(mut s.d,2,2)
+        let before=live_summary(s)
+        assert before.check_passed && before.sequence_total==596
+        assert desktop_action(mut s,LiveAction{action:"sequence-on"},false)?
+        let panel=workspace_root().child("work").child("slicing-result").child("motion-commands")
+        for width in [1120.0f32,1440.0] {
+            assert desktop_action(mut s,LiveAction{action:"sequence",value:"10"},false)?
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(904,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(b)=scene.rect_of(panel.child("step-11")) else {assert false;return}
+            assert b.x>=width-318.0 && b.x+b.w<=width-72.0 && b.y>0.0 && b.y+b.h<720.0
+            let .Some(last)=scene.rect_of(panel.child("step-11").child("words").child("word-1")) else {assert false;return}
+            assert last.x+last.w<=b.x+b.w && last.y+last.h<=b.y+b.h
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action=="sequence" && s.events[0].value=="11"
+            let a=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,a)
+            let .Some(view)=preview_commands(s.d) else {assert false;return}
+            assert view.selected==11 && view.rows.len()==5 && view.rows[2].number==11 && view.rows[2].kind=="deposit"
+            assert view.rows[2].line=="G1 X147.981 Y120.398 E.00109"
+            assert (view.rows[2].feed_mm_min/60.0-traced_speed(s.d)).abs()<0.00001
+            assert live_summary(s).program_sha256==before.program_sha256 && !s.dirty && s.d.undo.is_empty()
+        }
+        let commands=0u64
+        let bytes=0u64
+        for p in s.d.planes {
+            assert p.text.ends.len()==p.events.len()+p.counts.deposits
+            commands+=p.text.ends.len()
+            bytes+=p.text.data.len()+4*p.text.ends.len()
+        }
+        std.sys.Stdio.write_out("Command window coupon   $commands motions   $bytes payload bytes\n")?
+        s.d.visibility.walls=false
+        let .Some(filtered)=preview_commands(s.d) else {assert false;return}
+        assert filtered.rows[2].hidden && !sequence_command(mut s.d,"sequence",11)
+        s.d.planes[1].text.ends.clear()
+        assert preview_commands(s.d).is_none() && sequence_active(s.d)
+        assert set_number(mut s.d,"cooling-seconds","10")?
+        assert !sequence_active(s.d) && s.d.planes.is_empty()
+    }
+}
+
+test "command window bounds the first and last selections and rejects incomplete rows" {
+    for n in [0u64,1,2,3,4,5] {assert first_motion_row(5,n)==1}
+    assert first_motion_row(34,0)==1 && first_motion_row(34,17)==15 && first_motion_row(34,34)==30
+    let text=MotionText{}
+    capture_motion_text(mut text,"G1 X1 F600 ; trailing")
+    assert motion_text_at(text,1)=="G1 X1 F600"
+    text.ends[0]=999
+    assert motion_text_at(text,1).is_empty()
+    let long="G1"
+    for _i in 0..100 {long.push(" X0")}
+    capture_motion_text(mut text,std.bytes.of_str(long))
+    assert text.incomplete && motion_text_at(text,1).is_empty()
+}
+
+test "command window matches every motion in the archived 400 layer mixed plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/bolt-rail.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--machine","x1c","--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true","--add","examples/Post.obj","--add","examples/coupon.stl",
+            "--brim-type","outer_only","--brim-width","8","--skirts","2","--skirt-distance","6"])?)?
+        slice_for_review(mut d)?
+        let code=checked_plate(preview_archive(d,x1c_scripts()?)?)?
+        let schedule=predict_tools(code,false,false,false,0,true)
+        assert d.planes.len()==400 && schedule.marks.len()==401
+        let count=0u64
+        let payload=0u64
+        let arcs=0u64
+        let timer=std.time.Timer.start()
+        for i in 0..d.planes.len() {
+            d.current=i
+            let layer=saved_layer(code,schedule.marks,i+1)?
+            let plane=d.planes[i]
+            let total=sequence_total(d)
+            assert total==layer.moves.len() && plane.text.ends.len()==total
+            payload+=plane.text.data.len()+4*total
+            for j in 0..total {
+                let motion=layer.moves[j]
+                let command=motion_text_at(plane.text,j+1)
+                assert !command.is_empty() && command==saved_command(code,motion)
+                let t=unfiltered_step(d,j+1)
+                if t.event>0 {
+                    assert plane.events[t.event-1].kind==motion.event.kind && plane.events[t.event-1].feed==motion.event.feed
+                } else {
+                    assert motion.event.kind==0 && plane.print_feed[t.deposit-1]==motion.event.feed
+                }
+                if motion.event.code==2 || motion.event.code==3 {arcs+=1}
+                count+=1
+            }
+        }
+        let elapsed=timer.elapsed_ns().to_f64()/1e6
+        std.sys.Stdio.write_out("Command window mixed   $count motions   $arcs arcs   $payload payload bytes   $elapsed ms readback\n")?
+        assert count==40782 && arcs>0
+    }
+}

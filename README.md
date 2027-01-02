@@ -131,7 +131,7 @@ Choose **Preview paths** to see the model moves from the verified G-code. The ri
 
 This is a single-layer top view with illustrative stroke widths. It omits startup and shutdown. Moves with an unknown starting position appear in the readout only. The viewer keeps the opened bytes until you clear or close the file. Reopen it to check a newer disk copy. A layer over 250,000 motions is unavailable for preview.
 
-For the same readout from the CLI, run `engineering-slicer inspect saved.gcode.3mf --handoff true --archive-layer 2 --archive-move 11`. Omit the move for a layer summary. Both numbers start at one. Count every motion including wipes and stationary primes. The separate `--event-layer` list excludes deposits.
+For the same readout from the CLI, run `engineering-slicer inspect saved.gcode.3mf --handoff true --archive-layer 2 --archive-move 11`. Read `archive_preview.motion_commands` for the surrounding rows. Omit the move for a layer summary and the opening steps. Both numbers start at one. Count every motion including wipes and stationary primes. The separate `--event-layer` list excludes deposits.
 
 With a checked plate open, the panel compares the file with the current review. Read the result carefully. Two files can share a picture but use different toolpaths. An exact archive match also requires the current saved export receipt. Clear the file or close the guide to dismiss it. No file inspection can approve a held project.
 
@@ -994,6 +994,10 @@ With **Travel** or **Retract** visible you can click traced X1C motion too. If c
 ### Step through the layer in G-code order
 
 Slice a single-spool X1C plate with the local machine profiles available. In **Preview**, click **G-code** beside the bottom slider. This turns on Travel and Retract. Drag the thumb, scroll over it, use **−** and **+**, or press **←** and **→**. Click the count to enter a step number. The line below the slider shows the motion and commanded feed.
+
+**Slicing Result** shows five nearby commands, or fewer on a short layer. The selected command is green. Click a row to move the slider and highlight that motion on the plate. The list keeps filtered steps in place and marks them **Hidden**. With **All** selected, the list starts at step 1. The listing keeps the emitted numbers and omits comments. When a line has no F word, look below the slider for the inherited feed in mm/min.
+
+For example, step 17 of layer 100 on the mixed plate reads `G1 X176.99 Y102.538 E-.76`. The negative E retracts 0.76 mm of filament during the wipe. The active feed is 4,736 mm/min. In **Device → Preview paths**, use the command list in the left sidebar to check nearby steps directly from the saved file. Selecting a row there leaves the editable plate untouched.
 
 Each step is one model motion on the current layer. The slider includes extrusions, wipes, retractions, lifts, travel and primes in file order. It skips setup, heating, comments and shutdown. The step number differs from a file line number. Filtering paths keeps the original step numbers. The arrows skip hidden steps, dragging snaps to the nearest visible step and entering a hidden number leaves the selection alone.
 
