@@ -400,6 +400,14 @@ Check the count under the bed and in **Slicing Result**. Preview uses the origin
 
 Saved exclusions require Build 268 or newer. Older versions reject these editable projects. Recovery also requires the new version when an Undo or Redo step contains exclusions. [Compare exclusion with removing a linked copy](validation/everyday218/README.md#exclude-a-linked-post).
 
+### Reorder objects
+
+In **Prepare → Process → Objects**, drag a visible name onto the upper or lower half of another name. **↑** inserts above that row and **↓** inserts below. Press Escape to cancel. The Plates strip can stay closed.
+
+Dragging a selected member moves the selection together in its current list order. Dragging an unselected name moves just that part. The first member you selected stays the anchor. Use a visible, unlocked selection on a standard single-spool X1C plate. For a long list, the destination must be on screen during the drop.
+
+The parts keep their bed positions and settings. Check the new row numbers before your next edit. Reordering changes the document and clears the previous slice and check. It does not select sequential printing. Use **Undo** to restore the prior order. Workspaces and recovery copies with a reorder in their retained history need Build 371 or later.
+
 ### Hide objects or slice a selection
 
 **Hide only changes the Prepare view.** In **Process → Objects**, click **Hide** beside a part, or select several parts and use **Isolate**. The right-click menu offers the same controls. Hidden objects no longer intercept clicks or measurement picks. Select a hidden name to reveal it, use **Show** beside a row or click **Show all** under the bed.

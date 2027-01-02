@@ -2235,3 +2235,23 @@ The 141 focused tests passed in 35.81 s. [Blank tab tests](blank_tabs_checks.blo
 Both executables passed the 100 [everyday workflows](validation/everyday218/README.md) headlessly. Development took 83.50 s and the ad hoc signed copy took 83.57 s. In the extended [linked-post case](validation/everyday218/transfers.blood), the client reserved tab 3 and requested Slice all. The window reused both existing checks and left tab 3 empty. A linked pair moved there, Undo restored the blank state and Redo reproduced the input digest. The other plate retained its checked program. All 84 program hashes and 58 archive hashes in the corpus matched Build 369. CLI alone passed 63 and skipped 37. Missing profiles made 100 unavailable, and a damaged rail failed the expected seven without archive hashes. The offline validator passed 25 tests and the kit passed 31 checks.
 
 The full uncached run passed 1,959 tests in 163.63 s. Validation jobs overlapped. The native control checks ran in memory. Hardware gestures and physical printing remain unverified. Older readers cannot open version 4.
+
+## Build 371 Reorder objects within a plate
+
+[Object order](object_order.blood) moves the selected instances as one block in the original list order. The first selected row is the anchor. The operation reuses the mesh pool, recalculates offsets against the new layout and verifies XY centers to 0.0000001 mm and unchanged axes before publishing one history step. Checkpoint version 12 distinguishes a full permutation from the earlier increasing lists of surviving rows. The ordinary editable project needs no extra fields.
+
+Use pinned Blood 0.0.28, the Build 367 fixtures, local printer profiles and a release executable. Look for five `Object order` lines in the focused test log. The [tests](object_order_checks.blood) include headless input at 1120 and 1680 points, an unselected name dragged without an intermediate pointer move, a reversed selection, linked and independent instances, cancellation, stale edits and recovery.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'object order' -k 'object row' -k 'history' -k 'plate tab drop' -k 'visibility' -k 'object menu' -k 'selection' -k 'workspace' -k 'assembly edits' -k 'plate transfer' -k 'blank tab'
+app=build/development/engineering-slicer
+steps='[{"action":"object-order","value":"1:2"}]'
+"$app" export examples/bolt-rail.obj --add examples/step.obj --orientation z --plate supertack --machine x1c --limit-flow true --limit-wipes true --plate-actions "$steps" -o reordered.3mf
+"$app" plan reordered.3mf
+```
+
+The release and ad hoc signed executables wrote identical editable archives, SHA-256 `c281e3fdb444899d3fb476930bb4659d8e066c01cc7d882cf5b2c9ab2d889ebd`. Both reopened the step first at (128, 141) mm and the rail second at (128, 120) mm. The initial plan had the same centers in reverse order.
+
+The 194 focused tests passed in 17.81 s. Development and signed copies passed all 100 [everyday workflows](validation/everyday218/README.md) headlessly in 84.06 s and 83.11 s. The program and archive hash fields and transfer results matched Build 370 for every case. The new order checks run in the Blood suite separately from that unchanged corpus.
+
+The uncached suite passed 1,964 tests in 156.89 s. Validation jobs overlapped. All 25 offline validator tests and 31 kit checks passed. CLI mode passed 63 cases and skipped 37 scene cases. Missing profiles returned 100 unavailable results. Damaging the rail fixture produced the seven expected failures without archive hashes. The tests used in-memory windows and temporary files throughout. Physical gestures, auto-scrolling and printer behavior remain unverified.

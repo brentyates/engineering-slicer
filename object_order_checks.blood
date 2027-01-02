@@ -1,0 +1,173 @@
+namespace engineering_slicer
+
+test "object order keeps independent copies, pins, overrides, visibility and the anchor through history" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        s.d.active=1
+        assert make_independent(mut s.d,"2")?
+        assert set_object_lock(mut s.d,"on:2")?
+        s.d.active=2
+        assert rename_object(mut s.d,"Outside")?
+        assert set_object_process(mut s.d,"walls=4,infill=32.5")?
+        assert name_selection(mut s.d,"3,1:Clips")?
+        assert set_arrange_pin(mut s.d,"on:3")?
+        assert set_print_members(mut s.d,"off:1")?
+        assert move_fixture(mut s,"select-parts","3,1")?
+        s.d.hidden=[2u64]
+        let old=s.d.plan.parts.clone()
+        let before=input_identity(s.d)
+        let undo=s.d.undo.len()
+        let rev=s.revision
+        s.d.verification="checked"
+        let request=LiveAction{action:"object-order",value:"1:3,1",target:live_target(s),revision:rev}
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert s.revision==rev+1 && s.d.undo.len()==undo+1 && s.d.verification.is_empty()
+        assert selected_parts(s)==[2u64,1] && s.d.hidden==[3u64] && s.dirty
+        assert s.d.mark.from_rows==[1u64,3,2] && s.d.board.assets.len()==2
+        for i in 0..3u64 {
+            let n=s.d.mark.from_rows[i]
+            let p=s.d.plan.parts[i]
+            assert p.item.source==old[n-1].item.source && p.axis==old[n-1].axis
+            assert (p.center_x-old[n-1].center_x).abs()<1e-7 && (p.center_y-old[n-1].center_y).abs()<1e-7
+        }
+        assert s.d.board.items[0].print_excluded && s.d.board.items[2].edit_locked
+        let part=s.d.board.items[1]
+        assert part.arrange_fixed && part.name=="Outside" && part.walls==4 && part.selection_group=="Clips"
+        let .Some(t)=retained_detail(s.d,s.d.mark.number) else {assert false;return}
+        assert t.inventory && t.fields.len()==2 && step_value(t,2,"row")=="#2"
+        assert edits(s).changes[undo+1].summary.contains("Reordered")
+        let after=input_identity(s.d)
+        assert after!=before && move_fixture(mut s,"undo")?
+        assert input_identity(s.d)==before && s.d.hidden==[2u64]
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after && s.d.hidden==[3u64]
+        assert move_fixture(mut s,"undo")?
+        let .Some(c)=recovery_copy(s.d) else {assert false;return}
+        assert c.header.version==12
+        s.d=decode_checkpoint(encode_checkpoint(c)?)?
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        std.sys.Stdio.eprintln("Object order · reverse selection, pins, overrides, locks, visibility, Undo, Redo and recovery")
+    }
+}
+
+test "object order rejects invalid rows, no change, locked and stale selections" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=mirror_test_plate()?
+        assert move_fixture(mut s,"select-parts","3,1")?
+        let before=input_identity(s.d)
+        let rev=s.revision
+        for value in ["",":1","1:","3:3,1","0:3,1","01:3,1","1:all","1:1,3","1:3","1:3,3","1:3,01","1:3,1:","1:3,1,2"] {
+            assert !move_fixture(mut s,"object-order",value)?
+        }
+        assert s.revision==rev && s.d.undo.is_empty() && input_identity(s.d)==before
+        assert move_fixture(mut s,"select-parts","1")?
+        assert !move_fixture(mut s,"object-order","1:1")?
+        assert set_object_lock(mut s.d,"on:1")?
+        assert !move_fixture(mut s,"object-order","3:1")? && s.notice.contains("locked")
+        assert !valid_history_rows([2u64,1,0],3,3) && !valid_history_rows([2u64,1],3,2)
+        assert !valid_history_rows([2u64,2,1],3,3) && !valid_history_rows([3u64,1],2,2)
+    }
+}
+
+test "object order agrees between live edits, plate actions and MCP planning" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=proposal_test_plate()?
+        let steps=r#"[{"action":"object-order","value":"2:1"},{"action":"rename-object","value":"Right"}]"#
+        let (board,job)=prepare_actions(s.d.board.clone(),s.d.job.clone(),steps)?
+        let plan=arrange(board.assets,board.items,job)?
+        assert move_fixture(mut s,"object-order","2:1")? && move_fixture(mut s,"rename-object","Right")?
+        assert board.items[1].name=="Right" && model_archive(board,plan,job)?==model_archive(s.d.board,s.d.plan,s.d.job)?
+        let root=std.path.resolve(".")?
+        assert tools_list().contains("object-order") && live_tools().contains("object-order")
+        let req=r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","machine":"x1c","orientation":"z","plate":"supertack","copies":2,"plate_actions":STEPS}}}"#.replace("STEPS",steps)
+        let result=std.json.Value.parse(rpc(req,root))?.get("result")?
+        assert result.get("isError")?.as_bool()==.Some(false)
+        let parts=result.get("structuredContent")?.get("plan")?.get("parts")?
+        assert parts.len()==2 && parts.at(1)?.get("item")?.get("name")?.as_str()==.Some("Right")
+        for i in 0..2u64 {
+            let p=parts.at(i)?
+            assert std.num.parse_f64(p.get("center_x")?.encode())?==plan.parts[i].center_x
+            assert std.num.parse_f64(p.get("center_y")?.encode())?==plan.parts[i].center_y
+        }
+        std.sys.Stdio.eprintln("Object order · matching live and plate action archives and MCP plan positions")
+    }
+}
+
+test "object order drags insert on either side with the plate strip closed and open" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1680.0f32] {
+            let s=mirror_test_plate()?
+            s.plates.visible=width>1200.0
+            assert move_fixture(mut s,"select-parts","3,1")?
+            let scene=ui.Scene.open<WindowAction>(973,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            assert sh.host_handle()==0
+            let original=input_identity(s.d)
+            for mode in ["escape","target","revision","before","after"] {
+                draw_drop_test(mut s,mut scene,mut sh)
+                assert s.plate_targets.rows.len()==3
+                let .Some(name)=scene.rect_of(object_drag_name(1)) else {assert false;return}
+                let .Some(to)=scene.rect_of(object_drag_name(2)) else {assert false;return}
+                let x=to.x+to.w*0.5
+                let y=to.y+to.h*0.25
+                scene.input(mut s,.Down{x:name.x+5.0,y:name.y+5.0})
+                scene.input(mut s,.Move{x,y})
+                drop_test_events(mut s)
+                assert s.drag.hover_row==2 && !s.drag.after_row && s.drag.members==[3u64,1]
+                draw_drop_test(mut s,mut scene,mut sh)
+                assert scene.rect_of(object_drag_name(1))==.Some(name) && input_identity(s.d)==original
+                if mode=="escape" {scene.input(mut s,.Key{key:.Escape});drop_test_events(mut s)}
+                scene.input(mut s,.Up{x,y:if mode=="after" {to.y+to.h-3.0} else {y}})
+                if mode=="target" {s.document_number+=1}
+                if mode=="revision" {s.revision+=1}
+                drop_test_events(mut s)
+                assert s.drag.row==0 && s.button==0
+                if mode=="before" || mode=="after" {
+                    if mode=="before" {assert s.d.mark.from_rows==[1u64,3,2] && selected_parts(s)==[2u64,1]}
+                    else {assert s.d.mark.from_rows==[2u64,1,3] && selected_parts(s)==[3u64,2]}
+                    assert move_fixture(mut s,"undo")?
+                    assert move_fixture(mut s,"select-parts","3,1")?
+                }
+                assert selected_parts(s)==[3u64,1] && s.d.undo.is_empty() && input_identity(s.d)==original
+            }
+            std.sys.Stdio.eprintln("Object order · width $width · above, below, Escape, stale revision and changed target")
+        }
+    }
+}
+
+test "object order survives workspace reopen with different shapes and an unselected drag" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        s.d.active=1
+        replace_model(mut s.d,Upload{name:"step.obj",bytes:std.sys.Fs.read("examples/step.obj")?},false)?
+        assert move_fixture(mut s,"select-parts","1")?
+        let before=input_identity(s.d)
+        let a=shell_points(s.d,0)
+        let b=shell_points(s.d,1)
+        let scene=ui.Scene.open<WindowAction>(974,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        draw_drop_test(mut s,mut scene,mut sh)
+        let .Some(from)=scene.rect_of(object_drag_name(2)) else {assert false;return}
+        let .Some(to)=scene.rect_of(object_drag_name(1)) else {assert false;return}
+        scene.input(mut s,.Down{x:from.x+4.0,y:from.y+4.0})
+        scene.input(mut s,.Up{x:to.x+4.0,y:to.y+4.0})
+        drop_test_events(mut s)
+        assert s.d.mark.from_rows==[2u64,1] && s.d.active==0
+        assert same_shell_points(shell_points(s.d,0),b) && same_shell_points(shell_points(s.d,1),a)
+        let after=input_identity(s.d)
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let loaded=decode_plates(encode_plates(copy)?)?
+        install_plates(mut s,move loaded,false)
+        assert !s.dirty && s.d.board.items[0].name=="step.obj" && input_identity(s.d)==after
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after && !s.dirty
+        std.sys.Stdio.eprintln("Object order · step and rail · unselected release, world geometry, workspace reopen and replay")
+    }
+}
