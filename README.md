@@ -54,10 +54,33 @@ Use **Add with units…** above an empty bed, right-click an empty area of an ex
 
 In the running window, ordinary **Open**, **Add** and new plate imports bring up the same review automatically when all three dimensions are below 10 at the initial millimeter scale. Use the explicit command for larger inch models. The app cannot infer which unit you intended. An OBJ with several object or group declarations, material or texture records, extra vertex fields, points or lines also triggers review. So do multiple solid declarations in a text STL and nonzero binary STL triangle attributes. The panel counts declarations. It does not read material libraries. OBJ polygons use fan triangulation. Normals are ignored.
 
-* **Import as one object** combines the file’s geometry and drops material and color data. Cancel to keep the current plate. For separately selectable objects, export separate meshes from CAD or use a supported project format.
+* **Import as one object** combines the file’s geometry and drops material and color data. Cancel to keep the current plate. For OBJ files with several closed solids, [choose how to separate them](#import-separate-obj-objects).
 * **Next file** and **Back** keep a separate choice for each mesh. An embedded 3MF in a batch keeps its own units. Adding multiple meshes together makes one Undo step. Opening several files creates separate plates.
 * The worker verifies each file against its reviewed bytes before applying changes. If an input changes or a plate cannot be arranged, the current project stays intact.
 * In **Prepare → Objects**, select an editable source-linked mesh and choose **Import details** near **Reload from disk**. Compare imported and placed sizes, orientation, scale, center, plate and filament. Reload uses the same conversion for a revised file. Saved projects retain the millimeter geometry. The source link and report last only for the current session.
+
+### Import separate OBJ objects
+
+Open [ClampPair.obj](examples/ClampPair.obj) and choose **Centimeters**. The review shows the dimensions of the whole file before arrangement. Choose how you want to edit the parts in **Prepare → Objects**.
+
+| Choice | Clamp example | When to use it |
+|---|---|---|
+| One object | One mesh with all three solids | Keep the relative positions and a single Reload link. |
+| By object | Clamp feet and Clamp bar | Keep the spacing between the two feet and move the bar independently. |
+| By group | Left, Right and Bridge | Change the walls on just the right foot or print a single replacement. |
+
+Each separate object must be a closed solid or a set of closed solids. The app arranges the pieces independently and drops source links, materials and colors. Save an editable 3MF to retain placement and individual settings. **Add** with several files creates one Undo step. Replacing an existing mesh still takes one object.
+
+The choices count sections with faces. Each `o` declaration starts an object. A `g` name can recur within an object. Each face goes into exactly one group, with ungrouped faces kept together inside their object. Empty declarations are skipped. If a face belongs to several groups or the group name exceeds 256 bytes, group separation is unavailable. Invalid display names get numbered labels. A plate holds up to 64 objects. If a group describes an open surface, try **One object** or **By object**.
+
+For a primary OBJ in `studio`, `plan`, `estimate`, `slice`, `export`, `package` or `benchmark`, use `--obj-parts objects` or `--obj-parts groups`. Omit the option to combine. Offline MCP uses `obj_parts`. For example, to set four walls on the right foot and save the plate, run this from the source root with the built executable on your path.
+
+```sh
+engineering-slicer export examples/ClampPair.obj --model-units cm --obj-parts groups \
+  --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true \
+  --plate-actions '[{"action":"select","value":"2"},{"action":"object-process","value":"walls=4,infill=25"}]' \
+  -o Clamp.3mf
+```
 
 ### Revise a part exported in other units
 

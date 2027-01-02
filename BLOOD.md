@@ -1880,3 +1880,22 @@ Repeat the packaging test in 345, 346, 346, 345 order with nine runs per batch. 
 |---|---:|---:|---:|---:|
 | Mixed | 32.57 | 32.61 | 33.92 | 32.83 |
 | Pair | 143.32 | 143.28 | 146.57 | 144.29 |
+
+## Build 347 separate OBJ solids
+
+The [shared OBJ reader](import.blood) resolves indices against one vertex table. On the first face after a declaration, [the section tracker](obj_sections.blood) selects a destination. It keeps returning groups together within each declared object and checks the 64-object ceiling. The normal combined path still writes one triangle buffer. On a reviewed separation, the second pass streams triangles into per-part buffers, validates every part and hands the complete board to the usual placement code. A component cannot use the full OBJ as its Reload file.
+
+Blood rejected a temporary string view escaping its expression during development. Scanning up to the comment marker now borrows the original line for the entire label check. The compiler also required an explicit nested vector type in the refusal tests and the window host in the headless click test.
+
+With the installed profiles, run `BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=4 blood test --engine native --frozen --show-output -k 'mesh units'`. All 17 checks passed, including [five separation tests](obj_sections_checks.blood). The simulated clicks at 1120 and 1440 pt changed settings on only the right foot. [Case 98](validation/everyday218/obj_sections.blood) took 143.7 ms on the development build and 137.4 ms on the signed bundle during concurrent validation. CLI and offline MCP saved identical editable bytes. Reopened X1C output contained 50 layers and 4,697 moves.
+
+To repeat the larger comparison in an empty output directory, use the [everyday runner](validation/everyday218/README.md) with `--history-obj` to make housing.obj. Its 40,810 vertices and 81,620 faces form the first group, named housing.obj. Append [Post.obj](examples/Post.obj) as the group Post.obj, adding 40,810 to each of its positive vertex indices. Export with `--obj-parts groups --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true`. For the control, use housing.obj as the model and `--add examples/Post.obj` with the same printer settings and orientation. Both 81,632-triangle projects had SHA-256 `ed87903f48932dbda2b7fe0c4efc4a20363c14fa39afc6ce2d49d22b241c9c89`. Exact replay took 835 ms once for 400 layers and 31,707 moves. A separate limit probe accepted 64 cubes with the same group name in different objects and rejected 65 without saving.
+
+The full uncached run passed 1,859 tests in 132.53 s. Retaining 3,999,380 faces during 100 replacements took 17,721 ms. The offline validator passed 25 tests and 31 kit checks. Both headless builds passed 98 workflows. The previous 97 retained their program and archive hash fields. CLI alone passed 61 with 37 skipped. Missing profiles made 98 unavailable. A damaged rail failed seven cases with no archive hashes. All 42 saved reports matched Build 346 apart from elapsed time, including one held project and six stock warnings.
+
+Packaging in 346, 347, 347, 346 order with nine iterations per batch matched all warmup programs and archives. Median changes were under 0.4 ms for the two saved plates. These samples measure packaging only. Testing used isolated headless hosts and offline checks. Physical interaction and printing remain unverified.
+
+| Plate | 346 median ms | 347 median ms | 346 p95 ms | 347 p95 ms |
+|---|---:|---:|---:|---:|
+| Mixed | 32.65 | 32.87 | 34.11 | 34.43 |
+| Pair | 143.56 | 143.17 | 147.49 | 143.87 |

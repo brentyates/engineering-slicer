@@ -1,0 +1,110 @@
+namespace engineering_slicer
+
+// One global OBJ vertex table. A face belongs to one object declaration.
+// Group membership can recur within an object, even after another group.
+struct ObjSections {
+    mode:str="combined",changed:bool=true,first:bool=true
+    object_name:str="",group_name:str="",group_invalid:bool=false
+    names:Vec<str>=[],keys:Vec<str>=[],first_key:u64=0
+    bins:Vec<std.bytes.Bytes>=[],active:u64=0,total:u64=0
+}
+
+fn obj_declaration(mut parts:ObjSections,row:str,object:bool) {
+    parts.changed=true
+    let end=std.num.min(row.len(),std.bytes.find(row,1,row.len(),"#"))
+    let label=row[1..end].trim()
+    if object {
+        parts.first=true
+        parts.first_key=parts.keys.len()
+        parts.object_name=if valid_object_name(label) {label.clone()} else {""}
+        parts.group_name=""
+        parts.group_invalid=false
+    } else {
+        parts.group_invalid=label.len()>256 || label.contains(" ") || label.contains("\t")
+        parts.group_name=if parts.group_invalid {""} else {label.clone()}
+    }
+}
+
+fn selectable_sections(info:ImportFacts,mode:str) -> bool {
+    if info.format!="OBJ" {return false}
+    if mode=="objects" {return info.object_parts>=2 && info.object_parts<=64}
+    mode=="groups" && info.groups>0 && !info.ambiguous_groups && info.group_parts>=2 && info.group_parts<=64
+}
+
+fn section_count(info:ImportFacts) -> u64 {
+    if info.partition=="objects" {info.object_parts} else if info.partition=="groups" {info.group_parts} else {1}
+}
+
+fn obj_face_section(mut parts:ObjSections,mut info:ImportFacts) needs {std.sys.Stdio} fails {std.Malformed} {
+    if !parts.changed {return}
+    parts.changed=false
+    if parts.first {info.object_parts+=1;parts.first=false}
+    if parts.group_invalid {info.ambiguous_groups=true}
+    let group=parts.keys.len()
+    if !info.ambiguous_groups && group<=64 {
+        for i in parts.first_key..parts.keys.len() {
+            if parts.keys[i]==parts.group_name {group=i;break}
+        }
+        if group==parts.keys.len() {parts.keys.push(parts.group_name.clone())}
+        info.group_parts=parts.keys.len()
+    }
+    if parts.mode=="combined" {return}
+    let by_group=parts.mode=="groups"
+    if by_group && info.ambiguous_groups {reject_input("Use one group name per face or split by object.")?}
+    parts.active=if by_group {group} else {info.object_parts-1}
+    if parts.active>=64 {reject_input("Choose at most 64 OBJ parts.")?}
+    if parts.active==parts.bins.len() {
+        let label=if by_group && !parts.group_name.is_empty() {parts.group_name.clone()} else {parts.object_name.clone()}
+        if !valid_object_name(label) {label="Part ${parts.active+1}"}
+        parts.names.push(move label)
+        parts.bins.push(header())
+    }
+}
+
+fn obj_partition(bytes:Vec<u8>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut info:ImportFacts)
+    -> Board needs {std.sys.Stdio} fails {std.Malformed} {
+    if !std.text.lower(info.name).ends_with(".obj") || bytes.len()>200000084 ||
+        !among(["mm","cm","in","m"],info.units) || !among(["objects","groups"],info.partition) {
+        reject_input("Choose objects or groups on an OBJ mesh.")?
+    }
+    info.format="OBJ"
+    let parts=ObjSections{mode:info.partition.clone()}
+    let _=scan_text_mesh(std.text.from_utf8(bytes)?,true,signal,mut info,mut parts)?
+    if !selectable_sections(info,info.partition) || parts.bins.len()!=section_count(info) {
+        reject_input("Choose 2–64 OBJ objects or single-membership groups with faces.")?
+    }
+    let board=Board{assets:[],items:[]}
+    let lo=V{x:1e9,y:1e9,z:1e9}
+    let hi=V{x: -1e9,y: -1e9,z: -1e9}
+    for bin in move parts.bins {
+        let i=board.items.len()
+        check_worker_cancel(signal)?
+        let mesh=finish_mesh_control(mut bin,signal)?
+        validate_control(mesh,signal)?
+        info.skipped+=mesh.skipped
+        lo.x=lo.x.min(mesh.lo.x)
+        lo.y=lo.y.min(mesh.lo.y)
+        lo.z=lo.z.min(mesh.lo.z)
+        hi.x=hi.x.max(mesh.hi.x)
+        hi.y=hi.y.max(mesh.hi.y)
+        hi.z=hi.z.max(mesh.hi.z)
+        board.assets.push(move mesh)
+        board.items.push(Piece{source:i,name:parts.names[i].clone()})
+    }
+    info.size=sub(hi,lo)
+    info.small=info.size.x.max(info.size.y).max(info.size.z)<10.0
+    info.triangles=parts.total
+    info.lossy=true
+    move board
+}
+
+fn obj_parts_command(name:str) -> bool {
+    among(["studio","plan","estimate","slice","export","package","benchmark"],name)
+}
+
+fn obj_source_board(input:str,o:Options) -> Board needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError} {
+    let info=ImportFacts{name:leaf_name(input),units:opt(o,"model_units","mm"),partition:opt(o,"obj_parts","")}
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    obj_partition(std.sys.Fs.read(input)?,signal,mut info)?
+}

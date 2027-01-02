@@ -1,0 +1,159 @@
+namespace engineering_slicer
+
+test "mesh units OBJ options use global and negative indices and combine returning groups" {
+    provide {std.sys.Host} {
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        let o=arguments(["studio",path.clone(),"--obj-parts=groups","--model-units=cm"])?
+        let board=open_board(path,o,"",true)?
+        assert board.items.len()==3 && board.assets.len()==3
+        assert board.items[0].name=="Left" && board.items[1].name=="Right" && board.items[2].name=="Bridge"
+        assert board.assets[0].lo.x==0.0 && board.assets[1].lo.x==20.0 && board.assets[2].lo.x==40.0
+        for mesh in board.assets {assert mesh.faces.len()==12 && mesh.disk.path.is_empty()}
+        let objects=open_board(path,arguments(["plan",path.clone(),"--obj-parts","objects","--model-units","cm"])?, "")?
+        assert objects.items.len()==2 && objects.items[0].name=="Clamp feet" && objects.items[1].name=="Clamp bar"
+        assert objects.assets[0].faces.len()==24 && objects.assets[0].hi.x==30.0
+        let plain=open_board(path,arguments(["plan",path.clone()])?,"")?
+        assert plain.assets.len()==1 && plain.assets[0].faces.len()==36 && plain.assets[0].hi.x==7.0
+        let cases:Vec<Vec<str>>=[["plan","file.stl","--obj-parts","objects"],["plan","file.obj","--obj-parts","faces"],
+                     ["plan","file.obj","--obj-parts=objects","--obj_parts=groups"],["compare","file.obj","--obj-parts","groups"]]
+        for args in cases {
+            let invalid:Option<Options>=try arguments(args)
+            assert invalid.is_none()
+        }
+    }
+}
+
+test "mesh units OBJ click choices at two sizes then edit one object and reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("obj-choice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        for width in [1120.0f32,1440.0f32] {
+            let s=blank_test_plate()?
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let scene=ui.Scene.open<WindowAction>(952,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+            window_command(mut s,LiveAction{action:"open"})
+            assert !finish_test_trial(mut s) && s.confirm=="import-units"
+            let row=s.slice_job.files[0]
+            assert row.groups==4 && row.group_parts==3 && row.object_parts==2 && row.partition=="combined"
+            let root=ui.Id.root().child("units")
+            for choice in ["objects","combined","groups","cm","apply"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let id=if choice=="apply" {root.child("buttons").child("-import-apply-")}
+                    else if choice=="cm" {root.child("options").child("-import-unit-cm")}
+                    else {root.child("parts").child("-import-parts-$choice")}
+                let .Some(button)=scene.rect_of(id) else {assert false;return}
+                assert button.x>=0.0 && button.x+button.w<=width && button.y>0.0 && button.y+button.h<=720.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1 && s.events[0].revision==s.revision
+                let a=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,a)
+                if choice!="apply" && choice!="cm" {assert s.slice_job.files[0].partition==choice}
+            }
+            assert finish_test_trial(mut s) && s.d.board.items.len()==3 && !reload_info(s.d).available
+            assert s.d.board.assets[1].lo.x==20.0 && s.slice_job.files[0].size.x==70.0
+            assert move_fixture(mut s,"select","2")?
+            assert move_fixture(mut s,"object-process","walls=5,infill=25")?
+            let project=std.path.join(tmp.path(),"Separate.3mf")
+            save_window_file(mut s,"save",project)?
+            let reopened=workspace_for(project,arguments(["studio",project.clone()])?)?
+            assert reopened.board.items[0].name=="Left" && reopened.board.items[1].name=="Right" && reopened.board.items[2].name=="Bridge"
+            assert reopened.board.items[0].walls==0 && reopened.board.items[1].walls==5 && reopened.board.items[2].walls==0
+            assert input_identity(s.d)==input_identity(reopened)
+        }
+    }
+}
+
+test "mesh units OBJ batches reject stale approvals and preserve one undo for multiple files" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("obj-add")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let path="$dir/Clamp.obj"
+        let body=std.sys.Fs.read_text("examples/ClampPair.obj")?
+        let post=std.path.resolve("examples/Post.obj")?
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        for changed in [true,false] {
+            std.sys.Fs.write_atomic(path,body)?
+            assert queue_import(mut s,[post.clone(),path.clone()],"add-many",true) && !finish_test_trial(mut s)
+            choose_import(mut s,"import-next")
+            let remote=LiveAction{action:"import-parts",value:"objects",target:live_target(s),revision:s.revision}
+            assert live_refusal(s,remote).contains("person at the window") && !desktop_action(mut s,remote,true)?
+            assert s.slice_job.files[1].partition=="combined"
+            choose_import(mut s,"import-parts","objects")
+            choose_import(mut s,"import-unit","cm")
+            choose_import(mut s,"import-back")
+            choose_import(mut s,"import-next")
+            assert s.slice_job.files[1].partition=="objects" && s.slice_job.files[1].units=="cm"
+            if changed {std.sys.Fs.write_atomic(path,"${body}# revision\n")?}
+            choose_import(mut s,"import-apply")
+            assert finish_test_trial(mut s)== !changed
+            if changed {
+                assert input_identity(s.d)==before && s.d.undo.is_empty() && s.notice.contains("changed after review")
+            }
+        }
+        assert s.d.board.items.len()==5 && s.d.undo.len()==1 && s.d.board.items[3].name=="Clamp feet"
+        assert s.d.board.assets[s.d.board.items[2].source].disk.path==post
+        for i in 3..5 {assert s.d.board.assets[s.d.board.items[i].source].disk.path.is_empty()}
+        let after=input_identity(s.d)
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+    }
+}
+
+test "mesh units OBJ reject incomplete and ambiguous groups without losing the prior plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("obj-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"Not solids.obj")
+        let body="g Bottom\n${unit_block("16").replace("f 5 6","g Other\nf 5 6")}"
+        let s=proposal_test_plate()?
+        let before=input_identity(s.d)
+        std.sys.Fs.write_atomic(file,body)?
+        assert queue_import(mut s,[file.clone()],"add",false) && !finish_test_trial(mut s)
+        choose_import(mut s,"import-parts","groups")
+        choose_import(mut s,"import-apply")
+        assert !finish_test_trial(mut s) && s.notice.contains("closed solid") && input_identity(s.d)==before
+        assert s.d.undo.is_empty()
+        std.sys.Fs.write_atomic(file,body.replace("g Bottom","g Base Also"))?
+        assert queue_import(mut s,[file.clone()],"open",false) && !finish_test_trial(mut s)
+        assert s.slice_job.files[0].ambiguous_groups
+        choose_import(mut s,"import-parts","groups")
+        assert s.slice_job.files[0].partition=="combined"
+        choose_import(mut s,"units-cancel")
+        assert input_identity(s.d)==before
+        let o=arguments(["plan",file.clone(),"--obj-parts","groups"])?
+        let invalid:Option<Board>=try open_board(file,o,"")
+        assert invalid.is_none()
+    }
+}
+
+test "mesh units OBJ tabs keep per-file separation and refuse over-budget counts" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let path=std.path.resolve("examples/ClampPair.obj")?
+        let s=blank_test_plate()?
+        assert queue_import(mut s,[path.clone(),path.clone()],"plate-add-many",false) && !finish_test_trial(mut s)
+        choose_import(mut s,"import-parts","objects")
+        choose_import(mut s,"import-next")
+        choose_import(mut s,"import-parts","groups")
+        choose_import(mut s,"import-unit","cm")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && plate_count(s)==2
+        assert s.d.board.items.len()==2 && !reload_info(s.d).available
+        assert move_fixture(mut s,"plate-select","2")? && s.d.board.items.len()==3 && !reload_info(s.d).available
+        let .Some(copy)=plates_copy(s) else {assert false;return}
+        let reopened=decode_plates(encode_plates(copy)?)?
+        assert reopened.desks[0].board.assets[0].hi.x==3.0 && reopened.desks[1].board.assets[0].hi.x==10.0
+        let o=arguments(["plan",path.clone(),"--obj-parts","groups","--copies","22"])?
+        let invalid:Option<Board>=try open_board(path,o,"")
+        assert invalid.is_none()
+    }
+}
