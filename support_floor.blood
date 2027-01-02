@@ -1,0 +1,96 @@
+namespace engineering_slicer
+
+@derive(Copy,std.Json)
+struct BottomSupport {
+    gap_mm:f64,layers:u64,spacing_mm:f64
+}
+
+fn bottom_support(j:Job) -> BottomSupport {
+    BottomSupport{gap_mm:j.support_bottom_gap,layers:j.support_bottom_interface_layers,spacing_mm:j.support_bottom_interface_spacing}
+}
+
+fn custom_bottom_support(j:Job) -> bool {
+    j.support_bottom_gap!=0.0 || j.support_bottom_interface_layers!=0 || j.support_bottom_interface_spacing!=0.2
+}
+
+fn valid_bottom_support(b:BottomSupport) -> bool {
+    b.layers<=6 && b.spacing_mm>=0.0 && b.spacing_mm<=2.0 && b.gap_mm>=0.0 && b.gap_mm<=1.2
+}
+
+fn bottom_gap_layers(j:Job) -> u64 {
+    if j.support_bottom_gap<=0.0 || j.layer<=0.0 {return 0}
+    (j.support_bottom_gap/j.layer-1e-10).ceil().max(1.0).to_u64()
+}
+
+fn support_interfaces(j:Job) -> bool {
+    j.support_interface_layers>0 || (j.support_bottom_interface_layers>0 && !j.support_plate_only)
+}
+
+fn is_interface(line:Stroke) -> bool {line.top_interface || line.bottom_interface}
+
+// A support starting on a printed part must occupy XY that was model on
+// the preceding plane. Follow that patch upward only through contiguous
+// support masks. Do not delay adjacent columns that started on the bed.
+fn support_floors(sections:[Section],mut masks:Vec<Vec<i64>>,j:Job,gap:u64,count:u64) -> Vec<InterfaceRegion> {
+    let faces=Vec.new<InterfaceRegion>()
+    if count>0 {for _ in masks {faces.push(InterfaceRegion{})}}
+    for i in 1..masks.len() {
+        if masks[i].is_empty() || sections[i-1].paths.is_empty() || sections[i-1].paths==sections[i].paths {continue}
+        if inside(masks[i],sections[i-1].paths).is_empty() {continue}
+        // A roof may project slightly beyond the shelf. Cutting exactly at
+        // the shelf edge can leave a floating perimeter in the XY clearance
+        // band. Include that band and a line width, preserving any printable
+        // support already running up from below.
+        let band=offset(sections[i-1].paths,support_xy_distance(j)+j.width)
+        let radius=0.5*(if i==1 {j.first_width} else {j.width})
+        let below=offset(offset(masks[i-1],-radius),radius)
+        let patch=diff(inside(masks[i],band),below)
+        for k in 0..gap+count {
+            let n=i+k
+            if n>=masks.len() || patch.is_empty() {break}
+            if k>0 {patch=inside(patch,masks[n])}
+            if patch.is_empty() {break}
+            if k<gap {masks[n]=diff(masks[n],patch)}
+            else {faces[n].bottom=union_of(faces[n].bottom,patch)}
+        }
+    }
+    let angle=0.0f64
+    for face in mut faces {
+        if face.bottom.is_empty() {angle=0.0;continue}
+        face.bottom_angle=angle
+        angle=90.0-angle
+    }
+    move faces
+}
+
+fn support_faces(sections:[Section],checks:Vec<Clearance>,mut masks:Vec<Vec<i64>>,job:Job,gap:u64) -> Vec<InterfaceRegion> {
+    let floors=Vec.new<InterfaceRegion>()
+    if !job.support_plate_only && (job.support_bottom_gap>0.0 || job.support_bottom_interface_layers>0) {
+        floors=support_floors(sections,mut masks,job,bottom_gap_layers(job),job.support_bottom_interface_layers)
+    }
+    if job.support_interface_layers==0 {return move floors}
+    let top=interface_regions(sections,checks,masks,gap,job.support_interface_layers)
+    for i in 0..floors.len() {
+        top[i].bottom=std.mem.replace(mut floors[i].bottom,[])
+        top[i].bottom_angle=floors[i].bottom_angle
+    }
+    move top
+}
+
+// Reserve a patch only after printable rows fit. On short columns a
+// printable top interface takes priority over overlapping bottom rows.
+fn dense_support(face:Vec<i64>,angle:f64,width:f64,spacing:f64,bottom:bool,mut dense:Vec<Stroke>) -> Vec<i64> {
+    let occupied=Vec.new<i64>()
+    for patch in interface_patches(face) {
+        let rows=interface_rows(patch,angle,width,spacing)
+        if rows.is_empty() {continue}
+        for k in patch {occupied.push(k)}
+        for line in rows {
+            let row=line
+            row.top_interface= !bottom
+            row.bottom_interface=bottom
+            dense.push(row)
+        }
+    }
+    move occupied
+}

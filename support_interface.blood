@@ -1,6 +1,6 @@
 namespace engineering_slicer
 
-struct InterfaceRegion {footprint:Vec<i64>=[],angle:f64=0.0}
+struct InterfaceRegion {bottom:Vec<i64>=[],bottom_angle:f64=0.0,footprint:Vec<i64>=[],angle:f64=0.0}
 
 @derive(Copy,std.Json)
 struct SupportInterface {
@@ -68,29 +68,22 @@ fn interface_rows(face:Vec<i64>,angle:f64,width:f64,spacing:f64) -> Vec<Stroke> 
 fn support_fill(mut lines:Vec<Stroke>,grid:Vec<i64>,j:Job,width:f64,i:u64,faces:[InterfaceRegion]) {
     let pitch=normal_support_pitch(j,width)
     let locked=j.support_spacing>0.0 || (i>0 && j.support_base=="column")
-    if i<faces.len() && !faces[i].footprint.is_empty() && !grid.is_empty() {
-        let face=inside(grid,faces[i].footprint)
-        if !face.is_empty() {
-            let dense=Vec.new<Stroke>()
-            let occupied=Vec.new<i64>()
-            for patch in interface_patches(face) {
-                let rows=interface_rows(patch,faces[i].angle,width,j.support_interface_spacing)
-                if rows.is_empty() {continue}
-                for k in patch {occupied.push(k)}
-                for line in rows {dense.push(line)}
-            }
-            // Keep the ordinary infill if no interface line fits. On a
-            // split roof leave one line width between the two grids.
-            if !dense.is_empty() {
-                let base=diff(grid,offset(occupied,width))
-                hatch_grid(mut lines,base,90.0,pitch,.Support,0.0,false,locked)
-                for line in dense {
-                    let row=line
-                    row.top_interface=true
-                    lines.push(row)
-                }
-                return
-            }
+    if i<faces.len() && !grid.is_empty() && (!faces[i].footprint.is_empty() || !faces[i].bottom.is_empty()) {
+        let f=faces[i]
+        let dense=Vec.new<Stroke>()
+        let base=grid.clone()
+        if !f.footprint.is_empty() {
+            let filled=dense_support(inside(grid,f.footprint),f.angle,width,j.support_interface_spacing,false,mut dense)
+            if !filled.is_empty() {base=diff(grid,offset(filled,width))}
+        }
+        if !f.bottom.is_empty() && !base.is_empty() {
+            let filled=dense_support(inside(base,f.bottom),f.bottom_angle,width,j.support_bottom_interface_spacing,true,mut dense)
+            if !filled.is_empty() {base=diff(base,offset(filled,width))}
+        }
+        if !dense.is_empty() {
+            hatch_grid(mut lines,base,90.0,pitch,.Support,0.0,false,locked)
+            for line in dense {lines.push(line)}
+            return
         }
     }
     hatch_grid(mut lines,grid,90.0,pitch,.Support,0.0,false,locked)
@@ -104,32 +97,37 @@ fn record_interface(mut r:SupportInterface,layer:u64,part:u64,deposit:u64,length
 }
 
 fn stroke_label(line:Stroke) -> str {
-    if line.top_interface {"Support interface"} else {label(line.kind)}
+    if is_interface(line) {"Support interface"} else {label(line.kind)}
 }
 
-fn first_interface_part(layer:PlateLayer) -> u64 {
+fn first_interface_part(layer:PlateLayer,bottom:bool=false) -> u64 {
     for obj in layer.objects {
-        for line in obj.lines {if line.top_interface && !line.dry {return obj.part+1}}
+        for line in obj.lines {if is_interface(line) && line.bottom_interface==bottom && !line.dry {return obj.part+1}}
     }
     0
 }
 
-// Use actual deposited layers. Separate roofs can leave an arbitrary
-// number of sparse layers between two interface stacks.
-fn next_interface_layer(d:Desk) -> u64 {
-    if !d.preview || d.stats.support_interface.moves==0 || d.current>=d.layers.len() {return 0}
-    if d.layers[d.current].interface_part>0 {
-        for i in d.current+1..d.layers.len() {
-            if d.layers[i].interface_part>0 {return i+1}
-        }
-    }
-    d.stats.support_interface.first_layer
+fn interface_part_at(layer:PlateLayer,bottom:bool) -> u64 {
+    if bottom {layer.bottom_interface_part} else {layer.interface_part}
 }
 
-fn show_interface(mut d:Desk) -> bool {
-    let n=next_interface_layer(d)
+// Use actual deposited layers. Separate roofs can leave an arbitrary
+// number of sparse layers between two interface stacks.
+fn next_interface_layer(d:Desk,bottom:bool=false) -> u64 {
+    let report=if bottom {d.stats.bottom_interface} else {d.stats.support_interface}
+    if !d.preview || report.moves==0 || d.current>=d.layers.len() {return 0}
+    if interface_part_at(d.layers[d.current],bottom)>0 {
+        for i in d.current+1..d.layers.len() {
+            if interface_part_at(d.layers[i],bottom)>0 {return i+1}
+        }
+    }
+    report.first_layer
+}
+
+fn show_interface(mut d:Desk,bottom:bool=false) -> bool {
+    let n=next_interface_layer(d,bottom)
     if n==0 || n>d.layers.len() {return false}
-    let part=d.layers[n-1].interface_part
+    let part=interface_part_at(d.layers[n-1],bottom)
     if part==0 || part>d.plan.parts.len() {return false}
     d.active=part-1
     d.current=n-1
@@ -142,23 +140,30 @@ fn show_interface(mut d:Desk) -> bool {
     d.show_seams=false
     d.shading="type"
     let _=frame_object(mut d,false)
-    d.status="Top support interface   ·   Part $part   ·   Layer $n"
+    let side=if bottom {"Bottom"} else {"Top"}
+    d.status="$side support interface   ·   Part $part   ·   Layer $n"
     true
 }
 
 fn interface_panel(mut v:ui.View<WindowAction>,d:Desk) {
-    if d.job.support_interface_layers==0 || !d.job.support {return}
-    let n=next_interface_layer(d)
+    if !d.job.support {return}
+    if d.job.support_interface_layers>0 {interface_row(mut v,d,false)}
+    if d.job.support_bottom_interface_layers>0 && !d.job.support_plate_only {interface_row(mut v,d,true)}
+}
+
+fn interface_row(mut v:ui.View<WindowAction>,d:Desk,bottom:bool) {
+    let report=if bottom {d.stats.bottom_interface} else {d.stats.support_interface}
+    let n=next_interface_layer(d,bottom)
     if n==0 {
-        caption(mut v,"no-interface","No top interface lines fit",12.0,0x874406)
+        caption(mut v,if bottom {"bottom-no-interface"} else {"no-interface"},if bottom {"No bottom interface lines fit"} else {"No top interface lines fit"},12.0,0x874406)
         return
     }
-    v.row("interface-preview",ui.Box{gap:5.0,align:.Center}) {mut v =>
-        let chip=surface(mut v,feature_time_color("Support interface"))
-        v.rect("interface-chip",ui.Box{style:chip,w:.Fixed{pt:12.0},h:.Fixed{pt:12.0}})
-        caption(mut v,"interface-name","Top interface",12.0,0x32393c)
-        let here=d.layers[d.current].interface_part>0
-        let text=if here && d.stats.support_interface.layers>1 {"Next"} else {"Show"}
-        action_button(mut v,"interface-layer","$text L$n",here && n==d.current+1)
+    v.row(if bottom {"bottom-interface-preview"} else {"interface-preview"},ui.Box{gap:5.0,align:.Center}) {mut v =>
+        let chip=surface(mut v,if bottom {0x4b88ce} else {feature_time_color("Support interface")})
+        v.rect(if bottom {"bottom-interface-chip"} else {"interface-chip"},ui.Box{style:chip,w:.Fixed{pt:12.0},h:.Fixed{pt:12.0}})
+        caption(mut v,if bottom {"bottom-interface-name"} else {"interface-name"},if bottom {"Bottom interface"} else {"Top interface"},12.0,0x32393c)
+        let here=interface_part_at(d.layers[d.current],bottom)>0
+        let text=if here && report.layers>1 {"Next"} else {"Show"}
+        action_button(mut v,if bottom {"bottom-interface-layer"} else {"interface-layer"},"$text L$n",here && n==d.current+1)
     }
 }

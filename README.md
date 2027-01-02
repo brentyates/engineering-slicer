@@ -179,7 +179,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. For two colors on different objects, [add another PLA slot](#preview-two-pla-colors).
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 50 numbers and fourteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 53 numbers and fourteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -989,10 +989,21 @@ In **Prepare → Process → Global → Support**, choose **Enable support**. Th
 | Threshold angle | 5–80° in whole degrees | Measured from horizontal. Higher thresholds include steeper slopes. Auto uses the 45° rule. |
 | On build plate only | Off or On | Keep straight columns that can reach the bed through every layer. Off allows starts above the model. |
 | Top Z distance | 0.08–1.2 mm | The caption shows the gap rounded up to full layers. At 0.20 mm, entering 0.31 leaves two layers or 0.40 mm. Auto leaves one layer. |
+| Bottom Z distance | 0–1.2 mm | Space above an existing shelf. Positive distances round up to whole layers. The default 0 starts support directly on the shelf. |
 | Support/object XY distance | 0.2–1.5 mm | Horizontal clearance between support and model. Auto follows the normal line width. |
 | Base pattern spacing | 0.1–5 mm | Clear space between parallel base lines. At 0.42 mm width, 2.5 mm spacing gives 2.92 mm between centers. Auto follows three line widths. |
 | Top interface layers | 0–6 whole layers | Replace sparse fill immediately under the release gap. Default 0 keeps the original sparse supports. |
 | Top interface spacing | 0–2 mm | Nominal space between lines. The default 0.20 mm gives a pitch of 0.62 mm with a 0.42 mm line. |
+| Bottom interface layers | 0–6 whole layers | Dense fill just above the shelf gap. Default 0 keeps sparse support. |
+| Bottom interface spacing | 0–2 mm | Clear space between rows. Default 0.20 mm. Zero requests solid spacing. |
+
+### Start support on a printed shelf
+
+In **Prepare → Process → Support**, turn on **Enable support** and clear **On build plate only**. Set **Bottom Z distance** for the gap above the part, then set the layer count and spacing for the bottom interface. The controls apply to starts above the model. A support rising from the bed keeps its original start. On short columns, printable top interface lines take priority where the two interfaces overlap.
+
+Open the [stepped part](examples/support-step.obj) with Z up. At 0.20 mm layer height, use a bottom distance of 0.31 mm, two layers at each end and bottom spacing of 0.10 mm. **Preview → Slicing Result → Bottom interface → Show** frames the blue lines on layer 13. **Next** shows layer 14. The [checked example](validation/everyday218/README.md#check-support-above-a-shelf) leaves layers 11 and 12 clear of support. Check the first rows carefully. A larger gap can leave the base unsupported. Release and surface finish still need physical testing.
+
+Custom bottom settings use editable project version 13, recovery version 14 and preset recipe version 11. Older presets leave these settings alone. Projects without the three fields retain the original zero gap and zero bottom interface layers.
 
 In **Preview → Slicing Result**, use **Top interface → Show** and **Next** to inspect the teal lines in Line Type view. The Support filter controls the base and interface together. The interface follows individual roof regions and respects **On build plate only**. On narrow strips it can turn along the strip. Some roofs leave room only for the support perimeter. In that case no interface lines appear. [Inspect the ledge](validation/everyday218/README.md#inspect-the-top-support-interface) to compare spacing and check the layer above the last support. Crossed lines can increase the measured support gaps. Inspect them before considering a print.
 
@@ -1106,7 +1117,7 @@ In **Prepare → Process → Strength → Infill**, set **Infill/Wall overlap** 
 
 Use a standard single-spool X1C 0.4 mm Generic PLA plate with Classic walls and SuperTack. The setting applies across the plate. Slice again and check an interior layer and the bottom surface. The final top has separate edge treatment. A larger overlap can put extra material at a boundary. Verify the result on a part before relying on its fit or strength.
 
-On the [Post comparison](validation/everyday218/README.md#measure-infillwall-overlap), the layer 20 grid widens from 14.100 to 14.158 mm at 22.5%. Both outer walls span 15.580 mm in X. A saved nondefault value requires project version 12. Presets carrying overlap use recipe version 10. A preset saved at stock overlap omits the option, as do older presets, so applying those leaves the current value alone.
+On the [Post comparison](validation/everyday218/README.md#measure-infillwall-overlap), the layer 20 grid widens from 14.100 to 14.158 mm at 22.5%. Both outer walls span 15.580 mm in X. A saved nondefault value requires project version 12. Presets carrying overlap use recipe version 10 or later. A preset saved at stock overlap omits the option, as do older presets, so applying those leaves the current value alone.
 
 ### Change wall order and infill direction
 
@@ -1272,12 +1283,12 @@ Open **Prepare → Process → Speed** on an ordinary X1C 0.4 mm SuperTack PLA p
 | Outer wall | 5–200 | Ordinary outer walls above the bed. Overhangs have separate speed rules. |
 | Gap infill | 0–250 | Perimeter gaps. Zero disables these paths. Remaining top surface gaps use the flow limit at zero. |
 | Support | 5–150 or 0 | Base support after layer one. Zero follows sparse infill speed. Enable supports in Support. |
-| Support interface | 5–150 or 0 | Top interface after layer one. Zero follows the support target. Set at least one top interface layer. |
+| Support interface | 5–150 or 0 | Top and bottom interfaces after layer one. Zero follows the support target. Enable at least one interface layer. |
 | Overhang 10%, 25%, 50%, 75% | 5–300 or 0 | Targets for partially supported walls. Zero uses the corresponding wall speed. |
 | Full overhang | 5–300 or 0 | Fully unsupported wall segments. Zero uses Bridge. |
 | Travel | 10–500, whole numbers | Model transfers and lifts. A slower surface link keeps its feed. Wipes, retractions and machine scripts have separate rates. |
 
-Slice the plate and select **Preview → Slicing Result → Color scheme → Speed**. The color scale shows planned rates for the visible layer. **G-code speeds** compares targets with the lowest and highest commanded feeds for the complete plate. Under **First layer**, walls, support, gap fill, skirt and brim use the first-layer speed setting. Fill has its own target. **Layer 2 and above** separates support from the top interface, and overhangs from ordinary walls. **Varies** means there is no single target for that row. Travel includes XY transfers from layer one. The rows require an X1C estimate.
+Slice the plate and select **Preview → Slicing Result → Color scheme → Speed**. The color scale shows planned rates for the visible layer. **G-code speeds** compares targets with the lowest and highest commanded feeds for the complete plate. Under **First layer**, walls, support, gap fill, skirt and brim use the first-layer speed setting. Fill has its own target. **Layer 2 and above** separates the support base from interface lines, and overhangs from ordinary walls. **Varies** means there is no single target for that row. Travel includes XY transfers from layer one. The rows require an X1C estimate.
 
 Select **Low** or **Peak** to switch to the first layer and move at that rate. The [skirted rail](validation/everyday218/README.md#compare-first-layer-speeds) uses 29.125 mm/s for the skirt, brim and walls and 55.25 mm/s for fill. Travel selects a motion event. Use **All** to restore the full layer. A commanded feed is a requested rate. Short moves and acceleration can prevent the printer from reaching it. Check minimum layer time when comparing estimates.
 

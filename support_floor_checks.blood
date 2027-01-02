@@ -1,0 +1,176 @@
+namespace engineering_slicer
+
+test "bottom support trims the shelf edge and preserves adjacent bed pillars and interrupted starts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/support-step.obj"
+        let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z"])?)?
+        let shelf=island_test_box(10000,12000,9500,8000)
+        let a=island_test_box(10000,12000,10000,8000)
+        let b=island_test_box(28000,12000,8000,8000)
+        let both=union_of(a,b)
+        let sections=Vec.new<Section>()
+        let masks=Vec.new<Vec<i64>>()
+        for i in 0..8u64 {
+            sections.push(Section{index:i,paths:if i<2 {shelf.clone()} else {[]},valid:true})
+            masks.push(if i<2 || i==5 {b.clone()} else {both.clone()})
+        }
+        let faces=support_floors(sections.view_of(),mut masks,d.job,2,4)
+        for i in 0..8u64 {
+            if i<4 || i==5 {assert skin_area_mm2(masks[i])==64.0}
+            else {assert masks[i]==both}
+            if i==4 {assert skin_area_mm2(faces[i].bottom)==80.0 && inside(faces[i].bottom,b).is_empty()}
+            else {assert faces[i].bottom.is_empty()}
+        }
+        let lines=Vec.new<Stroke>()
+        let overlap:Vec<InterfaceRegion>=[InterfaceRegion{footprint:a.clone(),bottom:both.clone()}]
+        support_fill(mut lines,both,d.job,0.42,0,overlap.view_of())
+        let top=false
+        let bottom=false
+        for e in lines {
+            assert is_interface(e) && e.top_interface!=e.bottom_interface
+            if e.top_interface {assert e.a.x<=20.001;top=true}
+            if e.bottom_interface {assert e.a.x>=27.999;bottom=true}
+        }
+        assert top && bottom
+    }
+}
+
+test "bottom interface controls round the gap preserve checked navigation and reject stale edits" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let path="examples/support-step.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+            "--support","--support-interface-layers","2","--limit-flow","true","--limit-wipes","true"])?)?}
+        capture_process(mut s,"Opened plate")
+        for setting in ["support-bottom-gap=0.31","support-bottom-interface-layers=2","support-bottom-interface-spacing=0.1"] {
+            assert desktop_action(mut s,LiveAction{action:"set",value:setting.clone(),revision:s.revision},true)?
+        }
+        assert global_change_count(s)==3 && s.process_tab==3
+        assert !show_interface(mut s.d,true)
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let state=live_summary(s)
+        assert state.checked_export_available && state.normal_support.bottom_gap_layers==2 && state.normal_support.bottom_gap_mm==0.4
+        assert s.d.stats.first_support_layer==13 && s.d.stats.last_support_layer==29
+        assert s.d.stats.bottom_interface.layers==2 && s.d.stats.bottom_interface.moves==37 && s.d.stats.support_interface.moves==32
+        assert !desktop_action(mut s,LiveAction{action:"bottom-interface-layer",revision:s.revision+1},true)?
+        for n in [13u64,14,13,28] {
+            let action=if n==28 {"interface-layer"} else {"bottom-interface-layer"}
+            assert desktop_action(mut s,LiveAction{action,revision:s.revision},true)?
+            let now=live_summary(s)
+            assert now.layer==n && now.undo==3 && now.checked_export_available && now.program_sha256==state.program_sha256
+        }
+        let raw=model_archive(s.d.board,s.d.plan,s.d.job)?
+        validate_editable_save(raw,.Some(save_plate(s.d)))?
+        let saved=saved_job(raw,false)?
+        assert saved.support_bottom_gap==0.31 && saved.support_bottom_interface_layers==2 && saved.support_bottom_interface_spacing==0.1
+        assert model_archive(s.d.board,s.d.plan,saved)?==raw
+        assert project_version(s.d.board.items,s.d.job)==13
+        let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+        assert copy.header.version==14
+        let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+        assert restored.job.support_bottom_gap==0.31 && restored.job.support_bottom_interface_spacing==0.1
+        assert restored.undo[0].job.support_bottom_gap==0.0
+        assert desktop_action(mut s,LiveAction{action:"reset-setting",value:"support-bottom-gap",revision:s.revision},true)?
+        assert !s.d.preview && std.json.Value.parse(inspect_live(s,1))?.get("bottom_interface")?.get("moves")?.as_u64()==.Some(0) && !show_interface(mut s.d,true)
+    }
+}
+
+test "bottom support gap alone zero spacing plate only and bed starts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for mode in ["gap","solid","plate","bed"] {
+            let path=if mode=="bed" {"examples/ledge.obj"} else {"examples/support-step.obj"}
+            let d=workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z",
+                "--support","--support-bottom-gap",if mode=="solid" {"0"} else {"0.4"},
+                "--support-bottom-interface-layers",if mode=="gap" {"0"} else {"2"},"--support-bottom-interface-spacing","0",
+                "--support-plate-only",if mode=="plate" {"true"} else {"false"}])?)?
+            slice_for_review(mut d)?
+            assert d.stats.support_interface.moves==0
+            if mode=="solid" {
+                assert d.stats.bottom_interface.moves>37 && d.stats.first_support_layer==11
+                assert show_interface(mut d,true) && d.current==10
+            } else {
+                assert d.stats.bottom_interface.moves==0 && !show_interface(mut d,true)
+                if mode=="plate" {assert d.stats.support_layers==0}
+                if mode=="gap" {assert d.stats.first_support_layer==13}
+                if mode=="bed" {assert d.stats.first_support_layer==1}
+            }
+        }
+    }
+}
+
+test "bottom support selective Studio import and portable recipe retain older defaults and explicit zeros" {
+    provide {std.sys.Host} {
+        let j=studio_geometry_job("sample.3mf")?
+        let old=portable_data("Original",recipe_current(j,1))
+        assert !old.contains("bottom_support") && parse_portable(old).is_some()
+        let profile=r#"{"support_bottom_z_distance":"0.31","support_interface_bottom_layers":"3","support_bottom_interface_spacing":"0"}"#
+        let raw=studio_inventory_fixture(profile,"2","normal_part")?
+        let index=studio_index(zip.Archive.from_bytes(raw)?,raw)?
+        let r=studio_process_candidate(j,index.settings)
+        assert recipe_valid(r)
+        let data=portable_data("Shelf",r)
+        assert data.contains(r#""version":11"#)
+        let read=decode_portable(data)?
+        let selected=selected_recipe(j,read.preset,["support-bottom-interface-layers"])
+        set_selected_values(mut j,selected,[])
+        assert j.support_bottom_gap==0.31 && j.support_bottom_interface_layers==0 && j.support_bottom_interface_spacing==0.0
+        set_selected_values(mut j,decode_portable(old)?.preset,[])
+        assert j.support_bottom_gap==0.31
+        for bad in [data.replace(r#""layers":3"#,r#""layers":7"#),data.replace(r#""gap_mm":0.31"#,r#""gap_mm":1.21"#),
+            data.replace(r#""spacing_mm":0.0"#,r#""spacing_mm":0.0,"extra":0"#),data.replace(r#""version":11"#,r#""version":10"#)] {
+            assert parse_portable(bad).is_none()
+        }
+    }
+}
+
+test "bottom support refuses invalid ranges and string MCP arguments" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for input in [r#""support_bottom_gap":"0.2""#,r#""support_bottom_interface_layers":"2""#,
+            r#""support_bottom_interface_spacing":"0""#,r#""support_bottom_gap":1.3"#,
+            r#""support_bottom_interface_layers":2.5"#,r#""support_bottom_interface_spacing":-0.1"#] {
+            let prefix=r#"{"model":"examples/support-step.obj","plate":"supertack","support":true,"#
+            let args=std.json.Value.parse("$prefix${input}}")?
+            assert std.json.Value.parse(call_tool("plan",args,""))?.get("isError")?.as_bool()==.Some(true)
+        }
+    }
+}
+
+test "bottom interface spacing can be typed and applied on a compact Support tab" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let path="examples/support-step.obj"
+        let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--orientation","z","--plate","supertack","--support",
+            "--support-top-gap","0.31","--support-bottom-gap","0.31","--support-bottom-interface-layers","3"])?)?}
+        capture_process(mut s,"Opened plate")
+        let scene=ui.Scene.open<WindowAction>(842,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        let panel=workspace_root().child("work").child("settings")
+        let key="support-bottom-interface-spacing"
+        window_command(mut s,LiveAction{action:"process-pick",value:key.clone()})
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let field=panel.child("row-$key").child("value-$key")
+        assert s.reveal_key==key && s.process_tab==3
+        let .Some(box)=scene.rect_of(field) else {assert false;return}
+        assert box.y>=0.0 && box.y+box.h<=720.0
+        scene.input(mut s,.Focus{id:field})
+        scene.input(mut s,.Key{key:.Char{ch:'a'},mods:ui.Mods{cmd:true}})
+        scene.input(mut s,.Key{key:.Char{ch:'0'}})
+        assert s.events.len()==1 && s.events[0].value=="0"
+        let typed=s.events[0].clone()
+        s.events.clear()
+        window_command(mut s,typed)
+        assert s.number_key==key && s.d.job.support_bottom_interface_spacing==0.2
+        scene.invalidate()
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let .Some(b)=scene.rect_of(panel.child("apply-$key").child("-number-apply-")) else {assert false;return}
+        assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>0.0 && b.y+b.h<=720.0
+        scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+        scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+        assert s.events.len()==1 && s.events[0].action=="number-apply"
+        let apply=s.events[0].clone()
+        window_command(mut s,apply)
+        assert s.d.job.support_bottom_interface_spacing==0.0 && s.d.job.support_bottom_interface_layers==3 && s.d.undo.len()==1
+    }
+}

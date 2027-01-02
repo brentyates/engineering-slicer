@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 385 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 386 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v133`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-eight fixture cases. With `--headless`, thirty-seven additional cases run for a total of 106.
+The runner reports one JSON record with corpus version `everyday218/v134`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-nine fixture cases. With `--headless`, thirty-seven additional cases run for a total of 107.
 
 | Case | Pass condition |
 |---|---|
+| [Support above a shelf](bottom_support.blood) | Case 107 reads both interface stacks and checks the bottom gap, live navigation and three undos. |
 | [Outer brims with support](brim_support.blood) | Case 106 checks three mixed plate archives, computes support clearance from deposited segments, and rechecks after a live edit and Undo. |
 | [First-layer footprint changes](trial_bed.blood) | Case 105 checks the ledge in both directions, counts first-layer support deposits in each archive, and switches between overlays with `--headless`. |
 | [First changed path](process_path.blood) | Case 104 checks the first changed deposit against two archives and tests the live overlay, apply and undo with `--headless`. |
@@ -103,6 +104,25 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Check support above a shelf
+
+Run from the source root. The lower shelf of [support-step.obj](../../examples/support-step.obj) ends at 2 mm and stops 0.5 mm short of the roof.
+
+```sh
+app="$PWD/build/engineering-slicer"
+dir="$(mktemp -d)"
+set -- examples/support-step.obj --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true --support --support-interface-layers 2
+"$app" export "$@" -o "$dir/plain.3mf"
+set -- "$@" --support-bottom-gap 0.31 --support-bottom-interface-layers 2 \
+  --support-bottom-interface-spacing 0.1
+"$app" plan "$@" --measure-paths true
+"$app" export "$@" -o "$dir/raised.3mf"
+"$app" check-project "$dir/raised.3mf" --plate supertack
+```
+
+Read `cases[106].bottom_support`. The control starts on layer 11. In the adjusted program there must be no support extrusion until layer 13. Check 17 and 20 lines on layers 13 and 14 at 0.52 mm pitch. Layers 28 and 29 retain 15 and 17 lines at 0.62 mm pitch. The [reader](bottom_support.blood) follows positive XY extrusions and checks direction and spacing in both archives. MCP and CLI must save byte-identical editable files. With `--headless`, the isolated scene repeats the three edits, frames layers 13, 14, 13 and 28, then undoes all three edits and rechecks the original program.
 
 ## Check outer brims with support
 
@@ -1165,7 +1185,7 @@ The MCP and CLI editable files must match byte for byte. With `--headless`, repe
 
 Check the isolated inner wall warning on layer 21, deposit 1, before the second range. Require a clear review afterward. Compare CLI and MCP editable files byte for byte. With `--headless`, refuse a deliberately overlapping pair, apply the valid pair as one group, slice, check the program hash, select layers 21–40 and verify both sorted range records. Undo must restore the clean source input and original program. Read `cases[71].modifiers`.
 
-The same headless case opens [Effective settings](../../README.md#find-the-setting-used-on-a-layer). Verify `inspected_fields` is 64 and `inspected_layers` is [19, 20, 21, 40, 41]. Check the wall and infill sources at each step. Layer 20 inherits two walls and overrides infill only. Layers 21 and 40 override both fields. Layers 19 and 41 retain Global. Reject the stale hide command and retain the same approved program and one undo step until the actual Undo.
+The same headless case opens [Effective settings](../../README.md#find-the-setting-used-on-a-layer). Verify `inspected_fields` is 67 and `inspected_layers` is [19, 20, 21, 40, 41]. Check the wall and infill sources at each step. Layer 20 inherits two walls and overrides infill only. Layers 21 and 40 override both fields. Layers 19 and 41 retain Global. Reject the stale hide command and retain the same approved program and one undo step until the actual Undo.
 
 ### Compare three fixed infill patterns
 
@@ -1242,7 +1262,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 106 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 107 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

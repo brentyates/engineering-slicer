@@ -317,6 +317,7 @@ A processed request does not imply that project checks passed.
 | find | Optional keyword query. Searches live command names, descriptions and arguments without contacting the window. |
 | slice-start | Queue a fresh slice and return its job ID immediately. |
 | slice-cancel | Request cooperative cancellation of the active slice. |
+| bottom-interface-layer | Frame the next occupied bottom interface in Preview. No value required. |
 | interface-layer | Frame the next occupied top interface in Preview. No value required. |
 | wall-span | Inspect one isolated wall span by its one-based number. Requires the latest revision. |
 | review-focus | Select a locatable finding ID from the current review. Use `nozzle-nearest` for a rejected path. Requires the latest revision. |
@@ -931,7 +932,7 @@ Read `rows` by key. The formatted `value` has a `source` of `global`, `object`, 
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 50 numbers with ranges and thirteen choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
+Inspect the intended window. `process_fields` lists up to 53 numbers with ranges and thirteen choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
@@ -949,8 +950,13 @@ For ordinary single-spool SuperTack PLA jobs, read `state.normal_support` for av
 | `support-spacing=2.5` | `--support-spacing 2.5` | `support_spacing` |
 | `support-interface-layers=2` | `--support-interface-layers 2` | `support_interface_layers` |
 | `support-interface-spacing=0.2` | `--support-interface-spacing 0.2` | `support_interface_spacing` |
+| `support-bottom-gap=0.31` | `--support-bottom-gap 0.31` | `support_bottom_gap` |
+| `support-bottom-interface-layers=2` | `--support-bottom-interface-layers 2` | `support_bottom_interface_layers` |
+| `support-bottom-interface-spacing=0.1` | `--support-bottom-interface-spacing 0.1` | `support_bottom_interface_spacing` |
 
-Use 0–6 whole layers, with 0 disabling the top interface. Spacing is 0–2 mm, with 0 for no nominal gap. Read `state.normal_support.interface_layers` and `interface_spacing_mm`. After slicing, `support_interface` reports actual layers, moves, length and the first location. If moves are present, send `interface-layer` to frame the first deposited interface. When already viewing one, the command advances to the next occupied layer and wraps. For an exact move, use `layer` with `first_layer` and then `deposit` with `first_deposit`. Check `deposit_detail.feature` for `Support interface`. The base and interface share the Support filter. The X1C audit includes both in `motion.support_feed.checked` and counts the interface separately in `interface_moves`.
+For a [support starting on a shelf](README.md#start-support-on-a-printed-shelf), use 0–1.2 mm for the bottom distance. Read the rounded `state.normal_support.bottom_gap_layers` and `bottom_gap_mm`, plus `bottom_interface_layers` and `bottom_interface_spacing_mm`. Placement on the build plate only disables these settings. After slicing, `inspect` reports the actual `bottom_interface`. Send `bottom-interface-layer` with the current target and revision to cycle its layers independently. The support filter and feed audit cover both faces.
+
+Use 0–6 whole layers for each interface, with 0 disabling that face. Spacing is 0–2 mm, with 0 for no nominal gap. Read `state.normal_support.interface_layers` and `interface_spacing_mm`. After slicing, `support_interface` reports actual layers, moves, length and the first location. If moves are present, send `interface-layer` to frame the first deposited interface. When already viewing one, the command advances to the next occupied layer and wraps. For an exact move, use `layer` with `first_layer` and then `deposit` with `first_deposit`. Check `deposit_detail.feature` for `Support interface`. The base and interface share the Support filter. The X1C audit includes both in `motion.support_feed.checked` and counts the interface separately in `interface_moves`.
 
 Read [ranges and units](README.md#adjust-normal-support). Repeat the [supported ledge](validation/everyday218/README.md#adjust-support-under-the-ledge) to verify the archive. Studio reference comparison requires the original Auto settings.
 
