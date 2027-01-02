@@ -1,0 +1,137 @@
+namespace engineering_slicer
+
+// Positions in the trial are in placement order. The result is always
+// indexed by the original object number, including nonadjacent members.
+fn nest_unit_pose(p:Placement,turns:u64) -> Placement {
+    let q=nest_orient(p,turns)
+    for _ in 0..turns {
+        let x=q.center_x
+        q.center_x= -q.center_y
+        q.center_y=x
+    }
+    move q
+}
+
+// Free assemblies may translate together later. Their most favorable
+// position for avoiding the cutter is the far right rear. A single pin
+// or lock instead fixes the origin for every trial.
+fn unit_bed_fit(trial:Vec<Placement>,start:u64,delta:XY,span:PackRect,bed:PackBed,anchored:bool) -> bool {
+    let x=if anchored {0.0f64} else {bed.box.right-span.right}
+    let y=if anchored {0.0f64} else {bed.box.back-span.back}
+    if span.left+x<bed.box.left-1e-8 || span.front+y<bed.box.front-1e-8 ||
+        span.right+x>bed.box.right+1e-8 || span.back+y>bed.box.back+1e-8 {return false}
+    for i in 0..trial.len() {
+        let p=trial[i]
+        let left=p.center_x-0.5*p.size.x+x+(if i<start {0.0f64} else {delta.x})
+        let front=p.center_y-0.5*p.size.y+y+(if i<start {0.0f64} else {delta.y})
+        if left<bed.cut.x-1e-8 && front<bed.cut.y-1e-8 {return false}
+    }
+    true
+}
+
+fn nest_unit_slot(assets:Vec<Mesh>,parts:Vec<Placement>,unit:PackUnit,placed:Vec<Placement>,span:PackRect,
+    bed:PackBed,anchored:bool,rotate:bool,mut budget:NestBudget) -> UnitMove {
+    let best=UnitMove{}
+    let trial=placed.clone()
+    let start=placed.len()
+    for turn in [0u64,2,1,3] {
+        if !rotate && turn!=0 {break}
+        trial.truncate(start)
+        let box=PackRect{}
+        for i in unit.members {
+            let p=nest_unit_pose(parts[i],turn)
+            box=packed_span(box,nest_box(p,p.center_x,p.center_y,0.0))
+            trial.push(move p)
+        }
+        let w=bed.box.right-bed.box.left
+        let h=bed.box.back-bed.box.front
+        if box.right-box.left>w+1e-8 || box.back-box.front>h+1e-8 {continue}
+        let low=XY{x:(if anchored {bed.box.left} else {span.right-w})-box.left,
+                   y:(if anchored {bed.box.front} else {span.back-h})-box.front}
+        let high=XY{x:(if anchored {bed.box.right} else {span.left+w})-box.right,
+                    y:(if anchored {bed.box.back} else {span.front+h})-box.back}
+        // Contact samples propose translations only. Reject unless every
+        // moving mesh clears every already placed mesh at the full gap.
+        for v in rigid_candidates(assets,trial,start,bed,low,high) {
+            if budget.candidates==0 || budget.faces==0 || budget.visits==0 {return best}
+            budget.candidates-=1
+            let total=packed_span(span,shift_pack_box(box,v.x,v.y))
+            let score=packed_cost(total,0.0)
+            if score>=best.score-1e-8 || !unit_bed_fit(trial,start,v,total,bed,anchored) {continue}
+            let clear=true
+            for i in start..trial.len() {
+                let p=trial[i]
+                if !nest_separate(assets,placed,p,p.center_x+v.x,p.center_y+v.y,bed.gap,mut budget) {
+                    clear=false
+                    break
+                }
+            }
+            if clear {best=UnitMove{x:v.x,y:v.y,turns:turn,score}}
+        }
+    }
+    best
+}
+
+fn nest_unit_trial(assets:Vec<Mesh>,parts:Vec<Placement>,units:Vec<PackUnit>,order:Vec<PackEntry>,bed:PackBed,
+    rotate:bool,first:u64,mut budget:NestBudget) -> PackResult {
+    let out=PackResult{spots:Vec.filled<PackSpot>(parts.len(),PackSpot{})}
+    let anchored=units[order[0].index].held
+    let placed=Vec.new<Placement>()
+    let span=PackRect{}
+    for entry in order {
+        let unit=units[entry.index]
+        let step=UnitMove{}
+        if !unit.held {
+            if placed.is_empty() {step.turns=first}
+            else {
+                step=nest_unit_slot(assets,parts,unit,placed,span,bed,anchored,rotate,mut budget)
+                if step.score>=1e20 {return PackResult{}}
+            }
+        }
+        for i in unit.members {
+            let p=nest_unit_pose(parts[i],step.turns)
+            p.center_x+=step.x
+            p.center_y+=step.y
+            if unit.held && !refit_in_bed(p,p.center_x,p.center_y,bed) {return PackResult{}}
+            let box=nest_box(p,p.center_x,p.center_y,0.0)
+            out.spots[i]=PackSpot{box,turns:step.turns}
+            if step.turns>0 {out.turned+=1}
+            span=packed_span(span,box)
+            placed.push(move p)
+        }
+    }
+    out.score=packed_cost(span,0.0)
+    if anchored {return move out}
+    let raw=bed
+    raw.gap=0.0
+    center_pack(move out,span,raw)
+}
+
+// Internal and anchor-to-anchor gaps are invariant under these moves.
+// place_packed rechecks them, all other pairs and the rebased plate.
+fn nested_groups(assets:Vec<Mesh>,parts:Vec<Placement>,area_limit:PackBed,rotate:bool,mut budget:NestBudget) -> PackResult {
+    // A complete G3 lift can extend two radii beyond its starting
+    // point. Round 2 * 1.217 mm up for coordinate and I/J rounding.
+    // The independent motion audit still checks each emitted arc.
+    let bed=area_limit
+    let lift=2.5f64
+    bed.box.left+=lift
+    bed.box.right-=lift
+    bed.box.front+=lift
+    bed.box.back-=lift
+    bed.cut.x+=lift
+    bed.cut.y+=lift
+    if parts.len()<2 || parts.len()>64 || !single_plate_parts(parts) {return PackResult{}}
+    for p in parts {if p.item.source>=assets.len() {return PackResult{}}}
+    let units=pack_units(parts)
+    for area in [true,false] {
+        let order=unit_order(units,area)
+        let count=if rotate && !units[order[0].index].held {4u64} else {1u64}
+        for first in 0..count {
+            let r=nest_unit_trial(assets,parts,units,order,bed,rotate,first,mut budget)
+            if !r.spots.is_empty() {return move r}
+            if budget.candidates==0 || budget.faces==0 || budget.visits==0 {return PackResult{}}
+        }
+    }
+    PackResult{}
+}

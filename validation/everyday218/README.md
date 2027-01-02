@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v118`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v119`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -51,7 +51,7 @@ The runner reports one JSON record with corpus version `everyday218/v118`. Per-c
 | Curved housing | Reopen the 3,584-triangle housing. Check 320 layers, fitted arcs within 0.012 mm, wall seams and absence of support. Match the estimated arc count to the checked program and archive. |
 | Supported ledge | Reopen the 36 × 24 mm overhang with support enabled. Check bridge paths and 159 support layers below the 32 mm underside. At Z 31.8 mm the support must lie within 0.20 mm of the prior support centerlines to within 0.01 mm of sampled length. |
 | Studio linked plate | Extract three instances from plate 2. Check two linked posts and a separate bridge, CLI and MCP project byte equality, original spacing, converted dimensions, exact replay and a second archive readback. |
-| [Nested clone](nested_clone.blood) | Keep the original centered, add a linked elbow without rotating and compare the two clone commands and MCP. |
+| [Nested clone](nested_clone.blood) | Keep the original centered, add a linked elbow without rotating and compare the two clone commands and MCP. [Nest two named mounts](#nest-two-named-mounts), verify the 4 mm gap and reject a 63 mm gap. |
 | Nested elbows | Copy a 160 mm elbow, turn the second 180° and keep 4 mm between the arms. Compare CLI and MCP editable bytes. Reject an impossible 210 mm gap without writing output. Reopen, slice and verify the checked archive. |
 | Studio explicit refit | Reject overlapping posts with the default settings. With refitting requested, verify the original centers, moved and turned counts, linked sources, spacing, matching CLI and MCP bytes, exact replay and archive readback. |
 | Linked Studio group turn | Turn the two linked posts around their shared center, preserve the bridge and second-post overrides, and reject a collision at the bed pivot. Match the CLI and MCP projects byte for byte. Match the checked program against two independent transforms and read back the archive. Locate one contact patch in each transformed footprint. |
@@ -482,6 +482,39 @@ done
 ```
 
 Expect a 16 mm side with a 90° angle at the second point, a 56 mm horizontal gap and a diagonal spanning 56 mm along X and −40 mm along Z. The runner checks each vertex in plate coordinates. The native run also switches to Top, verifies that stale and invalid actions leave the reading intact and picks both top surfaces. Their parallel planes are 40 mm apart. Inspect `measurement` on case 33 (zero-based). These readings describe the placed model before slicing.
+
+## Nest two named mounts
+
+[Case 64](grouped_nesting.blood) starts with two 160 mm elbows and two 16 mm posts. Each post sits 22 mm to the right and rear of its elbow center. The second object is locked, so the first pair stays fixed. The original 2 mm gap is too small for this request. On the new plate use **Prepare → Objects → Arrange / Keep named groups**. Choose **4 mm** under **Keep rotations** or **Allow 90° group turns**. Undo between trials.
+
+```sh
+out=$(mktemp -d)
+app=build/engineering-slicer
+setup='[{"action":"select","value":"2"},{"action":"place","value":"150,150"},{"action":"select","value":"1"},{"action":"place","value":"128,128"},{"action":"group-objects","value":"1,2:Mount"},{"action":"clone-selection","value":"1,2"},{"action":"object-lock","value":"on:2"}]'
+"$app" export examples/NestingElbow.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --add examples/Post.obj --plate-actions "$setup" -o "$out/mounts.3mf"
+"$app" export "$out/mounts.3mf" --plate-actions '[{"action":"auto-arrange","value":"4,rotate,groups"}]' -o "$out/turned.3mf"
+"$app" check-project "$out/turned.3mf" --plate supertack
+```
+
+The fixed centers stay at (128, 128) and (150, 150) mm. Keeping rotations places the free pair at (164, 164) and (186, 186) mm. Allowing a half turn places them at (164, 128) and (142, 106) mm. The runner uses two bars per elbow and one square per post to measure all six object pairs independently. Both layouts must have a 4 mm minimum. Requesting 63 mm conflicts with the 62 mm between the first elbow and its post.
+
+Read `cases[63].mounts` for the two program hashes, rotated archive hash, MCP comparison and refusal. With `--headless`, the isolated scene also checks the refusal, selected order, both 400-layer programs and Undo and Redo.
+
+## Check a diagonal gap at the rear limit
+
+Use three horizontal coupons with centers at X 128 mm and Y 58, 128 and 198 mm. Rotate the middle coupon 90° and pin it. Group the other two. A 40.01 mm request must fail with the pin at Y 128 mm. Move only the pin to Y 124 mm and check the boundary again.
+
+```sh
+out=$(mktemp -d)
+app=build/engineering-slicer
+setup='[{"action":"place","value":"128,58"},{"action":"select","value":"3"},{"action":"place","value":"128,198"},{"action":"select","value":"2"},{"action":"transform","value":"rotate=90,x=128,y=128"},{"action":"arrange-pin","value":"on:2"},{"action":"group-objects","value":"3,1:Ends"}]'
+"$app" export examples/coupon.stl --machine x1c --plate supertack --orientation z --copies 3 --limit-flow true --limit-wipes true --plate-actions "$setup" -o "$out/centered.3mf"
+"$app" export "$out/centered.3mf" --plate-actions '[{"action":"select","value":"2"},{"action":"place","value":"128,124"}]' -o "$out/forward.3mf"
+"$app" export "$out/forward.3mf" --plate-actions '[{"action":"auto-arrange","value":"40.078,rotate,groups"}]' -o "$out/diagonal.3mf"
+"$app" check-project "$out/diagonal.3mf" --plate supertack
+```
+
+The two rear coupons now end at Y 246.5 mm and clear the pin diagonally. A request for 40.079 mm with the same input and a new destination must leave no output. The [regression test](../../grouped_nesting_checks.blood) measures both gaps, reopens the stored geometry and checks actual motion when X1C profiles are present.
 
 ## Resize one linked elbow
 

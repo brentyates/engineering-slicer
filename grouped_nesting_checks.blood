@@ -1,0 +1,168 @@
+namespace engineering_slicer
+
+fn paired_mounts() -> Workbench needs {std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Clock,std.tasks.Tasks} fails {std.sys.IoError,std.Malformed,std.json.Bad,zip.Error} {
+    let s=rigid_plate(150.0)?
+    assert move_fixture(mut s,"select-parts","1,2")?
+    assert move_fixture(mut s,"group-objects","1,2:Mount")?
+    assert move_fixture(mut s,"clone-selection","1,2")?
+    move s
+}
+
+test "contour groups turn a whole pair around a locked elbow and replay a checked four millimeter gap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for rotate in [true,false] {
+            let s=paired_mounts()?
+            assert move_fixture(mut s,"select","2")?
+            assert move_fixture(mut s,"object-lock","on:2")?
+            assert move_fixture(mut s,"select-parts","4,3")?
+            let old=input_identity(s.d)
+            let bed=pack_bed(s.d,4.0)
+            assert grouped_layout(s.d.plan.parts,bed,rotate).spots.is_empty()
+            let value=if rotate {"4,rotate,groups"} else {"4,fixed,groups"}
+            let n=s.d.undo.len()
+            let rev=s.revision
+            let timer=std.time.Timer.start()
+            assert move_fixture(mut s,"auto-arrange",value)?
+            let elapsed=timer.elapsed_ns().to_f64()/1e6
+            std.sys.Stdio.write_out("Contour groups   $value   $elapsed ms including replay\n")?
+            assert s.d.undo.len()==n+1 && s.revision==rev+1 && shell_object_ids(s)=="4,3"
+            assert plate_clearance(s.d).inside && plate_clearance(s.d).projected_pairs>0
+            let saved=input_identity(s.d)
+            let a=s.d.plan.parts[0]
+            let b=s.d.plan.parts[1]
+            let c=s.d.plan.parts[2]
+            let e=s.d.plan.parts[3]
+            assert a.center_x==128.0 && a.center_y==128.0 && !a.item.edit_locked
+            assert b.center_x==150.0 && b.center_y==150.0 && b.item.edit_locked
+            assert a.item.selection_group=="Mount" && e.item.selection_group=="Mount (2)"
+            assert c.item.turns==e.item.turns && a.item.turns==0 && b.item.turns==0
+            if rotate {
+                assert c.item.turns==2 && c.center_x==164.0 && c.center_y==128.0
+                assert e.center_x==142.0 && e.center_y==106.0
+            } else {
+                assert c.item.turns==0 && c.center_x==164.0 && c.center_y==164.0
+                assert e.center_x==186.0 && e.center_y==186.0
+            }
+            for i in 0..4u64 {
+                let p=s.d.plan.parts[i]
+                for j in 0..i {
+                    assert footprints_clear(s.d.board.assets,p,s.d.plan.parts[j],p.center_x,p.center_y,4.0)
+                }
+            }
+            assert !footprints_clear(s.d.board.assets,c,a,c.center_x,c.center_y,4.001)
+            assert !move_fixture(mut s,"auto-arrange",value)?
+            assert s.notice.contains("Already in this layout") && input_identity(s.d)==saved && s.d.undo.len()==n+1
+            let .Some(copy)=recovery_copy(s.d) else {assert false;return}
+            let restored=decode_checkpoint(encode_checkpoint(copy)?)?
+            assert input_identity(restored)==saved
+            assert move_fixture(mut s,"undo")? && input_identity(s.d)==old
+            assert move_fixture(mut s,"redo")? && input_identity(s.d)==saved
+        }
+    }
+}
+
+test "contour groups re-center the free cluster and preserve an anchored pin when requested" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        for pin in [false,true] {
+            let s=paired_mounts()?
+            if pin {assert set_arrange_pin(mut s.d,"on:1")?}
+            assert pack_plate(mut s.d,"4,fixed,groups")?
+            let offset=if pin {128.0f64} else {110.0f64}
+            for i in 0..4u64 {
+                let p=s.d.plan.parts[i]
+                let want=offset+(if i>=2 {36.0f64} else {0.0})+(if i%2==1 {22.0f64} else {0.0})
+                assert p.center_x==want && p.center_y==want && p.item.turns==0
+            }
+            assert inspect_print_area(s.d.plan,s.d.job,false).inside
+        }
+    }
+}
+
+test "contour groups refuse exhausted budgets, unsupported adhesion and invalid sources without moving parts" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=paired_mounts()?
+        let d=s.d
+        let bed=pack_bed(d,4.0)
+        for mode in [0u64,1,2,3] {
+            let budget=NestBudget{}
+            let parts=d.plan.parts.clone()
+            if mode==0 {budget.faces=1}
+            if mode==1 {budget.visits=1}
+            if mode==2 {budget.candidates=0}
+            if mode==3 {parts[3].item.source=99}
+            assert nested_groups(d.board.assets,parts,bed,true,mut budget).spots.is_empty()
+        }
+        for mode in ["support","skirts","brim"] {
+            let trial=d.clone()
+            if mode=="support" {trial.job.support=true}
+            if mode=="skirts" {trial.job.skirts=1}
+            if mode=="brim" {trial.job.brim_type="outer_only"}
+            let before=input_identity(trial)
+            let n=trial.undo.len()
+            let why=pack_edit(mut trial,"4,rotate,groups")?
+            assert !why.is_empty() && input_identity(trial)==before && trial.undo.len()==n
+        }
+    }
+}
+
+test "contour groups explain fixed distances separately from a bounded search miss" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=paired_mounts()?
+        assert set_arrange_pin(mut s.d,"on:2")?
+        let before=input_identity(s.d)
+        let rev=s.revision
+        assert !move_fixture(mut s,"auto-arrange","63,rotate,groups")?
+        assert s.notice.contains("Grouped #1 and #2") && s.notice.contains("63 mm")
+        assert !move_fixture(mut s,"auto-arrange","23,rotate,groups")?
+        assert s.notice.contains("No fit found") && s.notice.contains("23 mm")
+        assert input_identity(s.d)==before && rev==s.revision
+        assert set_arrange_pin(mut s.d,"on:4")?
+        let both=input_identity(s.d)
+        window_command(mut s,LiveAction{action:"auto-arrange",value:"4,fixed,groups"})
+        assert s.notice.contains("Fixed #1 and #3") && s.notice.contains("4 mm")
+        assert input_identity(s.d)==both
+    }
+}
+
+test "contour groups distinguish a diagonal corner clearance from a rectangular gap" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let d=spaced_coupons()?
+        assert set_arrange_pin(mut d,"on:2")?
+        assert name_selection(mut d,"3,1:Ends")?
+        d.job.limit_flow=true
+        d.job.limit_wipes=true
+        let edge=input_identity(d)
+        assert !pack_plate(mut d,"40.01,rotate,groups")? && input_identity(d)==edge
+        assert move_center(mut d,1,XY{x:128.0,y:124.0})?
+        let before=input_identity(d)
+        assert !pack_plate(mut d,"40.079,rotate,groups")?
+        assert input_identity(d)==before
+        assert pack_plate(mut d,"40.078,rotate,groups")?
+        let file=model_archive(d.board,d.plan,d.job)?
+        let board=checked_board("diagonal.3mf",file,false)?
+        let plan=arrange(board.assets,board.items,d.job)?
+        assert inspect_print_area(plan,d.job,false).inside
+        let pin=plan.parts[1]
+        assert pin.item.arrange_fixed && pin.center_x==128.0 && pin.center_y==124.0
+        for i in [0u64,2] {
+            let p=plan.parts[i]
+            // The three coupons are rectangles at their outer corners.
+            // The two free coupons leave room for the rear lift.
+            assert p.size.x==30.0 && p.size.y==80.0 && p.center_y+40.0==246.5
+            let dx=(p.center_x-pin.center_x).abs()-0.5*(p.size.x+pin.size.x)
+            let dy=(p.center_y-pin.center_y).abs()-0.5*(p.size.y+pin.size.y)
+            let diagonal=(dx*dx+dy*dy).sqrt()
+            assert dx==40.0 && dy==2.5 && diagonal>40.078 && diagonal<40.079
+            assert footprints_clear(board.assets,p,pin,p.center_x,p.center_y,40.078)
+            assert !footprints_clear(board.assets,p,pin,p.center_x,p.center_y,40.079)
+        }
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_some() {
+            slice_for_review(mut d)?
+            editor_check(mut d,0.03)
+            assert d.project_check.passed && d.project_check.checked_export_available
+            assert d.planes.len()==40 && d.stats.x1c_motion.max_y<=247.0 && d.stats.x1c_motion.max_y>244.0
+        }
+        history(mut d,true)?
+        assert input_identity(d)==before
+    }
+}

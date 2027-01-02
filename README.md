@@ -802,7 +802,9 @@ In **Prepare → Process → Objects**, select two or more parts and press **⌘
 
 The gap also applies inside each group. If the spacing is already too tight, try a smaller gap. A layout that would require separating members is refused. Undo restores the previous plate in one step. The option applies only to this edit. The ordinary Arrange commands and later manual edits can still move individual parts.
 
-The search uses a rectangle for each part and can miss an interlocking arrangement. Check the actual paths after slicing. [Reproduce the linked posts and bridge](validation/everyday218/README.md#recall-a-named-selection).
+If rectangles cannot fit, the slicer tries interlocking outlines on standard single-spool SuperTack plates with Auto or no brim, supports off and no skirt. It checks the complete XY projection of each mesh, including overhangs. A post can sit inside the open corner of an L-shaped bracket. This contour pass reserves 2.5 mm extra around bed edges and the cutter for nozzle lifts. The search is bounded and can miss a layout. Check the actual paths after slicing, especially with Auto brim.
+
+**Grouped** followed by two object numbers means the requested gap conflicts with their fixed spacing. **Fixed** identifies two objects held in place by pins or locks, possibly on other members of their groups. **No fit found** means the search did not find a verified position. Try allowing turns or moving a group to another plate. [Try two interlocking mounts](validation/everyday218/README.md#nest-two-named-mounts) or [reproduce the linked posts and bridge](validation/everyday218/README.md#recall-a-named-selection).
 
 ### Mirror and arrange
 

@@ -1,0 +1,136 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct MountRun {
+    fixed_program_sha256:str,rotated_program_sha256:str,rotated_archive_sha256:str
+    start_gap_mm:f64,final_gap_mm:f64,locked_member:u64,turned:Vec<u64>
+    conflict:str,mcp_identical:bool,live_verified:bool=false,undo_redo:bool=false
+}
+
+@derive(Copy)
+struct MountBox {part:u64,x:f64,y:f64,w:f64,h:f64}
+
+// Independent oracle for the two public meshes. The elbow is exactly
+// two axis-aligned bars and the post is square. Check all six pairs and
+// the two transformed offsets without calling the slicer's mesh search.
+fn mount_geometry(rows:std.json.Value,live:bool,mode:str) -> bool {
+    if rows.len()!=4 {return false}
+    let turned=mode=="rotate"
+    let boxes=Vec.new<MountBox>()
+    let minimum=1000.0f64
+    for i in 0..4u64 {
+        let r=rows.at(i) ?? .Null
+        let item=if live {r.clone()} else {field(r,"item")}
+        let size=field(r,if live {"size_mm"} else {"size"})
+        let post=i%2==1
+        let turn=turned && i>=2
+        let x=measure(r,if live {"center_x_mm"} else {"center_x"})
+        let y=measure(r,if live {"center_y_mm"} else {"center_y"})
+        let offset=if !post {0.0f64} else if turn {-22.0} else {22.0}
+        let delta=if i<2 {0.0f64} else if mode=="start" {34.0} else {36.0}
+        if x!=128.0+delta+offset || y!=128.0+(if turn {0.0f64} else {delta})+offset ||
+            field(item,"turns").as_u64()!=.Some(if turn {2u64} else {0u64}) ||
+            field(item,"edit_locked").as_bool()!=.Some(i==1) || yes(item,"arrange_fixed") ||
+            text(item,"selection_group")!=(if i<2 {"Mount"} else {"Mount (2)"}) ||
+            measure(size,"x")!=(if post {16.0f64} else {160.0}) || measure(size,"y")!=measure(size,"x") ||
+            measure(size,"z")!=(if post {80.0f64} else {3.0}) {return false}
+        if live {
+            if count(r,"source_instances")!=2 {return false}
+        } else if field(item,"source").as_u64()!=.Some(i%2) {return false}
+        if post {boxes.push(MountBox{part:i,x,y,w:16.0,h:16.0})}
+        else {
+            let edge=if turn {64.0f64} else {-64.0}
+            boxes.push(MountBox{part:i,x,y:y+edge,w:160.0,h:32.0})
+            boxes.push(MountBox{part:i,x:x+edge,y,w:32.0,h:160.0})
+        }
+    }
+    for a in boxes {
+        for b in boxes {
+            if a.part<=b.part {continue}
+            let dx=((a.x-b.x).abs()-(a.w+b.w)*0.5).max(0.0)
+            let dy=((a.y-b.y).abs()-(a.h+b.h)*0.5).max(0.0)
+            minimum=minimum.min((dx*dx+dy*dy).sqrt())
+        }
+    }
+    minimum==(if mode=="start" {2.0} else {4.0})
+}
+
+fn check_mounts(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError} {
+    outcome.status="failed"
+    outcome.reason="Could not prepare two named mounts and lock just the first post."
+    let start=std.path.join(dir,"mounts.3mf")
+    let setup=r#"[{"action":"select","value":"2"},{"action":"place","value":"150,150"},{"action":"select","value":"1"},{"action":"place","value":"128,128"},{"action":"group-objects","value":"1,2:Mount"},{"action":"clone-selection","value":"1,2"},{"action":"object-lock","value":"on:2"}]"#
+    let args=options("export","examples/NestingElbow.obj")
+    args.push("--add")
+    args.push("examples/Post.obj")
+    args.push("--plate-actions")
+    args.push(setup)
+    args.push("-o")
+    args.push(start.clone())
+    if !ready(run(app,move args)?) || !mount_geometry(pin_rows(app,start)?,false,"start") {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"mounts.3mf","plate_actions":STEPS,"output":"mount-remote.3mf"}}}"#
+    let steps=r#"[{"action":"auto-arrange","value":"4,rotate,groups"}]"#
+    let file=std.path.join(dir,"mount-rotated.3mf")
+    let remote=std.path.join(dir,"mount-remote.3mf")
+    let fixed=std.path.join(dir,"mount-fixed.3mf")
+    outcome.reason="An impossible internal gap has no pair diagnostic or produced an output."
+    let bad=steps.replace("4,rotate","63,rotate")
+    let rejected=turn_export(app,start,bad,file)?
+    let detail=field(plate_tool(app,dir,request.replace("STEPS",bad),true)?,"error")
+    let conflict=text(detail,"message")
+    if rejected.code==0 || rejected.code>=254 || std.sys.Fs.exists(file)? || std.sys.Fs.exists(remote)? ||
+        text(detail,"code")!="arrangement" || text(detail,"field")!="plate_actions" ||
+        !conflict.contains("Grouped #1 and #2") || !conflict.contains("63 mm") || conflict.contains("Mount") {return}
+    outcome.reason="One of the contour layouts lost the lock, orientation, links, spacing or CLI and MCP agreement."
+    if !ready(turn_export(app,start,steps.replace("rotate","fixed"),fixed)?) ||
+        !mount_geometry(pin_rows(app,fixed)?,false,"fixed") || !ready(turn_export(app,start,steps,file)?) ||
+        !mount_geometry(pin_rows(app,file)?,false,"rotate") || !plate_tool(app,dir,request.replace("STEPS",steps))?.is_object() ||
+        std.sys.Fs.read(file)?!=std.sys.Fs.read(remote)? {return}
+    let a=Case{name:"Fixed assemblies"}
+    let b=Case{name:"Rotated assemblies"}
+    outcome.reason="Could not replay and independently verify both grouped layouts."
+    checked(app,fixed,std.path.join(dir,"mount-fixed.gcode.3mf"),mut a)?
+    checked(app,file,std.path.join(dir,"mount-rotated.gcode.3mf"),mut b)?
+    if a.status!="passed" || b.status!="passed" || a.program_sha256==b.program_sha256 {return}
+    outcome.mounts=.Some(MountRun{fixed_program_sha256:a.program_sha256.clone(),rotated_program_sha256:b.program_sha256.clone(),
+        rotated_archive_sha256:b.archive_sha256.clone(),start_gap_mm:2.0,final_gap_mm:4.0,locked_member:2,turned:[3,4],
+        conflict:move conflict,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,start,"mounts")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_mounts(peer:NativePeer,initial:std.json.Value,mut outcome:Case)
+    needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(result)=outcome.mounts.clone() else {return}
+    outcome.reason="The reopened groups changed or the refused gap altered the live plate."
+    let pair=edit(peer,initial,"select-parts","4,3")
+    if !yes(pair,"ok") || !mount_geometry(field(edit(peer,pair,"inspect","1"),"objects"),true,"start") ||
+        text(edit(peer,pair,"auto-arrange","63,rotate,groups"),"error")!=result.conflict ||
+        !pin_refusal(peer,pair,"auto-arrange","63,rotate,groups") {return}
+    outcome.reason="Grouped nesting changed the fixed pair, active selection, checked program or undo history."
+    for mode in ["fixed","rotate"] {
+        let changed=process_edit(peer,pair,"auto-arrange","4,$mode,groups",0)
+        if !yes(changed,"ok") || field(changed,"selected_parts").encode()!="[4,3]" {return}
+        let page=edit(peer,changed,"inspect","1")
+        if !mount_geometry(field(page,"objects"),true,mode) || !yes(field(page,"clearance"),"inside") ||
+            count(field(page,"clearance"),"projected_pairs")==0 {return}
+        let verified=replay_layers(peer,changed,400,mut outcome)
+        let expected=if mode=="fixed" {result.fixed_program_sha256} else {result.rotated_program_sha256}
+        if !yes(verified,"check_passed") || !yes(verified,"checked_export_available") ||
+            text(verified,"program_sha256")!=expected {return}
+        let back=edit(peer,verified,"undo")
+        if !yes(back,"ok") || text(back,"input_sha256")!=text(initial,"input_sha256") ||
+            field(back,"dirty").as_bool()!=.Some(false) || count(back,"redo")!=1 {return}
+        if mode=="rotate" {
+            let redo=edit(peer,back,"redo")
+            if !yes(redo,"ok") || text(redo,"input_sha256")!=text(changed,"input_sha256") {return}
+        } else {pair=edit(peer,back,"select-parts","4,3")}
+    }
+    result.live_verified=true
+    result.undo_redo=true
+    outcome.mounts=.Some(move result)
+    outcome.status="passed"
+    outcome.reason=""
+}

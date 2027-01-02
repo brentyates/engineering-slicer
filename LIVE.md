@@ -713,6 +713,8 @@ Headless plate actions take explicit one-based numbers independent of the live s
 
 On a plate with at least one named pair, `auto-arrange` with `4,fixed,groups` preserves member offsets and orientations. Use `4,rotate,groups` to allow each free group to turn about Z in quarter turns. Supply the current target and revision. CLI and offline MCP accept the same values in `plate_actions`. Pinning or locking one member holds the entire group during that operation. The gap applies inside groups as well. Check the membership, centers and turns in the response to `inspect` and slice again before export.
 
+If rectangles fail, eligible SuperTack jobs can nest [whole groups](validation/everyday218/README.md#nest-two-named-mounts) using projected meshes. Disable supports and skirts and use Auto or no brim for this geometry search. Only the grouped contour fallback reserves an additional 2.5 mm at the edges and cutter for nozzle lifts. Inspect `clearance.projected_pairs` and check actual paths. An offline MCP arrangement refusal uses error code `arrangement` and field `plate_actions`. A conflicting pair is identified by one-based row numbers. A search miss does not establish that fitting the parts is impossible. An unchanged layout creates no history or file.
+
 Inspect `objects[].selection_group` in the running window. An empty string means the object is ungrouped. Use the current target and revision on every step.
 
 1. Send `select-parts` with `2,1`. Confirm the order in `selected_parts`.
