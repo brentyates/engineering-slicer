@@ -1844,3 +1844,22 @@ Each packaging batch used nine runs. The first comparison ran 343, 344, 344, 343
 | Mixed, reversed | 33.34 | 33.36 | 34.25 | 34.03 |
 | Pair, first | 143.22 | 144.64 | 153.17 | 154.18 |
 | Pair, reversed | 146.62 | 145.90 | 156.77 | 151.22 |
+
+## Build 345 STL and OBJ unit review
+
+The [import worker](import_worker.blood) decodes ordinary files once. It passes the decoded mesh into the existing topology, arrangement and history paths. A review retains file digests, dimensions and attribute counts. After local approval a second worker pass rereads the files and verifies all reviewed digests against the actual buffers it decodes. An early file can already have contributed geometry to the private draft when a later file changes. The entire draft is then discarded. Approval adds a read and decode pass, without keeping the batch of raw files alive while the user decides.
+
+Conversion happens before the micron grid test and placement. Text input scales before rounding to the f32 exchange representation. Binary STL coordinates are already f32 and a conversion rounds them again. Geometry close to the resolution limit may differ between exports. The initial millimeter decode must still succeed. [Import details](import_units_ui.blood) follows session source links. The chosen dimensions persist in the project geometry. Original paths, conversion receipts and the authority to reload stay out of saved projects.
+
+Use the installed X1C profile directory and run `BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=4 blood test --engine native --frozen --show-output -k 'mesh units'`. Require all [eight checks](import_units_checks.blood) and four Unit control lines. A 12.7 mm cube entered as 12.7 mm, 0.5 inches, 1.27 cm and 0.0127 m produced identical editable input identities and checked printer programs. With SuperTack, PLA, a 0.4 mm nozzle and both flow and wipe limiting enabled, each program had SHA-256 `C6A85906437A844ECD886C9557BE1B868D81599D00CA532E85421BE4F1B1AF31`. The initial unrestricted control was held. No hold was overridden. Other checks cover binary STL attributes, ASCII STL solids, OBJ material and group records, mixed units on one plate and separate tabs, source changes, a stale target, Undo, revised geometry and a saved project. Keyboard and pointer tests use 1120 and 1440 pt native scenes with in-memory dialogs.
+
+[Case 96](validation/everyday218/import_units.blood) started Add from a private live session on two edited rails. Five attempted remote decisions left the pending review, input, target, revision and Undo unchanged. This took 241.2 ms in development and 228.1 ms in the signed app including process startup. In the existing 344,064-triangle import case the completed retry took 125 and 112 ms respectively, compared with 117 ms in Build 344 development. Zoom took 9.1 ms in both new runs. These are individual observations under concurrent load. The opened geometry identity matched across the three runs.
+
+All 1,850 uncached tests passed with four workers. Both executables passed 96 headless workflows in everyday218/v106, with the previous 95 program and archive hash fields unchanged. The validator passed 25 tests and all 31 offline kit checks. CLI alone passed 59 and skipped 37. With no profiles all 96 were unavailable. A damaged rail failed seven checks with empty archive hashes. All report fields except elapsed time matched across 42 saved projects with 153 objects, 2,098,530 deposits and one existing hold. The retained geometry test completed 100 replacements in 18,144 ms with 3,999,380 retained faces.
+
+Run nine packaging iterations per batch in 344, 345, 345, 344 order. All programs and archives matched their warmup. Median and nearest-rank p95 times in ms below use 18 samples per version per plate. Median changes were under 0.1 ms for both plates. No physical dialogs, printer or hardware fit were tested.
+
+| Plate | 344 median | 345 median | 344 p95 | 345 p95 |
+|---|---:|---:|---:|---:|
+| Mixed | 32.48 | 32.58 | 32.92 | 33.25 |
+| Pair | 142.84 | 142.93 | 143.57 | 143.41 |

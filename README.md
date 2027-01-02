@@ -48,6 +48,19 @@ Launching the app or running `build/engineering-slicer studio` starts with an em
 
 Choose **Add models** to bring in your first meshes together. You can set the process before importing. Blank settings are temporary until you add geometry. **Open** loads a document, including its saved settings where available. Preview, slicing, checking and project saves require geometry. In a single-plate session **Undo** can return to the empty bed and **Redo** restores the batch. A new workspace and crash recovery retain only steps with models.
 
+## Review STL and OBJ units
+
+Use **Add with units…** above an empty bed, right-click an empty area of an existing bed, or press **⇧⌘I**. Select one or more meshes. For each file choose millimeters, inches, centimeters or meters. The highlighted choice starts at millimeters. Check the converted X × Y × Z dimensions before choosing **Import model**. For example, a half-inch cube should read 12.7 × 12.7 × 12.7 mm. These are dimensions before orientation and placement.
+
+In the running window, ordinary **Open**, **Add** and new plate imports bring up the same review automatically when all three dimensions are below 10 at the initial millimeter scale. Use the explicit command for larger inch models. The app cannot infer which unit you intended. An OBJ with several object or group declarations, material or texture records, extra vertex fields, points or lines also triggers review. So do multiple solid declarations in a text STL and nonzero binary STL triangle attributes. The panel counts declarations. It does not read material libraries. OBJ polygons use fan triangulation. Normals are ignored.
+
+* **Import as one object** combines the file’s geometry and drops material and color data. Cancel to keep the current plate. For separately selectable objects, export separate meshes from CAD or use a supported project format.
+* **Next file** and **Back** keep a separate choice for each mesh. An embedded 3MF in a batch keeps its own units. Adding multiple meshes together makes one Undo step. Opening several files creates separate plates.
+* The worker verifies each file against its reviewed bytes before applying changes. If an input changes or a plate cannot be arranged, the current project stays intact.
+* In **Prepare → Objects**, select an editable source-linked mesh and choose **Import details** near **Reload from disk**. Compare imported and placed sizes, orientation, scale, center, plate and filament. Reload uses the same conversion for a revised file. Saved projects retain the millimeter geometry. The source link and report last only for the current session.
+
+Direct startup paths, CLI mesh inputs, Replace and Relink still assume millimeters. Convert the CAD export to millimeters before using those paths. The mesh must be readable at its initial scale. The report covers recognized attributes and does not validate every STL or OBJ extension.
+
 ## Open recent files and paste from Finder
 
 Click **Recent** beside **Open** (▾ in narrow windows) or press **⇧⌘O**. Type a file name, folder or type, use ↑ and ↓ to select a match and press Return. Escape goes back. If a file moved, use **Open another file** to find it. Removing an entry or clearing the list keeps the original files.

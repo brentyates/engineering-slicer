@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 343 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 345 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v105`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-six additional cases run for a total of 95.
+The runner reports one JSON record with corpus version `everyday218/v106`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-eight fixture cases. With `--headless`, thirty-seven additional cases run for a total of 96.
 
 | Case | Pass condition |
 |---|---|
+| [Import review](import_units.blood) | Case 96 makes a live edit on two rails, submits a small OBJ with two groups and a material selection, and expects a review on the same target. Five attempts to answer remotely must leave the job, edit, revision and Undo intact. [Local checks](../../import_units_checks.blood) exercise the actual decisions. |
 | [Save permissions](save_permissions.blood) | Case 95 opens two rails, makes a live edit and tries ten local actions, including saving or discarding changes before a switch. Each refused request must leave the file, target, revision and edited input intact. Undo must recover the original input. [Separate local tests](../../save_document_checks.blood) and [switch tests](../../document_switch_checks.blood) drive native controls with an in-memory file dialog. |
 | [History after changing the list](history_rows.blood) | Case 94 removes one of two linked rails, renames the survivor, changes its walls, duplicates it and renames the new copy. Verify the old second row became #1, only it receives the wall comparison, and #2 is new. Compare the live and MCP responses. Undo restores the original input, reading the redo step preserves direction and Redo restores the edited input. Requires a headless or native session. |
 | [Enforce at defaults](default_limits.blood) | Case 93 checks stock wedge bytes, identical CLI and MCP projects with enforcement enabled, matching feed rates and a 5,000 mm/s² outer-wall peak. Headless mode seeks the 10,000 mm/s² move on layer 40, enables the switch, reslices and restores the stock program with Undo. |
@@ -1074,7 +1075,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 95 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 96 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1089,7 +1090,7 @@ The test makes an isolated home and starts an app process there. The two-plate w
 
 ### Close during work
 
-Use Build 344 or later for [these six checks](../../desktop_close_checks.blood). Run them separately from the 95 workflows, with the same X1C profiles and executable as above.
+Use Build 344 or later for [these six checks](../../desktop_close_checks.blood). Run them separately from the 96 workflows, with the same X1C profiles and executable as above.
 
 ```sh
 ENGINEERING_SLICER_TEST_EXECUTABLE="$PWD/build/engineering-slicer" \

@@ -1,0 +1,290 @@
+namespace engineering_slicer
+
+fn unit_block(span:str) -> str {
+    "v 0 0 0\nv $span 0 0\nv $span $span 0\nv 0 $span 0\nv 0 0 $span\nv $span 0 $span\nv $span $span $span\nv 0 $span $span\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+}
+
+fn choose_import(mut s:Workbench,op:str,value:str="") {
+    units_command(mut s,LiveAction{action:op.clone(),value:value.clone(),revision:s.revision})
+}
+
+test "mesh units convert before placement and preserve exact millimeter geometry on save and reload" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let path="$dir/Équerre.obj"
+        let saved="$dir/Converted.3mf"
+        let s=blank_test_plate()?
+        std.sys.Fs.write_atomic(path,unit_block("1"))?
+        assert queue_import(mut s,[path.clone()],"open",false) && !finish_test_trial(mut s)
+        assert s.confirm=="import-units" && empty_plate(s) && s.slice_job.files.len()==1
+        let info=s.slice_job.files[0]
+        assert info.size.x==1.0 && info.triangles==12 && info.small && info.polygons==6 && !info.lossy
+        assert !live_state(s).contains(dir)
+        choose_import(mut s,"import-unit","in")
+        choose_import(mut s,"import-apply")
+        assert finish_test_trial(mut s) && s.d.board.items.len()==1 && reload_info(s.d).units=="in"
+        let size=s.d.board.assets[0].hi
+        assert (size.x-25.4).abs()<0.00001 && size.y==size.x && size.z==size.x
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let mm=read_text_mesh(unit_block("25.4"),true)?
+        assert matching_source(s.d.board.assets[0],mm,signal)?
+        save_window_file(mut s,"save",saved)?
+        let next=workspace_for(saved,arguments(["studio",saved.clone()])?)?
+        assert matching_source(next.board.assets[0],mm,signal)? && !reload_info(next).available
+        std.sys.Fs.write_atomic(path,unit_block("2"))?
+        let request=test_reload_request(s)
+        assert desktop_action(mut s,request,true)? && finish_test_trial(mut s) && s.replacement.pending
+        assert desktop_action(mut s,LiveAction{action:"apply-replacement"},false)?
+        let src=s.d.board.items[0].source
+        assert (s.d.board.assets[src].hi.x-50.8).abs()<0.00001 && reload_info(s.d).units=="in"
+        assert move_fixture(mut s,"undo")? && reload_info(s.d).units=="in"
+        assert matching_source(s.d.board.assets[s.d.board.items[0].source],mm,signal)?
+    }
+}
+
+test "mesh units batch checks every file before committing mixed scales to one undo step" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-batch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let a="$dir/Centimeters.obj"
+        let b="$dir/Meters.OBJ"
+        std.sys.Fs.write_atomic(a,unit_block("2"))?
+        std.sys.Fs.write_atomic(b,unit_block("0.016"))?
+        let s=proposal_test_plate()?
+        let target=live_target(s)
+        let before=input_identity(s.d)
+        for changed in [true,false] {
+            assert queue_import(mut s,[a.clone(),b.clone()],"add-many",false) && !finish_test_trial(mut s)
+            assert s.slice_job.phase=="review" && s.slice_job.files.len()==2
+            let rev=s.revision
+            choose_import(mut s,"import-unit","cm")
+            choose_import(mut s,"import-apply")
+            assert s.slice_job.file_index==1 && !slice_active(s)
+            choose_import(mut s,"import-next")
+            window_command(mut s,LiveAction{action:"import-apply",revision:rev})
+            assert s.slice_job.file_index==2 && s.confirm=="import-units"
+            choose_import(mut s,"import-unit","m")
+            choose_import(mut s,"import-back")
+            assert s.slice_job.files[0].units=="cm" && s.slice_job.files[1].units=="m"
+            choose_import(mut s,"import-next")
+            if changed {std.sys.Fs.write_atomic(b,unit_block("0.018"))?}
+            choose_import(mut s,"import-apply")
+            if changed {
+                assert !finish_test_trial(mut s) && s.notice.contains("changed after review")
+                assert input_identity(s.d)==before && s.d.undo.is_empty() && s.d.board.assets.len()==1
+                std.sys.Fs.write_atomic(b,unit_block("0.016"))?
+            } else {
+                assert finish_test_trial(mut s) && s.d.undo.len()==1 && s.d.board.items.len()==4
+                assert s.d.board.assets[1].hi.x==20.0 && s.d.board.assets[2].hi.y==16.0
+                assert move_fixture(mut s,"undo")? && input_identity(s.d)==before && live_target(s)==target
+            }
+        }
+    }
+}
+
+test "mesh units warn on OBJ material loss and keep an approved preview on cancellation" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("unit-loss")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path=std.path.join(tmp.path(),"color.obj")
+        let body="mtllib secret.mtl\no First\ng a\nusemtl Blue\no Second\ng b\nvt 0 1\nvn 0 0 1\np 1\n${unit_block("20")}"
+        std.sys.Fs.write_atomic(path,body)?
+        let s=proposal_test_plate()?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let initial=live_summary(s)
+        assert initial.checked_export_available
+        for op in ["units-cancel","pause"] {
+            assert queue_import(mut s,[path.clone()],"open",true) && !finish_test_trial(mut s)
+            assert s.confirm=="import-units" && s.slice_job.files.len()==1
+            let r=s.slice_job.files[0]
+            assert !r.small && r.lossy && r.materials==1 && r.libraries==1 && r.groups==2 && r.objects==2
+            assert r.textures==1 && r.normals==1 && r.primitives==1 && !live_state(s).contains("secret.mtl")
+            let request=LiveAction{action:"import-apply",revision:s.revision,target:live_target(s)}
+            assert live_refusal(s,request).contains("person at the window")
+            assert !desktop_action(mut s,request,true)?
+            window_command(mut s,LiveAction{action:op.clone()})
+            let after=live_summary(s)
+            assert after.checked_export_available && after.program_sha256==initial.program_sha256
+            assert after.target==initial.target && s.d.undo.is_empty() && !s.dirty && !slice_active(s)
+        }
+        assert !s.connected
+    }
+}
+
+test "mesh units read nonzero binary attributes and several text STL solids" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let unit=read_text_mesh(unit_block("1"),true)?
+        let data=header()
+        let text="solid A\n"
+        for t in unit.faces {
+            write_face(mut data,t)
+            for p in [t.a,t.b,t.c] {text="${text}vertex ${p.x} ${p.y} ${p.z}\n"}
+            if data.len()==84+6*50 {text="${text}endsolid A\nsolid B\n"}
+        }
+        data.put_u32_le(80,12u32)
+        let bytes=std.bytes.Bytes.into_vec(move data)
+        bytes[133]=128u8
+        let a=ImportFacts{name:"Binary.STL",units:"in"}
+        let b=ImportFacts{name:"Text.stl",units:"in"}
+        let binary=read_unit_mesh(bytes,signal,mut a)?
+        let ascii=read_unit_mesh(fixture_file("Text.stl",text).bytes,signal,mut b)?
+        assert a.lossy && b.lossy && a.attributes==1 && b.objects==2
+        assert matching_source(binary,ascii,signal)? && (binary.hi.z-25.4).abs()<0.00001
+    }
+}
+
+test "mesh units shortcut lets the user review ordinary files even without a size warning" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let file=std.path.resolve("examples/step.obj")?
+        for width in [1120.0f32,1440.0f32] {
+            let s=blank_test_plate()?
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            let scene=ui.Scene.open<WindowAction>(950,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            scene.input(mut s,.Key{key:.Char{ch:'i'},mods:ui.Mods{cmd:true,shift:true}})
+            assert s.events.len()==1 && s.events[0].action=="add-units"
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([file.clone()]))
+            let begin=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,begin)
+            assert !finish_test_trial(mut s) && s.confirm=="import-units" && !s.slice_job.files[0].small
+            let root=ui.Id.root().child("units")
+            for item in ["cm","mm","apply"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let key=if item=="apply" {root.child("buttons").child("-import-apply-")} else {root.child("options").child("-import-unit-$item")}
+                let .Some(button)=scene.rect_of(key) else {assert false;return}
+                assert button.x>0.0 && button.x+button.w<=width && button.y>0.0 && button.y+button.h<=720.0
+                scene.input(mut s,.Down{x:button.x+4.0,y:button.y+4.0})
+                scene.input(mut s,.Up{x:button.x+4.0,y:button.y+4.0})
+                assert s.events.len()==1 && s.events[0].revision==s.revision
+                let action=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,action)
+                if item!="apply" {assert s.slice_job.files[0].units==item}
+            }
+            assert finish_test_trial(mut s) && s.d.board.items.len()==1 && s.d.undo.len()==1
+            let .Some(receipt)=live_summary(s).reload.receipt else {assert false;return}
+            assert receipt.units=="mm" && receipt.size.x==16.0 && receipt.format=="OBJ"
+            s.page=2
+            let sidebar=workspace_root().child("work").child("settings")
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let .Some(details)=scene.rect_of(sidebar.child("-source-report-")) else {assert false;return}
+            assert details.y+details.h<685.0 && details.x+details.w<370.0
+            scene.input(mut s,.Down{x:details.x+4.0,y:details.y+4.0})
+            scene.input(mut s,.Up{x:details.x+4.0,y:details.y+4.0})
+            assert s.events.len()==1
+            let show=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,show)
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            assert s.show_import && scene.rect_of(sidebar.child("import-details").child("placed")).is_some()
+            assert move_fixture(mut s,"undo")? && empty_plate(s)
+        }
+    }
+}
+
+test "mesh units invalid topology and stale targets cannot install reviewed geometry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        let input=input_identity(s.d)
+        let bad=std.path.resolve("validation/everyday218/open-pyramid.obj")?
+        assert queue_import(mut s,[bad.clone()],"open",false) && !finish_test_trial(mut s)
+        assert s.slice_job.phase=="failed" && s.slice_job.mesh_check.is_some() && s.confirm.is_empty()
+        let file=std.path.resolve("examples/Post.obj")?
+        assert queue_import(mut s,[file.clone()],"plate-add",false)
+        s.import_source.ask_units=true
+        assert !finish_test_trial(mut s) && s.confirm=="import-units"
+        s.document_number+=1
+        choose_import(mut s,"import-apply")
+        assert s.slice_job.phase=="superseded" && !s.plates.adding && s.confirm.is_empty()
+        assert input_identity(s.d)==input && s.d.undo.is_empty()
+    }
+}
+
+test "mesh units build separate tabs from reviewed files and preserve dimensions through workspace reopen" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let tmp=std.r#test.TempDir.with_prefix("unit-tabs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=std.sys.Fs.resolve(tmp.path())?
+        let a="$dir/First.obj"
+        let b="$dir/Second.obj"
+        let path="$dir/Set.esplates"
+        std.sys.Fs.write_atomic(a,unit_block("1"))?
+        std.sys.Fs.write_atomic(b,unit_block("2"))?
+        let s=blank_test_plate()?
+        for changed in [true,false] {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([a.clone(),b.clone()]))
+            window_command(mut s,LiveAction{action:"open"})
+            assert !finish_test_trial(mut s) && s.confirm=="import-units" && s.slice_job.kind=="plate-add-many"
+            choose_import(mut s,"import-unit","in")
+            choose_import(mut s,"import-next")
+            choose_import(mut s,"import-unit","cm")
+            if changed {std.sys.Fs.write_atomic(a,unit_block("1.5"))?}
+            choose_import(mut s,"import-apply")
+            if changed {
+                assert !finish_test_trial(mut s) && s.slice_job.phase=="failed" && s.notice.contains("changed after review")
+                assert empty_plate(s) && !workspace_open(s)
+                std.sys.Fs.write_atomic(a,unit_block("1"))?
+            } else {
+                assert finish_test_trial(mut s) && plate_count(s)==2 && s.dirty
+                assert reload_info(s.d).units=="in" && (s.d.board.assets[0].hi.x-25.4).abs()<0.00001
+                assert move_fixture(mut s,"plate-select","2")? && reload_info(s.d).units=="cm"
+                assert s.d.board.assets[0].hi.x==20.0
+                save_window_file(mut s,"save",path)?
+                let (opened,_)=open_plates_file(path)?
+                assert opened.desks.len()==2 && opened.active==1
+                assert (opened.desks[0].board.assets[0].hi.x-25.4).abs()<0.00001
+                assert opened.desks[1].board.assets[0].hi.x==20.0
+                for d in opened.desks {assert !reload_info(d).available}
+            }
+        }
+    }
+}
+
+test "mesh units checked X1C program matches direct millimeters on four input scales" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("unit-control")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file=std.path.join(tmp.path(),"Control.obj")
+        let expected=""
+        let identity=""
+        for unit in ["mm","in","cm","m"] {
+            let s=blank_test_plate()?
+            assert move_fixture(mut s,"motion-limit","flow=on")? && move_fixture(mut s,"motion-limit","wipe=on")?
+            let span=match unit {"mm"=>"12.7", "in"=>"0.5", "cm"=>"1.27", _=>"0.0127"}
+            std.sys.Fs.write_atomic(file,unit_block(span))?
+            assert queue_import(mut s,[file.clone()],"add",false)
+            if unit!="mm" {
+                assert !finish_test_trial(mut s) && s.confirm=="import-units"
+                choose_import(mut s,"import-unit",unit)
+                choose_import(mut s,"import-apply")
+            }
+            assert finish_test_trial(mut s) && s.d.board.items.len()==1
+            if unit=="mm" {identity=input_identity(s.d)}
+            assert input_identity(s.d)==identity && s.d.job.build_plate=="supertack"
+            assert queue_slice(mut s,false) && finish_test_trial(mut s)
+            assert queue_slice(mut s,false,true) && finish_test_trial(mut s)
+            let checked=live_summary(s)
+            if !checked.checked_export_available {std.sys.Stdio.eprintln("Held $unit · ${s.d.status} · ${s.d.project_check.passed}")}
+            assert checked.checked_export_available && checked.program_sha256.len()==64
+            if unit=="mm" {expected=checked.program_sha256.clone()}
+            assert expected==checked.program_sha256
+            std.sys.Stdio.eprintln("Unit control $unit · $span · $expected")
+        }
+    }
+}

@@ -2,6 +2,7 @@ namespace engineering_slicer
 
 // Only basenames and progress go into the live job. Paths stay inside the app.
 struct ImportSource {
+    approved:Vec<ImportFacts>=[],ask_units:bool=false
     paths:Vec<str>=[],part:u64=0,base:u64=0,member:u64=0
 }
 
@@ -116,7 +117,7 @@ fn import_step(progress:std.sync.Shared<std.sync.Atomic<u64>>,cancel:std.tasks.C
     if cancel.is_cancelled() {fail std.Malformed{at:SLICE_CANCELLED_AT}}
 }
 
-fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>,mut fault:MeshFault) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>,mut fault:MeshFault,mut batch:UnitBatch) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
     let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
     defer close_slice_progress(move signal)
     if op=="relink" {
@@ -133,6 +134,7 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
     }
     let digest=""
     let state=snapshot(d)
+    let audit=reviewable_import(op)
     for i in 0..source.paths.len() {
         let path=source.paths[i]
         import_step(progress,cancel,i*4+1)?
@@ -161,12 +163,24 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
                 return disk.sha256.clone()
             }
         }
+        let decoded:Option<Mesh>=.None
+        if audit && (!disk.path.is_empty() || source.paths.len()>1) {
+            let hash=if disk.path.is_empty() {hex_digest(std.crypto.sha256(bytes))} else {disk.sha256.clone()}
+            decoded=reviewed_mesh(mut batch,name,hash,bytes,signal,mut fault)?
+            if !disk.path.is_empty() {disk.units=batch.rows[i].units.clone()}
+            if batch.pending {continue}
+        } else if reload_op(op) {
+            disk.units=d.board.assets[d.board.items[d.active].source].disk.units.clone()
+            let info=ImportFacts{name:name.clone(),sha256:disk.sha256.clone(),units:disk.units.clone()}
+            decoded=.Some(read_unit_mesh(bytes,signal,mut info)?)
+            batch.rows.push(move info)
+        }
         if opening_file(op) {
             if std.text.lower(name).ends_with(".3mf") {digest=hex_digest(std.crypto.sha256(bytes))}
-            load_document_observed(mut d,Upload{name:move name,bytes:move bytes},false,false,op=="experiment",signal,mut fault)?
+            load_document_observed(mut d,Upload{name:move name,bytes:move bytes,decoded:move decoded},false,false,op=="experiment",signal,mut fault)?
         } else if replacing_mesh(op) {
             let old=d.plan.parts[d.active].clone()
-            replace_model_observed(mut d,Upload{name:move name,bytes:move bytes},op.ends_with("-source"),signal,mut fault,review_mesh(op))?
+            replace_model_observed(mut d,Upload{name:move name,bytes:move bytes,decoded:move decoded},op.ends_with("-source"),signal,mut fault,review_mesh(op))?
             if review_mesh(op) {
                 import_step(progress,cancel,3)?
                 let (diff,removed,added)=compare_replacement_part(old,d,signal)?
@@ -177,10 +191,14 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
                 d.replacement_faces.added=move added
             }
         } else {
-            stage_model_observed(mut d,mut state,Upload{name:move name,bytes:move bytes},signal,mut fault)?
+            stage_model_observed(mut d,mut state,Upload{name:move name,bytes:move bytes,decoded:move decoded},signal,mut fault)?
         }
-        if !disk.path.is_empty() {d.board.assets[d.board.assets.len()-1].disk=move disk}
+        if !disk.path.is_empty() {
+            if i<batch.rows.len() {disk.receipt=.Some(batch.rows[i].clone())}
+            d.board.assets[d.board.assets.len()-1].disk=move disk
+        }
     }
+    if batch.pending {return ""}
     let end=source.paths.len()*4
     if op=="add" || op=="add-many" {
         import_step(progress,cancel,end-1)?
@@ -211,17 +229,22 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
         // the worker has finished and before the window takes the result.
         return WorkerReply{workspace:.Some(move data),result:.Some(move d)}
     }
+    let batch=UnitBatch{approved:source.approved.clone(),ask:source.ask_units}
+    let fault=MeshFault{}
+    if !batch.approved.is_empty() && batch.approved.len()!=source.paths.len() {return WorkerReply{problem:"Choose the files again."}}
     if kind=="plate-add-many" {
         let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
         defer close_slice_progress(move signal)
         let report=AssemblyReport{}
-        let data=read_plate_set(source.paths,[],mut report,signal) catch {_=>{
+        let data=read_plate_set(source.paths,[],mut report,signal,mut batch,mut fault) catch {_=>{
+            if !fault.message.is_empty() {return WorkerReply{problem:move fault.message}}
             let at=progress.with(|p| p.load(.Acquire))
             let part=if at>0 && at<=source.paths.len()*4 {"File ${(at-1)/4+1}"} else {"One file"}
             return WorkerReply{problem:"$part could not be added. Check the model or open it separately. No plates added."}
         }}
         if cancel.is_cancelled() {return WorkerReply{}}
-        return WorkerReply{workspace:.Some(move data)}
+        if batch.pending {return WorkerReply{files:move batch.rows}}
+        return WorkerReply{workspace:.Some(move data),files:move batch.rows}
     }
     if kind=="open" && is_plates_file(source.paths[0]) {
         let (data,digest)=open_plates_file(source.paths[0]) catch {_=>{
@@ -230,8 +253,8 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
         if cancel.is_cancelled() {return WorkerReply{}}
         return WorkerReply{workspace:.Some(move data),digest:move digest}
     }
-    let fault=MeshFault{}
-    let digest=read_import(mut d,source,kind,cancel,progress,mut fault) catch {_=>{
+    let digest=read_import(mut d,source,kind,cancel,progress,mut fault,mut batch) catch {_=>{
+        if !fault.message.is_empty() {return WorkerReply{problem:move fault.message}}
         let n=progress.with(|p| p.load(.Acquire))
         let i=if n>0 && n<=source.paths.len()*4 {(n-1)/4} else {0u64}
         if studio_whole(kind) {
@@ -256,7 +279,10 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
         return WorkerReply{problem:"Could not load $file. Previous plate kept."}
     }}
     if cancel.is_cancelled() {return WorkerReply{}}
-    WorkerReply{result:.Some(move d),digest:move digest}
+    if batch.pending {
+        return WorkerReply{files:move batch.rows}
+    }
+    WorkerReply{result:.Some(move d),digest:move digest,files:move batch.rows}
 }
 
 fn install_import(mut s:Workbench,move result:Desk,digest:str) {

@@ -8,6 +8,10 @@ While `unsaved_prompt` is `close`, treat a queued or running `slice_job` as awai
 
 [Case 95](validation/everyday218/save_permissions.blood) submits ten local save or discard actions to a private test session and verifies the file, unsaved changes and Undo history remain intact.
 
+For STL and OBJ jobs, check `slice_job.phase` after the worker runs. A value of `review` means the person at the Mac must choose units or approve combining geometry. The original plate is still active. Read `slice_job.files` for basenames, digests, units, sizes and attribute counts. During review, sizes use the initial millimeter assumption. After import, sizes use the chosen conversion. For a linked selection, `reload.units` and `reload.receipt` retain the conversion and report while the link is present. No directory or material library paths appear in those records.
+
+Wait for a decision and inspect again. A confirmed import can return to `queued` with the same job ID. Check the new target after Open. A canceled import leaves the old target in place. [Case 96](validation/everyday218/import_units.blood) verifies that five attempted live decisions leave an edited plate and the import prompt unchanged.
+
 A new empty project reports `parts: 0`, `selected: 0`, an empty selection and no part name. Set global process values first, then use `add-start` with an absolute mesh path or `add-many-start` with a JSON array of paths. The first batch is one undoable action on the same target. Use `open-start` to replace the document. Only the person at the Mac can start a New project. Always inspect again after the target changes.
 
 The [acceptance runner](validation/everyday218/README.md#native-review-and-interruption) uses temporary homes for `--headless`. It requires `headless: true` from the child before live edits. Normal windows report false. The same revision and target checks apply.

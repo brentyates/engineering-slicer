@@ -1,0 +1,124 @@
+namespace engineering_slicer
+
+// File identity and the conversion are kept separately from model geometry.
+// Only the filename is exposed to Live. Reload reuses the session's units.
+@derive(std.Json)
+struct ImportFacts {
+    name:str="",format:str="",sha256:str="",units:str="mm"
+    size:V=V{x:0.0,y:0.0,z:0.0},triangles:u64=0,skipped:u64=0
+    objects:u64=0,groups:u64=0,materials:u64=0,libraries:u64=0
+    textures:u64=0,normals:u64=0,attributes:u64=0,polygons:u64=0
+    extra_vertices:u64=0,primitives:u64=0,small:bool=false,lossy:bool=false
+}
+
+fn import_factor(units:str) -> f64 {
+    match units {"in"=>25.4, "cm"=>10.0, "m"=>1000.0, _=>1.0}
+}
+
+fn converted_vertex(p:V,factor:f64) -> V {
+    // Use the same f32 exchange format as a millimetre STL.
+    V{x:(p.x*factor).to_f32().to_f64(),y:(p.y*factor).to_f32().to_f64(),z:(p.z*factor).to_f32().to_f64()}
+}
+
+fn read_unit_mesh(bytes:Vec<u8>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut info:ImportFacts)
+    -> Mesh needs {std.sys.Stdio} fails {std.Malformed} {
+    check_worker_cancel(signal)?
+    if bytes.len()>200000084 || !among(["mm","cm","in","m"],info.units) {reject("Invalid mesh size or units")?}
+    let name=std.text.lower(info.name)
+    let obj=name.ends_with(".obj")
+    if !obj && !name.ends_with(".stl") {reject("Choose a mesh file")?}
+    let binary= !obj && bytes.len()>=84 && 84+50*std.bytes.load_u32_le(bytes,80).to_u64()==bytes.len()
+    info.format=if obj {"OBJ"} else if binary {"Binary STL"} else {"Text STL"}
+    let mesh=if binary {
+        let count=std.bytes.load_u32_le(bytes,80).to_u64()
+        for i in 0..count {
+            if i%4096==0 {check_worker_cancel(signal)?}
+            if bytes[132+i*50]!=0 || bytes[133+i*50]!=0 {info.attributes+=1}
+        }
+        read_mesh_control(bytes,signal,import_factor(info.units))?
+    } else {read_text_facts(std.text.from_utf8(bytes)?,obj,signal,mut info)?}
+    info.size=sub(mesh.hi,mesh.lo)
+    info.triangles=mesh.faces.len()+mesh.skipped
+    info.skipped=mesh.skipped
+    info.small=info.size.x.max(info.size.y).max(info.size.z)<10.0
+    info.lossy=info.objects>1 || info.groups>1 || info.materials>0 || info.libraries>0 ||
+        info.attributes>0 || info.textures>0 || info.extra_vertices>0 || info.primitives>0
+    move mesh
+}
+
+fn reviewable_import(kind:str) -> bool {among(["open","add","add-many","plate-add"],kind)}
+
+// The first pass collects all entries. A second pass may only install
+// geometry read from buffers matching every reviewed name and digest.
+struct UnitBatch {
+    approved:Vec<ImportFacts>=[],rows:Vec<ImportFacts>=[],pending:bool=false,ask:bool=false
+}
+
+fn reviewed_mesh(mut batch:UnitBatch,name:str,hash:str,bytes:Vec<u8>,
+    signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut fault:MeshFault)
+    -> Option<Mesh> needs {std.sys.Stdio} fails {std.Malformed} {
+    let info=ImportFacts{name:name.clone(),sha256:hash.clone(),format:"3MF",units:"embedded"}
+    let i=batch.rows.len()
+    let approved= !batch.approved.is_empty()
+    if approved && (i>=batch.approved.len() || batch.approved[i].name!=name || batch.approved[i].sha256!=hash) {
+        fault.message="The file changed after review. Choose the files again."
+        fail std.Malformed{at:i}
+    }
+    let decoded:Option<Mesh>=.None
+    if !std.text.lower(name).ends_with(".3mf") {
+        info.units=if approved {batch.approved[i].units.clone()} else {"mm"}
+        let mesh=read_unit_mesh(bytes,signal,mut info)?
+        if !approved && (batch.ask || info.lossy || info.small) {batch.pending=true}
+        if batch.pending && mesh.skipped==0 {validate_for_import(mesh,signal,mut fault)?}
+        decoded=.Some(move mesh)
+    }
+    batch.rows.push(move info)
+    move decoded
+}
+
+fn propose_units(mut s:Workbench,move rows:Vec<ImportFacts>) {
+    s.slice_job.files=move rows
+    s.slice_job.phase="review"
+    s.slice_job.stage="Review import"
+    s.slice_job.file_index=1
+    s.slice_job.value=s.slice_job.files[0].name.clone()
+    s.confirm="import-units"
+    s.notice="Review units and file contents before importing."
+    s.revision+=1
+}
+
+fn units_command(mut s:Workbench,a:LiveAction) {
+    let op=a.action
+    if op=="units-cancel" || op=="request-close" || op=="pause" {
+        s.confirm=""
+        s.plates.adding=false
+        finish_slice(mut s,"cancelled","Import cancelled. Previous project kept.")
+        if op=="pause" {s.connected= !s.connected}
+        if op=="request-close" {request_close(mut s)}
+        return
+    }
+    if a.revision!=s.revision || s.slice_job.phase!="review" {return}
+    let i=s.slice_job.file_index
+    let count=s.slice_job.files.len()
+    if i==0 || i>count {return}
+    if op=="import-unit" {
+        if s.slice_job.files[i-1].format=="3MF" || !among(["mm","cm","in","m"],a.value) {return}
+        s.slice_job.files[i-1].units=a.value.clone()
+    } else if op=="import-back" && i>1 {s.slice_job.file_index-=1}
+    else if op=="import-next" && i<count {s.slice_job.file_index+=1}
+    else if op=="import-apply" && i==count {
+        s.confirm=""
+        s.slice_job.phase="queued"
+        if !slice_matches(s) || count!=s.import_source.paths.len() {
+            s.plates.adding=false
+            finish_slice(mut s,"superseded","Project changed. Choose the files again.")
+            return
+        }
+        s.import_source.approved=s.slice_job.files.clone()
+        s.slice_job.stage="Preparing"
+        s.slice_job.file_index=1
+        s.notice="Checking reviewed files"
+    } else {return}
+    s.slice_job.value=s.slice_job.files[s.slice_job.file_index-1].name.clone()
+    s.revision+=1
+}
