@@ -452,7 +452,7 @@ A processed request does not imply that project checks passed.
 | shift-lifts | With the current target and revision in Prepare, send this without a value when `clearance.lift.can_shift` is true. Apply `dx_mm` and `dy_mm` to the entire plate and retain the current selection. Slice and check again. |
 | compare-heights | No value. Supply the current revision. Read `comparison_height` in inspection. |
 | apply-height | Supply a measured choice such as `0.16` or `0.24` and the current revision. |
-| process-path | Use `show` or `hide` with the current target and revision. Inspect `can_show_process_path` and `showing_process_path`. |
+| process-path | Use `show`, [`footprint`](#compare-first-layer-footprints) or `hide` with the current target and revision. Inspect `can_show_process_path` and `can_show_footprint` before choosing a view. |
 | compare-process | Supply one or more of `walls=4,infill=30,supports=on` and the current revision. Read `comparison_process` in inspection. |
 | apply-process-choice | Apply the measured trial with the latest revision. Slice and check again. |
 | grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
@@ -994,6 +994,12 @@ Inspect `comparison_process.path` for `matching_deposits` across the plate and t
 For a live example, slice and check the [post](examples/Post.obj) at 15% infill. Run `compare-process-start` with `infill=30` and wait for completion. Inspect the result. When `can_show_process_path` is true, `process-path show` focuses the first changed pair. It resets the camera and path filters and selects a single layer. Read the new revision before `process-path hide`. Neither action changes history or invalidates the checked slice. Added or removed moves, different placements or heights, unknown starts and missing or stale checks cannot be overlaid.
 
 Read `delta.first_model_mm3` for the change in first-layer model extrusion volume. For matching measured bore zones, `delta.opening` records the count and the largest absolute change with its signed delta. Check `partial` and `measured` before interpreting zero. These estimates do not establish bed adhesion or printed hole size.
+
+### Compare first-layer footprints
+
+Run `compare-process-start` with `supports=on` on a checked [ledge](examples/ledge.obj). After completion inspect `comparison_process.delta.footprint`. Both CLI and MCP plans return this object. When `can_show_footprint` is true, `process-path footprint` selects a single first layer and frames the changed area. Check `showing_footprint` after the action. The first-deposit and footprint views replace each other. Use the latest target and revision for each request.
+
+A `changed` or `same` result reports `baseline_mm2`, `candidate_mm2`, `common_mm2`, `added_mm2`, `removed_mm2` and signed `delta_mm2`. The areas are sampled from the planned layer in plate coordinates. The added and removed areas can both be positive even when the signed delta is zero. A `changed` result with zero `strips` has totals only. Other statuses (`placement-changed`, `height-changed` or `unavailable`) carry no valid measurements. The window retains the drawing privately. The report exposes its strip count and bounds.
 
 In a live Preview, use **S** for a single layer, **F** to set the first visible layer and **A** for the full stack. Home and End jump to the first and last layers. The selected layer is rendered in full detail. Lower layers provide sampled context. These controls preserve the checked program.
 

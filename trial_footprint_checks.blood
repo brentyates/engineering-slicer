@@ -1,0 +1,112 @@
+namespace engineering_slicer
+
+test "trial footprint unions copies, detects equal area changes, refuses missing or displaced data" {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let a=trial_code("")
+    let b=trial_code("")
+    a.bed.requested=true
+    b.bed.requested=true
+    let strips=Vec.new<ContactBand>()
+    trial_intervals(mut a.bed,900,[XY{x:10.0,y:20.0}])
+    trial_intervals(mut a.bed,900,[XY{x:15.0,y:25.0}])
+    trial_intervals(mut b.bed,900,[XY{x:12.0,y:27.0}])
+    finish_trial_bed(mut a.bed,0.2)
+    finish_trial_bed(mut b.bed,0.2)
+    let r=footprint_change(a,b,mut strips,signal)?
+    assert r.status=="changed" && r.delta_mm2==0.0 && r.strips==2
+    assert r.common_mm2==0.52 && r.added_mm2==0.08 && r.removed_mm2==0.08
+    assert !strips[0].excess && strips[0].x0==10.0 && strips[0].x1==12.0
+    assert strips[1].excess && strips[1].x0==25.0 && strips[1].x1==27.0
+    assert footprint_change(a,a,mut strips,signal)?.status=="same" && strips.is_empty()
+    b.poses[0].translation.x+=0.001
+    assert footprint_change(a,b,mut strips,signal)?.status=="placement-changed"
+    b.poses[0].translation.x=0.0
+    b.bed.z=0.21
+    assert footprint_change(a,b,mut strips,signal)?.status=="height-changed"
+    b.bed.remaining=0
+    trial_intervals(mut b.bed,901,[XY{x:12.0,y:27.0}])
+    assert b.bed.failed && b.bed.rows.is_empty()
+    assert footprint_change(a,b,mut strips,signal)?.status=="unavailable" && strips.is_empty()
+}
+
+test "trial footprint drops an oversized overlay without truncating its area" {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let a=trial_code("")
+    let b=trial_code("")
+    a.bed.requested=true
+    b.bed.requested=true
+    for i in 0..6000 {
+        trial_intervals(mut a.bed,i,[XY{x:10.0,y:50.0}])
+        trial_intervals(mut b.bed,i,[XY{x:10.0,y:50.0},XY{x:60.0,y:61.0},XY{x:70.0,y:71.0},XY{x:80.0,y:81.0},
+            XY{x:90.0,y:91.0},XY{x:100.0,y:101.0},XY{x:110.0,y:111.0}])
+    }
+    finish_trial_bed(mut a.bed,0.2)
+    finish_trial_bed(mut b.bed,0.2)
+    let strips=Vec.new<ContactBand>()
+    let r=footprint_change(a,b,mut strips,signal)?
+    assert r.status=="changed" && r.bounds.is_none() && r.strips==0 && strips.is_empty()
+    assert (r.added_mm2-1440.0).abs()<1e-6 && r.removed_mm2==0.0
+}
+
+test "trial footprint on the ledge uses checked layer one, switches overlays and preserves history" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=repeat_fixture("examples/ledge.obj")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let before=live_summary(s)
+        assert before.checked_export_available
+        assert move_fixture(mut s,"compare-process","supports=on")? && finish_test_trial(mut s)
+        let f=s.d.comparison_process.delta.footprint
+        assert can_show_trial_footprint(s.d) && f.status=="changed" && f.strips==11525
+        assert (f.baseline_mm2-228.719).abs()<0.001 && (f.added_mm2-264.478).abs()<0.001 && f.removed_mm2==0.0
+        for width in [1120.0f32,1440.0] {
+            let height=if width==1120.0 {720.0f32} else {900.0f32}
+            let scene=ui.Scene.open<WindowAction>(846,width,height)
+            defer scene.close()
+            let sh=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let work=workspace_root().child("work")
+            for on in [true,false] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let key=if on {work.child("trial-settings").child("bed-process-path-footprint")}
+                    else {work.child("stage").child("stage-info").child("-process-path-hide")}
+                let .Some(rect)=scene.rect_of(key) else {assert false;return}
+                assert rect.x>=0.0 && rect.x+rect.w<=width && rect.y>=0.0 && rect.y+rect.h<=height
+                scene.input(mut s,.Down{x:rect.x+5.0,y:rect.y+5.0})
+                scene.input(mut s,.Up{x:rect.x+5.0,y:rect.y+5.0})
+                assert s.events.len()==1
+                let click=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,click)
+                assert showing_trial_footprint(s.d)==on
+            }
+        }
+        let request=parse_live_step(std.json.Value.parse(r#"{"action":"process-path","value":"footprint"}"#)?,s.revision)?
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert showing_trial_footprint(s.d) && s.d.current==0 && s.d.range_view.single
+        for moving in [false,true] {
+            let c=if moving {new_canvas(720,540)} else {new_canvas(1440,1080)}
+            trial_marker(mut c,s,moving)
+            let gain=0u64
+            for pixel in c.pixels {
+                if pixel==TRIAL_GAIN {gain+=1}
+                assert pixel!=TRIAL_LOST
+            }
+            assert gain>1000
+        }
+        assert move_fixture(mut s,"process-path","show")? && !showing_trial_footprint(s.d) && showing_trial_path(s.d)
+        assert move_fixture(mut s,"process-path","footprint")? && !showing_trial_path(s.d)
+        assert move_fixture(mut s,"layer","2")? && !showing_trial_footprint(s.d)
+        let after=live_summary(s)
+        assert after.checked_export_available && after.program_sha256==before.program_sha256
+        assert after.undo==before.undo && after.input_sha256==before.input_sha256 && !s.dirty
+        s.d.comparison_process.baseline.program_sha256="stale"
+        assert !move_fixture(mut s,"process-path","footprint")?
+        window_command(mut s,LiveAction{action:"dismiss-trial"})
+        assert !s.d.comparison_process.ready && s.d.trial_bands.is_empty()
+    }
+}

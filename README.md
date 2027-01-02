@@ -347,6 +347,12 @@ In a checked Preview, go to **Global → Strength → Compare plate settings** a
 
 **Hide overlay** clears the marks and keeps the view. **Keep current** dismisses the trial. **Apply trial** changes the settings in one undo step. Slice and check again to see the complete result. The overlay requires matching placements, matching Z and a checked current program. [Case 104](validation/everyday218/README.md#find-the-first-changed-path) reproduces the change on a post.
 
+### Compare first-layer footprints
+
+Try [the ledge](examples/ledge.obj) on SuperTack. Slice and check the plate, then choose **Global → Strength → Compare plate settings → Supports on**. **Show footprint** centers the changed area on layer 1. Green marks material added by the trial. Orange marks material removed. The sidebar reports both amounts separately, so equal gains and losses remain visible. Switch to **Show both paths** to inspect the first changed extrusion, or **Hide overlay** to clear the colors.
+
+The estimate counts overlapping model, support and brim paths once across all printable objects. It excludes the detached skirt. On the ledge, the footprint grows from 228.72 to 493.20 mm² even though the model uses the same first-layer volume. The [map](LIVE.md#compare-first-layer-footprints) samples nominal bead widths at 0.04 mm intervals. It cannot predict physical adhesion. A complex change may still show totals when there are too many strips to draw.
+
 ## Inspect a project check
 
 The status line shows which part of the review is running. **Path contact** measures how far the checker has worked through the layers of the reopened printer program. It samples how walls and supports line up with earlier paths. At 100% there are still motion, metadata and clearance checks to finish. **Cancel check** stops the review and keeps the current preview. Cancelling a recheck on an unchanged plate keeps its last completed result.

@@ -4,12 +4,13 @@
 
 Use the Mac version of Bambu Studio as the primary reference. Check shared conventions against OrcaSlicer and PrusaSlicer. Where they differ, favor the Bambu workflow for the X1 Carbon. Match the location, meaning and behavior of controls. Use our own Blood controls, artwork and visual style. Default to light mode. After the ordinary workflow is complete and the user is comfortable, compare proposed improvements against the same tasks before moving controls. Leave printer communication and unsupported features out. Keep experiments opt-in, AI activity visible, and pause, undo and confirmation available.
 
-## Build 383 coverage
+## Build 384 coverage
 
 The table describes the native desktop for the first X1C workflow. **Working** means the named action is implemented for that scope. **Partial** means a common part of the task is still missing. **Missing** means there is no everyday desktop flow for it yet. Printer and material coverage is deliberately narrow. A passing offline test never qualifies hardware.
 
 | Look here | Working | Partial | Missing from everyday use |
 |---|---|---|---|
+| [Compare plate settings → Show footprint](README.md#compare-first-layer-footprints) | See added and removed first-layer material across all printable parts. Switch between this and the changed extrusion without editing the plate. | [Headless controls](trial_footprint_checks.blood) at both sizes. Totals only above 32,768 changed strips. | Physical adhesion evidence and some support plus outer brim combinations |
 | [Global → Strength → Compare plate settings](README.md#find-the-first-changed-path) | Show the first changed extrusion in a checked Preview. Compare current and trial on one layer, hide the overlay or apply and undo. | [Headless controls](process_path_checks.blood) cover 1120 × 720 and 1440 × 900. Only aligned pairs can be overlaid. | Entire trial layer, browsing later changes, purge comparison |
 | [Feature guide (⌘F)](README.md#find-familiar-controls) | Filter by area or status. ↑ and ↓ select across pages. Return opens tools or settings. **Why?** explains a blocked tool. | [Headless checks](guide_search_checks.blood) cover 121 entries on the sample plate at both sizes. The live lookup shares results and current settings. | Full Studio inventory, profile translation, VoiceOver and hardware keyboard testing |
 | Device | Current plate, Slice, Check, Export, embedded thumbnail, [saved-file preview](archive_panel.blood) with a layer rail, move slider, line types, motion overlays and command readout, [Recover project](README.md#recover-an-editable-plate-from-a-sliced-file) and Save review, program comparison and whole-file verification of a local copy | Single-layer top view for our checked single-spool files. Offline only. [Manual handoff routes](README.md#get-a-sliced-file-for-the-x1c) need device evidence | Printer status, network transfer, direct print, AMS sync and calibration |

@@ -1,0 +1,75 @@
+namespace engineering_slicer
+
+// Project the nominal beads of every printed copy into one plate-wide union.
+// A brim or support crossing another span contributes only once. The detached
+// skirt is deliberately outside the adhesion estimate.
+struct TrialBed {
+    requested:bool=false,failed:bool=false,remaining:u64=1500000
+    z:f64=0.0,area:f64=0.0,rows:Vec<Vec<XY>>=[]
+}
+
+@derive(std.Json)
+struct TrialFootprint {
+    status:str="unavailable",pitch_mm:f64=CONTACT_PITCH,z_mm:f64=0.0
+    baseline_mm2:f64=0.0,candidate_mm2:f64=0.0,common_mm2:f64=0.0
+    added_mm2:f64=0.0,removed_mm2:f64=0.0,delta_mm2:f64=0.0
+    strips:u64=0,bounds:Option<TowerBox>=.None
+}
+
+// The normal sweep already computed disjoint spans for this part. Only
+// process trials retain them, before streaming discards the layer.
+fn trial_intervals(mut bed:TrialBed,i:u64,spans:Vec<XY>) {
+    if !bed.requested || bed.failed || spans.is_empty() {return}
+    if spans.len()>bed.remaining {bed.failed=true;bed.rows=[];return}
+    if bed.rows.is_empty() {bed.rows=Vec.filled<Vec<XY>>(CONTACT_ROWS,[])}
+    bed.remaining-=spans.len()
+    for span in spans {bed.rows[i].push(span)}
+}
+
+fn finish_trial_bed(mut bed:TrialBed,z:f64) {
+    if bed.failed || bed.rows.len()!=CONTACT_ROWS {bed.rows=[];return}
+    bed.z=z
+    for row in mut bed.rows {
+        sweep_union(mut row)
+        for span in row {bed.area+=(span.y-span.x)*CONTACT_PITCH}
+    }
+}
+
+// Keep raw visualization strips out of JSON and history. The same bounded
+// difference operation used by the contact map continues measuring area
+// even when the full overlay cannot be retained.
+fn footprint_change(a:TrialCapture,b:TrialCapture,mut strips:Vec<ContactBand>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> TrialFootprint fails {std.Malformed} {
+    strips=[]
+    if !same_trial_poses(a.poses,b.poses) {return TrialFootprint{status:"placement-changed"}}
+    let u=a.bed
+    let v=b.bed
+    if u.failed || v.failed || u.area<=0.0 || v.area<=0.0 || u.rows.len()!=CONTACT_ROWS || v.rows.len()!=CONTACT_ROWS {return TrialFootprint{}}
+    if u.z!=v.z {return TrialFootprint{status:"height-changed"}}
+    let m=ContactMap{}
+    m.report.map_ready=true
+    for i in 0..CONTACT_ROWS {
+        if i%256==0 {check_worker_cancel(signal)?}
+        let y=(i.to_f64()+0.5)*CONTACT_PITCH
+        let left=u.rows[i]
+        let right=v.rows[i]
+        contact_difference(mut m,left,right,y,false)
+        contact_difference(mut m,right,left,y,true)
+    }
+    let r=TrialFootprint{status:"same",z_mm:u.z,baseline_mm2:u.area,candidate_mm2:v.area,common_mm2:m.report.covered_mm2,
+        added_mm2:m.report.excess_mm2,removed_mm2:m.report.missing_mm2,delta_mm2:v.area-u.area}
+    if r.added_mm2+r.removed_mm2<=1e-8 {return move r}
+    r.status="changed"
+    if m.report.map_ready && !m.bands.is_empty() {
+        let bounds=TowerBox{}
+        for band in m.bands {
+            bounds.xmin=bounds.xmin.min(band.x0)
+            bounds.xmax=bounds.xmax.max(band.x1)
+            bounds.ymin=bounds.ymin.min(band.y-CONTACT_PITCH*0.5)
+            bounds.ymax=bounds.ymax.max(band.y+CONTACT_PITCH*0.5)
+        }
+        r.bounds=.Some(bounds)
+        r.strips=m.bands.len()
+        strips=move m.bands
+    }
+    move r
+}

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 383 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 384 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v131`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-six fixture cases. With `--headless`, thirty-seven additional cases run for a total of 104.
+The runner reports one JSON record with corpus version `everyday218/v132`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-seven fixture cases. With `--headless`, thirty-seven additional cases run for a total of 105.
 
 | Case | Pass condition |
 |---|---|
+| [First-layer footprint changes](trial_bed.blood) | Case 105 checks the ledge in both directions, counts first-layer support deposits in each archive, and switches between overlays with `--headless`. |
 | [First changed path](process_path.blood) | Case 104 checks the first changed deposit against two archives and tests the live overlay, apply and undo with `--headless`. |
 | [Nested skirt and outer brim](nested_adhesion.blood) | Case 103 checks an 11.4 mm model gap, identical CLI and MCP projects, checked export and first-layer extrusions on both elbows. |
 | [Infill/Wall overlap](overlap.blood) | Case 102 checks default and explicit 15% project identity, 22.5% in CLI and MCP, measured spans on layers 1, 20 and 80, and the original checked program after native Undo. |
@@ -101,6 +102,17 @@ build/engineering-slicer check-project thick.3mf --plate supertack
 ```
 
 Compare with the same export without the thickness arguments. At 0.20 mm the sparse interval changes from layers 4–75 to 6–73. In Preview, layer 74 changes from grid to bridge. At 0.16 mm the 0.20 mm initial layer and four regular layers reach 0.84 mm. A raised floor needs six regular layers. At 0.24 mm the three counts are six above, four at the bed and four at raised floors. Verify the original program digest after undo.
+
+## Compare first-layer footprints
+
+Run `build/everyday-acceptance --headless "$PWD/build/engineering-slicer"` and inspect `cases[104].trial_bed`. Reproduce the [ledge case](trial_bed.blood) from the source root.
+
+```sh
+build/engineering-slicer plan examples/ledge.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --compare-process supports=on
+build/engineering-slicer plan examples/ledge.obj --machine x1c --orientation z --plate supertack --limit-flow true --limit-wipes true --support --compare-process supports=off
+```
+
+The change is 264.478 mm² in each direction. On the supported plate, 22 support deposits on layer one reach X 115.67–150.75 and machine Y 114.25–137.75 mm. Convert Y to plate coordinates by adding 2 mm and expand all four sides by the 0.25 mm bead radius to check the map bounds. The unsupported plate has zero such deposits. Both programs must match separately reopened and packaged exports. The headless workflow shows the footprint, tries a stale command, switches to the changed extrusion and verifies both programs again through Apply and Undo.
 
 ## Find the first changed path
 
@@ -1218,7 +1230,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 104 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 105 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer

@@ -1,0 +1,151 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct TrialBedRun {
+    baseline_sha256:str,baseline_mm2:f64,candidate_mm2:f64,added_mm2:f64,removed_mm2:f64
+    support_deposits:u64,strips:u64,reverse_verified:bool=false,mcp_identical:bool=false
+    overlay_verified:bool=false,undo_verified:bool=false
+}
+
+struct LedgeBase {
+    count:u64=0,x0:f64=256.0,y0:f64=256.0,x1:f64=0.0,y1:f64=0.0
+}
+
+// This ledge emits a rectangular support perimeter followed by straight
+// hatching. Check all four extents from its relative extrusion commands.
+fn ledge_base(path:str) -> LedgeBase needs {std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    let file=zip.Archive.from_bytes(std.sys.Fs.read(path)?)?
+    let code=std.text.from_utf8(file.bytes("Metadata/plate_1.gcode",zip.Options.default())?) ?? ""
+    let result=LedgeBase{}
+    let first=false
+    let support=false
+    for line in code.lines() {
+        if line=="; CHANGE_LAYER" {if first {break};first=true;continue}
+        if !first {continue}
+        if line.starts_with("; FEATURE: ") {support=line=="; FEATURE: support";continue}
+        if !support || !line.starts_with("G1 ") {continue}
+        let x= -1.0f64
+        let y= -1.0f64
+        let e=0.0f64
+        for word in line.split(" ") {
+            if word.starts_with(";") {break}
+            if word.starts_with("X") {x=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("Y") {y=std.num.parse_f64(word[1..]) ?? -1.0}
+            if word.starts_with("E") {e=std.num.parse_f64(word[1..]) ?? 0.0}
+        }
+        if e<=0.0 || x<0.0 || y<0.0 {continue}
+        result.count+=1
+        result.x0=result.x0.min(x)
+        result.x1=result.x1.max(x)
+        result.y0=result.y0.min(y)
+        result.y1=result.y1.max(y)
+    }
+    move result
+}
+
+fn trialbed_case(app:str,root:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,zip.Error} {
+    let dir=std.path.join(root,"trial-bed")
+    std.sys.Fs.create_dir(dir)?
+    let input="$dir/ledge.obj"
+    std.sys.Fs.write_atomic(input,std.sys.Fs.read("examples/ledge.obj")?)?
+    outcome.reason="CLI and MCP should agree on the ledge support footprint and reverse the same change."
+    let forward=options("plan",input)
+    forward.push("--compare-process")
+    forward.push("supports=on")
+    let reply=run(app,move forward)?
+    let c=field(reply.value,"comparison_process")
+    let f=field(field(c,"delta"),"footprint")
+    let added=measure(f,"added_mm2")
+    let base=measure(f,"baseline_mm2")
+    let trial=measure(f,"candidate_mm2")
+    if text(f,"status")!="changed" || (added-264.478).abs()>0.001 || measure(f,"removed_mm2")!=0.0 ||
+        (trial-base-added).abs()>0.000001 || measure(f,"common_mm2")!=base || measure(field(c,"delta"),"first_model_mm3")!=0.0 {return}
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"ledge.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"compare_process":"supports=on"}}}"#
+    outcome.reason="The MCP plan should reproduce the complete footprint report."
+    let remote=field(plate_tool(app,dir,request)?,"comparison_process")
+    if std.json.encode(field(field(remote,"delta"),"footprint"))!=std.json.encode(f) {return}
+    outcome.reason="Turning support off should exchange the two measured footprints."
+    let reverse=options("plan",input)
+    reverse.push("--support")
+    reverse.push("--compare-process")
+    reverse.push("supports=off")
+    let back=field(run(app,move reverse)?.value,"comparison_process")
+    let diff=field(field(back,"delta"),"footprint")
+    if measure(diff,"removed_mm2")!=added || measure(diff,"added_mm2")!=0.0 || measure(diff,"candidate_mm2")!=base ||
+        measure(diff,"baseline_mm2")!=trial || count(diff,"strips")!=count(f,"strips") {return}
+    outcome.reason="Each separately exported project must confirm its combined first-layer area."
+    for name in ["plain","supported"] {
+        let args=options("export",input)
+        if name=="supported" {args.push("--support")}
+        args.push("-o")
+        args.push("$dir/$name.3mf")
+        if !ready(run(app,move args)?) {return}
+        let replay=run(app,["check-project","$dir/$name.3mf","--plate","supertack"])?
+        let contact=field(field(replay.value,"outline"),"contacts").at(0) ?? .Null
+        let area=measure(field(contact,"bed_paths"),"combined_mm2")
+        if !exact(replay.value) || area!=(if name=="plain" {base} else {trial}) {return}
+    }
+    let control=Case{name:"Unsupported ledge"}
+    checked(app,"$dir/plain.3mf","$dir/plain.gcode.3mf",mut control)?
+    if control.status!="passed" {outcome.reason=control.reason.clone();return}
+    checked(app,"$dir/supported.3mf","$dir/supported.gcode.3mf",mut outcome)?
+    if outcome.status!="passed" {return}
+    outcome.status="failed"
+    outcome.reason="The archives should confirm the support paths and bounds at nominal width 0.50 mm."
+    if control.program_sha256!=text(field(c,"baseline"),"program_sha256") || outcome.program_sha256!=text(field(c,"candidate"),"program_sha256") ||
+        outcome.program_sha256!=text(field(back,"baseline"),"program_sha256") || control.program_sha256!=text(field(back,"candidate"),"program_sha256") {return}
+    let plain=ledge_base("$dir/plain.gcode.3mf")?
+    let supported=ledge_base("$dir/supported.gcode.3mf")?
+    let bounds=field(f,"bounds")
+    if plain.count!=0 || supported.count!=22 || (measure(bounds,"xmin")-supported.x0+0.25).abs()>0.001 ||
+        (measure(bounds,"xmax")-supported.x1-0.25).abs()>0.001 || (measure(bounds,"ymin")-supported.y0-1.75).abs()>0.001 ||
+        (measure(bounds,"ymax")-supported.y1-2.25).abs()>0.001 {return}
+    outcome.trial_bed=.Some(TrialBedRun{baseline_sha256:control.program_sha256.clone(),baseline_mm2:base,candidate_mm2:trial,
+        added_mm2:added,removed_mm2:0.0,strips:count(f,"strips"),support_deposits:supported.count,reverse_verified:true,mcp_identical:true})
+    if native {spawn_native(app,mut outcome,"$dir/plain.3mf","trial-bed")?;return}
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn live_trial_bed(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    let .Some(r)=outcome.trial_bed.clone() else {return}
+    outcome.reason="The live ledge trial should preserve the plain program and expose the same added area."
+    let base=replay_layers(peer,initial,180,mut outcome)
+    if !yes(base,"checked_export_available") || text(base,"program_sha256")!=r.baseline_sha256 {return}
+    let request=edit(peer,base,"compare-process-start","supports=on")
+    let id=count(job(request),"id")
+    if !yes(request,"ok") || id<=count(job(base),"id") {return}
+    let result=wait_job(peer,text(base,"target"),id)
+    let page=edit(peer,result,"inspect","1")
+    let f=field(field(field(page,"comparison_process"),"delta"),"footprint")
+    if text(job(result),"phase")!="completed" || !yes(page,"can_show_footprint") || measure(f,"added_mm2")!=r.added_mm2 ||
+        count(f,"strips")!=r.strips || r.strips==0 {return}
+    outcome.reason="The change map should select layer one, preserve approval and reject a stale action."
+    let shown=edit(peer,result,"process-path","footprint")
+    let view=edit(peer,shown,"inspect","1")
+    if !yes(view,"showing_footprint") || count(shown,"layer")!=1 || !yes(field(view,"range_view"),"single") ||
+        !yes(shown,"checked_export_available") || text(shown,"program_sha256")!=r.baseline_sha256 ||
+        count(shown,"undo")!=0 || yes(shown,"dirty") {return}
+    let stale=edit(peer,result,"process-path","hide")
+    if !stale.is_object() || yes(stale,"ok") {return}
+    let line=edit(peer,shown,"process-path","show")
+    let detail=edit(peer,line,"inspect","1")
+    if !yes(detail,"showing_process_path") || yes(detail,"showing_footprint") {return}
+    r.overlay_verified=true
+    outcome.reason="Apply must clear the overlay and reproduce the supported archive. Undo must restore the plain one."
+    let applied=edit(peer,line,"apply-process-choice")
+    let empty=edit(peer,applied,"inspect","1")
+    if !yes(empty,"ok") || yes(empty,"showing_process_path") || yes(empty,"can_show_footprint") ||
+        count(applied,"undo")!=1 || !unchecked(applied) {return}
+    let fresh=replay_layers(peer,applied,180,mut outcome)
+    if !yes(fresh,"checked_export_available") || text(fresh,"program_sha256")!=outcome.program_sha256 {return}
+    let undo=edit(peer,fresh,"undo")
+    if !unchecked(undo) || text(undo,"input_sha256")!=text(initial,"input_sha256") {return}
+    let restored=replay_layers(peer,undo,180,mut outcome)
+    if !yes(restored,"checked_export_available") || text(restored,"program_sha256")!=r.baseline_sha256 {return}
+    r.undo_verified=true
+    outcome.trial_bed=.Some(move r)
+    outcome.status="passed"
+    outcome.reason=""
+}
