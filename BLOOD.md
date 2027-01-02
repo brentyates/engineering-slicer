@@ -1945,3 +1945,19 @@ Use the Build 348 benchmark procedure with 18 runs per plate and build. All 72 p
 | Pair | 143.69 | 143.56 | 153.21 | 148.47 |
 
 All interaction checks were headless. Physical printing, visible window behavior and user familiarity remain unverified.
+
+## Build 350 locate marked source faces
+
+The [Studio inventory](studio_attributes.blood) counts every marked triangle once while keeping separate category counts. It records the first eight examples per category, combining overlapping marks on the same face. The [locator](studio_face_locations.blood) revisits only model entries with new samples. It uses the same decompressed XML, checks for cancellation every 256 tokens and stores at most 120 referenced vertices. The last sampled vertex table ends the second pass on a well-formed mesh. Missing coordinates or incompatible units leave centers unavailable. These are mesh-local coordinates. Mapping through each component and build transform remains open.
+
+Run the [locator tests](studio_face_location_checks.blood) with the pinned toolchain.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output -k 'studio locator'
+```
+
+The public control marks four triangles in memory. A second test supplies 2,000 color marks and then a face with four other tags. Nine examples survive, including the last face. The light-mode scene checks navigation and cancellation at 1080 and 1440 pt. [Case 38](validation/everyday218/README.md#check-studio-import-diagnostics) independently checks four centers, vertex indices and the blocked conversion through CLI and MCP.
+
+For the pressure check, set `ENGINEERING_SLICER_LOCATOR_3MF` to a clean Studio project with ordinary unprefixed triangle tags and repeat the filter. The test inserts synthetic support marks into an in-memory XML copy and checks the samples against the full geometry decoder on the original. One local 752,432-triangle assembly verified eight centers within 0.0000001 mm. The inventory took 784 and 809 ms in two runs, excluding archive generation and the full decoder. Five unmodified projects covering 12 plates, 42 model entries and 1,866,236 triangles retained every earlier listing field. None had genuine paint, so real painted-project coverage remains open.
+
+All 1,873 native tests passed in 85.69 s with cached verdicts disabled. The development and signed headless runs passed 100 workflows in 67.79 and 68.09 s. Program and archive hash fields matched Build 349 across all cases. CLI alone passed 63 with 37 skipped. Missing profiles made all 100 unavailable and a damaged rail failed seven with no archive hashes. The offline validator passed 25 tests and 31 kit checks. All 42 project reports matched except elapsed time across 153 objects and 2,098,530 deposits. Six stock warnings and one narrow-tip hold remain. No visible window or printer was used.

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 349 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 350 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v110`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
+The runner reports one JSON record with corpus version `everyday218/v111`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus sixty-two fixture cases. With `--headless`, thirty-seven additional cases run for a total of 100.
 
 | Case | Pass condition |
 |---|---|
@@ -402,7 +402,7 @@ for variant in settings blocked; do
 done
 ```
 
-Both archives have two project settings, one object setting and one part setting. Each contains 24 source triangles, four transformed root items and one component transform. One centimeter in the file maps to 10 mm. The blocked archive adds a disabled fifth item, a modifier on the bridge, two faces with painted supports and two with painted seams. The runner compares the complete listings from CLI and MCP, checks that both refuse plate 2 without writing an output and requires the MCP refusal to match the reason in the listing.
+Both archives have two project settings, one object setting and one part setting. Each contains 24 source triangles, four transformed root items and one component transform. One centimeter in the file maps to 10 mm. The blocked archive adds a disabled fifth item, a modifier on the bridge, two faces with painted supports and two with painted seams. The blocked result must have `marked_faces` and `located_faces` equal to four. Face 1 uses vertices 0, 2 and 1 at Z 0. Face 3 uses vertices 4, 5 and 6 at Z 6 mm on object 1 and Z 4 mm on object 8. Check XY against (10/3, −2) and (4, −5/3) mm respectively. The clean result must have no locations. The runner compares the complete listings from CLI and MCP, checks that both refuse plate 2 without writing an output and requires the MCP refusal to match the reason in the listing.
 
 The other archive can be converted. The review reports 0.12 mm as experimental and offers the global wall count. The CLI and MCP must preserve the report, leave the source untouched and write identical editable projects. Despite the source's 0.12 mm layer height and wall and infill overrides, those bytes must also match the earlier plate 2 control with no process settings. Both reopened projects must reproduce the same 30-layer program with exact replay.
 

@@ -5,6 +5,7 @@ namespace engineering_slicer
 // Root build counts include disabled items and explicit identity matrices.
 @derive(std.Json)
 struct StudioAttributes {
+    marked_faces:u64=0,locations:Vec<StudioFaceLocation>=[]
     model_files:u64=0,unit_mm:f64=0.0,triangles:u64=0
     instances:u64=0,transformed:u64=0,disabled:u64=0
     components:u64=0,component_transforms:u64=0
@@ -62,11 +63,16 @@ fn studio_attribute_reason(a:StudioAttributes) -> str {
     ""
 }
 
-fn scan_studio_attributes(data:[u8],root:bool,mut out:StudioAttributes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+fn scan_studio_attributes(data:[u8],path:str,mut out:StudioAttributes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
     needs {std.sys.Stdio} fails {std.Malformed} {
     let scan=xml.Scanner.with_options(xml.Options{max_buffer_bytes:MODEL_XML_BYTES})
     scan.try_push(data) catch {_=>{fail std.Malformed{at:0}}}
     scan.finish()
+    let root=path=="3D/3dmodel.model"
+    let object=0u64
+    let ordinal=0u64
+    let id=0u64
+    let face=0u64
     let tokens=0u64
     loop {
         if tokens%256==0 {check_worker_cancel(signal)?}
@@ -74,16 +80,26 @@ fn scan_studio_attributes(data:[u8],root:bool,mut out:StudioAttributes,signal:Op
         let step=scan.next() ?? xml.Step.NeedMore
         if step is .Eof {break}
         let .Token(t)=step else {reject("Invalid Studio model XML")?;break}
+        if t.kind==.EndTag && t.named(scan.buffer(),"object") {id=0;object=0;face=0}
         if t.kind!=.StartTag && t.kind!=.EmptyTag {continue}
         let buf=scan.buffer()
         if t.named(buf,"triangle") {
             let flags=studio_face_flags(t,buf)
             out.triangles+=1
+            face+=1
             if flags.color {out.color+=1}
             if flags.supports {out.supports+=1}
             if flags.seam {out.seam+=1}
             if flags.fuzzy {out.fuzzy+=1}
             if flags.properties {out.properties+=1}
+            if flags.color || flags.supports || flags.seam || flags.fuzzy || flags.properties {
+                studio_location(t,buf,flags,path,object,id,face,mut out)
+            }
+        } else if t.named(buf,"object") {
+            ordinal+=1
+            object=if t.kind==.EmptyTag {0u64} else {ordinal}
+            id=if object==0 {0u64} else {std.num.parse_u64(attr(t,buf,"id")) ?? 0}
+            face=0
         } else if t.named(buf,"model") {
             let scale=model_unit_mm(attr(t,buf,"unit"))
             if scale==0.0 || (out.unit_mm!=0.0 && scale!=out.unit_mm) {
@@ -102,7 +118,7 @@ fn scan_studio_attributes(data:[u8],root:bool,mut out:StudioAttributes,signal:Op
 }
 
 // The same ZIP limits and .model file set as assembly_mode_control, without
-// retaining vertices, topology, matrices or any strings from the model.
+// retaining the mesh, matrices or any strings from the XML.
 fn studio_attributes_control(archive:zip.Archive,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
     -> StudioAttributes needs {std.sys.Stdio} fails {std.Malformed,zip.Error} {
     check_worker_cancel(signal)?
@@ -113,9 +129,14 @@ fn studio_attributes_control(archive:zip.Archive,signal:Option<std.sync.Shared<s
         let raw=archive.bytes(f.path,model_xml_limits())?
         check_worker_cancel(signal)?
         out.model_files+=1
-        scan_studio_attributes(raw,f.path=="3D/3dmodel.model",mut out,signal)?
+        let first=out.locations.len()
+        scan_studio_attributes(raw,f.path,mut out,signal)?
+        studio_locate_vertices(raw,first,mut out,signal)?
     }
     check_worker_cancel(signal)?
+    if out.unit_mm==0.0 {
+        for i in 0..out.locations.len() {out.locations[i].local_center_mm=.None}
+    }
     out.reason=studio_attribute_reason(out)
     move out
 }

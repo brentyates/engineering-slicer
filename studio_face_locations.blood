@@ -1,0 +1,99 @@
+namespace engineering_slicer
+
+// One record per XML triangle, even if it has several marks. Keep the
+// first eight of each category, so a solid block of paint cannot hide
+// a later seam or material property. Never retain the attribute payload.
+@derive(std.Json)
+struct StudioFaceLocation {
+    model_file:u64,model_path:str,object_number:u64,object_id:u64,face:u64
+    vertices:Vec<u64>=[],marks:Vec<str>=[],local_center_mm:Option<V>=.None
+}
+
+fn studio_location(t:xml.Token,buf:[u8],f:StudioFaceFlags,path:str,object:u64,id:u64,face:u64,mut a:StudioAttributes) {
+    a.marked_faces+=1
+    if !(f.color && a.color<=8 || f.supports && a.supports<=8 || f.seam && a.seam<=8 ||
+        f.fuzzy && a.fuzzy<=8 || f.properties && a.properties<=8) {return}
+    let p=StudioFaceLocation{model_file:a.model_files,model_path:if path.len()<=256 {path.clone()} else {""},
+        object_number:object,object_id:id,face:face}
+    if f.color {p.marks.push("color")}
+    if f.supports {p.marks.push("supports")}
+    if f.seam {p.marks.push("seam")}
+    if f.fuzzy {p.marks.push("fuzzy")}
+    if f.properties {p.marks.push("properties")}
+    for key in ["v1","v2","v3"] {
+        let n=std.num.parse_u64(attr(t,buf,key)) ?? std.u64.MAX
+        if n==std.u64.MAX {p.vertices.clear();break}
+        p.vertices.push(n)
+    }
+    a.locations.push(move p)
+}
+
+fn studio_local_point(t:xml.Token,buf:[u8],scale:f64) -> V fails {std.Malformed} {
+    let x=std.num.parse_f64(attr(t,buf,"x"))?*scale
+    let y=std.num.parse_f64(attr(t,buf,"y"))?*scale
+    let z=std.num.parse_f64(attr(t,buf,"z"))?*scale
+    if !(x.abs()<=1e12 && y.abs()<=1e12 && z.abs()<=1e12) {fail std.Malformed{at:0}}
+    V{x,y,z}
+}
+
+fn studio_local_center(ids:Vec<u64>,points:Map<u64,V>) -> Option<V> {
+    if ids.len()!=3 {return .None}
+    let .Some(a)=points.get_view(ids[0]) else {return .None}
+    let .Some(b)=points.get_view(ids[1]) else {return .None}
+    let .Some(c)=points.get_view(ids[2]) else {return .None}
+    .Some(V{x:(a.x+b.x+c.x)/3.0,y:(a.y+b.y+c.y)/3.0,z:(a.z+b.z+c.z)/3.0})
+}
+
+// Only marked files need a second pass. The first scanner has gone out
+// of scope. Reuse the inflated XML and store at most 120 vertices. Join
+// by declaration order, since different model files can reuse object IDs.
+fn studio_locate_vertices(data:[u8],first:u64,mut a:StudioAttributes,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>)
+    fails {std.Malformed} {
+    if a.unit_mm<=0.0 || first>=a.locations.len() {return}
+    let scan=xml.Scanner.with_options(xml.Options{max_buffer_bytes:MODEL_XML_BYTES})
+    scan.try_push(data) catch {_=>{fail std.Malformed{at:0}}}
+    scan.finish()
+    let object=0u64
+    let vertex=0u64
+    let tokens=0u64
+    let start=first
+    let end=first
+    let wanted=Set.new<u64>()
+    let points=Map.new<u64,V>()
+    loop {
+        if tokens%256==0 {check_worker_cancel(signal)?}
+        tokens+=1
+        let step=scan.next() ?? xml.Step.NeedMore
+        if step is .Eof {break}
+        let .Token(t)=step else {fail std.Malformed{at:0}}
+        let buf=scan.buffer()
+        // In 3MF the vertex table precedes the faces. Once it closes
+        // on the last sampled mesh there is no need to rescan its paint.
+        if t.kind==.EndTag && (t.named(buf,"object") || t.named(buf,"vertices")) {
+            for i in start..end {
+                a.locations[i].local_center_mm=studio_local_center(a.locations[i].vertices,points)
+            }
+            if end==a.locations.len() {break}
+            start=end
+        }
+        if t.kind!=.StartTag && t.kind!=.EmptyTag {continue}
+        if t.named(buf,"object") {
+            object+=1
+            vertex=0
+            wanted=Set.new<u64>()
+            points=Map.new<u64,V>()
+            while end<a.locations.len() && a.locations[end].object_number<object {end+=1}
+            start=end
+            while end<a.locations.len() && a.locations[end].object_number==object {
+                for n in a.locations[end].vertices {let _=wanted.insert(n)}
+                end+=1
+            }
+        } else if t.named(buf,"vertex") {
+            if wanted.contains(vertex) {
+                let point:Option<V>=try studio_local_point(t,buf,a.unit_mm)
+                if point is .Some(p) {points.insert(vertex,p)}
+            }
+            vertex+=1
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+test "studio locator keeps all rare tags when an early mesh has extensive color paint" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let archive=zip.Archive.new()
+        let xml=r#"<model unit="centimeter"><object id="5"><mesh><vertices><vertex x="0" y="-3" z="0"/><vertex x="3" y="0" z="0"/><vertex x="0" y="0" z="6"/></vertices><triangles>"#
+        for i in 0..2000 {xml.push(r#"<triangle v1="0" v2="1" v3="2" paint_color="secret"/>"#)}
+        xml.push(r#"<triangle v1="1" v2="2" v3="0" paint_supports="3" paint_seam="4" fuzzy_skin="5" p1="6"/></triangles></mesh></object></model>"#)
+        archive.put("3D/Objects/child.model",xml,.Deflated)?
+        let a=studio_attributes_control(archive,signal)?
+        assert a.marked_faces==2001 && a.locations.len()==9 && a.color==2000
+        assert !std.json.encode(a).contains("secret") && a.locations[7].face==8
+        let p=a.locations[8]
+        assert p.model_path=="3D/Objects/child.model" && p.object_id==5 && p.face==2001
+        assert p.vertices==[1u64,2u64,0u64] && p.marks==["supports","seam","fuzzy","properties"]
+        let .Some(c)=p.local_center_mm else {assert false;return}
+        assert c.x==10.0 && c.y== -10.0 && c.z==20.0
+    }
+}
+
+test "studio locator resolves repeated numeric IDs per model and avoids guessing missing points or units" {
+    provide {std.sys.Host} {
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let archive=zip.Archive.new()
+        let xml=r#"<model unit="inch"><object id="5"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="3" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2" pid="2"/></triangles></mesh></object></model>"#
+        archive.put("3D/3dmodel.model",xml,.Deflated)?
+        archive.put("3D/Objects/a.model",xml.replace(r#"x="3""#,r#"x="6""#),.Deflated)?
+        archive.put("3D/Objects/b.model",xml.replace(r#"v1="0""#,r#"v1="92""#),.Deflated)?
+        archive.put("3D/Objects/c.model",xml.replace(r#"y="3""#,r#"y="invalid""#),.Deflated)?
+        let a=studio_attributes_control(archive,signal)?
+        assert a.locations.len()==4 && a.properties==4 && !a.reason.is_empty()
+        for p in a.locations {
+            assert p.object_number==1 && p.object_id==5 && p.face==1
+            if p.model_path=="3D/3dmodel.model" || p.model_path.ends_with("a.model") {
+                let .Some(q)=p.local_center_mm else {assert false;return}
+                let expected=if p.model_path.ends_with("a.model") {50.8} else {25.4}
+                assert (q.x-expected).abs()<1e-8
+            } else {assert p.local_center_mm.is_none()}
+        }
+        archive.put("3D/Objects/d.model","<model/>",.Deflated)?
+        let mixed=studio_attributes_control(archive,signal)?
+        assert mixed.unit_mm==0.0 && mixed.locations.len()==4
+        for p in mixed.locations {assert p.local_center_mm.is_none()}
+    }
+}
+
+test "studio locator steps through native examples and reports the active mark without editing" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        for width in [1080.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let before=input_identity(s.d)
+            let target=live_target(s)
+            load_document(mut s.d,Upload{name:"Marks.3mf",bytes:studio_layout_fixture("seam")?},false,false,false)?
+            let a=s.d.choice.index.attributes
+            assert a.marked_faces==3 && a.locations.len()==3 && a.instances==5
+            assert a.locations[0].face==1 && a.locations[1].face==2 && a.locations[2].face==4
+            let scene=ui.Scene.open<WindowAction>(9350,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let shell=ui.Window.headless(.Light)
+            let root=workspace_root()
+            let dialog=root.child("dialog")
+            let member=s.member
+            for op in ["previous-mark","next-mark","next-mark","cancel"] {
+                scene.invalidate()
+                let _=scene.step(s,mut shell,ui.OutlineText{})
+                let .Some(work)=scene.rect_of(root.child("work")) else {assert false;return}
+                let .Some(line)=scene.rect_of(dialog.child("local")) else {assert false;return}
+                assert line.x>=0.0 && line.x+line.w<=width && line.y+line.h<=work.y+0.1
+                let parent=if op=="cancel" {dialog.child("plate-row")} else {dialog.child("marked")}
+                let .Some(box)=scene.rect_of(parent.child("-$op-")) else {assert false;return}
+                let rev=s.revision
+                let prior=s.d.choice.location
+                scene.input(mut s,.Down{x:box.x+4.0,y:box.y+4.0})
+                scene.input(mut s,.Up{x:box.x+4.0,y:box.y+4.0})
+                assert s.events.len()==1 && s.events[0].action==op
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                assert s.revision==rev+1 && live_target(s)==target && s.member==member
+                if op!="cancel" {
+                    let .Some(info)=live_summary(s).studio_choice else {assert false;return}
+                    let step=if op=="next-mark" {1u64} else {2u64}
+                    assert info.shown_location==(prior+step)%3+1 && !info.item_block.is_empty()
+                    assert info.attributes.locations[info.shown_location-1].marks==["seam"]
+                }
+            }
+            assert input_identity(s.d)==before && s.d.choice.bytes.is_empty() && s.d.undo.is_empty()
+        }
+    }
+}
+
+// Optional larger control. Only the in-memory inventory copy receives
+// synthetic marks. Compare to the actual triangle in the clean decoder.
+test "studio locator agrees with full geometry on a densely marked archive" {
+    provide {std.sys.Host} {
+        let data=if std.sys.Env.var("ENGINEERING_SLICER_LOCATOR_3MF") is .Some(path) {
+            std.sys.Fs.read(path)?
+        } else {studio_layout_fixture()?}
+        let src=zip.Archive.from_bytes(data)?
+        let original=assembly_mode(src,true)?
+        let marked=zip.Archive.new()
+        let faces=0u64
+        for key in original.parts.keys_view() {
+            let .Some(part)=original.parts.get_view(key) else {assert false;return}
+            faces+=part.faces.len()
+        }
+        for f in src.entries() {
+            if !f.path.ends_with(".model") {continue}
+            let xml=std.text.from_utf8(src.bytes(f.path,model_xml_limits())?) ?? ""
+            marked.put(f.path,xml.replace("<triangle ",r#"<triangle paint_supports="1" "#),.Deflated)?
+        }
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let timer=std.time.Timer.start()
+        let a=studio_attributes_control(marked,signal)?
+        let ms=timer.elapsed_ms()
+        assert faces>0 && a.marked_faces==faces && a.supports==faces && a.triangles==faces
+        assert a.locations.len()==std.num.min(8u64,faces) && !a.reason.is_empty()
+        for p in a.locations {
+            let .Some(part)=original.parts.get_view("${p.model_path}#${p.object_id}") else {assert false;return}
+            let .Some(c)=p.local_center_mm else {assert false;return}
+            let t=part.faces[p.face-1]
+            let k=original.scale/3.0
+            let q=V{x:(t.a.x+t.b.x+t.c.x)*k,y:(t.a.y+t.b.y+t.c.y)*k,z:(t.a.z+t.b.z+t.c.z)*k}
+            assert length(sub(q,c))<1e-7
+        }
+        std.sys.Stdio.write_out("Locator control $faces marked, ${a.locations.len()} verified, $ms ms\n")?
+    }
+}
