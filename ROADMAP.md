@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 348
+## Evidence at Build 349
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Multiply on this plate](fit_copies_checks.blood) adds six linked copies around two locked originals, previews centered positions and supports one Undo. [Case 100](validation/everyday218/fit_copies.blood) checks overflow, matching CLI and MCP exports, lock and placement readback and checked slicing. | Fixed orientation, ordered search, one plate and one spool. Human review pending. |
 | [Keep layout](obj_layout_checks.blood) uses a shared shift for a separated OBJ, preserves existing placements in mixed batches and checks editable and workspace reopen. [Case 99](validation/everyday218/obj_layout.blood) compares to manual offsets and refuses three unsafe layouts. | Upright common-base parts on the standard single-spool X1C. Later edits are independent. |
 | [OBJ sections](obj_sections_checks.blood) check object and group separation, independent edits, mixed imports, cancellation and workspace reopen. [Case 98](validation/everyday218/obj_sections.blood) checks the clamp through CLI and MCP, editable readback and checked packaging. | Independent arrangement is the default. OBJ materials and assembly links are lost. |
 | [Unit review](import_units_checks.blood) checks converted geometry, mixed batches, changed inputs, Reload and workspace reopen. Four unit choices produce one X1C program. [Case 96](validation/everyday218/import_units.blood) checks local control of flattening. | Interactive STL and OBJ imports. Attribute coverage is partial. |
@@ -202,7 +203,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **B7** [Local topology and failed-import highlights](mesh_review.blood) landed in Build 327. [Build 328](mesh_spatial.blood) adds bounded intersection, containment and orientation checks. [Build 329](winding_repair.blood) offers reversible winding correction with volume and hole checks. Diagnose open edges, flipped normals, zero-area triangles, nonmanifold vertices, crossings, nested shells and disconnected bodies. Highlight witness faces. Provide reversible, bounded repairs with before/after volume and hole checks.
 - [x] **B8** Split disconnected shells into editable objects or parts and combine parts with preserved relative transforms. Check assembly alignment after save, reopen and undo. [Build 251](https://github.com/brentyates/engineering-slicer/commit/58ff74b2347592138c691e5fdac644e1209547e5) covers independent bed-level objects on a standard single-spool X1C plate. The two posts retain their 60 mm separation through both operations and reopening. Undo restores the original shared source.
 - [ ] **B9** Nest actual footprints around locked parts with rotation options, minimum gaps, skirts, brims, supports and machine exclusions. Pack an interlocking L pair missed by rectangular bounds and explain a genuinely impossible placement. [Build 240](nest_pack_checks.blood) covers the L pair with Auto or no brim, no skirt and no supports. [Build 299](rigid_nesting_checks.blood) extends this to Clone and transfers while keeping stationary parts fixed. The search has work limits. Wider adhesion and support coverage and explanations for failed fits remain open.
-- [ ] **B10** [Build 313](multiply_layout.blood) distributes quantities by selection order on new plates, keeps complete groups together, reports leftovers and saves layouts. Add material-aware distribution, optional use of existing gaps and a policy for retaining locks on new copies.
+- [ ] **B10** [Build 313](multiply_layout.blood) distributes quantities by selection order on new plates, keeps complete groups together, reports leftovers and saves layouts. [Build 349](fit_copies.blood) fills gaps on the active plate with unlocked, unpinned copies. Add material-aware distribution, multiple existing tabs and a policy for retaining locks on new copies.
 
 ## C · Ordinary slicing, preview and review
 
@@ -231,7 +232,7 @@ Build 218 established [live document binding](LIVE.md#bind-a-command-to-the-inte
 - [ ] **D6** Show live progress, selected objects, view changes and actor history. Pause must stop subsequent edits and pending commits. [Build 325](LIVE.md#review-a-group-of-edits) keeps draft input private on Stop and discards the proposal on Pause. Test crash and reconnect during a proposal.
 - [ ] **D7** Keep read-only inspection, proposed edits, applied changes and saved artifacts distinct. Preserve the user's control of saving and export in the live window. Restrict headless file access to its declared workspace and reject path escapes.
 - [ ] **D8** Replay a task from a saved input, versioned settings and command log. Reproduce the selected program through native, CLI and MCP runs. Publish the first divergent state for failures.
-- [ ] **D9** Demonstrate three complete requests with visible evidence. Fit six copies while leaving two locked, recover a blocked hole without changing another part, and reduce time under a specified material limit. Include an infeasible request that reports why it cannot succeed.
+- [ ] **D9** Demonstrate three complete requests with visible evidence. [Build 349](fit_copies_checks.blood) fits six copies while leaving two locked and reports an infeasible quantity without applying it in headless tests. Review the experience with a user, recover a blocked hole without changing another part and reduce time under a specified material limit.
 
 ## E · Trust the actual printer artifact
 

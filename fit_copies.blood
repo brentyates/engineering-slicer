@@ -1,0 +1,148 @@
+namespace engineering_slicer
+
+@derive(std.Json)
+struct FitPosition {
+    part:u64,original:u64,x_mm:f64,y_mm:f64
+}
+
+fn fit_ready(s:Workbench) -> bool {
+    context_ready(s) && ordinary_grid_job(s.d.job) && transfer_ready(s.d)
+}
+
+fn fit_failure(move result:MultiplyPlan,message:str) -> MultiplyPlan {
+    result.info.error=message.clone()
+    result.info.positions.clear()
+    move result
+}
+
+// One common shift per set. Earlier originals and already placed sets are
+// obstacles, including hidden and excluded rows. The appended rows borrow
+// immutable source meshes and keep paint, modifiers and process overrides.
+fn fit_current(d:Desk,value:str,selection:Vec<u64>) -> MultiplyPlan needs {std.sys.Stdio} {
+    let count=d.board.items.len()
+    let result=MultiplyPlan{info:CopySummary{current:true,originals:count,locked:locked_count(d.board.items)}}
+    if d.preview || cut_preview_visible(d) || !ordinary_grid_job(d.job) || !transfer_ready(d) {
+        return fit_failure(move result,"Use Prepare on a standard single-spool SuperTack plate.")
+    }
+    let req=parse_multiply(value,count) catch {_=>{
+        return fit_failure(move result,"Enter additional copies and valid object numbers.")
+    }}
+    if !selection.is_empty() && selection!=req.ids {
+        return fit_failure(move result,"Select the same objects in the same order.")
+    }
+    let together=req.counts.len()==1
+    result.info.together=together
+    result.info.available=64-count
+    result.info.requested=req.counts.clone()
+    result.info.remaining=req.counts.clone()
+    result.info.ids=req.ids.clone()
+    result.info.gap_mm=pack_bed(d,2.0).gap
+    for n in req.ids {
+        let item=d.board.items[n-1]
+        if prepare_hidden(d,n-1) || item.print_excluded {
+            return fit_failure(move result,"Show and include object $n before copying.")
+        }
+        if !item.selection_group.is_empty() {
+            for member in saved_members(d,n) {
+                if !together || !in_group(req.ids,member) {
+                    return fit_failure(move result,"Select the entire named group and use one quantity.")
+                }
+            }
+        }
+    }
+    let state=snapshot(d)
+    state.active=count
+    state.job.intent.review.confirmed=false
+    let parts=d.plan.parts.clone()
+    let faces=d.plan.triangles
+    let marks=paint_mark_count(state.items)
+    for j in 0..req.counts.len() {
+        let ids:Vec<u64>=[]
+        if together {ids=req.ids.clone()} else {ids.push(req.ids[j])}
+        let unit_faces=0u64
+        let unit_marks=0u64
+        for n in ids {
+            let item=d.board.items[n-1]
+            unit_faces+=d.board.assets[item.source].faces.len()
+            unit_marks+=item.seam_paint.len()+item.support_paint.len()
+        }
+        for _ in 0..req.counts[j] {
+            let base=parts.len()
+            if base+ids.len()>64 {
+                return fit_failure(move result,"Plate limit of 64 objects. Reduce the quantity or use new plates.")
+            }
+            faces+=unit_faces
+            marks+=unit_marks
+            if faces>4000000 || marks>24576 {
+                return fit_failure(move result,"The copies exceed the plate triangle or paint limit. Use fewer copies.")
+            }
+            let names=transfer_group_names(d.board.items,state.items,ids)
+            for n in ids {
+                let p=d.plan.parts[n-1].clone()
+                let item=d.board.items[n-1].clone()
+                item.edit_locked=false
+                item.arrange_fixed=false
+                item.selection_group=names.get(item.selection_group) ?? item.selection_group.clone()
+                p.item=item.clone()
+                state.items.push(move item)
+                parts.push(move p)
+            }
+            let .Some(delta)=transfer_offset(d.board.assets,parts,base,d.job) else {
+                let placed=result.info.objects
+                return fit_failure(move result,"No space found for the next copy of #${ids[0]} after placing $placed objects. Try fewer copies or new plates.")
+            }
+            for k in 0..ids.len() {
+                let i=base+k
+                parts[i].center_x+=delta.x
+                parts[i].center_y+=delta.y
+                parts[i].translation.x+=delta.x
+                parts[i].translation.y+=delta.y
+                result.info.positions.push(FitPosition{part:i+1,original:ids[k],x_mm:parts[i].center_x,y_mm:parts[i].center_y})
+            }
+            result.info.remaining[j]-=1
+            result.info.objects+=ids.len()
+        }
+    }
+    let plan=transfer_layout(d,mut state,parts) catch {_=>{
+        return fit_failure(move result,"Check the plate margins, spacing or process limits. No copies added.")
+    }}
+    if changed_lock(d,plan)>0 || !recovery_supported(state) {
+        return fit_failure(move result,"The new layout cannot preserve locks or recovery. No copies added.")
+    }
+    result.info.plates.push(req.counts.clone())
+    result.sheets.push(CopySheet{state:move state,plan:move plan})
+    result.info.ok=true
+    move result
+}
+
+fn fit_preview(s:Workbench,value:str) -> MultiplyPlan needs {std.sys.Stdio} {
+    if !fit_ready(s) {return MultiplyPlan{info:CopySummary{current:true,error:"Finish the current edit in Prepare first."}}}
+    let result=fit_current(s.d,value,selected_parts(s))
+    result.info.target=live_target(s)
+    result.info.revision=s.revision
+    result.info.source=current_plate(s)
+    move result
+}
+
+fn commit_fit(mut d:Desk,move result:MultiplyPlan) -> bool needs {std.sys.Stdio} {
+    if !result.info.current || !result.info.ok || result.sheets.len()!=1 || result.info.originals!=d.board.items.len() {return false}
+    let n=result.info.objects
+    let sheet=result.sheets.pop() catch {_=>{return false}}
+    let message=if n==1 {"Added one copy · Originals kept in place"} else {"Added $n objects · Originals kept in place"}
+    commit_change(mut d,move sheet.state,move sheet.plan,message,true) catch {_=>{return false}}
+    true
+}
+
+fn apply_fit(mut s:Workbench,move result:MultiplyPlan,ai:bool) -> bool needs {std.sys.Stdio} {
+    if !result.info.ok {s.notice=result.info.error.clone();return false}
+    if !fit_ready(s) || result.info.target!=live_target(s) || result.info.revision!=s.revision ||
+        result.info.ids!=selected_parts(s) || (ai && !s.connected) {return false}
+    if !commit_fit(mut s.d,move result) {return false}
+    s.d.camera=plate_camera()
+    s.page=2
+    s.group.clear()
+    s.dirty=workspace_dirty(s)
+    s.notice=s.d.status.clone()
+    record(mut s,ai,s.notice.clone())
+    true
+}

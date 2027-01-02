@@ -269,9 +269,17 @@ The first plan reports 141 brim deposits inside the tower box. Of these, 120 tou
 
 Read `stats.tower_clearance` for the path counts, first contact and closest gaps. `bead_overlap` identifies modeled contact on the same layer. `review_xy` flags an envelope overlap or projected return crossing. `separate` means the checked paths have positive projected gaps. `unavailable` means insufficient evidence. Distances use planned widths, with zero-width centerlines for returns. A negative gap means overlap in the model. No result verifies the trip out to the chute, toolhead clearance in Z, material spread or physical operation. Two-slot projects remain preview only.
 
+### Multiply on this plate
+
+In **Prepare → Objects**, select the parts in priority order. Choose **Multiply…** there or in the right-click menu, then **This plate**. Enter the number of **additional** copies. Choose **Preview copies** to inspect the whole plate. All existing objects keep their positions, including locked ones. Choose **Add copies** to commit the entire layout. One **Undo** removes the addition.
+
+For example, start with two [posts](examples/Post.obj) on a standard X1C SuperTack plate. Lock both, select just the first and enter `6`. The preview should show eight posts. The six new ones share the original mesh and start unlocked and unpinned. For multiple parts, a single quantity repeats the set with fixed relative positions. Use `3,2` to request three of the first and two of the second independently. Use one quantity for a complete named group.
+
+The search tries fixed orientations in selection order. It can miss a tighter packing. If any part cannot fit, review the unplaced counts and reduce the request or switch to **New plates**. Changing destination clears the preview. No partial result is applied.
+
 ### Multiply across plates
 
-In **Prepare → Objects**, select the parts in priority order. Choose **Multiply across plates…** there or in the right-click menu. The quantities are additional copies. Your original plate stays in place.
+Choose **Multiply… → New plates** to distribute additional copies across free tabs. Your original plate stays in place.
 
 - Enter `3` to repeat the whole selection three times, keeping the relative positions and orientations. Select an entire named group and use this mode to repeat it.
 - Enter `3,8` for three of the first part and eight of the second. Check **Selection order** to see which is which. Later parts can fill gaps on earlier new plates.

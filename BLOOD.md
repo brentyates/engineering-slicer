@@ -1918,3 +1918,30 @@ The saved-plate packaging test in 347, 348, 348, 347 order matched all 72 warmup
 |---|---:|---:|---:|---:|
 | Mixed | 32.75 | 32.54 | 35.11 | 33.23 |
 | Pair | 143.04 | 143.21 | 143.47 | 144.32 |
+
+## Build 349 multiply on the active plate
+
+[Fit copies](fit_copies.blood) uses the plate transfer search once per rigid set or independent copy. It stages placements against the shared asset pool, rebases offsets once and checks every center and lock before publishing one revision. The native preview retains only a successful sheet. A shortfall returns remaining counts with no editable partial layout. Search order matters and the search does not prove an optimal packing.
+
+Run `blood test --engine native --frozen -k 'fit copies'` with the pinned profiles. The [five checks](fit_copies_checks.blood) include an in-memory light scene at 1080 × 720 pt, destination changes, group names, explicit counts, stale revisions, a user-reviewed proposal and one-step Undo and Redo.
+
+Repeat the [two locked posts case](validation/everyday218/fit_copies.blood) from the source root.
+
+```sh
+build/engineering-slicer export examples/Post.obj --copies 2 --machine x1c --orientation z --plate supertack \
+  --limit-flow true --limit-wipes true --plate-actions '[{"action":"object-lock","value":"on:1,2"},{"action":"fit-copies","value":"6:1"}]' -o build/Fitted.3mf
+build/engineering-slicer check-project build/Fitted.3mf --plate supertack
+```
+
+The locked centers stayed at (128, 116) and (128, 140) mm. CLI and MCP produced identical editable files with six extra linked posts. Reopening preserved all eight placements. The checked program replayed 72,368 moves on 400 layers. Requesting 63 extra posts left no output. Case 100 took 586 ms in development and 611 ms in the signed bundle, including process launches and file checks.
+
+All 1,869 native tests passed in 128.39 s with cached verdicts disabled. Both headless runs passed 100 cases in 72.88 and 72.40 s, with identical program and archive hashes across builds for all 99 prior cases. The CLI-only run passed 63 and skipped 37. Missing profiles made all 100 unavailable. A broken rail failed seven cases with no archive hashes. The offline validator passed 25 tests and 31 kit checks. Across 42 saved projects, 153 objects and 2,098,530 deposits, reports matched Build 348 except elapsed time. Six stock warnings and one existing hold remain.
+
+Use the Build 348 benchmark procedure with 18 runs per plate and build. All 72 program and archive comparisons matched. These timings measure slicing and packaging. They exclude placement search and user interaction.
+
+| Plate | 348 median ms | 349 median ms | 348 p95 ms | 349 p95 ms |
+|---|---:|---:|---:|---:|
+| Mixed | 32.68 | 32.97 | 36.02 | 37.27 |
+| Pair | 143.69 | 143.56 | 153.21 | 148.47 |
+
+All interaction checks were headless. Physical printing, visible window behavior and user familiarity remain unverified.

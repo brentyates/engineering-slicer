@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+test "fit copies previews six additions around locked originals and undoes as one" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"select-parts","1,2")?
+        assert move_fixture(mut s,"object-lock","on:1,2")?
+        assert move_fixture(mut s,"select","1")?
+        let before=input_identity(s.d)
+        let original=s.d.plan.parts.clone()
+        let revision=s.revision
+        let plan=fit_preview(s,"6:1")
+        assert plan.info.ok && plan.info.locked==2 && plan.info.originals==2
+        assert plan.info.objects==6 && plan.info.positions.len()==6 && plan.info.remaining==[0u64]
+        assert input_identity(s.d)==before && s.revision==revision
+        assert move_fixture(mut s,"fit-copies","6:1")?
+        assert s.d.board.items.len()==8 && plate_count(s)==1 && locked_count(s.d.board.items)==2
+        for i in 0..2 {assert same_locked_object(original[i],s.d.plan.parts[i])}
+        for p in plan.info.positions {
+            let actual=s.d.plan.parts[p.part-1]
+            assert !actual.item.edit_locked && !actual.item.arrange_fixed && actual.item.source==original[0].item.source
+            assert (actual.center_x-p.x_mm).abs().max((actual.center_y-p.y_mm).abs())<1e-7
+        }
+        assert !apply_fit(mut s,move plan,true)
+        let added=input_identity(s.d)
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert move_fixture(mut s,"redo")? && input_identity(s.d)==added
+    }
+}
+
+test "fit copies counts each source or keeps a named selection together" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        assert move_fixture(mut s,"select-parts","2,1")?
+        assert !fit_preview(s,"1:1,2").info.ok
+        let mixed=fit_preview(s,"3,2:2,1")
+        assert mixed.info.ok && mixed.info.objects==5 && mixed.info.positions[2].original==2 && mixed.info.positions[3].original==1
+        assert move_fixture(mut s,"group-objects","2,1:Pair")?
+        assert !fit_current(s.d,"2:1",[]).info.ok && !fit_preview(s,"3,2:2,1").info.ok
+        assert move_fixture(mut s,"fit-copies","2:2,1")?
+        let parts=s.d.plan.parts
+        assert parts.len()==6 && parts[2].item.selection_group!=parts[0].item.selection_group
+        assert parts[2].item.selection_group!=parts[4].item.selection_group
+        for k in [2u64,4u64] {
+            assert parts[k].item.selection_group==parts[k+1].item.selection_group
+            assert (parts[k].center_x-parts[k+1].center_x-parts[1].center_x+parts[0].center_x).abs()<1e-7
+            assert (parts[k].center_y-parts[k+1].center_y-parts[1].center_y+parts[0].center_y).abs()<1e-7
+        }
+    }
+}
+
+test "fit copies rejects overflow and stale previews without a partial edit" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let s=repeat_fixture("examples/NestingElbow.obj")?
+        let before=input_identity(s.d)
+        let plan=fit_preview(s,"3:1")
+        assert !plan.info.ok && plan.info.remaining[0]>0 && plan.sheets.is_empty() && plan.info.positions.is_empty()
+        assert !move_fixture(mut s,"fit-copies","3:1")?
+        assert !s.dirty && input_identity(s.d)==before && s.d.undo.is_empty()
+        let small=repeat_fixture("examples/Post.obj")?
+        let preview=fit_preview(small,"1:1")
+        assert preview.info.ok
+        small.revision+=1
+        assert !apply_fit(mut small,move preview,false) && !small.dirty
+    }
+}
+
+test "fit copies native destination resets the preview and applies only to this plate" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let s=repeat_fixture("examples/Post.obj")?
+        s.page=2
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(1016,1080.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        window_command(mut s,LiveAction{action:"multiply-open"})
+        window_command(mut s,LiveAction{action:"multiply-input",value:"6"})
+        window_command(mut s,LiveAction{action:"multiply-preview"})
+        assert !s.multiply.current && s.multiply.preview.info.ok
+        let root=ui.Id.root().child("root")
+        for op in ["multiply-destination","multiply-preview","multiply-apply"] {
+            scene.invalidate()
+            let _=scene.step(s,mut sh,ui.OutlineText{})
+            let id=if op=="multiply-destination" {root.child("work").child("copies").child("destination").child("-multiply-destination-here")} else {root.child("navigation").child("nav-$op-")}
+            let .Some(b)=scene.rect_of(id) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=1080.0 && b.y>0.0 && b.y+b.h<680.0
+            scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+            scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+            assert s.events.len()==1 && s.events[0].action==op
+            let event=s.events[0].clone()
+            s.events.clear()
+            window_command(mut s,event)
+            if op=="multiply-destination" {assert s.multiply.current && !s.multiply.preview.info.ok}
+            if op=="multiply-preview" {assert s.multiply.preview.info.ok && desktop_frame(s,false).width==1440 && !s.dirty}
+        }
+        assert !s.multiply.open && s.dirty && plate_count(s)==1 && s.d.board.items.len()==7
+    }
+}
+
+test "fit copies guarded proposals wait for review and leave hidden sources alone" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory,ui.WindowHost} {
+        let s=repeat_fixture("examples/Post.obj","2")?
+        let before=input_identity(s.d)
+        let proposal=LiveAction{action:"propose-group",target:live_target(s),revision:s.revision,
+            value:r#"{"label":"Make six more","steps":[{"action":"fit-copies","value":"6:1"}]}"#}
+        s.d.hidden=[1]
+        assert !live_ok(atomic_reply(mut s,proposal)) && s.pending_group.is_none()
+        s.d.hidden.clear()
+        assert live_ok(atomic_reply(mut s,proposal)) && s.pending_group.is_some()
+        assert input_identity(s.d)==before && s.d.undo.is_empty()
+        window_command(mut s,LiveAction{action:"group-apply"})
+        assert s.d.board.items.len()==8 && s.d.undo.len()==1 && s.pending_group.is_none()
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+        assert !live_ok(atomic_reply(mut s,proposal))
+        assert live_tools().contains("fit-plan") && tools_list().contains("fit-copies") && !tools_list().contains("fit-plan")
+    }
+}
