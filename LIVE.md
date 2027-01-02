@@ -196,6 +196,8 @@ Build 219 adds `desktop_build` and `slice_job` to live status. For interactive u
 
 Build 220 uses the same job slot for project checks. After slicing, use `check-start` and follow `slice_job.kind` (`check` or `slice`), ID and target. Use `check-cancel` to stop a check. A completed check can still hold export. Read `check_passed`, `checked_export_available`, `review_warning` and `program_sha256` together. Export stays unavailable during the job. Cancelling a recheck retains the prior report for an unchanged preview. Prepare clears the report and supersedes an in-flight check.
 
+For an X1C review, `stage` can progress through Reading printer program, Path contact, Replaying motion, Checking printer metadata, Locating review findings and Checking clearance. Path contact reports the fraction of layers processed on the reopened program. The checker handles cancellation between layers. A short stage can finish between polls. Wait for the terminal phase and check the result even after a stage reaches 100%. The same stages appear in proposal analysis.
+
 ### Follow a workspace slice
 
 For [a flip trial](README.md#compare-a-flip-on-a-second-plate), select one part in Prepare, or focus the exact `walls` finding with `review-focus` in Preview. Use `plate-flip` or `plate-flip-linked`. Check the new target and the two numbers in `marked_plates`. Send them as a comma-separated value to `slice-plates-start`. A still-current checked preview can be reused. Before editing the trial or saving, `plate-undo` removes the trial and restores the previous marks.

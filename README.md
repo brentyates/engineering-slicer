@@ -150,6 +150,8 @@ To remove several objects at once, choose **Delete selection** in Objects or the
 
 ## Inspect a project check
 
+The status line shows which part of the review is running. **Path contact** measures how far the checker has worked through the layers of the reopened printer program. It samples how walls and supports line up with earlier paths. At 100% there are still motion, metadata and clearance checks to finish. **Cancel check** stops the review and keeps the current preview. Cancelling a recheck on an unchanged plate keeps its last completed result.
+
 In **Preview → Slicing Result**, choose **Check project**. Look under the time and material estimate for holds, missing evidence and warnings. **Show** jumps to the affected layer and, when verified, the extrusion. For wall and support gaps, the red cross marks where the longest gap starts. The yellow marker shows where the selected move ends. The blue-gray paths belong to the layer below. Use **All** under the plate to see the rest of the current layer.
 
 **Support start** identifies support above the bed with no matching support layer underneath. Choose **Show** to see the longest unexplained stretch over the preceding layer. **Unexplained** is the total length of path more than 0.40 mm from earlier model centerlines at the bottom of the support. When all samples are close, Show selects the first start without a red cross. The result stays **Unknown** because proximity alone cannot establish adhesion. **Support gaps** measures only support over support. Try the [short floor example](validation/everyday218/README.md#inspect-the-support-start) and use **Support settings** to return to the global controls.
@@ -794,7 +796,7 @@ For a visible decision before a group of edits, request a [named proposal](LIVE.
 
 ### Stop or retry proposal analysis
 
-In **Review AI proposal**, look under **Proposed** on the right for the current stage, elapsed time and attempt number. During toolpath generation the percentage tracks that stage only. The remaining review can take longer.
+In **Review AI proposal**, look under **Proposed** on the right for the current stage, elapsed time and attempt number. The **Toolpaths** and **Path contact** percentages each track their own stage. Review includes a second slice of the reopened project, so toolpath progress can appear twice.
 
 - **Stop analysis** keeps the proposed layout and any unfinished step edits. You can still compare views, revise the steps or dismiss the proposal.
 - **Retry analysis** runs the last preview again after a stop or failure. Choose **Update preview** instead to use changes you made in the editor.

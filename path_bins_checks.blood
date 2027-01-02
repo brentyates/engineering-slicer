@@ -1,0 +1,134 @@
+namespace engineering_slicer
+
+// Include cell boundaries, reversed strokes, degenerate marks and the
+// clamped edge buckets used by shifted reference traces.
+fn probe_bins_trace(n:u64) -> WallTrace {
+    let trace=WallTrace{}
+    for i in 0..n {
+        let x=(i*17%260).to_f64()-2.0
+        let y=(i*41%259).to_f64()-1.0
+        let a=XY{x,y}
+        let b=XY{x:x+if i%3==0 {0.0} else {3.25},y:y+if i%4==0 {0.0} else {-5.5}}
+        trace.marks.push(if i%2==0 {WallMark{a,b}} else {WallMark{a:b,b:a}})
+    }
+    move trace
+}
+
+test "path bins include every possible hit in original deposition order across column sizes" {
+    for n in [0u64,1,47,48,255,256,401] {
+        let trace=probe_bins_trace(n)
+        for pad in [0.32f64,0.401,1.001] {
+            let bins=path_bins(trace,pad)
+            assert bins.columns==if n<48 {1u64} else if n<256 {32u64} else {128u64}
+            assert bins.offsets[0]==0 && bins.offsets[bins.columns*256]==bins.ids.len()
+            for k in 0..bins.columns*256 {
+                assert bins.offsets[k]<=bins.offsets[k+1]
+                let prior=0u64
+                for id in bins.ids.view_of()[bins.offsets[k]..bins.offsets[k+1]] {
+                    assert id<n && id+1>prior
+                    prior=id+1
+                }
+            }
+            for j in 0..n {
+                let m=trace.marks[j]
+                for p in [m.a,m.b,XY{x:m.a.x-pad,y:m.a.y},XY{x:m.b.x+pad,y:m.b.y},tower_between(m.a,m.b,0.5)] {
+                    let cell=path_cell(p,bins.columns)
+                    let found=false
+                    for id in bins.ids.view_of()[bins.offsets[cell]..bins.offsets[cell+1]] {
+                        if id==j {found=true}
+                    }
+                    assert found
+                }
+            }
+        }
+    }
+}
+
+test "path bins cap additional storage on plate-wide diagonals without dropping paths" {
+    let mark=WallMark{a:XY{x:0.0,y:256.0},b:XY{x:256.0,y:0.0}}
+    let trace=WallTrace{marks:Vec.filled<WallMark>(300,mark)}
+    let bins=path_bins(trace,1.001)
+    assert bins.columns==1 && bins.ids.len()==300*256
+    for cell in 0..256u64 {
+        assert bins.offsets[cell+1]-bins.offsets[cell]==300
+        for i in 0..300u64 {assert bins.ids[bins.offsets[cell]+i]==i}
+    }
+}
+
+test "path bins match exhaustive distances on repeated strokes gaps and threshold edges" {
+    let below=probe_bins_trace(400)
+    let upper=WallTrace{}
+    for i in 0..32u64 {
+        let x=8.0+i.to_f64()*7.5
+        let y=32.0+(i%2).to_f64()*0.7
+        below.marks.push(WallMark{a:XY{x,y},b:XY{x:x+5.0,y}})
+        for h in [0.0f64,0.199999,0.200001,0.4,0.400001,0.8] {
+            upper.marks.push(WallMark{a:XY{x:x-0.2,y:y+h},b:XY{x:x+6.0,y:y+h}})
+        }
+    }
+    let near=0.0f64
+    let miss=0.0f64
+    let total=0.0f64
+    for u in upper.marks {
+        let len=dist(u.a,u.b)
+        total+=len
+        let n=(len/0.1).ceil().max(1.0).to_u64()
+        for k in 0..n {
+            let p=tower_between(u.a,u.b,(k.to_f64()+0.5)/n.to_f64())
+            let d=1.0f64
+            for m in below.marks {d=d.min(segment_distance_sq(p,m.a,m.b))}
+            if d<=0.04000001 {near+=len/n.to_f64()}
+            if d>0.16000001 {miss+=len/n.to_f64()}
+        }
+    }
+    let score=bearing_score(below,upper,2,0.4,0.2)
+    assert score.length_mm==total && score.near_mm==near && score.miss_mm==miss
+    assert near>0.0 && miss>0.0 && near+miss<total
+}
+
+test "path bins keep earlier side contacts only and honor the backing width" {
+    let base=probe_bins_trace(300)
+    let trace=probe_bins_trace(300)
+    let backing=WallMark{a:XY{x:120.0,y:6.0},b:XY{x:124.0,y:6.0}}
+    base.marks.push(backing)
+    trace.marks.push(backing)
+    trace.marks.push(WallMark{a:XY{x:120.0,y:6.4},b:XY{x:124.0,y:6.4}})
+    let widths=Vec.filled<f64>(301,0.45)
+    let plane=WallPlane{trace:move trace,widths:Vec.filled<f64>(302,0.45)}
+    let sides=path_bins(plane.trace,1.001)
+    let lower=path_bins(base,1.001)
+    let p=XY{x:122.0,y:6.4}
+    assert !contact_side(p,301,300,plane,sides,base,widths,lower)
+    assert contact_side(p,301,301,plane,sides,base,widths,lower)
+    widths[300]=0.1
+    assert !contact_lower(p,0.45,0.005,base,widths,lower)
+    widths[300]=0.5
+    assert contact_lower(p,0.45,0.005,base,widths,lower)
+}
+
+test "path bins expose contact progress keep the angle prefix and never overwrite a stop" {
+    provide {std.sys.Host} {
+        let prefix=23*ANGLE_STAGE_STRIDE
+        let shared=std.sync.Shared.new_atomic(prefix)
+        defer std.sync.Shared.release_atomic(move shared)
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(shared.share())
+        defer close_slice_progress(move signal)
+        let window=BandWindow{}
+        let search=BranchScan{}
+        let scene=SupportScene{gap:0.0,wall_contact:true,wall_audit:true}
+        let src=std.bytes.Bytes.new()
+        src.push_str(contact_case("G1 Y10.405\nG1 X20 E1"))
+        let report=scan_contact_control(src.view_of(),mut scene,mut window,mut search,signal,2)?
+        assert report.walls.checked && shared.with(|p| p.load(.Acquire))==prefix+1300
+        assert slice_stage(1225)=="Path contact   25%" && slice_stage(1075)=="Toolpaths   75%"
+        shared.with(|p| p.store(SLICE_CANCELLED_AT,.Release))
+        post_slice_progress(signal,1200)
+        let _=scan_contact_control(src.view_of(),mut scene,mut window,mut search,signal,2) catch {
+            std.Malformed{at}=>{
+                assert at==SLICE_CANCELLED_AT && shared.with(|p| p.load(.Acquire))==SLICE_CANCELLED_AT
+                return
+            }
+        }
+        assert false
+    }
+}

@@ -1,0 +1,114 @@
+namespace everyday_acceptance
+
+@derive(std.Json)
+struct ReviewSeries {
+    build:u64,samples_ms:Vec<f64>=[],median_ms:f64=0.0,p95_ms:f64=0.0
+}
+
+@derive(std.Json)
+struct ReviewComparison {
+    corpus:str="review/v1",order:str="ABBA",source_sha256:str,program_sha256:str=""
+    objects:u64=0,layers:u64=0,moves:u64=0,review:str=""
+    baseline:ReviewSeries,candidate:ReviewSeries,median_speedup:f64=0.0
+    matched:u64=0,requested:u64,passed:bool=false,problem:str=""
+}
+
+// Exclude only the top-level duration. Include every field, even those
+// added by a newer executable. Preserve the original field and row order.
+fn review_identity(v:std.json.Value) -> str fails {std.json.Bad,std.Malformed} {
+    let c=std.json.Cursor.new(v.encode())
+    let rows=Vec.new<str>()
+    loop {
+        let .Some(f)=c.next_field()? else {break}
+        let key=f.key_str()?
+        if key!="elapsed_ms" {rows.push("${std.json.encode(key)}=${field(v,key).encode()}")}
+    }
+    std.text.join(rows,"\n")
+}
+
+fn review_summary(mut series:ReviewSeries) {
+    let t=series.samples_ms.clone()
+    t.sort()
+    let n=t.len()
+    series.median_ms=(t[(n-1)/2]+t[n/2])*0.5
+    series.p95_ms=t[(95*n+99)/100-1]
+}
+
+// Time the complete check inside each fresh process. Process launch,
+// parsing stdout and this cross-build comparison are outside elapsed_ms.
+fn collect_review(base:str,candidate:str,project:str,rounds:u64,mut report:ReviewComparison)
+    needs {std.sys.Process} fails {std.sys.IoError} {
+    let control=""
+    for _ in 0..rounds {
+        for first in [true,false,false,true] {
+            let app=if first {base.clone()} else {candidate.clone()}
+            let reply=run(app,["check-project",project.clone(),"--plate","supertack"])?
+            let v=reply.value
+            let duration=measure(v,"elapsed_ms")
+            let hash=text(v,"program_sha256")
+            if !ready(reply) || !yes(v,"exact") || !yes(v,"replay_checked") || !yes(v,"passed") ||
+                hash.len()!=64 || hash!=text(v,"reopened_sha256") || !(duration>0.0) {
+                report.problem="A project check did not complete exact replay."
+                return
+            }
+            let identity=review_identity(v) ?? ""
+            if identity.is_empty() {report.problem="Could not read the complete review.";return}
+            if control.is_empty() {
+                report.program_sha256=hash.clone()
+                report.review=text(field(v,"review"),"status")
+                report.layers=count(v,"layers")
+                report.moves=count(v,"moves")
+                report.objects=field(field(v,"usage"),"objects").len()
+                control=identity.clone()
+            }
+            if identity!=control {report.problem="Review changed. Timing comparison withheld.";return}
+            if first {report.baseline.samples_ms.push(duration)} else {report.candidate.samples_ms.push(duration)}
+            report.matched+=1
+        }
+    }
+    review_summary(mut report.baseline)
+    review_summary(mut report.candidate)
+    report.median_speedup=report.baseline.median_ms/report.candidate.median_ms
+    report.passed=report.matched==report.requested
+}
+
+fn compare_review(base:str,candidate:str,project:str,cycles:str) -> u8
+    needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let rounds=std.num.parse_u64(cycles) ?? 0
+    if rounds<1 || rounds>25 || !project.ends_with(".3mf") || project.ends_with(".gcode.3mf") {
+        std.sys.Stdio.eprintln("Supply a saved SuperTack project and 1 to 25 ABBA cycles.")
+        return 2
+    }
+    let a=run(base,["--desktop-build"])?
+    let b=run(candidate,["--desktop-build"])?
+    let old=a.value.as_u64() ?? 0
+    let new=b.value.as_u64() ?? 0
+    if a.code!=0 || b.code!=0 || old==0 || new==0 {return 2}
+    let source=std.sys.Fs.read(project)?
+    let report=ReviewComparison{source_sha256:std.enc.hex_str(std.crypto.sha256(source)),
+        baseline:ReviewSeries{build:old},candidate:ReviewSeries{build:new},requested:4*rounds}
+    collect_review(base,candidate,project,rounds,mut report)?
+    if source!=std.sys.Fs.read(project)? {
+        report.passed=false
+        report.problem="The editable file changed during comparison."
+        report.median_speedup=0.0
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    if report.passed {0} else {1}
+}
+
+test "cross-build review ignores only the overall duration and retains nested diagnostics" {
+    let source=r#"{"elapsed_ms":12.5,"review":{"elapsed_ms":3,"hold":true},"layers":[4,5]}"#
+    let prior=review_identity(std.json.Value.parse(source)?)?
+    assert review_identity(std.json.Value.parse(source.replace("12.5","77.1"))?)?==prior
+    for changed in [source.replace(":3,",":2,"),source.replace("true","false"),source.replace("[4,5]","[5,4]"),
+        source.replace("12.5",r#"12.5,"added":0"#)] {
+        assert review_identity(std.json.Value.parse(changed)?)?!=prior
+    }
+}
+
+test "review median and nearest rank leave the measurement sequence intact" {
+    let run=ReviewSeries{build:1,samples_ms:[5.0,3.0,1.0,4.0]}
+    review_summary(mut run)
+    assert run.median_ms==3.5 && run.p95_ms==5.0 && run.samples_ms[0]==5.0
+}

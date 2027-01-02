@@ -33,10 +33,11 @@ The gates are release decisions. The work list below includes planned improvemen
 | Color and engineering trials | Complete G1–G7. Use H1–H4 and H7, at least two of I1–I7 with I8, and J1–J7. If choosing joint construction, also complete H5–H6. Keep the other experiments on the research backlog. |
 | Release review | Complete K and L. For proposed speed targets publish the measured outcome and decide whether any miss blocks daily use. Unmet correctness or hardware gates stay open. |
 
-## Evidence at Build 325
+## Evidence at Build 326
 
 | Demonstrated offline | What is still open |
 |---|---|
+| [Path contact](path_bins.blood) searches nearby strokes in deposition order. [Case 78](validation/everyday218/path_contact.blood) retains the isolated wall at part 6, layer 21, deposit 485. The [comparison runner](validation/everyday218/README.md#compare-project-review-times) replays eight rails and 44 counterbores across builds. | Broader hardware samples, memory and input latency, long layers and physical print quality. |
 | [AI proposal review](README.md#stop-or-retry-proposal-analysis) shows stage, elapsed time and attempt. [Offscreen tests](proposal_interrupt_checks.blood) interrupt a six-object proposal during toolpaths and verify retry, Pause, close, and stale result rejection. | Physical window responsiveness and cancellation latency across other stages and under memory pressure. |
 | [Studio object settings](README.md#review-studio-object-settings) apply wall loops and sparse infill per instance or across a plate. [Conversion checks](validation/everyday218/studio_strength.blood) compare linked posts and an explicit zero with manual edits via CLI and MCP. | Other object properties, per-volume settings and a source with real user-authored overrides. |
 | [Bed paths](README.md#inspect-brim-support-and-skirt) isolate brim, support, skirt and model footprints in native Preview and live control. [Rail and ledge checks](validation/everyday218/bed_paths.blood) compare stroke counts with archived moves. | Real deposition and adhesion, machine envelope verification beyond sampled first-layer strips and per-patch shifts. |
@@ -284,14 +285,14 @@ Each experiment needs an ordinary control, an explicit constraint, predicted cha
 
 These are initial engineering targets for a recorded reference Mac. Establish the baseline before tuning. Keep raw observations even when the target changes. Avoid extrapolating speedups from microbenchmarks or agent counts.
 
-- [ ] **K1** Version a public performance set with a small rail, 44 repeated parts, a dense mixed plate, a supported cavity, an 800-layer model and a complex curved shell. Generate redistributable surrogates in Blood where private files were used.
+- [ ] **K1** [Build 326](validation/everyday218/README.md#compare-project-review-times) measures fresh-process checks on eight linked rails and 44 counterbores. Version a public performance set with a small rail, 44 repeated parts, a dense mixed plate, a supported cavity, an 800-layer model and a complex curved shell. Generate redistributable surrogates in Blood where private files were used.
 - [ ] **K2** Extend [benchmarking](benchmark.blood) across import, repair, sectioning, contours, infill, support, planning, emission, archive, reload, independent verification and viewport upload. Record median, p95, worst case, CPU time, peak resident memory and retained geometry.
 - [ ] **K3** Run 25 timed warm samples and separate fresh-process trials at 1, 4 and 8 workers where available. Pin machine, OS, power conditions, compiler, build, settings and inputs. Separate serial archive determinism from G-code byte determinism.
 - [ ] **K4** Target p95 input feedback under 100 ms, a 95th-percentile viewport frame under 33 ms on the agreed interactive set and cancellation acknowledged within 250 ms. Measure during a long slice and a live agent command.
 - [ ] **K5** Target median ordinary rail slice and verification under 0.5 s and mixed-plate review under 5 s on the reference Mac. Publish results for complex jobs even if slower. Investigate a repeatable p95 regression above 10%.
 - [ ] **K6** Cache reusable mesh indices, sections and local paths by dependency. Aim for a 3× median improvement for a wall edit on a 44-copy plate. Compare every cached run to a fresh slice after pose, support, profile, recipe and model changes.
 - [ ] **K7** Profile memory before optimizing. Bound preview storage, retained histories and cache size. Run a two-hour session alternating open, edit, slice, cancel and undo. Report high-water marks and check for growth after warm-up.
-- [ ] **K8** Optimize measured bottlenecks with deterministic scheduling, geometry indexing, allocation reuse and suitable Blood parallel primitives. Evaluate acceleration only with a portable correctness reference and a reproducible benefit.
+- [ ] **K8** [Build 326](path_bins.blood) uses a bounded secondary index for path contact and verifies full check reports across builds. Optimize measured bottlenecks with deterministic scheduling, geometry indexing, allocation reuse and suitable Blood parallel primitives. Evaluate acceleration only with a portable correctness reference and a reproducible benefit.
 - [ ] **K9** Compare end-to-end timings with Studio using the same placement and a declared equivalent workload. Separate startup, GUI, calculations and writing files. Publish output differences alongside speed.
 
 ## L · Blood evaluation and open-source release

@@ -1,6 +1,6 @@
 # Everyday X1C acceptance
 
-Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 321 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
+Run from the source root with Blood 0.0.28, a compiled Engineering Slicer from Build 325 or later and the matching local Studio profiles described in the [Mac setup](../../START.md).
 
 ```sh
 mkdir -p build
@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v87`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
+The runner reports one JSON record with corpus version `everyday218/v88`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty fixture cases. With `--headless`, twenty-seven additional cases run for a total of 78.
 
 | Case | Pass condition |
 |---|---|
+| [Eight linked rails](path_contact.blood) | Preserve the wall warning, witness location and lengths across the CLI, MCP and archive checks. |
 | [Resize linked posts independently](group_dimensions.blood) | Change width and height while preserving depth, links, overrides and bridge. Check the 60 differing object labels against the independent control. |
 | [Select a reference plate](reference_plates.blood) | Compare two different programs, match the selected program and wall planes, and preserve a whole-archive mismatch. |
 | [Compare a flipped Step](flip.blood) | Keep two exact programs and both warnings, verify the estimated differences through CLI and MCP and undo the trial at the original deposit. |
@@ -699,7 +700,7 @@ Build 311 then sets a price of 27.5 per kg and stages the seven steps via `slice
 
 Build 325 checks that the initial proposal reports Queued on attempt one with zero elapsed time. The same live revision must return Complete, a positive `atomic.analysis_ms` and the same `atomic.analysis_attempt`. The runner records the elapsed time through the first poll that collects the worker.
 
-Run `blood test --engine native --frozen -k 'proposal interruption' --show-output` for [headless controls and worker races](../../proposal_interrupt_checks.blood). To include the optional assembly case set `ENGINEERING_SLICER_PROPOSAL_PROJECT` to a standard single-spool editable 3MF with at least two objects and enough layers to observe 20–99% toolpath progress. Select a project where six walls and 21% infill are a valid change. Three fresh workbenches open the same file. They exercise Pause, a close request and Stop followed by Retry. The fixture stays read-only. This test measures the worker and command handlers without launching a window or quitting a real Mac process.
+Run `blood test --engine native --frozen -k 'proposal interruption' --show-output` for [headless controls and worker races](../../proposal_interrupt_checks.blood). To include the optional assembly case set `ENGINEERING_SLICER_PROPOSAL_PROJECT` to a standard single-spool editable 3MF with at least two objects and enough layers to observe 20–99% progress during toolpaths and path contact. Select a project where six walls and 21% infill are a valid change. Three fresh workbenches open the same file. They exercise Pause and a close request during toolpaths, then Stop during path contact followed by Retry (Build 326 or later). The fixture stays read-only. This test measures the worker and command handlers without launching a window or quitting a real Mac process.
 
 To reproduce the optional case using eight linked rails, start at the repository root with the X1C profiles configured.
 
@@ -1033,9 +1034,31 @@ Open the saved project. Each post should measure 18 × 20 × 8 mm. The centers s
 
 With `--headless`, send the linked edit through live MCP, reject the stale revision, confirm the retained order and source counts, undo and redo once, and replay all 40 layers. The resulting hash must match the linked export. The [native tests](../../group_dimensions_checks.blood) exercise mixed poses, staging and cancellation, adjusted axis grips, bounds, locks, a rejected batch, and review before applying an AI proposal.
 
+### Compare project review times
+
+[Case 78](path_contact.blood) exercises eight linked rails. Read `cases[77].path_contact`. CLI, MCP and archive readback must agree on 40 layers and 45,456 moves. The wall warning should lead to part 6, layer 21, deposit 485 above a step from 8.388 to 4.393 mm. The case checks both the longest isolated span and the total against the original implementation.
+
+Use the [comparison runner](review_benchmark.blood) with two local release executables and the same X1C profiles. From the repository root set `old` to the absolute path of the baseline executable. Build 326 used Build 325 as its baseline. The following commands generate the two public plates and run two cycles per plate.
+
+```sh
+export BLOOD_THREADS=4
+dir=$(mktemp -d)
+new="$PWD/build/engineering-slicer"
+"$old" export examples/bolt-rail.obj --machine x1c --plate supertack --orientation z \
+  --limit-flow true --limit-wipes true --copies 8 --walls 6 --density 0.21 -o "$dir/rails.3mf"
+"$old" export examples/counterbore.obj --machine x1c --plate supertack --orientation z \
+  --limit-flow true --limit-wipes true --copies 44 --walls 4 -o "$dir/copies.3mf"
+for plate in rails copies
+do
+  build/everyday-acceptance --compare-review "$old" "$new" "$dir/$plate.3mf" 2
+done
+```
+
+One cycle starts a fresh process for baseline, candidate, candidate and baseline in order. Choose 1–25 cycles. The timer covers `check-project`, excluding process launch and the runner's comparison. The runner requires exact replay, checks the original input at the end and compares every report field except the top-level duration. A different result invalidates the speedup. The report includes input and program hashes, sample order, median and nearest-rank p95. With four samples per build the p95 is just the maximum. A blocked review stays blocked even if replay is exact.
+
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 77 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 78 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1066,4 +1089,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 77 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, four failed cases, 46 passing cases and 27 skipped live cases. None of the four failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 78 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, five failed cases, 46 passing cases and 27 skipped live cases. None of the five failures should carry an archive digest.

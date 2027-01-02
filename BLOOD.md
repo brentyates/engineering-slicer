@@ -1474,3 +1474,27 @@ On a private six-object, 170-layer plate the same three operations at 20% took 1
 Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` with the local kits. All 1,753 passed in 133.88 s while other checks ran. The offline validator passed 25 tests and 31 kit checks. All 77 headless workflows passed in 79.30 s in development and 77.91 s on the ad hoc signed bundle. The two-rail proposal took 116 and 124 ms through collection. CLI alone passed 50 and skipped 27. Missing profiles made 77 unavailable. The corrupt rail produced four expected failures without archives, 46 passes and 27 skips.
 
 Across 42 saved projects, program identities, material totals and contact reports matched Build 324 for 153 objects, 156 patches and 2,098,530 deposits including one held project. Repeat `benchmark FILE.3mf --plate supertack --runs 9` in order 324, 325, 325, 324. Median times across 18 runs per build were 32.11 and 32.00 ms for a mixed plate and 140.73 and 140.58 ms for a pair. These are saved project benchmarks. They exclude proposal review.
+
+## Build 326 · Faster project checks on repeated parts
+
+The six-second eight-rail retry in Build 325 used Blood's default development test mode. Repeating the proposal with `blood test --release` took 1,290 ms. Temporary stage sampling in a release build put 1,020 ms of 1,277 ms in path contact. In a second diagnostic run, splitting Y rows into XY cells brought that stage to 142 ms. Rechecking the most recent near stroke before a cell search brought it to 72 ms. These single observations guided the work. The repeatable comparison below covers the full project check.
+
+[Path bins](path_bins.blood) retain the one-millimeter Y rows. Planes below 48 strokes keep one column, up to 255 use 32 and larger planes use 128. More than one million additional references falls back to one column. That cap excludes the original row storage. Padded boxes include candidate strokes in original order. The exact point-to-segment tests, wall widths, sample spacing, earlier-neighbor cutoff and witness selection remain in effect. A recent stroke can settle both fixed thresholds only after a fresh distance check. The [tests](path_bins_checks.blood) exercise boundaries, reversed strokes, a long-diagonal fallback, exhaustive distance comparisons, width and order, and the stop signal.
+
+### Fresh-process project checks
+
+Apple M4 Max, macOS 27.2, Blood 0.0.28 release builds, four workers, matching X1C profiles. Repeat the [review benchmark](validation/everyday218/README.md#compare-project-review-times). Two ABBA cycles start four checks per build and plate. Each measurement excludes process launch. All 24 reports matched the first report for their plate after excluding only the top-level elapsed time. The public files are generated from repository examples. The third is a local assembly with edited process settings.
+
+| SuperTack plate | Deposits | Build 325 median | Build 326 median | Speedup | Review |
+|---|---:|---:|---:|---:|---|
+| 8 bolt rails, 6 walls, 21% infill | 45,456 | 1,280.01 ms | 311.50 ms | 4.11× | Warning |
+| 44 counterbores, 4 walls | 404,374 | 3,150.91 ms | 1,029.18 ms | 3.06× | Warning |
+| 6 objects, 170 layers | 161,459 | 1,570.91 ms | 1,237.84 ms | 1.27× | Blocked |
+
+This measures checking a saved project, including slicing and verification. It excludes interaction latency and does not establish a cached edit speedup. Power mode, thermal conditions, peak memory and the longer multi-worker study remain open. The ordinary `benchmark FILE.3mf --plate supertack --runs 9` controls in order 325, 326, 326, 325 gave medians over 18 runs per build of 32.10 and 32.07 ms for a mixed plate and 140.71 and 141.04 ms for a pair.
+
+### Correctness and cancellation
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` with local kits and the optional proposal assembly. All 1,758 passed in 103.38 s. The five path-bin checks took 4.71 s with the filter `-k 'path bins'`. Two comparison-runner tests, 25 offline validator tests and 31 kit checks passed. All 78 headless cases passed in development (65.79 s) and with the ad hoc signed release (65.28 s). CLI alone passed 51 with 27 skips. Missing profiles made all 78 unavailable. A broken rail produced five failures without archives, 46 passes and 27 skips. All fields except elapsed time matched across 42 prior project checks covering 153 objects, 156 patches and 2,098,530 deposits with one held project.
+
+The shared [contact scan](bearing.blood) now receives the worker stop signal through X1C readback. Stop during Path contact at 20% drained in 2 ms on the eight rails in release mode and 6 ms on the local assembly in development mode. The retries retained the warning and hold respectively. Times start at command handling and exclude display latency. Cancellation is cooperative at layer boundaries. A single expensive layer can still delay it.
