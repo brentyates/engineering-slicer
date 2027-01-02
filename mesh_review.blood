@@ -1,0 +1,158 @@
+namespace engineering_slicer
+
+fn mesh_review_available(s:Workbench) -> bool {
+    s.slice_job.phase=="failed" && s.slice_job.mesh_check.is_some() && s.slice_job.target==live_target(s) &&
+        s.slice_job.content_revision==s.d.mark.number && s.slice_job.input_sha256==s.d.input_sha256 &&
+        s.confirm.is_empty() && !document_draft(s) && s.busy.is_empty() && !s.context.open && s.pending_group.is_none()
+}
+
+fn mesh_fault_command(mut s:Workbench,op:str) {
+    if s.confirm!="mesh-check" {
+        if op=="mesh-issues" && mesh_review_available(s) {s.confirm="mesh-check";s.revision+=1}
+        return
+    }
+    if op=="cancel" || op=="request-close" {
+        s.confirm=""
+        s.revision+=1
+        if op=="request-close" {request_close(mut s)}
+        return
+    }
+    let .Some(r)=s.slice_job.mesh_check else {return}
+    let n=r.examples.len()
+    if op=="pause" {s.connected= !s.connected}
+    else if op=="mesh-next" && n>0 {s.mesh_fault.index=(s.mesh_fault.index+1)%n}
+    else if op=="mesh-prev" && n>0 {s.mesh_fault.index=(s.mesh_fault.index+n-1)%n}
+    else if among(["mesh-top","mesh-front","mesh-right","mesh-iso"],op) {s.mesh_fault.view=op[5..].clone()}
+    else {return}
+    s.revision+=1
+}
+
+fn witness_projection(f:MeshFault,p:V) -> V {
+    let d=sub(f.hi,f.lo)
+    let k=900.0/length(d).max(0.001)
+    let x=(p.x-f.lo.x-d.x*0.5)*k
+    let y=(p.y-f.lo.y-d.y*0.5)*k
+    let z=(p.z-f.lo.z-d.z*0.5)*k
+    if f.view=="top" {return V{x:720.0+x,y:540.0-y,z}}
+    if f.view=="front" {return V{x:720.0+x,y:540.0-z,z:-y}}
+    if f.view=="right" {return V{x:720.0+y,y:540.0-z,z:x}}
+    V{x:720.0+0.707107*(x-y),y:540.0+0.408248*(x+y-2.0*z),z:0.57735*(x+y+z)}
+}
+
+fn mesh_fault_canvas(f:MeshFault,r:MeshCheck) -> Canvas {
+    let c=Canvas{width:1440,height:1080,pixels:Vec.filled<u32>(1555200,0xeaeaea),depth:Vec.filled<f64>(1555200,-1e9)}
+    if f.index>=r.examples.len() {return move c}
+    for t in f.sample {
+        let a=witness_projection(f,t.a)
+        let b=witness_projection(f,t.b)
+        let d=witness_projection(f,t.c)
+        let normal=cross(sub(b,a),sub(d,a))
+        let tone=(normal.z.abs()/length(normal).max(1e-12)*220.0).to_u32()
+        facet(mut c,a,b,d,blend(0x788890,0xd2dce0,tone))
+    }
+    // The example stays visible through intervening faces.
+    let w=r.examples[f.index]
+    let a=witness_projection(f,w.a)
+    let b=witness_projection(f,w.b)
+    let d=witness_projection(f,w.c)
+    a.z=1e8
+    b.z=1e8
+    d.z=1e8
+    facet(mut c,a,b,d,0xffb14c)
+    let u=XY{x:a.x,y:a.y}
+    let v=XY{x:b.x,y:b.y}
+    let tip=XY{x:d.x,y:d.y}
+    stroke(mut c,u,tip,4.0,0xd56b00)
+    stroke(mut c,v,tip,4.0,0xd56b00)
+    stroke(mut c,u,v,4.0,0xd56b00)
+    if w.kind=="split-vertex" || (a.x-b.x).abs()+(a.y-b.y).abs()<5.0 {
+        stroke(mut c,XY{x:a.x-14.0,y:a.y},XY{x:a.x+14.0,y:a.y},6.0,0xc92035)
+        stroke(mut c,XY{x:a.x,y:a.y-14.0},XY{x:a.x,y:a.y+14.0},6.0,0xc92035)
+    } else {
+        stroke(mut c,u,v,11.0,0xffffff)
+        stroke(mut c,u,v,7.0,0xc92035)
+    }
+    move c
+}
+
+fn mesh_coord(p:V) -> str {"${short_num(p.x)}   ${short_num(p.y)}   ${short_num(p.z)}"}
+
+fn mesh_example(w:MeshWitness,mut v:ui.View<WindowAction>) {
+    let title=if w.kind=="open" {"Open edge"} else if w.kind=="winding" {"Winding conflict"} else if w.kind=="non-manifold" {"Shared by ${w.incidence} faces"} else if w.kind=="split-vertex" {"Split vertex"} else {"Zero area"}
+    caption(mut v,"kind","$title    ·    Triangle ${w.face}",14.0,0xb02226)
+    if w.other_face>0 {caption(mut v,"other","Also touches triangle ${w.other_face}",12.0)}
+    caption(mut v,"units","Source X, Y, Z   ·   mm",12.0,0x506760)
+    caption(mut v,"a","A    ${mesh_coord(w.a)}",12.0)
+    if w.kind!="split-vertex" {caption(mut v,"b","B    ${mesh_coord(w.b)}",12.0)}
+}
+
+fn draw_mesh_check(s:Workbench,r:MeshCheck,mut v:ui.View<WindowAction>) {
+    let bg=surface(mut v,0xeaeaea)
+    let bar=surface(mut v,0x394142)
+    let white=surface(mut v,0xffffff)
+    let ink=v.style(ui.Style{color:.Some(ui.Color.from_rgb(0xffffff,1.0)),font:ui.Font{size_pt:14.0}})
+    let width=(v.width()-346.0).max(200.0)
+    let image_width=width.min((v.height()-148.0).max(160.0)*4.0/3.0)
+    let f=s.mesh_fault
+    let j=s.slice_job
+    let n=r.examples.len()
+    v.col("root",ui.Box{style:bg,h:.Fill}) {mut v =>
+        v.key(.Escape,ui.Mods{},.Command("cancel",""))
+        v.row("navigation",ui.Box{style:bar,h:.Fixed{pt:38.0},pad:ui.Insets.xy(8.0,0.0),align:.Center}) {mut v =>
+            v.spacer("window-buttons",.Fixed{pt:82.0},.Hug)
+            v.text("heading","Mesh issues    /    ${ellipsis(j.value,52)}",ink)
+            v.spacer("nav-space",.Fill,.Hug)
+            studio_nav_item(mut v,"cancel","Back to plate",true,true)
+        }
+        v.row("work",ui.Box{h:.Fill}) {mut v =>
+            v.scroll("report",ui.Box{style:white,w:.Fixed{pt:346.0},h:.Fill,pad:ui.Insets.all(14.0),gap:9.0}) {mut v =>
+                heading(mut v,"file","IMPORT STOPPED   /   FILE ${j.file_index} OF ${j.file_count}")
+                caption(mut v,"summary",r.summary,13.0,0xb02226)
+                let split=history_line_end(r.advice,0)
+                caption(mut v,"tip",r.advice[..split],12.5)
+                if split<r.advice.len() {caption(mut v,"tip-end",r.advice[split..],12.5)}
+                if f.index<n {
+                    sidebar_heading(mut v,"example","Example   ${f.index+1} / $n")
+                    mesh_example(r.examples[f.index],mut v)
+                    if n>1 {
+                        v.row("step",ui.Box{gap:8.0}) {mut v =>
+                            action_button(mut v,"mesh-prev","Previous")
+                            action_button(mut v,"mesh-next","Next")
+                        }
+                    }
+                }
+                sidebar_heading(mut v,"faces","Retained triangles    ${r.triangles}")
+                if r.checked {
+                    caption(mut v,"shells","Connected surfaces    ${r.components}",13.0)
+                    caption(mut v,"open","Open edges    ${r.open_edges}",13.0)
+                    caption(mut v,"winding","Winding conflicts    ${r.winding_edges}",13.0)
+                    caption(mut v,"crowded","Edges with 3+ faces    ${r.crowded_edges}",13.0)
+                    caption(mut v,"split","Split vertices    ${r.split_vertices}",13.0)
+                    caption(mut v,"flat","Zero area    ${r.zero_area}",13.0)
+                    caption(mut v,"precision","Local topology only   ·   0.001 mm",12.0,0x506760)
+                }
+                caption(mut v,"skipped","Omitted triangles    ${r.skipped}",13.0)
+            }
+            v.col("stage",ui.Box{w:.Fixed{pt:width},h:.Fill,align:.Center}) {mut v =>
+                if n>0 {
+                    v.row("views",ui.Box{style:white,w:.Fill,h:.Fixed{pt:40.0},gap:6.0,align:.Center,justify:.Center}) {mut v =>
+                        action_button(mut v,"mesh-iso","Isometric",f.view=="iso")
+                        action_button(mut v,"mesh-top","Top",f.view=="top")
+                        action_button(mut v,"mesh-front","Front",f.view=="front")
+                        action_button(mut v,"mesh-right","Right",f.view=="right")
+                    }
+                    v.col("viewport",ui.Box{w:.Fill,h:.Fill,align:.Center,justify:.Center}) {mut v =>
+                        v.image("model",ui.Size{w:image_width,h:image_width*0.75},s.image)
+                    }
+                    caption(mut v,"legend",if f.sample.len()<r.triangles {"Sampled model   ·   Example shown through surfaces"} else {"Example shown through surfaces"},12.0,0x465953)
+                } else {caption(mut v,"none","No example triangles available",14.0)}
+            }
+        }
+        v.row("footer",ui.Box{style:white,h:.Fixed{pt:34.0},gap:10.0,pad:ui.Insets.xy(16.0,0.0),align:.Center}) {mut v =>
+            caption(mut v,"status","Plate and source unchanged   ·   Esc to return",12.0)
+            v.spacer("gap",.Fill,.Hug)
+            caption(mut v,"state",if s.connected {"● AI enabled"} else {"● AI paused"},12.0,0x00783d)
+            action_button(mut v,"pause",if s.connected {"Pause"} else {"Resume"})
+        }
+    }
+}

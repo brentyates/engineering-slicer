@@ -1,0 +1,133 @@
+namespace engineering_slicer
+
+test "mesh diagnosis distinguishes edge direction, duplicate facets and pinched shells" {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let m=topology_pair(V{x:4.0,y:0.0,z:0.0},1.0)
+    let pinch=inspect_mesh(m,signal)?
+    assert pinch.checked && !pinch.topology_ok && pinch.components==2 && pinch.vertices==7
+    assert pinch.split_vertices==1 && pinch.examples.len()==1 && pinch.examples[0].kind=="split-vertex"
+    assert pinch.open_edges+pinch.crowded_edges+pinch.winding_edges==0
+    m.faces=trial_tetrahedron()
+    let good=inspect_mesh(m,signal)?
+    assert good.checked && good.topology_ok && good.components==1 && good.vertices==4 && good.examples.is_empty()
+    let a=m.faces[0]
+    m.faces[0]=Tri{a:a.b,b:a.a,c:a.c}
+    let flipped=inspect_mesh(m,signal)?
+    assert flipped.winding_edges==3 && flipped.crowded_edges==0 && flipped.examples.len()==3
+    assert flipped.examples[0].face==1 && flipped.examples[0].other_face>1
+    m.faces[0]=a
+    m.faces.push(a)
+    let duplicate=inspect_mesh(m,signal)?
+    assert duplicate.crowded_edges==3 && duplicate.winding_edges==0 && duplicate.examples[0].incidence==3
+    m.faces=Vec.filled<Tri>(500001,a)
+    let large=inspect_mesh(m,signal)?
+    assert !large.checked && !large.topology_ok && large.examples.is_empty()
+}
+
+test "mesh diagnosis reports binary STL omissions and consistent source examples" {
+    provide {std.sys.Host} {
+        let data=header()
+        for t in trial_tetrahedron() {write_face(mut data,t)}
+        let o=origin3()
+        write_face(mut data,Tri{a:o,b:o,c:o})
+        data.put_u32_le(80,5)
+        let m=read_mesh(data)?
+        let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+        defer close_slice_progress(move signal)
+        let r=inspect_mesh(m,signal)?
+        assert r.triangles==4 && r.skipped==1 && r.zero_area==1 && !r.topology_ok
+        let obj=std.path.resolve("validation/everyday218/open-pyramid.obj")?
+        let report=mesh_check_command(arguments(["mesh-check",obj.clone()])?,"")?
+        assert report.open_edges==3 && report.examples.len()==3 && report.examples[0].face==1
+        assert report.source_sha256==hex_digest(std.crypto.sha256(std.sys.Fs.read(obj)?))
+    }
+}
+
+test "mesh diagnosis preserves checked output on a failed second file" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let prior=live_summary(s)
+        let path=std.path.resolve("validation/everyday218/open-pyramid.obj")?
+        assert queue_import(mut s,[std.path.resolve("examples/step.obj")?,path.clone()],"add-many",false)
+        assert !finish_test_trial(mut s) && s.slice_job.phase=="failed"
+        let .Some(report)=s.slice_job.mesh_check else {assert false;return}
+        assert report.open_edges==3 && s.slice_job.file_index==2 && s.slice_job.value=="open-pyramid.obj"
+        let after=live_summary(s)
+        assert after.checked_export_available && after.program_sha256==prior.program_sha256
+        assert after.target==prior.target && after.input_sha256==prior.input_sha256 && after.undo==prior.undo
+        assert !s.dirty && s.d.board.assets.len()==1 && s.d.board.items.len()==2
+        let json=inspect_live(s,1)
+        assert json.contains(report.source_sha256) && !json.contains(path)
+    }
+}
+
+test "mesh diagnosis discards cancelled and superseded reports and clears on retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live} {
+        for phase in ["cancelled","superseded","failed"] {
+            let s=proposal_test_plate()?
+            let path=std.path.resolve("validation/everyday218/open-pyramid.obj")?
+            assert queue_import(mut s,[path.clone()],"preview-replace",false)
+            let pending=poll_slice(mut s,.None)
+            if phase=="cancelled" {assert cancel_slice(mut s,false)}
+            if phase=="superseded" {s.d.active=1-s.d.active}
+            drain_test_import(mut s,move pending)
+            assert s.slice_job.phase==phase && mesh_review_available(s)==(phase=="failed")
+            assert s.slice_job.mesh_check.is_some()==(phase=="failed") && !s.replacement.pending
+            assert queue_import(mut s,[std.path.resolve("examples/step.obj")?],"add",false)
+            assert s.mesh_fault.sample.is_empty() && s.slice_job.mesh_check.is_none() && finish_test_trial(mut s)
+        }
+    }
+}
+
+test "mesh diagnosis headless footer, highlights, navigation, pause and escape leave the plate intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory,ui.WindowHost} {
+        for width in [1060.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let before=input_identity(s.d)
+            let path=std.path.resolve("validation/everyday218/open-pyramid.obj")?
+            assert queue_import(mut s,[path.clone()],"open",false)
+            assert !finish_test_trial(mut s) && mesh_review_available(s)
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1074,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let root=ui.Id.root().child("root").child("work")
+            for op in ["mesh-issues","mesh-next","mesh-prev","mesh-front","mesh-top","mesh-right","mesh-iso","pause","cancel"] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                if op=="cancel" {scene.input(mut s,.Key{key:.Escape})}
+                else {
+                    let parent=if op=="mesh-issues" {ui.Id.root().child("workspace").child("root").child("footer")}
+                        else if op=="mesh-next" || op=="mesh-prev" {root.child("report").child("step")}
+                        else if op=="pause" {ui.Id.root().child("root").child("footer")}
+                        else {root.child("stage").child("views")}
+                    let .Some(b)=scene.rect_of(parent.child("-$op-")) else {assert false;return}
+                    assert b.x>=0.0 && b.x+b.w<=width && b.y>=0.0 && b.y+b.h<=720.0
+                    scene.input(mut s,.Down{x:b.x+5.0,y:b.y+5.0})
+                    scene.input(mut s,.Up{x:b.x+5.0,y:b.y+5.0})
+                }
+                assert s.events.len()==1 && s.events[0].action==op
+                let click=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,click)
+                if op=="mesh-issues" {
+                    assert s.confirm=="mesh-check" && s.mesh_fault.sample.len()==5
+                    assert live_refusal(s,LiveAction{action:"undo"}).contains("reviewing the mesh")
+                    assert live_refusal(s,LiveAction{action:"status"}).is_empty()
+                    let image=desktop_frame(s,false)
+                    let red=0u64
+                    for pixel in image.pixels {if pixel==0xc92035 {red+=1}}
+                    assert red>80
+                }
+                if op=="mesh-next" {assert s.mesh_fault.index==1}
+                if op=="mesh-prev" {assert s.mesh_fault.index==0}
+                if op=="mesh-right" {assert s.mesh_fault.view=="right"}
+            }
+            assert s.confirm.is_empty() && !s.connected && input_identity(s.d)==before && !s.dirty && s.d.undo.is_empty()
+        }
+    }
+}

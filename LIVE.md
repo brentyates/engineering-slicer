@@ -113,6 +113,12 @@ revision=$(printf '%s' "$state" | jq -er .revision)
 
 For a restart check, copy the target at revision 1, close the clean window, then reopen the same file. An edit with the old target and revision 1 must fail. Read status and confirm the new session is still clean at revision 1. Repeat after opening the same file in that window, using its new revision with the prior target. Confirm both attempts leave the timeline unchanged.
 
+## Inspect mesh topology
+
+In offline MCP, call `mesh_check` with `{"model":"part.obj"}` under the configured root. It returns the same [read-only report](README.md#inspect-a-rejected-mesh) as `mesh-check MODEL`. An issue is a result. If `checked` is false, the detailed scan did not run. Check `source_sha256` before referring to retained face numbers. Each example carries the triangle's three source coordinates. The edge runs from `a` to `b`, or `a` identifies a split vertex. A nonzero `other_face` identifies one related triangle.
+
+When an ordinary STL or OBJ import fails topology validation, read `slice_job.mesh_check` on the matching failed job. Use `file_index` and `value` for the one-based file position and basename. Cancelled and superseded results are discarded. A subsequent job replaces the report. While the user reviews **Mesh issues**, wait before editing and inspect the target and revision again on return. Pause still stops live access.
+
 ## Follow an import
 
 Use the local live CLI to choose files. `open`, `add`, `add-many`, `plate-add-many`, `preview-replace`, `preview-replace-source`, `replace` and `replace-source` wait in the client while the window works. Append `-start` to return the queued job immediately. With either form, send the current revision and target. Only the user can confirm replacing unsaved work. An AI open on a dirty plate is refused.

@@ -1,0 +1,179 @@
+namespace engineering_slicer
+
+// These are source-space positions, before placement or unit conversion.
+// A face index addresses the retained triangulation, never an OBJ line.
+@derive(std.Json)
+struct MeshWitness {
+    kind:str,face:u64,other_face:u64,incidence:u64,a:V,b:V,c:V
+}
+
+@derive(std.Json)
+struct MeshCheck {
+    source_sha256:str="",triangles:u64=0,skipped:u64=0,fine:u64=0
+    checked:bool=false,topology_ok:bool=false,vertices:u64=0,components:u64=0
+    open_edges:u64=0,winding_edges:u64=0,crowded_edges:u64=0,split_vertices:u64=0,zero_area:u64=0
+    examples:Vec<MeshWitness>=[],summary:str="",advice:str=""
+    scope:str="Retained triangles at 1 micron in source coordinates (mm). No intersection, containment, outward orientation or printability check."
+}
+
+// Keep renderer data out of status, project serialization and undo.
+struct MeshFault {
+    report:Option<MeshCheck>=.None,sample:Vec<Tri>=[],lo:V=V{x:0.0,y:0.0,z:0.0},hi:V=V{x:0.0,y:0.0,z:0.0}
+    digest:str="",index:u64=0,view:str="iso",file_index:u64=0
+}
+
+@derive(Copy)
+struct EdgeUse {first:u64,other:u64=0,count:u64=1}
+
+fn join_mesh_set(mut parents:Vec<u64>,a:u64,b:u64) {
+    let x=shell_root(mut parents,a)
+    let y=shell_root(mut parents,b)
+    if x!=y {parents[std.num.max(x,y)]=std.num.min(x,y)}
+}
+
+fn mesh_edge_key(a:u64,b:u64) -> u64 {std.num.min(a,b)*4294967296+std.num.max(a,b)}
+
+fn mesh_witness(mut r:MeshCheck,m:Mesh,kind:str,corner:u64,other:u64,incidence:u64) {
+    let count=0u64
+    for row in r.examples {if row.kind==kind {count+=1}}
+    if count>=3 {return}
+    let next=solid_next_corner(corner)
+    r.examples.push(MeshWitness{kind:kind.clone(),face:corner/3+1,other_face:other,incidence,
+        a:solid_corner(m,corner),b:solid_corner(m,next),c:solid_corner(m,solid_next_corner(next))})
+}
+
+fn summarize_mesh(mut r:MeshCheck) {
+    if r.crowded_edges>0 {
+        r.summary=if r.crowded_edges==1 {"1 edge shared by more than two faces"} else {"${r.crowded_edges} edges shared by more than two faces"}
+        r.advice="Check for duplicate faces or solids sharing an edge."
+    } else if r.open_edges>0 {
+        r.summary=if r.open_edges==1 {"1 open edge"} else {"${r.open_edges} open edges"}
+        r.advice="Close gaps or join matching edges in the source model."
+    } else if r.winding_edges>0 {
+        r.summary=if r.winding_edges==1 {"1 inconsistent edge direction"} else {"${r.winding_edges} inconsistent edge directions"}
+        r.advice="Check the winding of both faces and recalculate normals."
+    } else if r.split_vertices>0 {
+        r.summary=if r.split_vertices==1 {"1 vertex with separate face fans"} else {"${r.split_vertices} vertices with separate face fans"}
+        r.advice="Separate touching shells or join them into one solid."
+    } else if r.zero_area>0 {
+        r.summary=if r.zero_area==1 {"1 zero-area triangle"} else {"${r.zero_area} zero-area triangles"}
+        r.advice="Remove collapsed triangles and check nearby edges."
+    } else if r.skipped>0 {
+        r.summary=if r.skipped==1 {"1 triangle omitted at slicing precision"} else {"${r.skipped} triangles omitted at slicing precision"}
+        r.advice="Inspect details below 0.001 mm before simplifying."
+    } else {
+        r.topology_ok=true
+        r.summary="No local topology issues found"
+        r.advice=if r.components>1 {"Inspect separate surfaces for nesting or overlap."} else {"Check fit and the sliced result separately."}
+    }
+}
+
+fn inspect_mesh(m:Mesh,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> MeshCheck fails {std.Malformed} {
+    check_worker_cancel(signal)?
+    let n=m.faces.len()
+    let r=MeshCheck{triangles:n,skipped:m.skipped,fine:m.fine.len(),zero_area:m.skipped-std.num.min(m.skipped,m.fine.len())}
+    if n>500000 {
+        r.summary="Detailed check limited to 500,000 faces"
+        r.advice="Export a smaller mesh to inspect individual edges."
+        return move r
+    }
+    let ids=Map.with_capacity<Key,u64>(n/2+8)
+    let edges=Map.with_capacity<u64,EdgeUse>(2*n)
+    let corners=Vec.with_capacity<u64>(n*3)
+    let parents=Vec.with_capacity<u64>(n)
+    let fans=Vec.with_capacity<u64>(n*3)
+    for i in 0..n {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        parents.push(i)
+        let t=m.faces[i]
+        if length(cross(sub(t.b,t.a),sub(t.c,t.a)))==0.0 {
+            r.zero_area+=1
+            mesh_witness(mut r,m,"zero-area",3*i,0,0)
+        }
+        for k in i*3..i*3+3 {
+            let key=section_key(solid_corner(m,k))
+            let id=ids.lookup(key) ?? k
+            if id==k {ids.insert(key,k)}
+            corners.push(id)
+            fans.push(k)
+        }
+        for k in i*3..i*3+3 {
+            let next=solid_next_corner(k)
+            let key=mesh_edge_key(corners[k],corners[next])
+            let entry=edges.lookup(key) ?? EdgeUse{first:k}
+            if entry.first!=k {
+                let first=entry.first
+                let reverse=corners[first]!=corners[k]
+                let mate=solid_next_corner(first)
+                join_mesh_set(mut parents,first/3,i)
+                join_mesh_set(mut fans,k,if reverse {mate} else {first})
+                join_mesh_set(mut fans,next,if reverse {first} else {mate})
+                entry.count+=1
+                if entry.count==2 {entry.other=k}
+            }
+            edges.insert(key,entry)
+        }
+    }
+    r.vertices=ids.len()
+    let split=Set.new<u64>()
+    // A deterministic second pass avoids depending on map iteration order.
+    for i in 0..n {
+        if i%1024==0 {check_worker_cancel(signal)?}
+        if parents[i]==i {r.components+=1}
+        for k in i*3..i*3+3 {
+            let v=corners[k]
+            if shell_root(mut fans,k)!=shell_root(mut fans,v) && split.insert(v) {
+                r.split_vertices+=1
+                mesh_witness(mut r,m,"split-vertex",k,v/3+1,0)
+            }
+            let key=mesh_edge_key(v,corners[solid_next_corner(k)])
+            let .Some(edge)=edges.lookup(key) else {fail std.Malformed{at:k}}
+            if edge.first!=k {continue}
+            if edge.count==1 {
+                r.open_edges+=1
+                mesh_witness(mut r,m,"open",k,0,1)
+            } else if edge.count>2 {
+                r.crowded_edges+=1
+                mesh_witness(mut r,m,"non-manifold",k,edge.other/3+1,edge.count)
+            } else if v==corners[edge.other] {
+                r.winding_edges+=1
+                mesh_witness(mut r,m,"winding",k,edge.other/3+1,2)
+            }
+        }
+    }
+    r.checked=true
+    summarize_mesh(mut r)
+    move r
+}
+
+fn mesh_check_command(o:Options,root:str) -> MeshCheck needs {std.sys.Stdio,std.sys.Fs} fails {std.Malformed,std.sys.IoError,zip.Error} {
+    for key in o.data.keys_view() {if key!="model" {reject_input("Mesh check takes only a model.")?}}
+    let path=scoped(root,opt(o,"model",""))?
+    let lower=std.text.lower(path)
+    if !lower.ends_with(".stl") && !lower.ends_with(".obj") {reject_input("Choose an STL or OBJ mesh.")?}
+    let raw=std.sys.Fs.read(path)?
+    let m=decode_model(lower,raw)?
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let r=inspect_mesh(m,signal)?
+    r.source_sha256=hex_digest(std.crypto.sha256(raw))
+    move r
+}
+
+fn validate_for_import(mesh:Mesh,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut fault:MeshFault) needs {std.sys.Stdio} fails {std.Malformed} {
+    validate_control(mesh,signal) catch {std.Malformed{at}=>{
+        if !fault.digest.is_empty() && at!=SLICE_CANCELLED_AT {
+            let r=inspect_mesh(mesh,signal)?
+            r.source_sha256=fault.digest.clone()
+            fault.lo=mesh.lo
+            fault.hi=mesh.hi
+            if !r.examples.is_empty() {
+                let stride=(mesh.faces.len()+4095)/4096
+                let i=0u64
+                while i<mesh.faces.len() {fault.sample.push(mesh.faces[i]);i+=stride}
+            }
+            fault.report=.Some(move r)
+        }
+        fail std.Malformed{at}
+    }}
+}

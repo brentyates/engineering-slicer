@@ -54,6 +54,7 @@ fn queue_import(mut s:Workbench,paths:Vec<str>,op:str,ai:bool) -> bool needs {st
     if !member {s.plates.adding=op=="plate-add"}
     cache_input(mut s.d)
     s.slice_started=std.sys.Clock.now()
+    s.mesh_fault=MeshFault{}
     s.import_source=ImportSource{paths:paths.clone(),part:s.d.active,base:s.d.board.assets.len(),member:s.member}
     s.slice_job=SliceJob{id:s.slice_job.id+1,kind:op.clone(),value:leaf_name(paths[0]),phase:"queued",stage:"Preparing",
         target:live_target(s),input_sha256:s.d.input_sha256.clone(),content_revision:s.d.mark.number,ai,file_index:1,file_count:paths.len()}
@@ -115,7 +116,7 @@ fn import_step(progress:std.sync.Shared<std.sync.Atomic<u64>>,cancel:std.tasks.C
     if cancel.is_cancelled() {fail std.Malformed{at:SLICE_CANCELLED_AT}}
 }
 
-fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
+fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>,mut fault:MeshFault) -> str needs {std.sys.Fs,std.sys.Stdio} fails {std.Malformed,std.sys.IoError,std.json.Bad,zip.Error} {
     let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
     defer close_slice_progress(move signal)
     if op=="relink" {
@@ -150,6 +151,8 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
         let bytes=std.sys.Fs.read(path)?
         import_step(progress,cancel,i*4+2)?
         let disk=disk_source(path,bytes)
+        fault.digest=disk.sha256.clone()
+        fault.file_index=i+1
         if reload_op(op) {
             if !reload_path_matches(d,source.paths) {fail std.Malformed{at:i}}
             if disk.sha256==d.board.assets[d.board.items[d.active].source].disk.sha256 {
@@ -160,10 +163,10 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
         }
         if opening_file(op) {
             if std.text.lower(name).ends_with(".3mf") {digest=hex_digest(std.crypto.sha256(bytes))}
-            load_document_control(mut d,Upload{name:move name,bytes:move bytes},false,false,op=="experiment",signal)?
+            load_document_observed(mut d,Upload{name:move name,bytes:move bytes},false,false,op=="experiment",signal,mut fault)?
         } else if replacing_mesh(op) {
             let old=d.plan.parts[d.active].clone()
-            replace_model_control(mut d,Upload{name:move name,bytes:move bytes},op.ends_with("-source"),signal)?
+            replace_model_observed(mut d,Upload{name:move name,bytes:move bytes},op.ends_with("-source"),signal,mut fault)?
             if review_mesh(op) {
                 import_step(progress,cancel,3)?
                 let (diff,removed,added)=compare_replacement_part(old,d,signal)?
@@ -171,7 +174,7 @@ fn read_import(mut d:Desk,source:ImportSource,op:str,cancel:std.tasks.CancelSour
                 d.replacement_faces=ReplacementFaces{diff,rims:move rims,removed:move removed,added:move added}
             }
         } else {
-            stage_model_control(mut d,mut state,Upload{name:move name,bytes:move bytes},signal)?
+            stage_model_observed(mut d,mut state,Upload{name:move name,bytes:move bytes},signal,mut fault)?
         }
         if !disk.path.is_empty() {d.board.assets[d.board.assets.len()-1].disk=move disk}
     }
@@ -224,7 +227,8 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
         if cancel.is_cancelled() {return WorkerReply{}}
         return WorkerReply{workspace:.Some(move data),digest:move digest}
     }
-    let digest=read_import(mut d,source,kind,cancel,progress) catch {_=>{
+    let fault=MeshFault{}
+    let digest=read_import(mut d,source,kind,cancel,progress,mut fault) catch {_=>{
         let n=progress.with(|p| p.load(.Acquire))
         let i=if n>0 && n<=source.paths.len()*4 {(n-1)/4} else {0u64}
         if studio_whole(kind) {
@@ -233,6 +237,10 @@ fn run_import_worker(move req:SliceRequest) -> WorkerReply needs {std.sys.Fs,std
             return WorkerReply{result:.Some(move d),problem:hint.clone()}
         }
         let file=ellipsis(leaf_name(source.paths[i]),28)
+        if fault.report is .Some(r) {
+            let problem="$file · ${r.summary}. Previous plate kept."
+            return WorkerReply{problem:move problem,fault:move fault}
+        }
         if kind=="relink" {
             let hint=if n==3 {"Geometry differs. Use Review mesh… to compare changes."} else {"Cannot read $file. Choose an original STL or OBJ."}
             return WorkerReply{problem:hint.clone()}

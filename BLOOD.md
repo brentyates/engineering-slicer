@@ -1498,3 +1498,28 @@ This measures checking a saved project, including slicing and verification. It e
 Run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` with local kits and the optional proposal assembly. All 1,758 passed in 103.38 s. The five path-bin checks took 4.71 s with the filter `-k 'path bins'`. Two comparison-runner tests, 25 offline validator tests and 31 kit checks passed. All 78 headless cases passed in development (65.79 s) and with the ad hoc signed release (65.28 s). CLI alone passed 51 with 27 skips. Missing profiles made all 78 unavailable. A broken rail produced five failures without archives, 46 passes and 27 skips. All fields except elapsed time matched across 42 prior project checks covering 153 objects, 156 patches and 2,098,530 deposits with one held project.
 
 The shared [contact scan](bearing.blood) now receives the worker stop signal through X1C readback. Stop during Path contact at 20% drained in 2 ms on the eight rails in release mode and 6 ms on the local assembly in development mode. The retries retained the warning and hold respectively. Times start at command handling and exclude display latency. Cancellation is cooperative at layer boundaries. A single expensive layer can still delay it.
+
+## Build 327 · Locate open edges before slicing
+
+The [diagnostic](mesh_diagnosis.blood) runs on demand or after a failed validation in the import worker. An edge table records incidence and two oriented uses. Disjoint sets collect edge-connected surfaces and face fans at each vertex. A second traversal emits examples in retained triangle order. The import worker passes at most 4,096 background triangles to the [review panel](mesh_review.blood). The report contains up to three examples per issue type. The job and target checks discard stale results before the panel can open. Accepted imports take the ordinary validation path.
+
+Reproduce the mesh measurement with release executables from the source root.
+
+```sh
+build/everyday-acceptance --history-obj > build/history-housing.obj
+awk '/^f / && !removed {removed=1; next} {print}' build/history-housing.obj > build/gap.obj
+for mesh in build/history-housing.obj build/gap.obj
+do
+  for run in 1 2 3 4 5 6 7
+  do
+    /usr/bin/time -p build/engineering-slicer mesh-check "$mesh" > "$mesh.$run.json"
+    cmp "$mesh.1.json" "$mesh.$run.json"
+  done
+done
+```
+
+On this Mac the housing had 81,620 triangles and 40,810 vertices in one connected surface. Removing the first triangle left three open edges. The seven reports per input were byte identical. Fresh processes took 0.03 s on the intact part and 0.03–0.04 s with the gap, including launch, parsing and hashing at 0.01 s timer resolution. The scan uses memory proportional to retained faces and declines detail above 500,000. These measurements exclude drawing, geometric crossings and repair.
+
+With local fixtures, `BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360` passed 1,763 tests in 124.49 s under concurrent load. Use `-k 'mesh diagnosis'` for five focused cases, including clicks at 1,060 and 1,440 points in memory. The development executable and ad hoc signed app each passed all 79 [headless cases](validation/everyday218/README.md). All 25 offline validator tests and 31 kit checks passed. The CLI run passed 52 and skipped 27. With missing profiles 79 were unavailable. A damaged rail fixture produced five expected failures without archive hashes.
+
+All 42 saved project checks matched Build 326 after dropping elapsed time, including 2,098,530 deposits and one existing hold. With nine benchmark repeats in each leg of a 326, 327, 327, 326 sequence, median mixed plate time changed from 32.05 to 32.01 ms and paired plate time from 140.69 to 141.26 ms. All 72 program and archive comparisons matched. No physical window or printer test ran.

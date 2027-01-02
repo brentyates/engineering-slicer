@@ -10,10 +10,11 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v88`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty fixture cases. With `--headless`, twenty-seven additional cases run for a total of 78.
+The runner reports one JSON record with corpus version `everyday218/v89`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus fifty-one fixture cases. With `--headless`, twenty-seven additional cases run for a total of 79.
 
 | Case | Pass condition |
 |---|---|
+| [Mesh diagnosis](diagnose.blood) | CLI and MCP agree on the [open pyramid](open-pyramid.obj) and closed Step. Preserve source bytes and identify the first open edge. The [live import case](imports.blood) also checks the failed report against a checked coupon. |
 | [Eight linked rails](path_contact.blood) | Preserve the wall warning, witness location and lengths across the CLI, MCP and archive checks. |
 | [Resize linked posts independently](group_dimensions.blood) | Change width and height while preserving depth, links, overrides and bridge. Check the 60 differing object labels against the independent control. |
 | [Select a reference plate](reference_plates.blood) | Compare two different programs, match the selected program and wall planes, and preserve a whole-archive mismatch. |
@@ -1058,7 +1059,7 @@ One cycle starts a fresh process for baseline, candidate, candidate and baseline
 
 ### Interrupt a slice and inspect recovery
 
-The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 78 cases. From the source root with local X1C profiles configured, build the current executable first.
+The [process interruption check](../../recovery_interruption_checks.blood) runs separately from the 79 cases. From the source root with local X1C profiles configured, build the current executable first.
 
 ```sh
 blood build --release --frozen -o build/engineering-slicer
@@ -1089,4 +1090,4 @@ Other checks use a private home and memory-backed UI to revisit the deferred cop
 
 ### Check failure reporting
 
-Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 78 unavailable cases. For a separate negative test, copy the examples directory into an empty scratch directory. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, five failed cases, 46 passing cases and 27 skipped live cases. None of the five failures should carry an archive digest.
+Use an empty absolute directory for `ENGINEERING_SLICER_X1C_PROFILES` on a single `--headless` invocation. Expect exit 2 and 79 unavailable cases. For a separate negative test, copy the examples directory and `validation/everyday218/open-pyramid.obj` into an empty scratch directory, keeping the same relative paths. Replace only the scratch copy of `bolt-rail.obj` with one vertex and a face referring to three vertices. Run the CLI-only runner from that scratch directory with absolute paths to both executables and the usual templates. Expect exit 1, five failed cases, 47 passing cases and 27 skipped live cases. None of the five failures should carry an archive digest.

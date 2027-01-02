@@ -254,6 +254,21 @@ The app compares the ordered triangles in the original model coordinates. If the
 
 If CAD has already changed the shape or reordered the triangles, use **Review mesh…** to compare the revision. A failed or canceled relink keeps the previous link.
 
+## Inspect a rejected mesh
+
+If an STL or OBJ fails topology validation during Open, Add, or Replace, choose **Mesh issues** in the footer. For a batch, check the filename and position in the list. Use **Next** and **Previous** to step through examples. The orange triangle and red edge or vertex show through the model. Switch between Isometric, Top, Front and Right to locate the issue. The surrounding model may be sampled. Press Escape or **Back to plate** to return. Edit the original in CAD and retry the import. The failed import leaves the plate, checked preview and undo history intact.
+
+To inspect a file independently, run either command from the source root.
+
+```sh
+build/engineering-slicer mesh-check validation/everyday218/open-pyramid.obj
+build/engineering-slicer mesh-check examples/step.obj
+```
+
+The pyramid has one missing side with three open edges. Step has one connected surface with no local issues. A successful command returns JSON even when it finds defects. Read `checked` first, then `topology_ok`. The check groups coordinates at 0.001 mm and counts surfaces connected by edges. It reports edges with one face, two faces running in the same direction or more than two faces. It also looks for separate groups of faces meeting at a single vertex. `skipped` includes both collapsed triangles and tiny triangles retained separately as `fine`.
+
+The [report](mesh_diagnosis.blood) includes up to three examples per category. Triangle numbers start at one in the retained triangulation. Coordinates refer to the original file in mm, before placement. The detail limit is 500,000 retained triangles. Files that fail parsing before validation can still give a generic error. This check does not detect all intersections, nesting or inward-facing shells, repair geometry, or establish printability.
+
 ## Review a replacement mesh
 
 In **Prepare → Process → Objects**, select one part. Choose **Review mesh…** for that instance or **Review all…** for every linked copy on this plate. Pick the revised STL or OBJ. **Replace mesh…** and **All copies…** still apply directly.
