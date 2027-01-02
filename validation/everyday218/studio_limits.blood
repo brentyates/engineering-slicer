@@ -1,0 +1,54 @@
+namespace everyday_acceptance
+
+fn studio_limits_case(app:str,dir:str,mut outcome:Case) needs {std.sys.Process,std.sys.Fs} fails {std.sys.IoError,zip.Error} {
+    outcome.reason="Could not prepare the linked Studio plate."
+    let source=zip.Archive.from_bytes(studio_fixture()?)?
+    let fixture=zip.Archive.new()
+    for part in ["[Content_Types].xml","_rels/.rels","3D/3dmodel.model","Metadata/model_settings.config"] {
+        fixture.put(part,source.bytes(part,zip.Options.default())?,.Deflated)?
+    }
+    fixture.put("Metadata/project_settings.config",r#"{"default_acceleration":["3000","3000"],"initial_layer_acceleration":"350","outer_wall_acceleration":["1300"],"travel_acceleration":["1800","2400"],"inner_wall_acceleration":"0","sparse_infill_acceleration":"100%","top_surface_acceleration":"7000","machine_start_gcode":"excluded_marker"}"#,.Deflated)?
+    let path=std.path.join(dir,"import-limits.3mf")
+    let project=std.path.join(dir,"adopted.3mf")
+    let remote=std.path.join(dir,"adopted-mcp.3mf")
+    let archive=std.path.join(dir,"adopted.gcode.3mf")
+    std.sys.Fs.write_atomic(path,fixture.to_bytes())?
+    let listing=run(app,["studio-parts",path.clone()])?
+    let digest=text(listing.value,"source_sha256")
+    let settings=field(field(listing.value,"settings"),"process")
+    outcome.reason="Studio limits were guessed from ambiguous values or unrelated fields."
+    if !ready(listing) || digest.len()!=64 || settings.len()!=7 || field(listing.value,"process_changes").len()!=3 ||
+        listing.value.encode().contains("excluded_marker") {return}
+    let rejected=0u64
+    for i in 0..settings.len() {
+        let row=settings.at(i) ?? .Null
+        if !text(row,"problem").is_empty() {
+            if !text(row,"value").is_empty() {return}
+            rejected+=1
+        }
+    }
+    if rejected!=4 {return}
+    let args:Vec<str>=["studio-parts",path.clone(),"--source-plate","2","--whole-plate","true","--source-sha256",digest.clone(),
+        "-o",project.clone(),"--studio-settings"]
+    let request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"studio_parts","arguments":{"model":"import-limits.3mf","source_plate":2,"whole_plate":true,"source_sha256":HASH,"studio_settings":"KEYS","output":"adopted-mcp.3mf"}}}"#.replace("HASH",std.json.encode(digest))
+    outcome.reason="An ambiguous travel selection wrote a partial plate."
+    let unsafe_keys="normal-acceleration,travel-acceleration"
+    let bad=args.clone()
+    bad.push(unsafe_keys.clone())
+    let refused=run(app,move bad)?
+    if refused.code==0 || refused.code>=254 || !plate_tool(app,dir,request.replace("KEYS",unsafe_keys),true)?.is_object() ||
+        std.sys.Fs.exists(project)? || std.sys.Fs.exists(remote)? {return}
+    outcome.reason="Selecting Normal and Outer wall did not match the MCP conversion."
+    let keys="normal-acceleration,outer-acceleration"
+    args.push(keys.clone())
+    let result=run(app,move args)?
+    let converted=plate_tool(app,dir,request.replace("KEYS",keys))?
+    if !ready(result) || !yes(result.value,"saved") || field(result.value,"applied_changes").len()!=2 ||
+        converted.encode()!=result.value.encode() || std.sys.Fs.read(project)?!=std.sys.Fs.read(remote)? {return}
+    outcome.reason="The converted model changed a skipped limit or missed a selected limit."
+    let check=run(app,["check-project",project.clone(),"--plate","supertack"])?
+    let a=field(check.value,"acceleration")
+    if !ready(check) || !exact(check.value) || count(a,"normal")!=3000 || count(a,"outer")!=1300 ||
+        count(a,"first")!=500 || count(a,"travel")!=10000 || count(a,"missing")!=0 {return}
+    checked(app,project,archive,mut outcome)?
+}

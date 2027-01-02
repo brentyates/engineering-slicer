@@ -1726,3 +1726,25 @@ For the same mixed plate and paired parts used in the preceding runs, invoke `be
 | Pair | 143.11 | 143.34 | 143.96 | 143.75 |
 
 The median differences on these stock projects were under 0.3 ms. This does not establish throughput for customized acceleration on large assemblies. All tests ran offline without opening a desktop window or sending a printer job.
+
+## Build 339 · Reusable acceleration limits
+
+The [portable rail](README.md#reuse-acceleration-limits) reproduces the manual Build 338 project byte for byte. The CLI file, inline MCP preset and manual overrides produce the same program as nine live edits submitted together. Undo restores the original program. Case 92 adopts two of three available global settings on a Studio-style linked plate. It skips a zero, a percentage, unequal tool values and an excessive top setting. Including one invalid field rejects the whole selection before writing. Use the [headless runner](validation/everyday218/README.md) to repeat both cases.
+
+The preset uses the existing review and apply projection. A missing acceleration group leaves the plate alone. An explicit group can restore individual defaults after deselection. The typed JSON decoder handles values and the original cursor checks for duplicate, missing or unexpected keys. Legacy versions omit the added null group on output. A mixed shelf returns to the original version 8 bytes after removing its version 9 slot. A compiler diagnostic caught a borrowed check report spanning a later plate edit in a test. An owned snapshot preserves the before state across the edit.
+
+On one local Studio X1C project the reader found six acceleration keys. Four matched the current defaults and two were skipped. Selecting the four yielded the same two-plate workspace bytes as geometry alone. The second plate kept its narrow-tip hold at layer 97. In separate scratch exports, Detect thin tips reached layer 98 and passed project replay with both stock and reduced limits. Both programs had 47,581 deposits, 4.094 g estimated and matching command speed reports. Estimated time increased from 1,787.25 to 2,294.29 seconds. The outer-wall peak changed from 10,000 to 1,200 mm/s². No personal source files, archives or printer commands are included.
+
+The stock emitter can leave a previous M204 active for a move labeled Outer wall. That can exceed the nominal 5,000 default. Preserving reference bytes and warning from actual replay avoids silently changing old programs. Reproduce on the public wedge with `estimate examples/tapered-tip.obj --orientation z --plate supertack --thin-tips true --limit-flow true --limit-wipes true`. The focused test checks the 10,000 peak, warning in the headless Preview and the lower peak after applying the rail preset. Physical acceleration, finish quality and printer time remain unmeasured.
+
+With four workers, all 1,817 native tests passed uncached, including the six focused acceleration preset checks. Both the development and ad hoc signed executables passed all 92 headless workflows in everyday218/v101. Program and archive hash fields matched Build 338 on all 91 prior cases. The offline validator passed 25 tests and 31 kit checks. The CLI ran 58 cases and skipped 34. With missing profiles all 92 were unavailable. A damaged rail failed seven CLI checks without recording an archive hash. Across 42 local projects, all previous report fields except elapsed time matched, covering 2,098,530 deposits and one existing hold. Six reports gained an outer-wall warning in the new acceleration_note field.
+
+Repeat the preceding mixed and paired package benchmarks in 338, 339, 339, 338 order. For the rail use `benchmark` with the [manual options](README.md#set-acceleration-limits) and the [preset](README.md#reuse-acceleration-limits), replacing `-o` and its path with `--runs 9`. Run manual, preset, preset, manual. The table gives medians and nearest-rank p95 in ms for 18 in-memory package samples per column. Each batch matched its own warmup for both the archive and program. All four rail batches also shared the same archive and program hashes.
+
+| Plate | Baseline median | New median | Baseline p95 | New p95 |
+|---|---:|---:|---:|---:|
+| Mixed, 338 to 339 | 32.59 | 32.76 | 33.35 | 33.58 |
+| Pair, 338 to 339 | 142.93 | 143.05 | 146.83 | 144.13 |
+| Rail, manual to preset on 339 | 13.63 | 13.69 | 15.29 | 14.03 |
+
+The rail comparison measures packaging after option resolution. It excludes file chooser latency, preset parsing and application startup. All tests were headless and no print was sent.

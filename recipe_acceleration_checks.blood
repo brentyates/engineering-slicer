@@ -1,0 +1,213 @@
+namespace engineering_slicer
+
+test "acceleration presets keep older slot bytes and library ownership independent" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let tmp=std.r#test.TempDir.with_prefix("limits-shelf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir=tmp.path()
+        let path=std.path.join(dir,"process-presets.json")
+        let model="examples/bolt-rail.obj"
+        let d=workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?
+        let shelf=RecipeShelf{}
+        let j=d.job.clone()
+        assert change_recipes(mut shelf,dir,j,1,false)?
+        j.travel_speed=160.0
+        assert change_recipes(mut shelf,dir,j,2,false)?
+        j.overhang_3_4_speed=21.0
+        assert change_recipes(mut shelf,dir,j,3,false)?
+        let prior=std.sys.Fs.read_text(path)?
+        assert prior.contains(r#""version":8"#) && !prior.contains("acceleration")
+        j.outer_acceleration=1765
+        assert change_recipes(mut shelf,dir,j,4,false)?
+        let saved=read_recipes(dir)?
+        assert recipe_version(saved.entries)==9
+        let lib=PresetLibrary{query:"accel"}
+        for i in 0..4u64 {
+            let row=saved.entries[i]
+            assert row.acceleration.is_some()==(i==3)
+            let target=d.job.clone()
+            target.outer_acceleration=1234
+            set_recipe_values(mut target,row)
+            if i==3 {assert std.json.encode(target)==std.json.encode(j)}
+            else {assert target.outer_acceleration==1234}
+            let text=portable_data("Item $i",row)
+            let .Some(parsed)=parse_portable(text) else {assert false;return}
+            assert portable_data(parsed.name,parsed.preset)==text
+            lib.rows.entries.push(move parsed)
+        }
+        let catalog=encode_library(lib.rows.entries)?
+        lib.rows=decode_library(catalog)?
+        let found=library_results(lib)
+        assert found.len()==1 && found[0]==4
+        assert change_recipes(mut shelf,dir,j,4,true)?
+        assert std.sys.Fs.read_text(path)?==prior
+    }
+}
+
+test "acceleration presets review a partial reset with stale revision rejection and one undo" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let model="examples/Post.obj"
+        let s=Workbench{page:6,d:workspace_for(model,arguments(["studio",model.clone(),"--plate","supertack"])?)?}
+        let source=s.d.job.clone()
+        source.normal_acceleration=2100
+        s.d.job.outer_acceleration=1300
+        s.d.job.travel_acceleration=4100
+        s.d.job.travel_speed=140.0
+        let original=std.json.encode(s.d.job)
+        let r=recipe_current(source,1)
+        let rows=recipe_deltas(s.d.job,r)
+        assert rows.len()==3 && rows[0].key=="normal-acceleration" && rows[2].key=="outer-acceleration"
+        assert rows[2].before=="1300 mm/s²" && rows[2].after=="5000 mm/s²"
+        stage_preset(mut s,PortableRecipe{name:"Limits",preset:r.clone()},false)
+        let stale=LiveAction{action:"recipe",value:"reviewed",revision:s.revision}
+        toggle_preset_change(mut s,"normal-acceleration")
+        let .Some(view)=current_preset_review(s) else {assert false;return}
+        assert view.problem.is_empty() && view.keep.len()==1 && view.effective.acceleration.is_some()
+        assert !desktop_action(mut s,stale,true)?
+        assert desktop_action(mut s,LiveAction{action:"recipe",value:"reviewed",revision:s.revision},true)?
+        assert !custom_acceleration(s.d.job) && s.d.job.travel_speed==140.0 && s.d.undo.len()==1
+        assert desktop_action(mut s,LiveAction{action:"undo"},false)? && std.json.encode(s.d.job)==original
+        s.d.job.build_plate="textured-pei"
+        assert !apply_named_recipe(mut s.d,r,"wrong plate")?
+    }
+}
+
+test "acceleration presets validate every owned field and refuse ambiguous inline MCP or CLI values" {
+    provide {std.sys.Host,std.tasks.PoolTasks} {
+        let path="examples/Rail-acceleration.esprocess"
+        let data=std.sys.Fs.read_text(path)?.trim().clone()
+        let .Some(item)=parse_portable(data) else {assert false;return}
+        assert portable_data(item.name,item.preset)==data
+        let schema=std.json.Value.parse(tools_list())?.get("tools")?
+        for i in 0..schema.len() {
+            let tool=schema.at(i)?
+            let p=tool.get("inputSchema")?.get("properties")?.get("process_preset") ?? .Null
+            if !p.is_object() {continue}
+            let raw=tool.get("name")?.as_str()==.Some("slice")
+            let fields=p.get("properties")?.get("recipe")?.get("properties")?
+            let group=fields.get("entries")?.get("items")?.get("properties")?.get("acceleration") ?? .Null
+            if raw {assert !group.is_object() && fields.get("version")?.get("maximum")?.as_u64()==.Some(8)}
+            else {
+                assert fields.get("version")?.get("maximum")?.as_u64()==.Some(9)
+                assert group.get("required")?.len()==9
+                for k in acceleration_fields() {assert group.get("properties")?.get(k)?.is_object()}
+            }
+        }
+        let model="examples/bolt-rail.obj"
+        let req=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plan","arguments":{"model":"examples/bolt-rail.obj","plate":"supertack","process_preset":PRESET}}}"#
+        let root=std.path.resolve(".")?
+        for invalid in [data.replace(r#""version":9"#,r#""version":8"#),
+            data.replace(r#""outer_acceleration":1200"#,r#""outer_acceleration":0"#),
+            data.replace(r#""outer_acceleration":1200"#,r#""outer_acceleration":5001"#),
+            data.replace(r#""travel_acceleration":3200"#,r#""travel_acceleration":3200.5"#),
+            data.replace(r#""first_acceleration":300,"#,""),
+            data.replace(r#""normal_acceleration":"#,r#""machine":1,"normal_acceleration":"#),
+            data.replace(r#""top_acceleration":"#,r#""top_acceleration":950,"top_acceleration":"#)] {
+            assert data!=invalid && parse_portable(invalid).is_none()
+            let reply=std.json.Value.parse(rpc(req.replace("PRESET",invalid),root))?
+            assert reply.get("result")?.get("isError")?.as_bool()==.Some(true)
+        }
+        for key in acceleration_keys() {
+            let conflict:Option<Options>=try arguments(["plan",model.clone(),"--plate","supertack","--process-preset",path.clone(),"--$key","200"])
+            assert conflict.is_none()
+        }
+        let raw:Option<Options>=try arguments(["slice",model.clone(),"--plate","supertack","--process-preset",path.clone()])
+        assert raw.is_none()
+        let older=arguments(["plan",model.clone(),"--plate","supertack","--process-preset","examples/Ramp-overhangs.esprocess","--travel-acceleration","1900"])?
+        assert to_job(older,"plan","balanced")?.travel_acceleration==1900
+    }
+}
+
+test "acceleration presets project only unambiguous Studio globals and leave unrelated settings on the plate" {
+    provide {std.sys.Host} {
+        let raw=studio_inventory_fixture(r#"{"default_acceleration":["3000","3000"],"outer_wall_acceleration":"1400","initial_layer_travel_acceleration":["800"],"initial_layer_acceleration":320,"travel_acceleration":["1200","1300"],"sparse_infill_acceleration":"100%","inner_wall_acceleration":"0","top_surface_acceleration":"2500","travel_short_distance_acceleration":"80","machine_start_gcode":"private_excluded"}"#,"2","normal_part")?
+        let index=studio_index(zip.Archive.from_bytes(raw)?,raw)?
+        let j=studio_geometry_job("sample.3mf")?
+        j.travel_acceleration=4567
+        j.solid_acceleration=1234
+        let row=studio_process_candidate(j,index.settings)
+        assert index.settings.process.len()==8 && recipe_deltas(j,row).len()==4
+        assert !std.json.encode(index.settings).contains("private_excluded")
+        let skipped=0u64
+        for field in index.settings.process {
+            if !field.problem.is_empty() {assert field.value.is_empty();skipped+=1}
+        }
+        assert skipped==4
+        let next=j.clone()
+        set_selected_values(mut next,row,["first-acceleration"])
+        assert next.normal_acceleration==3000 && next.outer_acceleration==1400 && next.first_travel_acceleration==800
+        assert next.first_acceleration==500 && next.inner_acceleration==10000 && next.sparse_acceleration==10000
+        assert next.top_acceleration==2000 && next.travel_acceleration==4567 && next.solid_acceleration==1234
+    }
+}
+
+test "acceleration presets fit both light review panels and a native click keeps one value" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        let item=decode_portable(std.sys.Fs.read_text("examples/Rail-acceleration.esprocess")?)?
+        let model="examples/bolt-rail.obj"
+        for width in [1120.0f32,1440.0f32] {
+            let s=Workbench{page:6,d:workspace_for(model,arguments(["studio",model.clone(),"--orientation","z","--plate","supertack"])?)?}
+            stage_preset(mut s,item,false)
+            let .Some(view)=current_preset_review(s) else {assert false;return}
+            assert view.changes.len()==9 && view.problem.is_empty()
+            let height=if width<1200.0 {720.0f32} else {900.0f32}
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(993,width,height)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let review=workspace_root().child("work").child("preset-review")
+            let toggle=review.child("pick-first-travel-acceleration").child("-preset-toggle-first-travel-acceleration")
+            for id in [toggle,review.child("preset-review-actions").child("-recipe-reviewed")] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                for row in view.changes {
+                    let .Some(line)=scene.rect_of(review.child("pick-${row.key}").child("label-${row.key}")) else {assert false;return}
+                    assert line.x>=0.0 && line.x+line.w<=366.0
+                }
+                let .Some(b)=scene.rect_of(id) else {assert false;return}
+                assert b.x>=0.0 && b.x+b.w<=366.0 && b.y>=0.0 && b.y+b.h<height-24.0
+                scene.input(mut s,.Down{x:b.x+4.0,y:b.y+4.0})
+                scene.input(mut s,.Up{x:b.x+4.0,y:b.y+4.0})
+                assert s.events.len()==1
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+            }
+            assert s.d.job.first_travel_acceleration==6000 && s.d.job.normal_acceleration==3000
+            assert s.d.job.solid_acceleration==1600 && s.d.undo.len()==1 && s.preset_review.is_none()
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)? && !custom_acceleration(s.d.job)
+        }
+    }
+}
+
+test "acceleration presets expose higher stock motion in Preview and bound the same tip after applying limits" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let f="examples/tapered-tip.obj"
+        let s=Workbench{d:workspace_for(f,arguments(["studio",f.clone(),"--orientation","z","--plate","supertack",
+            "--thin-tips","true","--limit-flow","true","--limit-wipes","true"])?)?}
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let before=s.d.project_check.clone()
+        assert before.exact && before.acceleration.outer==10000
+        assert before.acceleration_note.contains("10000 > 5000") && inspect_live(s,1).contains(before.acceleration_note)
+        assert show_speed_peak(mut s.d,"outer")
+        let sh=ui.Window.headless(.Light)
+        let scene=ui.Scene.open<WindowAction>(994,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _=scene.step(s,mut sh,ui.OutlineText{})
+        let root=workspace_root().child("work").child("slicing-result").child("command-speeds")
+        for key in ["stock-acceleration","stock-peak","stock-help","stock-enforce"] {
+            let .Some(b)=scene.rect_of(root.child(key)) else {assert false;return}
+            assert b.x>0.0 && b.x+b.w<=1120.0
+        }
+        let item=decode_portable(std.sys.Fs.read_text("examples/Rail-acceleration.esprocess")?)?
+        assert apply_named_recipe(mut s.d,item.preset,item.name)?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let after=s.d.project_check
+        assert after.exact && after.acceleration.outer==1200 && after.acceleration_note.is_empty()
+        assert after.moves==before.moves && after.thin_tips.verified && after.program_sha256!=before.program_sha256
+    }
+}

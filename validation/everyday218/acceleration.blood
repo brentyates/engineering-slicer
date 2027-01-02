@@ -1,6 +1,7 @@
 namespace everyday_acceptance
 
-fn acceleration_case(app:str,dir:str,mut outcome:Case) needs {std.sys.Process,std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+fn acceleration_case(app:str,dir:str,native:bool,mut outcome:Case)
+    needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Unix,std.sys.Net,std.sys.Clock} fails {std.sys.IoError,std.Malformed,zip.Error} {
     let path=std.path.join(dir,"limits.obj")
     let project=std.path.join(dir,"limits.3mf")
     let archive=std.path.join(dir,"limits.gcode.3mf")
@@ -22,6 +23,19 @@ fn acceleration_case(app:str,dir:str,mut outcome:Case) needs {std.sys.Process,st
     let reply=plate_tool(app,dir,request)?
     let remote=std.path.join(dir,"limits-mcp.3mf")
     if !reply.is_object() || !std.sys.Fs.exists(remote)? || std.sys.Fs.read(remote)?!=std.sys.Fs.read(project)? {return}
+    outcome.reason="The portable acceleration file differed from the nine manual settings."
+    let preset="examples/Rail-acceleration.esprocess"
+    let preset_path=std.path.join(dir,"limits-file.3mf")
+    let preset_args=options("export",path)
+    for arg in ["--process-preset",preset.clone(),"-o",preset_path.clone()] {preset_args.push(arg.clone())}
+    if !ready(run(app,move preset_args)?) || std.sys.Fs.read(preset_path)?!=std.sys.Fs.read(project)? {return}
+    let inline_path=std.path.join(dir,"limits-inline.3mf")
+    let inline_request=r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"export","arguments":{"model":"limits.obj","machine":"x1c","orientation":"z","plate":"supertack","limit_flow":true,"limit_wipes":true,"process_preset":PRESET,"output":"limits-inline.3mf"}}}"#.replace("PRESET",std.sys.Fs.read_text(preset)?.trim())
+    outcome.reason="An ambiguous acceleration input wrote a project."
+    if !plate_tool(app,dir,inline_request.replace(r#""process_preset":"#,r#""outer_acceleration":800,"process_preset":"#),true)?.is_object() ||
+        std.sys.Fs.exists(inline_path)? {return}
+    outcome.reason="MCP inline preset bytes differed from the CLI."
+    if !plate_tool(app,dir,inline_request)?.is_object() || std.sys.Fs.read(inline_path)?!=std.sys.Fs.read(project)? {return}
     checked(app,project,archive,mut outcome)?
     if outcome.status!="passed" {return}
     outcome.status="failed"
@@ -39,6 +53,37 @@ fn acceleration_case(app:str,dir:str,mut outcome:Case) needs {std.sys.Process,st
         count(a,"top")!=800 ||
         count(a,"sparse")!=2200 ||
         count(a,"solid")!=1600 {return}
+    if native {
+        let base=std.path.join(dir,"limits-control.3mf")
+        let control=options("export",path)
+        control.push("-o")
+        control.push(base.clone())
+        outcome.reason="Could not prepare the stock acceleration control."
+        if !ready(run(app,move control)?) {return}
+        spawn_native(app,mut outcome,base,"acceleration")?
+        return
+    }
+    outcome.status="passed"
+    outcome.reason=""
+}
+
+fn native_acceleration(peer:NativePeer,initial:std.json.Value,mut outcome:Case) needs {std.sys.Unix,std.sys.Net,std.sys.Clock} {
+    outcome.reason="The live plate did not accept all nine limits as one undoable action."
+    let steps=r#"[{"action":"set","value":"normal-acceleration=3000"},{"action":"set","value":"travel-acceleration=3200"},{"action":"set","value":"first-travel-acceleration=1800"},{"action":"set","value":"first-acceleration=300"},{"action":"set","value":"outer-acceleration=1200"},{"action":"set","value":"inner-acceleration=2400"},{"action":"set","value":"top-acceleration=800"},{"action":"set","value":"sparse-acceleration=2200"},{"action":"set","value":"solid-acceleration=1600"}]"#
+    let response=edit(peer,initial,"atomic",steps)
+    let state=field(response,"state")
+    if !yes(response,"ok") || count(response,"completed")!=9 || count(state,"undo")!=1 || !yes(state,"dirty") {return}
+    let current=replay_layers(peer,state,40,mut outcome)
+    outcome.reason="The live acceleration edit did not match the portable file."
+    if !yes(current,"check_passed") || text(current,"program_sha256")!=outcome.program_sha256 {return}
+    let page=edit(peer,current,"inspect","1")
+    let a=field(page,"acceleration")
+    if !yes(page,"ok") || count(a,"outer")!=1200 || count(a,"first_travel")!=1800 || count(a,"deposits")!=4364 {return}
+    outcome.reason="One undo did not restore the stock rail."
+    let undo=edit(peer,current,"undo")
+    if !yes(undo,"ok") || text(undo,"input_sha256")!=text(initial,"input_sha256") || !unchecked(undo) || yes(undo,"dirty") {return}
+    let restored=replay_layers(peer,undo,40,mut outcome)
+    if !yes(restored,"check_passed") || text(restored,"program_sha256")!="81AA0EABC6522B5E3EC359C36A44681638087FD10E1C0704109C0E34AF59991F" {return}
     outcome.status="passed"
     outcome.reason=""
 }

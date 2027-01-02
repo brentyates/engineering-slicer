@@ -114,7 +114,7 @@ In **Prepare**, click the printer or plate at upper left. Pick a build plate to 
 
 Click **Generic PLA** under **Project Filaments** to inspect targets and choose a display color on an eligible single-spool plate. In Preview, choose **Filament** under **Color scheme**. Color is saved in the editable project. For two colors on different objects, [add another PLA slot](#preview-two-pla-colors).
 
-Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 40 numbers and thirteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
+Under **Prepare → Process → Global**, search for a setting such as “perimeter count” or “top speed”. Pick a result to open its tab. Select a number, type the value in the displayed units and choose **Apply** or **Cancel**. **Changed** groups 49 numbers and thirteen choices under their usual Process tabs. Select a name to open its setting. **Reset** restores one global value and can be undone.
 
 The starting reference is **Opened plate**. After applying a preset or importing settings, **Last applied** captures the resulting global settings, including any values the preset left in place. Pick either reference in **Changed** before resetting a value. Save and Undo keep both snapshots until you reopen the plate. A count of zero means the tracked values match. The document can still have unsaved edits.
 
@@ -524,7 +524,9 @@ Open a Studio project with the native chooser. Select a plate or item. In **Proc
 2. Review the skipped fields, then choose **Apply selected**. **Cancel** leaves the plate alone. **Undo** reverses the entire edit.
 3. Repeat for any other tabs you want to change. Slice and inspect each plate. Save a new project to retain the applied values. The original review is available only during the import session.
 
-The [reader](studio_process.blood) recognizes 29 global fields across layer height, wall order and count, shells, infill, support and speed. Ordinary layer heights are 0.16, 0.20 and 0.24 mm, with a 0.20 mm first layer. A 0.12 mm source stays outside this workflow. A tree support request cannot turn on normal supports. A speed above the target limit is skipped without rounding it down. The overhang slowdown switch and five targets can be reviewed separately. An active or ambiguous filament override, disabled wall detection or multiple extruder values can make the corresponding project settings unavailable. The review leaves out unrecognized fields, printer and material settings, scripts, object and part overrides and existing toolpaths. Check the geometry and the resliced toolpaths independently.
+The [reader](studio_process.blood) recognizes 37 global fields across layer height, wall order and count, shells, infill, support, speed and acceleration. Ordinary layer heights are 0.16, 0.20 and 0.24 mm, with a 0.20 mm first layer. A 0.12 mm source stays outside this workflow. A tree support request cannot turn on normal supports. A speed above the target limit is skipped without rounding it down. The overhang slowdown switch and five targets can be reviewed separately. An active or ambiguous filament override, disabled wall detection or multiple extruder values can make the corresponding project settings unavailable. The review leaves out unrecognized fields, printer and material settings, scripts, object and part overrides and existing toolpaths. Check the geometry and the resliced toolpaths independently.
+
+[Studio acceleration review](validation/everyday218/studio_limits.blood) offers positive, whole mm/s² values for normal printing, travel, first-layer travel and printing, both walls, the top surface and sparse infill. A scalar, one string in an array or two identical strings can supply one global limit. Zeroes, percentages, unequal pairs and values above the control range are skipped. Solid infill and short-travel behavior stay with the plate. Review the proposed limits before applying them. Normal printing can lower the effective acceleration for features whose own settings you keep.
 
 For a scripted conversion, list the archive first and choose only keys available in that file. The [CLI and MCP guide](LIVE.md#select-studio-process-values) covers single items, plates and workspaces.
 
@@ -826,7 +828,23 @@ The library keeps snapshots in `~/Library/Application Support/Engineering Slicer
 
 Try [Post shells](examples/Post-shells.esprocess) on the Y-up [Post](examples/Post.obj) with a standard X1C, 0.4 mm, SuperTack and PLA. Look for top and bottom thicknesses of 1.21 and 0.81 mm. The other settings already match a fresh 0.20 mm plate. [Replay with the CLI or MCP](validation/presets287/README.md).
 
-Presets cover 18 core settings and two optional groups of speeds. Customizing an outer wall, gap, support, interface or travel speed on the standard SuperTack process includes all five speeds in the saved preset. Review each separately. Changing overhang slowdown or one of its five targets saves that group independently. An older preset or one saved with a group at its defaults leaves that group alone. The printer, filament, plate, other speeds, cooling, adhesion, motion limits, object overrides and placement stay with the plate. Saving a preset leaves an unsaved project dirty. An applied preset is a snapshot. Moving or replacing the file cannot change an existing project.
+Presets cover 18 core settings and three optional groups for general speeds, overhang speeds and acceleration. Customizing an outer wall, gap, support, interface or travel speed on the standard SuperTack process includes all five speeds in the saved preset. Review each separately. Changing overhang slowdown or one of its five targets saves that group independently. Lowering any [acceleration](#set-acceleration-limits) saves all nine limits. An older preset or one saved with a group at its defaults leaves that group alone. The printer, filament, plate, other speeds, cooling, adhesion, flow and wipe guards, object overrides and placement stay with the plate. Saving a preset leaves an unsaved project dirty. An applied preset is a snapshot. Moving or replacing the file cannot change an existing project.
+
+#### Reuse acceleration limits
+
+Open [Rail acceleration](examples/Rail-acceleration.esprocess) in **Presets** on the stock [rail](examples/bolt-rail.obj). Review the nine changes. Clear a checkbox to keep a current value. Choose **Apply preset** and slice. Compare the resulting **Peak M204** values in Preview. One Undo restores the previous process. Search for `accel` in the library to find presets that store acceleration.
+
+```sh
+dir=$(mktemp -d)
+app=build/engineering-slicer
+"$app" export examples/bolt-rail.obj --machine x1c --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true \
+  --process-preset examples/Rail-acceleration.esprocess -o "$dir/rail.3mf"
+"$app" check-project "$dir/rail.3mf" --plate supertack |
+  jq '{exact, acceleration, acceleration_note}'
+```
+
+The portable file uses recipe version 9 inside the existing version 1 envelope. MCP takes the file contents as a JSON object in `process_preset`. An acceleration preset requires SuperTack. Omit all nine separate acceleration flags when supplying that group. Ordinary speed overrides remain independent unless the preset also supplies those.
 
 Use **Presets** or **Others** to save up to four local presets for ordinary 0.4 mm X1C jobs. New presets save layer height, wall loops and order, infill density, pattern and direction, top and bottom layers and minimum thicknesses, support, placement and six numeric support settings. Applying an older slot leaves your current direction and wall order in place. Older presets keep saved values and default missing fields to unrestricted placement, zero interface layers and 0.20 mm interface spacing. Checked export at 0.16 and 0.24 mm requires a single spool of Generic PLA, SuperTack, Classic walls, a fixed grid with at least two complete layers and no experiments. [Studio comparisons](validation/height212/README.md) cover one rail. The window owns saving, replacing and deleting presets.
 
@@ -1010,6 +1028,8 @@ On a standard single-spool X1C 0.4 mm PLA SuperTack plate, open **Prepare → Pr
 | Sparse infill | `sparse-acceleration` | 10000 |
 | Internal solid infill | `solid-acceleration` | 10000 |
 
+**Stock behavior.** With all nine values at their defaults, the slicer keeps its original command sequence. A move can inherit a higher acceleration. For example, the narrow tip on the [wedge](examples/tapered-tip.obj) can inherit 10,000 mm/s² for an outer wall. Preview and `acceleration_note` flag the first category over its default. Lower any one setting to enforce all nine ceilings. Reset every field to its default to return to stock behavior.
+
 The minimum is 1. Initial layer governs all first-layer deposition. After layer 1, Normal printing limits all deposition including supports and bridges. Outer wall also covers overhang walls and thin tips. The lower of the normal, feature and existing modal limits wins. Travel includes model hops, lifts and dry links, with a separate limit on layer 1. Short moves keep any lower limit. Wipes, purge, scan and machine scripts are outside these controls.
 
 Try the [rail](examples/bolt-rail.obj) in a fresh directory from the source root.
@@ -1028,7 +1048,7 @@ app=build/engineering-slicer
   jq '{exact, acceleration, seconds:.usage.total.seconds}'
 ```
 
-[Case 91](validation/everyday218/acceleration.blood) checks the CLI and MCP project bytes, checked packaging and archive readback. Use numeric underscore keys in MCP. The [live editor](LIVE.md#acceleration-limits) uses hyphens. Only customized plates require editable project format 10. Keep these plate settings separate from portable process presets, raw motion-only `slice`, two-filament previews and Studio comparisons. With all defaults the existing emission path stays active.
+[Case 91](validation/everyday218/acceleration.blood) checks the CLI and MCP project bytes, checked packaging and archive readback. Use numeric underscore keys in MCP. The [live editor](LIVE.md#acceleration-limits) uses hyphens. Only customized plates require editable project format 10. [Save these limits in a preset](#reuse-acceleration-limits) or edit them on the plate. Keep them separate from raw motion-only `slice`, two-filament previews and Studio comparisons. With all defaults the existing emission path stays active.
 
 #### Adjust overhang speeds
 

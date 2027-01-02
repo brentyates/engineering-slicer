@@ -787,7 +787,7 @@ For headless `prepare_project`, use numeric `direction` in degrees and `wall_ord
 
 ## Edit numeric process settings
 
-Inspect the intended window. `process_fields` lists up to 40 numbers with ranges and twelve choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
+Inspect the intended window. `process_fields` lists up to 49 numbers with ranges and twelve choice destinations. Motion limits share a destination and have separate values. Use `set` for numbers and supported assignments such as `pattern=gyroid`.
 
 Use `set top-thickness=1.21` and `set bottom-thickness=0.81` as separate edits for an ordinary single-spool X1C plate. Read `state.shells` for the effective top, bed and raised bottom counts. Zero disables the corresponding millimeter minimum. The requested counts `top_shell` and `bottom_shell` are independent. The offline preparation tools accept numeric `top_thickness` and `bottom_thickness` in mm.
 
@@ -819,6 +819,8 @@ When status shows `number_pending`, wait for the person to apply or cancel the d
 Read `process_reference`, `number_changes`, `choice_changes`, `state.show_changes` and `state.process_change_count`. Use `{"action":"process-changes","value":"show"}` to put the comparison on screen. The count includes tracked global differences. Saving marks the current history step clean independently of this count.
 
 In **Process → Global → Presets** the person at the window can open a named file or choose Compare on a slot or a preset library entry. Read `preset_review` from live inspection. It contains the original settings in `process.preset`, all proposed differences in `changes`, keys to leave alone in `keep` and the resulting settings in `effective`. Read `problem` before proposing an application. The preset name is visible to the session. The path stays local.
+
+For [acceleration presets](README.md#reuse-acceleration-limits), read `process.preset.acceleration`. An absent or null group leaves existing values alone. When present it contains all nine ceilings in mm/s². Review each difference separately. The normal ceiling can constrain a wall even when its own limit is unchanged.
 
 To apply the displayed selection, use action `recipe` and value `reviewed` with the current target and revision. Each checkbox advances the revision. Dismissing the review or changing the plate invalidates the selection. A stale command, Pause, an incompatible setup or no change prevents application. Reinspect after an edit. Saving files, searching the preset library and managing entries stay in the window. Only the entry selected for comparison appears in the review. After applying, its label can appear in history and process references. [Offline MCP](validation/presets287/README.md) accepts an inline preset object for a new job.
 
@@ -1013,4 +1015,4 @@ Inspect the active target and revision, then use the [Speed panel keys](README.m
  {"action":"set","value":"travel-acceleration=3200"}]
 ```
 
-Refresh the revision and slice. When the X1C estimate is ready, inspect `acceleration`. Values are peaks in mm/s² read from model commands. `normal` covers every deposit after the first layer. `first` covers first-layer deposits. `first_travel` and `travel` separate first and later positioning moves. Zero means no peak was measured. Check `missing` is zero and `deposits` matches the move count. A pre-slice response has zero counts. Use `reset-setting` with the key to restore a single field to the opened value. Undo restores the whole group.
+Refresh the revision and slice. When the X1C estimate is ready, inspect `acceleration` and `acceleration_note`. Stock motion may exceed a displayed default. Any lower value enables all nine limits. Values are peaks in mm/s² read from model commands. `normal` covers every deposit after the first layer. `first` covers first-layer deposits. `first_travel` and `travel` separate first and later positioning moves. Zero means no peak was measured. Check `missing` is zero and `deposits` matches the move count. A pre-slice response has zero counts. Use `reset-setting` with the key to restore a single field to the opened value. Undo restores the whole group.
