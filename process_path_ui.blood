@@ -1,0 +1,135 @@
+namespace engineering_slicer
+
+const PROCESS_CURRENT_INK:u32=0x0063ac
+const PROCESS_TRIAL_INK:u32=0xb03973
+
+fn can_show_trial_path(d:Desk) -> bool {
+    let r=d.comparison_process
+    let p=r.path
+    if !d.preview || !r.ready || !p.aligned || p.layer==0 || p.layer>d.layers.len() ||
+        !d.project_check.passed || r.baseline.program_sha256.len()!=64 ||
+        d.project_check.program_sha256!=r.baseline.program_sha256 {return false}
+    let .Some(a)=p.baseline else {return false}
+    let .Some(b)=p.candidate else {return false}
+    let z=layer_z(d.plan,p.layer-1)
+    a.motion.known && b.motion.known && a.motion.from_mm.z==b.motion.from_mm.z &&
+        a.motion.to_mm.z==b.motion.to_mm.z && (a.motion.to_mm.z-z).abs()<=0.00051
+}
+
+fn showing_trial_path(d:Desk) -> bool {
+    d.comparison_process.overlay && d.current+1==d.comparison_process.path.layer && can_show_trial_path(d)
+}
+
+// Include the full circle for a fitted arc so the camera cannot crop
+// its outermost point. Stored coordinates use printer Y, the bed uses Y+2.
+fn trial_bounds(m:EventDetail) -> PackRect {
+    let a=m.from_mm
+    let b=m.to_mm
+    let r=PackRect{left:a.x.min(b.x),right:a.x.max(b.x),front:a.y.min(b.y),back:a.y.max(b.y)}
+    if m.command=="G2" || m.command=="G3" {
+        let x=a.x+m.i_mm
+        let y=a.y+m.j_mm
+        let radius=(m.i_mm*m.i_mm+m.j_mm*m.j_mm).sqrt()
+        r.left=r.left.min(x-radius)
+        r.right=r.right.max(x+radius)
+        r.front=r.front.min(y-radius)
+        r.back=r.back.max(y+radius)
+    }
+    r
+}
+
+fn focus_trial_path(mut s:Workbench,value:str) -> bool {
+    if slice_active(s) || document_draft(s) || jumping(s) || s.layer_grab.active {return false}
+    if value=="hide" && s.d.comparison_process.overlay {
+        s.d.comparison_process.overlay=false
+        s.notice="Trial paths hidden"
+        return true
+    }
+    if value!="show" || !can_show_trial_path(s.d) {return false}
+    let path=s.d.comparison_process.path
+    let .Some(a)=path.baseline else {return false}
+    let .Some(b)=path.candidate else {return false}
+    let u=trial_bounds(a.motion)
+    let v=trial_bounds(b.motion)
+    let lo=u.left.min(v.left)
+    let hi=u.right.max(v.right)
+    let front=u.front.min(v.front)
+    let back=u.back.max(v.back)
+    let frame=CameraFrame{center:V{x:(lo+hi)*0.5,y:(front+back)*0.5+2.0,z:a.motion.to_mm.z},
+        span:V{x:(hi-lo).max(15.0),y:(back-front).max(15.0),z:1.0}}
+    s.d.camera=Camera{frame:.Some(frame),orbit:true,yaw:0.0,tilt:std.f64.HALF_PI}
+    s.d.current=path.layer-1
+    s.d.range_view=LayerRange{floor:path.layer,single:true}
+    s.d.visibility=PathVisibility{}
+    s.d.show_reference=false
+    s.d.show_seams=false
+    s.d.show_travel=false
+    s.d.show_retract=false
+    s.d.shading="type"
+    s.d.cursor=PreviewCursor{}
+    if a.object>0 && a.object<=s.d.board.items.len() {s.d.active=a.object-1}
+    s.group.clear()
+    s.page=0
+    s.process_tab=1
+    s.search_text=""
+    s.show_changes=false
+    s.setup_panel=""
+    s.review_id=""
+    s.d.comparison_process.overlay=true
+    s.notice="L${path.layer} · Deposit ${path.deposit} · Blue current / pink trial"
+    true
+}
+
+fn trial_vector(p:V) -> TravelVector {TravelVector{x:p.x.to_f32(),y:p.y.to_f32(),z:p.z.to_f32()}}
+
+fn draw_trial_deposit(mut c:Canvas,cam:Viewport,m:EventDetail,weight:f64,tint:u32) {
+    let code=if m.command=="G2" {2u64} else if m.command=="G3" {3u64} else {1u64}
+    let e=ProgramEvent{a:trial_vector(m.from_mm),b:trial_vector(m.to_mm),i:m.i_mm.to_f32(),j:m.j_mm.to_f32(),code}
+    event_path(mut c,cam,e,weight,tint)
+    let end=event_endpoint(cam,e.b)
+    stroke(mut c,end,end,weight*2.0,tint)
+}
+
+fn trial_marker(mut c:Canvas,s:Workbench,moving:bool) {
+    if !showing_trial_path(s.d) {return}
+    let .Some(a)=s.d.comparison_process.path.baseline else {return}
+    let .Some(b)=s.d.comparison_process.path.candidate else {return}
+    let cam=camera_projection(s.d)
+    let unit=if moving {0.5f64} else {1.0}
+    cam.cx*=unit
+    cam.cy*=unit
+    cam.scale*=unit
+    draw_trial_deposit(mut c,cam,a.motion,14.0*unit,0xffffff)
+    draw_trial_deposit(mut c,cam,a.motion,10.0*unit,PROCESS_CURRENT_INK)
+    draw_trial_deposit(mut c,cam,b.motion,6.0*unit,0xffffff)
+    draw_trial_deposit(mut c,cam,b.motion,4.0*unit,PROCESS_TRIAL_INK)
+}
+
+fn trial_move_row(mut v:ui.View<WindowAction>,key:str,item:Option<TrialDeposit>,ink:u32) {
+    let .Some(row)=item else {caption(mut v,"empty-$key","$key   ·   No deposit here",12.0);return}
+    let end=row.motion.to_mm
+    let part=if row.object==0 {""} else {"  #${row.object}"}
+    caption(mut v,"move-$key","$key$part   ·   ${row.feature}   ·   ${row.motion.command}",12.0,ink)
+    caption(mut v,"point-$key","X ${mm3dp(end.x)}   Y ${mm3dp(end.y)}   E ${std.json.encode(row.motion.extrusion_mm)}",11.5,ink)
+}
+
+fn trial_path_panel(mut v:ui.View<WindowAction>,d:Desk) {
+    let p=d.comparison_process.path
+    if p.status=="same" {
+        caption(mut v,"trial-match","Same deposition paths   ·   ${p.matching_deposits} moves",12.0,0x00783d)
+        return
+    }
+    if p.status=="placement-changed" || p.status=="height-changed" || p.status=="unknown-start" || p.layer==0 {
+        let reason=if p.status=="placement-changed" {"Placement changed"} else if p.status=="height-changed" {"Z changed"} else {"Path unverified"}
+        caption(mut v,"trial-unmatched","$reason   ·   Overlay unavailable",12.0,0x93440b)
+        return
+    }
+    caption(mut v,"trial-site","First change   ·   L${p.layer}   ·   Deposit ${p.deposit}",13.0,0x293a32)
+    if can_show_trial_path(d) {
+        let show= !showing_trial_path(d)
+        action_button(mut v,"process-path",if show {"Show both paths"} else {"Hide trial overlay"},!show,if show {"show"} else {"hide"})
+    } else if p.aligned {caption(mut v,"trial-check","Check the current slice to overlay both paths.",11.5,0x58615e)}
+    trial_move_row(mut v,"Current",p.baseline,PROCESS_CURRENT_INK)
+    trial_move_row(mut v,"Trial",p.candidate,PROCESS_TRIAL_INK)
+
+}

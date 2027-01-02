@@ -452,6 +452,7 @@ A processed request does not imply that project checks passed.
 | shift-lifts | With the current target and revision in Prepare, send this without a value when `clearance.lift.can_shift` is true. Apply `dx_mm` and `dy_mm` to the entire plate and retain the current selection. Slice and check again. |
 | compare-heights | No value. Supply the current revision. Read `comparison_height` in inspection. |
 | apply-height | Supply a measured choice such as `0.16` or `0.24` and the current revision. |
+| process-path | Use `show` or `hide` with the current target and revision. Inspect `can_show_process_path` and `showing_process_path`. |
 | compare-process | Supply one or more of `walls=4,infill=30,supports=on` and the current revision. Read `comparison_process` in inspection. |
 | apply-process-choice | Apply the measured trial with the latest revision. Slice and check again. |
 | grid | Columns, rows and edge gap in mm. `3,2,8` gives six parts including the selected original. Existing overrides are copied. |
@@ -987,6 +988,12 @@ build/engineering-slicer plan examples/bolt-rail.obj --machine x1c --orientation
 ```
 
 For headless MCP use `plan` with `plate_actions` and `compare_process`. Read `clearance` for the placement estimate and `comparison_process.baseline`, `candidate` and `delta` for the two programs. Positive deltas mean the trial used more. Object overrides stay active. Run standalone Studio reference checks separately. The process test computes two slices synchronously and writes no printer file.
+
+Inspect `comparison_process.path` for `matching_deposits` across the plate and the first differing one-based `layer` and `deposit` within that layer. The optional `baseline` and `candidate` records give the object, feature, emitted line and motion in printer coordinates. The comparison uses the modal start, endpoint, line or arc geometry, relative extrusion, role and object. A `same` result covers deposition only. Timing, travel and speed can still differ. A travel move that changes the next start can change the result.
+
+For a live example, slice and check the [post](examples/Post.obj) at 15% infill. Run `compare-process-start` with `infill=30` and wait for completion. Inspect the result. When `can_show_process_path` is true, `process-path show` focuses the first changed pair. It resets the camera and path filters and selects a single layer. Read the new revision before `process-path hide`. Neither action changes history or invalidates the checked slice. Added or removed moves, different placements or heights, unknown starts and missing or stale checks cannot be overlaid.
+
+Read `delta.first_model_mm3` for the change in first-layer model extrusion volume. For matching measured bore zones, `delta.opening` records the count and the largest absolute change with its signed delta. Check `partial` and `measured` before interpreting zero. These estimates do not establish bed adhesion or printed hole size.
 
 In a live Preview, use **S** for a single layer, **F** to set the first visible layer and **A** for the full stack. Home and End jump to the first and last layers. The selected layer is rendered in full detail. Lower layers provide sampled context. These controls preserve the checked program.
 

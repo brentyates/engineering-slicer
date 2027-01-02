@@ -1,0 +1,163 @@
+namespace engineering_slicer
+
+// Reuse the archive reader's coordinate, extrusion and arc modes. Retain
+// one move per stream and release both programs before publishing a trial.
+struct TrialPose {
+    object:u64,label:u64,source:u64,axis:i64,turns:u64,scale:f64,angle:f64
+    x:f64,y:f64,translation:V
+}
+struct TrialCapture {
+    code:std.bytes.Bytes,poses:Vec<TrialPose>=[],bores:BoreReview=BoreReview{}
+}
+
+@derive(std.Json)
+struct TrialDeposit {
+    object:u64,label_id:u64,feature:str,line:str,motion:EventDetail
+}
+
+@derive(std.Json)
+struct TrialPath {
+    status:str="unavailable",layer:u64=0,deposit:u64=0,matching_deposits:u64=0
+    baseline:Option<TrialDeposit>=.None,candidate:Option<TrialDeposit>=.None
+    aligned:bool=false
+}
+
+struct TrialStream {
+    pos:u64=0,next_check:u64=0,layer:u64=0,number:u64=0
+    planner:Planner=Planner{},reader:Schedule
+}
+
+fn trial_stream() -> TrialStream {
+    TrialStream{reader:Schedule{record_layer:true,progress:false,clock:feature_clock(),elapsed:[0.0]}}
+}
+
+fn trial_poses(plan:Plan,ids:[u64]) -> Vec<TrialPose> {
+    let poses=Vec.new<TrialPose>()
+    for i in 0..plan.parts.len() {
+        let p=plan.parts[i]
+        poses.push(TrialPose{object:if ids.is_empty() {i+1} else {source_row(ids,i+1)},label:p.label_id,
+            source:p.item.source,axis:p.axis,turns:p.item.turns,scale:p.item.scale,angle:p.angle,
+            x:p.center_x+p.arrange_shift.x,y:p.center_y+p.arrange_shift.y,translation:p.translation})
+    }
+    move poses
+}
+
+fn same_trial_poses(a:Vec<TrialPose>,b:Vec<TrialPose>) -> bool {
+    if a.len()!=b.len() || a.is_empty() {return false}
+    for i in 0..a.len() {
+        let p=a[i]
+        let q=b[i]
+        if p.object!=q.object || p.label!=q.label || p.source!=q.source || p.axis!=q.axis ||
+            p.turns!=q.turns || p.scale!=q.scale || p.angle!=q.angle || p.x!=q.x || p.y!=q.y ||
+            p.translation.x!=q.translation.x || p.translation.y!=q.translation.y || p.translation.z!=q.translation.z {return false}
+    }
+    true
+}
+
+fn trial_next(mut s:TrialStream,src:[u8],signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> bool fails {std.Malformed} {
+    while s.pos<src.len() && !s.planner.finishing {
+        if s.pos>=s.next_check {check_worker_cancel(signal)?;s.next_check=s.pos+65536}
+        let pos=s.pos
+        let end=std.num.min(src.len(),std.bytes.find(src,pos,src.len(),"\n"))
+        s.pos=end+1
+        s.reader.paths.moves.truncate(0)
+        schedule_line(mut s.planner,mut s.reader,src[pos..end],pos)
+        if s.reader.paths.moves.is_empty() || s.reader.paths.moves[0].event.kind!=0 {continue}
+        if s.layer!=s.planner.layer {s.layer=s.planner.layer;s.number=0}
+        s.number+=1
+        return true
+    }
+    false
+}
+
+// Compare emitted deposition geometry, part, role and relative E.
+// Travel can change the start of an otherwise identical command. Changes
+// confined to speed, acceleration or progress are not path differences.
+fn trial_move_equal(a:SavedMove,b:SavedMove) -> bool {
+    let u=a.event
+    let v=b.event
+    a.label==b.label && a.feature==b.feature && u.known && v.known &&
+        u.a.x==v.a.x && u.a.y==v.a.y && u.a.z==v.a.z &&
+        u.b.x==v.b.x && u.b.y==v.b.y && u.b.z==v.b.z &&
+        u.code==v.code && u.i==v.i && u.j==v.j && u.e==v.e
+}
+
+fn trial_deposit(t:TrialStream,data:TrialCapture) -> TrialDeposit {
+    let m=t.reader.paths.moves[0]
+    let detail=event_detail(m.event,t.number)
+    detail.after=t.number-1
+    detail.kind="deposit"
+    let part=0u64
+    for p in data.poses {if m.label!=0 && m.label==p.label {part=p.object;break}}
+    TrialDeposit{object:part,label_id:m.label,feature:t.reader.clock[m.feature].feature.clone(),
+        line:saved_command(data.code.view_of(),m),motion:move detail}
+}
+
+fn compare_trial_paths(a:TrialCapture,b:TrialCapture,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> TrialPath fails {std.Malformed} {
+    if !same_trial_poses(a.poses,b.poses) {return TrialPath{status:"placement-changed"}}
+    let u=trial_stream()
+    let v=trial_stream()
+    let r=TrialPath{}
+    loop {
+        let left=trial_next(mut u,a.code.view_of(),signal)?
+        let right=trial_next(mut v,b.code.view_of(),signal)?
+        if !left && !right {
+            if r.matching_deposits>0 && u.planner.finishing && v.planner.finishing {r.status="same"}
+            return move r
+        }
+        if left && right && u.layer==v.layer && trial_move_equal(u.reader.paths.moves[0],v.reader.paths.moves[0]) {
+            r.matching_deposits+=1
+            continue
+        }
+        let before=left && (!right || u.layer<=v.layer)
+        let after=right && (!left || v.layer<=u.layer)
+        r.layer=if before {u.layer} else {v.layer}
+        r.deposit=if before {u.number} else {v.number}
+        if before {r.baseline=.Some(trial_deposit(u,a))}
+        if after {r.candidate=.Some(trial_deposit(v,b))}
+        r.status=if !before {"added"} else if !after {"removed"} else {"changed"}
+        if (before && !u.reader.paths.moves[0].event.known) || (after && !v.reader.paths.moves[0].event.known) {
+            r.status="unknown-start"
+            return move r
+        }
+        if before && after {
+            let x=u.reader.paths.moves[0].event
+            let y=v.reader.paths.moves[0].event
+            if x.a.z!=y.a.z || x.b.z!=y.b.z {r.status="height-changed";return move r}
+            r.aligned=true
+        }
+        return move r
+    }
+}
+
+@derive(std.Json)
+struct TrialOpening {
+    measured:u64=0,partial:bool=false,object:u64=0,axis:u64=0,first_layer:u64=0,last_layer:u64=0
+    baseline_mm:f64=0.0,candidate_mm:f64=0.0,delta_mm:f64=0.0
+}
+
+// The same board and sliced planes must give the same ordered zones.
+// Do not pair measurements across different bores or shifted objects.
+fn trial_openings(a:TrialCapture,b:TrialCapture) -> TrialOpening {
+    let r=TrialOpening{partial:a.bores.partial || b.bores.partial}
+    if !same_trial_poses(a.poses,b.poses) || a.bores.zones.len()!=b.bores.zones.len() {return TrialOpening{partial:true}}
+    for i in 0..a.bores.zones.len() {
+        let x=a.bores.zones[i]
+        let y=b.bores.zones[i]
+        if x.part!=y.part || x.axis!=y.axis || x.first!=y.first || x.last!=y.last || x.section_mm!=y.section_mm ||
+            x.part==0 || x.part>a.poses.len() {return TrialOpening{partial:true}}
+        if !x.measured || !y.measured {r.partial=true;continue}
+        let change=y.opening_mm-x.opening_mm
+        r.measured+=1
+        if r.measured==1 || change.abs()>r.delta_mm.abs() {
+            r.object=a.poses[x.part-1].object
+            r.axis=x.axis
+            r.first_layer=x.first
+            r.last_layer=x.last
+            r.baseline_mm=x.opening_mm
+            r.candidate_mm=y.opening_mm
+            r.delta_mm=change
+        }
+    }
+    move r
+}

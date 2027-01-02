@@ -1,9 +1,10 @@
 namespace engineering_slicer
 
-// Hold only aggregate estimates between edits. Both runs borrow the same
-// immutable meshes, use production layer order and discard the program.
+// Borrow immutable meshes and use production layer order. Keep only
+// estimates and the first differing deposits after both runs finish.
 @derive(std.Json)
 struct ProcessEstimate {
+    first_model_mm3:f64=0.0
     height_parts:Vec<HeightPart>=[]
     walls:u64=0, infill_percent:f64=0.0, supports:bool=false
     seconds:f64=0.0, grams_pla:f64=0.0, support_grams:f64=0.0
@@ -16,12 +17,14 @@ struct ProcessEstimate {
 
 @derive(std.Json)
 struct ProcessDelta {
+    first_model_mm3:f64=0.0,opening:TrialOpening=TrialOpening{}
     seconds:f64=0.0, grams_pla:f64=0.0, support_grams:f64=0.0
     isolated_mm:f64=0.0, flow_excess:i64=0, wipe_excess:i64=0
 }
 
 @derive(std.Json)
 struct ProcessComparison {
+    path:TrialPath=TrialPath{},overlay:bool=false
     ready:bool=false, change:str="", baseline:ProcessEstimate=ProcessEstimate{}
     candidate:ProcessEstimate=ProcessEstimate{}, delta:ProcessDelta=ProcessDelta{}
     wall_overrides:u64=0, infill_overrides:u64=0
@@ -68,6 +71,11 @@ fn process_variant(j:Job,t:ProcessChoice) -> Job {
 }
 
 fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str,cancel:Option<std.tasks.CancelToken>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> ProcessEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
+    let discard=TrialCapture{code:std.bytes.Bytes.new()}
+    measure_process_run(board,source,scripts,config,cancel,signal,mut discard,false)?
+}
+
+fn measure_process_run(board:Board,source:Job,scripts:MachineScripts,config:str,cancel:Option<std.tasks.CancelToken>,signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>,mut capture:TrialCapture,keep:bool) -> ProcessEstimate needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.tasks.Tasks} fails {std.Malformed,std.sys.IoError} {
     check_slice_cancel(cancel)?
     let job=source.clone()
     job.mode="estimate"
@@ -112,7 +120,12 @@ fn measure_process(board:Board,source:Job,scripts:MachineScripts,config:str,canc
     }
     let heights=height_parts(plan)
     if !ids.is_empty() {for h in mut heights {h.part=source_row(ids,h.part)}}
-    ProcessEstimate{height_parts:move heights,walls:job.walls,infill_percent:job.density*100.0,supports:job.support,
+    if keep {
+        capture.poses=trial_poses(plan,ids)
+        capture.code=move code
+        capture.bores=row.bores.clone()
+    }
+    ProcessEstimate{first_model_mm3:stats.base_model_mm3,height_parts:move heights,walls:job.walls,infill_percent:job.density*100.0,supports:job.support,
         seconds:stats.estimated_total_seconds,grams_pla:stats.estimated_grams_pla,support_grams:row.support_grams,
         layers:plan.layers,moves:stats.strokes,support_layers:stats.support_layers,
         flow_excess:row.flow_excess,wipe_excess:row.wipe_excess,
@@ -142,15 +155,20 @@ fn compare_process_control(mut d:Desk,value:str,scripts:MachineScripts,cancel:Op
     let job=process_variant(d.job,parse_process_choice(value)?)
     check_slice_cancel(cancel)?
     post_slice_progress(progress,2001)
-    let a=measure_process(d.board,d.job,scripts,d.studio_config,cancel,progress)?
+    let left=TrialCapture{code:std.bytes.Bytes.new()}
+    let right=TrialCapture{code:std.bytes.Bytes.new()}
+    let a=measure_process_run(d.board,d.job,scripts,d.studio_config,cancel,progress,mut left,true)?
     if d.preview && d.project_check.passed && d.project_check.program_sha256!=a.program_sha256 {return false}
     check_slice_cancel(cancel)?
     post_slice_progress(progress,2002)
-    let b=measure_process(d.board,job,scripts,"",cancel,progress)?
-    let delta=ProcessDelta{seconds:b.seconds-a.seconds,grams_pla:b.grams_pla-a.grams_pla,
+    let b=measure_process_run(d.board,job,scripts,"",cancel,progress,mut right,true)?
+    check_slice_cancel(cancel)?
+    let path=compare_trial_paths(left,right,progress)?
+    check_slice_cancel(cancel)?
+    let delta=ProcessDelta{first_model_mm3:b.first_model_mm3-a.first_model_mm3,opening:trial_openings(left,right),seconds:b.seconds-a.seconds,grams_pla:b.grams_pla-a.grams_pla,
         support_grams:b.support_grams-a.support_grams,isolated_mm:b.isolated_mm-a.isolated_mm,
         flow_excess:b.flow_excess.to_i64()-a.flow_excess.to_i64(),wipe_excess:b.wipe_excess.to_i64()-a.wipe_excess.to_i64()}
-    let result=ProcessComparison{ready:true,change:value.clone(),baseline:move a,candidate:move b,delta:move delta}
+    let result=ProcessComparison{path:move path,ready:true,change:value.clone(),baseline:move a,candidate:move b,delta:move delta}
     for p in d.board.items {
         if p.walls>0 {result.wall_overrides+=1}
         if p.density>=0.0 {result.infill_overrides+=1}
@@ -181,11 +199,11 @@ fn process_gap(v:f64) -> str {
 }
 
 fn process_result(mut v:ui.View<WindowAction>,key:str,p:ProcessEstimate) {
-    caption(mut v,"cost-$key","$key    ${duration_text(p.seconds)}   ·   ${fixed2(p.grams_pla)} g",13.0,0x8be5c2)
-    caption(mut v,"support-$key","Support ${fixed2(p.support_grams)} g    ·    ${mm3dp(p.isolated_mm)} mm isolated",12.0,0xabc2d0)
-    if !p.warning.is_empty() {caption(mut v,"issue-$key",ellipsis(p.warning,31),12.0,0xffbe7a)}
+    caption(mut v,"cost-$key","$key    ${duration_text(p.seconds)}   ·   ${fixed2(p.grams_pla)} g",13.0,0x12604a)
+    caption(mut v,"support-$key","Support ${fixed2(p.support_grams)} g    ·    ${mm3dp(p.isolated_mm)} mm isolated",12.0,0x435461)
+    if !p.warning.is_empty() {caption(mut v,"issue-$key",ellipsis(p.warning,31),12.0,0x87400f)}
     if p.flow_excess>0 || p.wipe_excess>0 {
-        caption(mut v,"motion-$key","Flow ${p.flow_excess}   ·   Wipe ${p.wipe_excess} above limit",12.0,0xffbe7a)
+        caption(mut v,"motion-$key","Flow ${p.flow_excess}   ·   Wipe ${p.wipe_excess} above limit",12.0,0x87400f)
     }
 }
 
@@ -193,6 +211,7 @@ fn process_comparison_controls(d:Desk,mut v:ui.View<WindowAction>) {
     if !can_compare_process(d) {return}
     separator(mut v,"compare-process-rule")
     heading(mut v,"compare-process-title","COMPARE PLATE SETTINGS")
+    if d.comparison_process.ready {trial_path_panel(mut v,d)}
     let w=if d.job.walls<12 {d.job.walls+1} else {11u64}
     let fill=if d.job.density<0.25 {"25"} else {"15"}
     let support=if d.job.support {"off"} else {"on"}
@@ -209,7 +228,7 @@ fn process_comparison_controls(d:Desk,mut v:ui.View<WindowAction>) {
     let p=r.candidate
     caption(mut v,"what-if","${p.walls} walls   ·   ${mm3dp(p.infill_percent)}%   ·   Support ${toggle_text(p.supports)}")
     if r.wall_overrides>0 || r.infill_overrides>0 {
-        caption(mut v,"compare-overrides","Part overrides stay in effect",12.0,0xffbe7a)
+        caption(mut v,"compare-overrides","Part overrides stay in effect",12.0,0x87400f)
     }
     process_result(mut v,"Now",r.baseline)
     process_result(mut v,"Trial",p)
@@ -217,6 +236,12 @@ fn process_comparison_controls(d:Desk,mut v:ui.View<WindowAction>) {
     v.row("trial-actions",ui.Box{gap:6.0}) {mut v =>
         action_button(mut v,"apply-process-choice","Apply trial",true)
         action_button(mut v,"dismiss-trial","Keep current")
+    }
+    caption(mut v,"first-model","First layer model   ·   ${process_gap(r.delta.first_model_mm3)} mm³",12.0,0x455753)
+    let opening=r.delta.opening
+    if opening.measured>0 {
+        let suffix=if opening.partial {"   ·   Partial"} else {""}
+        caption(mut v,"trial-opening","Largest bore change   ·   #${opening.object}   ·   ${process_gap(opening.delta_mm)} mm$suffix",12.0,0x455753)
     }
     separator(mut v,"trial-end")
 }

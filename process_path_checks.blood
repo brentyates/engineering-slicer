@@ -1,0 +1,117 @@
+namespace engineering_slicer
+
+fn trial_code(body:str) -> TrialCapture {
+    let code=std.bytes.Bytes.new()
+    code.push_str("G90\nM83\n; CHANGE_LAYER\n; OBJECT_ID: 15\n; FEATURE: Inner wall\nG1 X10 Y10 Z0.2 F3000\n")
+    code.push_str(body)
+    code.push_str("\n; MACHINE_END_GCODE_START\n")
+    let pose=TrialPose{object:3,label:15,source:0,axis:0,turns:0,angle:0.0,scale:1.0,x:40.0,y:50.0,translation:origin3()}
+    TrialCapture{code:move code,poses:[move pose]}
+}
+
+test "trial path scans modal starts, arc centers, full circles, E and missing layer tails independently of speeds" {
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.None
+    defer close_slice_progress(move signal)
+    let a=trial_code("G1 X15 Y10 E0.1\nG2 X15 Y10 I1 J2 E0.3")
+    let same=trial_code("G1 F2000\nG1 X15 Y10 E0.1\nM73 P2 R4\nG2 X15 Y10 I1 J2 E0.3")
+    let equal=compare_trial_paths(a,same,signal)?
+    assert equal.status=="same" && equal.matching_deposits==2 && !equal.aligned
+    for second in ["G2 X15 Y10 I1 J3 E0.3","G3 X15 Y10 I1 J2 E0.3","G2 X15 Y10 I1 J2 E0.2",
+        "G1 X16 Y11\nG2 X15 Y10 I1 J2 E0.3","; FEATURE: Outer wall\nG2 X15 Y10 I1 J2 E0.3"] {
+        let b=trial_code("G1 X15 Y10 E0.1\n$second")
+        let diff=compare_trial_paths(a,b,signal)?
+        assert diff.status=="changed" && diff.aligned && diff.layer==1 && diff.deposit==2 && diff.matching_deposits==1
+        let .Some(row)=diff.baseline else {assert false;return}
+        assert row.object==3 && row.motion.command=="G2" && row.motion.after==1 && row.motion.extrusion_mm==0.3
+        let box=trial_bounds(row.motion)
+        assert box.left<14.0 && box.right>18.0 && box.front<10.0 && box.back>14.0
+    }
+    let end=trial_code("G1 X15 Y10 E0.1\n; CHANGE_LAYER\nG1 X16 Y11 Z0.4 E0.5")
+    let early=compare_trial_paths(a,end,signal)?
+    let extra=compare_trial_paths(end,a,signal)?
+    assert early.status=="removed" && early.candidate.is_none() && !early.aligned && early.layer==1
+    assert extra.status=="added" && extra.baseline.is_none() && extra.deposit==2
+    let raised=trial_code("G1 X15 Y10 Z0.4 E0.1")
+    assert compare_trial_paths(a,raised,signal)?.status=="height-changed"
+    raised.poses[0].x+=0.001
+    let shifted=compare_trial_paths(a,raised,signal)?
+    assert shifted.status=="placement-changed" && !shifted.aligned && shifted.baseline.is_none()
+}
+
+test "trial path opening comparison pairs only identical source zones" {
+    let a=trial_code("")
+    let b=trial_code("")
+    let zone=BoreZone{part:1,axis:2,first:4,last:8,section_mm:8.0,measured:true,opening_mm:7.75}
+    a.bores.zones.push(zone.clone())
+    zone.opening_mm=7.5
+    b.bores.zones.push(move zone)
+    let r=trial_openings(a,b)
+    assert r.measured==1 && r.object==3 && r.axis==2 && r.delta_mm== -0.25
+    b.bores.zones[0].last=9
+    assert trial_openings(a,b).partial && trial_openings(a,b).measured==0
+}
+
+test "process path follows checked G-code on the post and leaves approval and history intact" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=repeat_fixture("examples/Post.obj")?
+        assert move_fixture(mut s,"compare-process","infill=30")? && finish_test_trial(mut s)
+        assert !move_fixture(mut s,"process-path","show")?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let before=live_summary(s)
+        assert before.checked_export_available
+        assert move_fixture(mut s,"compare-process","infill=30")? && finish_test_trial(mut s)
+        let r=s.d.comparison_process
+        assert r.path.status=="changed" && r.path.aligned && r.path.layer==4 && r.path.deposit==11
+        assert r.path.matching_deposits==323 && r.baseline.program_sha256==before.program_sha256
+        let .Some(a)=r.path.baseline else {assert false;return}
+        let .Some(b)=r.path.candidate else {assert false;return}
+        assert a.feature=="Sparse infill" && a.motion.to_mm.y==125.374 && b.motion.to_mm.y==121.536
+        assert a.motion.extrusion_mm==0.21308 && b.motion.extrusion_mm==0.08576
+        for width in [1120.0f32,1440.0] {
+            let scene=ui.Scene.open<WindowAction>(845,width,if width==1120.0 {720.0} else {900.0})
+            defer scene.close()
+            let sh=ui.Window.headless(.Light)
+            scene.prefer(.Instant)
+            let work=workspace_root().child("work")
+            for show in [true,false] {
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let target=if show {work.child("trial-settings").child("-process-path-show")}
+                    else {work.child("stage").child("stage-info").child("-process-path-hide")}
+                let .Some(rect)=scene.rect_of(target) else {assert false;return}
+                assert rect.x>=0.0 && rect.x+rect.w<=width && rect.y>=0.0 && rect.y+rect.h<=if width==1120.0 {720.0} else {900.0}
+                scene.input(mut s,.Down{x:rect.x+5.0,y:rect.y+5.0})
+                scene.input(mut s,.Up{x:rect.x+5.0,y:rect.y+5.0})
+                assert s.events.len()==1
+                let click=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,click)
+                assert showing_trial_path(s.d)==show
+            }
+        }
+        let request=parse_live_step(std.json.Value.parse(r#"{"action":"process-path","value":"show"}"#)?,s.revision)?
+        assert desktop_action(mut s,request,true)? && !desktop_action(mut s,request,true)?
+        assert showing_trial_path(s.d) && s.d.current==3 && s.d.range_view.single && s.d.range_view.floor==4
+        for moving in [false,true] {
+            let c=if moving {new_canvas(720,540)} else {new_canvas(1440,1080)}
+            trial_marker(mut c,s,moving)
+            let blue=0u64
+            let pink=0u64
+            for pixel in c.pixels {
+                if pixel==PROCESS_CURRENT_INK {blue+=1}
+                if pixel==PROCESS_TRIAL_INK {pink+=1}
+            }
+            assert blue>40 && pink>20
+        }
+        assert move_fixture(mut s,"layer","5")? && !showing_trial_path(s.d)
+        assert move_fixture(mut s,"process-path","hide")?
+        assert !move_fixture(mut s,"process-path","hide")?
+        let after=live_summary(s)
+        assert after.checked_export_available && after.program_sha256==before.program_sha256
+        assert after.undo==before.undo && after.input_sha256==before.input_sha256 && !s.dirty
+        s.d.comparison_process.baseline.program_sha256="stale"
+        assert !move_fixture(mut s,"process-path","show")?
+    }
+}

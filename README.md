@@ -341,6 +341,12 @@ Prepare draws a smaller image while you orbit, then restores full resolution whe
 
 **Compare without losing your place.** In Global, choose Quality → Compare layer heights or try a change under Strength. For one eligible part, choose Compare six orientations. The left panel shows the current candidate. You can orbit or zoom while the trial runs, then choose a result or **Cancel comparison** at top right. The current plate and checked program stay intact during comparison. [Live clients](LIVE.md#follow-a-comparison) can follow the same work.
 
+### Find the first changed path
+
+In a checked Preview, go to **Global → Strength → Compare plate settings** and try a different infill percentage. **Show both paths** frames the first changed extrusion from above on a single layer. Blue marks the current path and pink marks the trial. The dots show where each ends. If the lines coincide, compare the role and extrusion amount (E) in the sidebar. The rest of the visible layer comes from your current slice.
+
+**Hide overlay** clears the marks and keeps the view. **Keep current** dismisses the trial. **Apply trial** changes the settings in one undo step. Slice and check again to see the complete result. The overlay requires matching placements, matching Z and a checked current program. [Case 104](validation/everyday218/README.md#find-the-first-changed-path) reproduces the change on a post.
+
 ## Inspect a project check
 
 The status line shows which part of the review is running. **Path contact** measures how far the checker has worked through the layers of the reopened printer program. It samples how walls and supports line up with earlier paths. At 100% there are still motion, metadata and clearance checks to finish. **Cancel check** stops the review and keeps the current preview. Cancelling a recheck on an unchanged plate keeps its last completed result.
