@@ -2153,3 +2153,19 @@ With Blood 0.0.28, four workers and the X1C profiles configured, run `BLOOD_NO_V
 Both the development executable and the ad hoc signed copy passed all 100 [headless workflows](validation/everyday218/README.md) in 81.97 s and 82.24 s respectively. Case names and hash fields matched Build 364 throughout, including 84 populated program hashes and 58 archive hashes. The CLI alone passed 63 cases and skipped 37. With missing profiles all 100 reported unavailable. A damaged rail input failed the seven expected CLI cases without an archive hash. The offline validator passed 25 tests and the kit passed 31 checks.
 
 The full uncached native suite passed 1,939 tests in 156.90 s. All checks ran headlessly without printer access.
+
+## Build 366 Drag to a plate tab
+
+The Move tool used to hide the other tabs while a part was in motion. [Plate drops](plate_drop.blood) now read the last drawn tab rectangles from the Blood scene. A pointer captured by the bed can travel outside it. On release, the window checks the final position, modifiers, source target, revision and destination key before calling the [same transfer code](transfer.blood) used by the live commands. Layout and clearance checks run on release. Hover checks the destination settings, part count and whether the source would become empty.
+
+With the pinned Blood 0.0.28 toolchain and X1C profiles configured, use the following command from the repository root.
+
+```sh
+BLOOD_THREADS=4 BLOOD_JOBS=4 BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen --show-output --timeout 360 -k 'plate tab drop' -k 'plate strip' -k 'plate transfer' -k 'transfer geometry' -k 'plate drag' -k 'selection movement' -k 'box selection' -k 'move handle' -k 'guide' -k 'feature inventory'
+```
+
+The 34 focused tests passed in 21.82 s during a concurrent release build. Six [new tests](plate_drop_checks.blood) exercise the gesture. At 1120 × 720 and 1680 × 720 the selected pair moved together from two plates with three rails each to one with one rail and another with five. After a workspace round trip, Undo restored both input identities and Redo reproduced the destination. The compact six-tab case picked the fifth tab from the visible range. The Option case injects a modified viewport event. Physical modifier delivery, gesture comfort and display latency still need a Mac walkthrough.
+
+A 210 × 212 × 1 mm slab left too little room for a rail at 165% scale. Both layouts and the destination review survived the refusal. Prepare clears the source review before a drag starts. Checking the unchanged source again reproduced its prior program hash. The live [transfer workflow](validation/everyday218/transfers.blood) separately rejects an out-of-order selection, replays the 30-layer destination and 20-layer source and verifies paired undo.
+
+The uncached native suite passed 1,945 tests in 162.39 s. Development and ad hoc signed executables passed 100 headless workflows each in 82.50 s and 81.66 s. The transfer case took 747 and 728 ms respectively, including its replay checks. All case names and hash fields matched Build 365, including 84 program hashes and 58 archive hashes. The CLI passed 63 cases and skipped the 37 headless cases. With missing profiles all 100 reported unavailable. Damaging the rail produced the seven expected failures without archive hashes. The offline validator passed 25 tests and the kit passed 31 checks. These runs overlapped and used no visible windows or printer connection.

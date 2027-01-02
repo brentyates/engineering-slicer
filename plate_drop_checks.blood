@@ -1,0 +1,291 @@
+namespace engineering_slicer
+
+fn drop_test_events(mut s:Workbench) needs {std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks,ui.desktop.Host} {
+    let events=move s.events
+    s.events=[]
+    for a in events {window_command(mut s,a)}
+}
+
+fn draw_drop_test(mut s:Workbench,mut scene:ui.Scene<WindowAction>,mut sh:ui.Window) needs {ui.WindowHost} {
+    scene.invalidate()
+    let _=scene.step(s,mut sh,ui.OutlineText{})
+    sync_plate_targets(mut s,mut scene)
+}
+
+fn drop_test_bed() -> ui.Id {
+    workspace_root().child("work").child("stage").child("bed-frame").child("viewport").child("model")
+}
+
+fn press_rail(mut s:Workbench,mut scene:ui.Scene<WindowAction>,n:u64) {
+    let .Some(bed)=scene.rect_of(drop_test_bed()) else {assert false;return}
+    let part=s.d.plan.parts[n-1]
+    let point=screen_point(camera_projection(s.d),part.center_x+(if n==s.d.active+1 {0.0} else {8.0}),part.center_y)
+    let x=bed.x+point.x.to_f32()*bed.w/1440.0
+    let y=bed.y+point.y.to_f32()*bed.h/1080.0
+    scene.input(mut s,.Down{x,y})
+    assert s.drag.number==n && s.button==4 && s.drag.bed==bed
+}
+
+test "plate tab drop moves a linked selection in compact and wide scenes and undoes both after reopening" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        for width in [1120.0f32,1680.0f32] {
+            let path="examples/bolt-rail.obj"
+            let s=Workbench{d:workspace_for(path,arguments(["studio",path.clone(),"--plate","supertack","--orientation","z","--copies","3"])?)?}
+            assert move_fixture(mut s,"plate-copy")?
+            assert move_fixture(mut s,"plate-select","1")?
+            assert move_fixture(mut s,"plate-rename","Bolts and brackets")?
+            assert move_fixture(mut s,"plate-select","2")?
+            assert move_fixture(mut s,"select-parts","1,3")?
+            window_command(mut s,LiveAction{action:"move-tool"})
+            let from=live_target(s)
+            let before=input_identity(s.d)
+            let revision=s.revision
+            let scene=ui.Scene.open<WindowAction>(962,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh=ui.Window.headless(.Light)
+            defer sh.close()
+            assert sh.host_handle()==0
+            draw_drop_test(mut s,mut scene,mut sh)
+            let strip=workspace_root().child("plate-strip")
+            let id=strip.child("plate-select-1")
+            let .Some(tab)=scene.rect_of(id) else {assert false;return}
+            let x=tab.x+tab.w/2.0
+            let y=tab.y+tab.h/2.0
+            press_rail(mut s,mut scene,3)
+            scene.input(mut s,.Move{x,y})
+            drop_test_events(mut s)
+            assert s.drag.tab==1 && s.drag.warning.is_empty() && drop_hint(s).contains("Move 2 parts")
+            assert input_identity(s.d)==before && revision==s.revision && s.plates.links.is_empty()
+            assert !move_fixture(mut s,"plate-select","1")?
+            draw_drop_test(mut s,mut scene,mut sh)
+            assert scene.rect_of(id)==.Some(tab)
+            let .Some(hint)=scene.rect_of(strip.child("drop-hint")) else {assert false;return}
+            assert hint.x>=tab.x+tab.w && hint.x+hint.w<=width
+            scene.input(mut s,.Up{x,y})
+            assert s.drag.number==0 && s.events.len()==2 && s.events[0].action=="transfer-drop-move"
+            drop_test_events(mut s)
+            assert current_plate(s)==1 && live_target(s)!=from && s.d.board.items.len()==5
+            assert s.plates.parked[0].d.board.items.len()==1 && s.d.board.items[3].source==s.d.board.items[4].source
+            assert selected_parts(s)==[4u64,5u64] && paired_tab(s,true)==2
+            let after=input_identity(s.d)
+            let .Some(saved)=plates_copy(s) else {assert false;return}
+            install_plates(mut s,decode_plates(encode_plates(saved)?)?,false)
+            assert input_identity(s.d)==after && move_fixture(mut s,"undo")?
+            assert input_identity(s.d)==before && input_identity(s.plates.parked[0].d)==before
+            assert move_fixture(mut s,"redo")? && input_identity(s.d)==after
+            std.sys.Stdio.eprintln("Plate tab drop · width $width · 3 + 3 to 1 + 5 · linked pair · reopen, undo and redo")
+        }
+    }
+}
+
+test "plate tab drop refuses to empty the source and can Option copy the whole selection on release" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")? && move_fixture(mut s,"select-parts","all")?
+        window_command(mut s,LiveAction{action:"move-tool"})
+        let scene=ui.Scene.open<WindowAction>(963,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        let before=input_identity(s.d)
+        let rev=s.revision
+        draw_drop_test(mut s,mut scene,mut sh)
+        let .Some(tab)=scene.rect_of(workspace_root().child("plate-strip").child("plate-select-1")) else {assert false;return}
+        let x=tab.x+3.0
+        let y=tab.y+5.0
+        press_rail(mut s,mut scene,1)
+        scene.input(mut s,.Move{x,y})
+        assert s.drag.tab==1 && drop_hint(s).contains("Option")
+        scene.input(mut s,.Up{x,y})
+        drop_test_events(mut s)
+        assert current_plate(s)==2 && s.revision==rev && s.notice.contains("Option")
+        assert input_identity(s.d)==before && s.plates.links.is_empty() && s.d.undo.is_empty()
+        press_rail(mut s,mut scene,1)
+        let bed=s.drag.bed
+        viewport_event(mut s,ui.InputEvent{kind:.Move,x:x-bed.x,y:y-bed.y,rect:bed,mods:ui.Mods{opt:true},time_ns:1})
+        assert drop_hint(s).contains("Copy 2 parts")
+        viewport_event(mut s,ui.InputEvent{kind:.Up{button:.Left},x:x-bed.x,y:y-bed.y,rect:bed,mods:ui.Mods{opt:true},time_ns:2})
+        scene.input(mut s,.Cancel)
+        drop_test_events(mut s)
+        assert current_plate(s)==1 && s.d.board.items.len()==4 && s.plates.links.is_empty()
+        assert s.plates.parked[0].d.undo.is_empty() && input_identity(s.plates.parked[0].d)==before
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+    }
+}
+
+test "plate tab drop cancels on escape, capture loss, a miss, resize or a stale release" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        window_command(mut s,LiveAction{action:"move-tool"})
+        let before=input_identity(s.d)
+        let scene=ui.Scene.open<WindowAction>(964,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        for reason in ["escape","loss","between","resize","stale","target","pause"] {
+            draw_drop_test(mut s,mut scene,mut sh)
+            let .Some(tab)=scene.rect_of(workspace_root().child("plate-strip").child("plate-select-1")) else {assert false;return}
+            let x=tab.x+3.0
+            let y=tab.y+3.0
+            press_rail(mut s,mut scene,1)
+            scene.input(mut s,.Move{x,y})
+            drop_test_events(mut s)
+            assert s.drag.tab==1
+            draw_drop_test(mut s,mut scene,mut sh)
+            if reason=="loss" {scene.input(mut s,.Cancel)}
+            else if reason=="resize" {
+                let r=s.drag.bed
+                r.w+=20.0
+                viewport_event(mut s,ui.InputEvent{kind:.Up{button:.Left},x:x-r.x,y:y-r.y,rect:r,mods:ui.Mods{},time_ns:3})
+                scene.input(mut s,.Cancel)
+            } else {
+                if reason=="escape" {
+                    scene.input(mut s,.Key{key:.Escape})
+                    assert s.events.len()==1 && s.events[0].action=="cancel-drag"
+                }
+                if reason=="pause" {pause_then_resume(mut s)}
+                scene.input(mut s,.Up{x:if reason=="between" {tab.x+tab.w+1.0} else {x},y})
+                if reason=="stale" || reason=="target" {
+                    assert s.events[0].action=="transfer-drop-move"
+                    if reason=="stale" {s.revision+=1} else {s.document_number+=1}
+                }
+            }
+            drop_test_events(mut s)
+            assert s.drag.number==0 && s.button==0 && s.place_mode && current_plate(s)==2
+            assert s.plates.links.is_empty() && s.d.undo.is_empty() && s.plates.parked[0].d.undo.is_empty()
+            assert input_identity(s.d)==before && input_identity(s.plates.parked[0].d)==before
+        }
+    }
+}
+
+test "plate tab drop uses the final visible tab and the grabbed unselected part without a motion event" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        for _ in 0..5 {assert move_fixture(mut s,"plate-copy")?}
+        assert move_fixture(mut s,"plate-select","4")?
+        assert move_fixture(mut s,"select","2")? && move_fixture(mut s,"rename-object","Loose rail")?
+        assert move_fixture(mut s,"select","1")?
+        window_command(mut s,LiveAction{action:"move-tool"})
+        let scene=ui.Scene.open<WindowAction>(965,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        draw_drop_test(mut s,mut scene,mut sh)
+        let strip=workspace_root().child("plate-strip")
+        assert s.plate_targets.tabs.len()==2 && s.plate_targets.tabs[0].number==3 && s.plate_targets.tabs[1].number==5
+        let .Some(tab)=scene.rect_of(strip.child("plate-select-5")) else {assert false;return}
+        press_rail(mut s,mut scene,2)
+        scene.input(mut s,.Up{x:tab.x+5.0,y:tab.y+5.0})
+        drop_test_events(mut s)
+        assert current_plate(s)==5 && s.d.board.items.len()==3 && s.d.board.items[2].name=="Loose rail"
+        assert paired_tab(s,true)==4 && selected_parts(s)==[3u64]
+        for slot in s.plates.parked {
+            assert slot.d.board.items.len()==if slot.id==plate_key(s,4) {1u64} else {2u64}
+        }
+    }
+}
+
+test "plate tab drop with no room preserves the destination review and reproduces the source program" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let tmp=std.r#test.TempDir.with_prefix("filled-plate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let slab=std.path.join(tmp.path(),"slab.obj")
+        let shape="v 0 0 0\nv 210 0 0\nv 210 212 0\nv 0 212 0\nv 0 0 1\nv 210 0 1\nv 210 212 1\nv 0 212 1\nf 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+        std.sys.Fs.write_atomic(slab,shape)?
+        let s=Workbench{d:workspace_for(slab,arguments(["studio",slab.clone(),"--orientation","z","--plate","supertack",
+            "--limit-flow","true","--limit-wipes","true"])?)?}
+        assert move_center(mut s.d,0,XY{x:128.0,y:132.0})?
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let other=s.d.project_check.program_sha256.clone()
+        assert s.d.project_check.checked_export_available
+        let rails=proposal_test_plate()?
+        rails.d.board.items[1].scale=1.65
+        rails.d.plan=arrange(rails.d.board.assets,rails.d.board.items,rails.d.job)?
+        rails.d.input_sha256=""
+        assert insert_plate(mut s,move rails.d)
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        let program=s.d.project_check.program_sha256.clone()
+        assert s.d.project_check.checked_export_available && program!=other
+        assert desktop_action(mut s,LiveAction{action:"prepare"},false)?
+        // Prepare retires the active review before the drag starts.
+        assert !s.d.project_check.checked_export_available
+        let original=input_identity(s.d)
+        let dest_history=s.plates.parked[0].d.undo.len()
+        window_command(mut s,LiveAction{action:"move-tool"})
+        let rev=s.revision
+        let scene=ui.Scene.open<WindowAction>(966,1440.0,900.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        draw_drop_test(mut s,mut scene,mut sh)
+        let .Some(tab)=scene.rect_of(workspace_root().child("plate-strip").child("plate-select-1")) else {assert false;return}
+        press_rail(mut s,mut scene,2)
+        scene.input(mut s,.Up{x:tab.x+3.0,y:tab.y+3.0})
+        drop_test_events(mut s)
+        assert s.notice.contains("Nothing transferred") && current_plate(s)==2 && s.revision==rev
+        assert selected_parts(s)==[1u64] && s.d.undo.is_empty() && s.plates.links.is_empty()
+        let dest=s.plates.parked[0].d
+        assert input_identity(s.d)==original && !s.d.project_check.checked_export_available
+        assert dest.project_check.checked_export_available && dest.project_check.program_sha256==other && dest.undo.len()==dest_history
+        slice_for_review(mut s.d)?
+        editor_check(mut s.d,0.03)
+        assert s.d.project_check.checked_export_available && s.d.project_check.program_sha256==program
+        std.sys.Stdio.eprintln("Plate tab drop · full destination refused · checked destination retained · source program reproduced")
+    }
+}
+
+test "plate tab drop leaves axis grips on the source and supports dragging back to the bed" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.WindowHost,ui.desktop.DesktopSys,ui.desktop.Host.Memory} {
+        let s=proposal_test_plate()?
+        assert move_fixture(mut s,"plate-copy")?
+        window_command(mut s,LiveAction{action:"move-tool"})
+        let scene=ui.Scene.open<WindowAction>(967,1120.0,720.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh=ui.Window.headless(.Light)
+        defer sh.close()
+        draw_drop_test(mut s,mut scene,mut sh)
+        let .Some(tab)=scene.rect_of(workspace_root().child("plate-strip").child("plate-select-1")) else {assert false;return}
+        let .Some(bed)=scene.rect_of(drop_test_bed()) else {assert false;return}
+        let before=input_identity(s.d)
+        let cam=camera_projection(s.d)
+        let p=part_center(s.d,0)
+        let origin=screen_point(cam,p.x,p.y)
+        let x=tab.x+4.0
+        let y=tab.y+4.0
+        for axis in 0..2u64 {
+            let arm=move_arm(cam,origin,axis)
+            let a=bed.x+(origin.x+arm.x*110.0).to_f32()*bed.w/1440.0
+            let b=bed.y+(origin.y+arm.y*110.0).to_f32()*bed.h/1080.0
+            scene.input(mut s,.Down{x:a,y:b})
+            assert s.drag.axis==if axis==0 {"x"} else {"y"}
+            scene.input(mut s,.Move{x,y})
+            assert s.drag.tab==0
+            scene.input(mut s,.Up{x,y})
+            drop_test_events(mut s)
+            assert current_plate(s)==2 && input_identity(s.d)==before && s.d.undo.is_empty()
+        }
+        press_rail(mut s,mut scene,1)
+        scene.input(mut s,.Move{x,y})
+        assert s.drag.tab==1
+        let next=screen_point(cam,p.x+10.0,p.y)
+        let a=bed.x+next.x.to_f32()*bed.w/1440.0
+        let b=bed.y+next.y.to_f32()*bed.h/1080.0
+        scene.input(mut s,.Move{x:a,y:b})
+        assert s.drag.tab==0 && s.drag.warning.is_empty()
+        scene.input(mut s,.Up{x:a,y:b})
+        drop_test_events(mut s)
+        assert s.d.undo.len()==1 && s.plates.links.is_empty() && current_plate(s)==2
+        assert (s.d.plan.parts[0].center_x-p.x-10.0).abs()<0.01 && input_identity(s.plates.parked[0].d)==before
+        assert move_fixture(mut s,"undo")? && input_identity(s.d)==before
+    }
+}

@@ -598,7 +598,11 @@ The report includes the workspace digest, plate settings for the build surface, 
 
 ### Transfer parts between plates
 
-In **Prepare**, select the parts on the bed or under **Objects**. Choose **Plates → Transfer…**, check the destination name and use the arrows to change it. **Copy here** leaves the originals in place. **Move here** requires at least one part to stay on the source plate. Escape cancels.
+In **Prepare**, show **Plates** and press **M** for Move. Drag a part onto another visible plate tab. A blue tab shows the destination and the strip names the action. Release to move, or hold **Option** as you release to copy. Select several parts first and drag any selected member to transfer them together. Grabbing an unselected part transfers just that part. You can also drag the round center handle. The X and Y arrows stay on the current plate.
+
+Leave at least one part on the source when moving. A red tab explains why a drop is unavailable. The app checks for space on release. If the parts cannot fit, both layouts stay as they were. Press Escape or release between tabs to cancel. Drag back over the bed to continue positioning the part.
+
+For a destination outside the visible tabs, select the parts on the bed or under **Objects**. Choose **Plates → Transfer…**, check the destination name and use the arrows to change it. Choose **Copy here** or **Move here**. Escape cancels.
 
 The app keeps the selected parts together. It tries their original XY centers, then looks for a free spot without moving other objects or changing orientation. Parts retain names, scale, per-object settings and links within the transferred set. The destination supplies global settings. Check the result and slice each changed plate again. If the group cannot fit, try making room or selecting fewer parts. On eligible plates the same [nesting check](#clone-or-delete-a-selection) applies to each incoming part. Plates with feature-specific engineering instructions are excluded.
 

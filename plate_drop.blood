@@ -1,0 +1,118 @@
+namespace engineering_slicer
+
+// Record the tab bounds that actually reached the screen. Labels, font
+// metrics, the number of tabs and the visible range all affect hit testing.
+struct DropTab {number:u64,key:u64,rect:ui.Rect}
+struct PlateTargets {revision:u64=0,source:str="",tabs:Vec<DropTab>=[]}
+
+fn sync_plate_targets(mut s:Workbench,mut scene:ui.Scene<WindowAction>) {
+    s.plate_targets=PlateTargets{}
+    if !s.place_mode || !show_plate_strip(s) || s.plates.results || plate_count(s)<2 || s.d.preview {return}
+    let strip=workspace_root().child("plate-strip")
+    let targets=PlateTargets{revision:s.revision,source:live_target(s)}
+    for i in 1..=plate_count(s) {
+        if i!=current_plate(s) && scene.rect_of(strip.child("plate-select-$i")) is .Some(rect) {
+            targets.tabs.push(DropTab{number:i,key:plate_key(s,i),rect})
+        }
+    }
+    s.plate_targets=move targets
+}
+
+fn dragging_to_tab(s:Workbench) -> bool {
+    s.place_mode && s.drag.number>0 && s.drag.revision==s.revision && s.drag.axis!="x" && s.drag.axis!="y" &&
+        !s.d.preview && !s.plates.results && plate_count(s)>1 && show_plate_strip(s) && !cut_preview_visible(s.d)
+}
+
+fn drag_parts(s:Workbench,n:u64) -> Vec<u64> {
+    if multi(s) && in_group(s.group,n) {return s.group.clone()}
+    [n]
+}
+
+fn drop_warning(s:Workbench,n:u64,to:u64,copy:bool) -> str {
+    if !transfer_ready(s.d) {return "This plate cannot transfer parts."}
+    let ids=drag_parts(s,n)
+    let locked=locked_member(s.d,ids)
+    if locked>0 {return lock_notice(locked)}
+    if !copy && ids.len()==s.d.board.items.len() {return "Keep one part here. Hold Option to copy."}
+    transfer_warning(s,to,ids.len())
+}
+
+fn drop_hint(s:Workbench) -> str {
+    if s.drag.tab==0 {return "Drop on another plate to move   ·   Hold Option to copy   ·   Esc cancels"}
+    if !s.drag.warning.is_empty() {return s.drag.warning.clone()}
+    let count=drag_parts(s,s.drag.number).len()
+    let verb=if s.drag.copy_tab {"Copy"} else {"Move"}
+    let parts=if count==1 {"part"} else {"$count parts"}
+    let name=workspace_plate_label(s,s.drag.tab)
+    let target=if name=="Plate ${s.drag.tab}" {name.clone()} else {"${s.drag.tab} · ${ellipsis(name,18)}"}
+    "$verb $parts to $target   ·   Uses destination settings"
+}
+
+// Outside the captured bed, never project a release onto an XY position.
+// Resolve the final pointer and modifiers again, even without a Move event.
+fn tab_gesture(mut s:Workbench,e:ui.InputEvent) -> bool {
+    if s.button!=4 || s.drag.number==0 {return false}
+    let release=false
+    match e.kind {
+        .Move=>{}
+        .Up{button}=>{if button!=.Left {return true};release=true}
+        _=>{return false}
+    }
+    if s.drag.revision!=s.revision || s.drag.bed!=e.rect {
+        end_pointer(mut s,0.0,0.0,true)
+        return true
+    }
+    s.drag.tab=0
+    if e.x>=0.0 && e.x<e.rect.w && e.y>=0.0 && e.y<e.rect.h {return false}
+    let n=s.drag.number
+    s.drag.moved=true
+    s.drag.center=part_center(s.d,n-1)
+    s.drag.warning=""
+    s.drag.copy_tab=e.mods.opt
+    if dragging_to_tab(s) && s.plate_targets.revision==s.revision && s.plate_targets.source==live_target(s) {
+        let x=e.x+e.rect.x
+        let y=e.y+e.rect.y
+        for tab in s.plate_targets.tabs {
+            let r=tab.rect
+            if x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h && tab.key==plate_key(s,tab.number) {
+                s.drag.tab=tab.number
+                break
+            }
+        }
+    }
+    let to=s.drag.tab
+    if to>0 {s.drag.warning=drop_warning(s,n,to,e.mods.opt)}
+    if !release {
+        s.events.push(LiveAction{action:"drag-frame"})
+        return true
+    }
+    if to==0 {s.notice="Kept previous placement"}
+    else if !s.drag.warning.is_empty() {s.notice=s.drag.warning.clone()}
+    else {
+        let action=if e.mods.opt {"transfer-drop-copy"} else {"transfer-drop-move"}
+        s.events.push(LiveAction{action,target:live_target(s),revision:s.drag.revision,value:"${plate_key(s,to)}:$n"})
+    }
+    end_pointer(mut s,0.0,0.0,true)
+    true
+}
+
+// A queued release names stable plate keys, never a mutable tab index.
+// The dragged object can be outside the current selection. Stage both
+// layouts before changing selection or either plate's history.
+fn drop_on_plate(mut s:Workbench,a:LiveAction) needs {std.sys.Stdio} {
+    if !s.place_mode || s.d.preview || s.plates.results || !show_plate_strip(s) || cut_preview_visible(s.d) ||
+        !plate_action_ready(s) || !s.busy.is_empty() || s.guide.open || choosing_file(s) || s.context.open ||
+        a.revision!=s.revision || a.target!=live_target(s) {return}
+    let pair=a.value.split(":")
+    if pair.len()!=2 {return}
+    let to=tab_position(s,std.num.parse_u64(pair[0]) ?? 0)
+    let n=std.num.parse_u64(pair[1]) ?? 0
+    if to==0 || to==current_plate(s) || n==0 || n>s.d.board.items.len() || prepare_hidden(s.d,n-1) {return}
+    let copy=a.action=="transfer-drop-copy"
+    let warning=drop_warning(s,n,to,copy)
+    if !warning.is_empty() {s.notice=warning.clone();return}
+    let ids=drag_parts(s,n)
+    if !(transfer_parts(mut s,to,ids,!copy,false) ?? false) {
+        s.notice="Check free space and part settings. Nothing transferred."
+    }
+}
