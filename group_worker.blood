@@ -3,10 +3,11 @@ namespace engineering_slicer
 // A proposal borrows the current plate's source indices. Only the meshes
 // referenced by the proposed pieces cross the thread boundary.
 struct GroupRequest {
-    d:Desk,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource
+    d:Desk,scripts:Option<MachineScripts>,cancel:std.tasks.CancelSource,progress:std.sync.Shared<std.sync.Atomic<u64>>
 }
 struct GroupWorker {
-    id:u64,target:str,thread:std.sys.Thread<GroupAnalysis>,cancel:std.tasks.CancelSource
+    id:u64,target:str,attempt:u64,started:u64,progress:std.sync.Shared<std.sync.Atomic<u64>>
+    thread:std.sys.Thread<GroupAnalysis>,cancel:std.tasks.CancelSource
 }
 
 fn group_snapshot(assets:Vec<Mesh>,g:GroupPreview) -> Desk {
@@ -30,13 +31,15 @@ fn group_snapshot(assets:Vec<Mesh>,g:GroupPreview) -> Desk {
 }
 
 fn run_group_worker(move req:GroupRequest) -> GroupAnalysis needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks} {
-    let GroupRequest{d,scripts,cancel}=move req
+    let GroupRequest{d,scripts,cancel,progress}=move req
     defer std.tasks.CancelSource.close(move cancel)
-    let progress=std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move progress)
     if cancel.is_cancelled() || !(worker_slice_progress(mut d,cancel,progress) ?? false) || cancel.is_cancelled() {
         return GroupAnalysis{phase:"failed"}
     }
+    let signal:Option<std.sync.Shared<std.sync.Atomic<u64>>>=.Some(progress.share())
+    defer close_slice_progress(move signal)
+    post_slice_progress(signal,4)
     if scripts is .Some(profile) {estimate_snapshot(mut d,profile)}
     if cancel.is_cancelled() || !worker_review(mut d,scripts,cancel,progress) || cancel.is_cancelled() {
         return GroupAnalysis{phase:"failed"}
@@ -47,67 +50,109 @@ fn run_group_worker(move req:GroupRequest) -> GroupAnalysis needs {std.sys.Fs,st
 }
 
 fn spawn_group(assets:Vec<Mesh>,mut g:GroupPreview) -> Option<GroupWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks} {
+    let start=std.sys.Clock.now()
     let cancel=std.tasks.CancelSource.new()
+    let progress=std.sync.Shared.new_atomic(0u64)
     let copy=group_snapshot(assets,g)
     let scripts=preview_scripts(copy)
-    let request=GroupRequest{d:move copy,scripts:move scripts,cancel:cancel.share()}
+    let request=GroupRequest{d:move copy,scripts:move scripts,cancel:cancel.share(),progress:progress.share()}
     let started=std.sys.Thread.spawn(move request,std.sys.Thread.Options{name:.Some("Review edits")},{move arg => run_group_worker(move arg)})
     match move started {
         .Ok(thread)=>{
             g.analysis.phase="running"
-            .Some(GroupWorker{id:g.id,target:g.target.clone(),thread:move thread,cancel:move cancel})
+            g.analysis.stage="Preparing"
+            .Some(GroupWorker{id:g.id,attempt:g.analysis.attempt,started:start,progress:move progress,target:g.target.clone(),thread:move thread,cancel:move cancel})
         }
         .Err(err)=>{
             let std.sys.Thread.SpawnError{arg,..}=move err
-            let GroupRequest{cancel:other,..}=move arg
+            let GroupRequest{cancel:other,progress:shared,..}=move arg
+            std.sync.Shared.release_atomic(move shared)
+            std.sync.Shared.release_atomic(move progress)
             std.tasks.CancelSource.close(move other)
             std.tasks.CancelSource.close(move cancel)
-            g.analysis=GroupAnalysis{phase:"failed"}
+            g.analysis.phase="failed"
+            g.analysis.stage="Could not start"
             .None
         }
     }
 }
 
 fn reap_group(move worker:GroupWorker) -> GroupAnalysis {
-    let GroupWorker{thread,cancel,..}=move worker
+    let GroupWorker{thread,cancel,progress,..}=move worker
+    std.sync.Shared.release_atomic(move progress)
     std.tasks.CancelSource.close(move cancel)
     std.sys.Thread.join(move thread)
 }
 
+fn stop_group_worker(worker:GroupWorker) {
+    worker.cancel.cancel()
+    worker.progress.with(|p| p.store(SLICE_CANCELLED_AT,.Release))
+}
+
+fn group_tick(s:Workbench) -> u64 {
+    if s.pending_group is .Some(g) {g.analysis.elapsed_ms/100} else {0u64}
+}
+
+// A retry can share a revision and target with a stopped worker. Drain
+// that worker before launching the next attempt, ignoring even a finished
+// result if the user clicked Stop before this poll.
 fn poll_group(mut s:Workbench,move pending:Option<GroupWorker>) -> Option<GroupWorker> needs {std.sys.Threads,std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks} {
-    let active=if s.pending_group is .Some(g) {
+    let current=move s.pending_group
+    s.pending_group=.None
+    let active=if current is .Some(g) {
         s.connected && !s.d.quit && g.id==s.revision && g.target==live_target(s)
     } else {false}
+    if !active {current=.None}
     if move pending is .Some(worker) {
-        let same=if s.pending_group is .Some(g) {g.id==worker.id && g.target==worker.target && g.analysis.phase=="running"} else {false}
-        if !active || !same {worker.cancel.cancel()}
-        if !worker.thread.is_finished() {return .Some(move worker)}
+        let same=if current is .Some(g) {
+            active && g.id==worker.id && g.target==worker.target && g.analysis.phase=="running" && g.analysis.attempt==worker.attempt
+        } else {false}
+        if !same {stop_group_worker(worker)}
+        let done=worker.thread.is_finished()
+        let elapsed=(std.sys.Clock.now()-worker.started)/1000000
+        if !done {
+            if move current is .Some(group) {
+                if same {
+                    let n=worker.progress.with(|p| p.load(.Acquire))
+                    group.analysis.elapsed_ms=elapsed
+                    if n!=SLICE_CANCELLED_AT {group.analysis.stage=slice_stage(n)}
+                }
+                s.pending_group=.Some(move group)
+            }
+            return .Some(move worker)
+        }
         let cancelled=worker.cancel.is_cancelled()
         let result=reap_group(move worker)
         if same {
-            let current=move s.pending_group
-            s.pending_group=.None
             if move current is .Some(group) {
-                group.analysis=if cancelled {GroupAnalysis{phase:"failed"}} else {move result}
+                if cancelled {
+                    group.analysis.phase="cancelled"
+                    group.analysis.stage="Stopped"
+                } else {
+                    result.stage=if result.phase=="complete" {"Complete"} else {"Failed"}
+                    result.attempt=group.analysis.attempt
+                    group.analysis=move result
+                }
+                group.analysis.elapsed_ms=elapsed
                 s.pending_group=.Some(move group)
             }
+            return .None
         }
     }
-    if active && group_phase(s)=="queued" {
-        let current=move s.pending_group
-        s.pending_group=.None
-        if move current is .Some(group) {
+    if move current is .Some(group) {
+        if active && group.analysis.phase=="queued" {
             let next=spawn_group(s.d.board.assets,mut group)
             s.pending_group=.Some(move group)
             return move next
         }
+        s.pending_group=.Some(move group)
     }
     .None
 }
 
 fn close_group(move pending:Option<GroupWorker>) {
     if move pending is .Some(worker) {
-        worker.cancel.cancel()
+        stop_group_worker(worker)
         let _=reap_group(move worker)
     }
 }

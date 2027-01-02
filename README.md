@@ -790,7 +790,17 @@ Use `check-project` for the replay result, `check-workspace` for each plate or `
 
 ## Use an agent
 
-For a visible decision before a group of edits, request a [named proposal](LIVE.md#review-a-group-of-edits). In the light native window, compare Current and Proposed at the same zoom, review estimated print time, PLA and warnings, and enter an optional PLA price per kg to see the cost. Choose **Revise steps** to change a value, skip an optional step or add a global setting. **Update preview** checks the entire group against the unchanged plate. Choose **Apply group** or **Dismiss** when ready. **Pause** drops a pending proposal. **Undo group** restores the previous plate in one step. Direct atomic editing is also available. Ordinary batches still keep earlier successful edits if a later one fails.
+For a visible decision before a group of edits, request a [named proposal](LIVE.md#review-a-group-of-edits). In the light native window, compare Current and Proposed at the same zoom, review estimated print time, PLA and warnings, and enter an optional PLA price per kg to see the cost. Choose **Revise steps** to change a value, skip an optional step or add a global setting. **Update preview** checks the entire group against the unchanged plate. Choose **Apply group** or **Dismiss** when ready. **Undo group** restores the previous plate in one step. Direct atomic editing is also available. Ordinary batches still keep earlier successful edits if a later one fails.
+
+### Stop or retry proposal analysis
+
+In **Review AI proposal**, look under **Proposed** on the right for the current stage, elapsed time and attempt number. During toolpath generation the percentage tracks that stage only. The remaining review can take longer.
+
+- **Stop analysis** keeps the proposed layout and any unfinished step edits. You can still compare views, revise the steps or dismiss the proposal.
+- **Retry analysis** runs the last preview again after a stop or failure. Choose **Update preview** instead to use changes you made in the editor.
+- **Pause** dismisses the proposal and suspends AI access. **Dismiss** leaves access enabled.
+
+Only **Apply group** changes the plate. Applying without a finished analysis is allowed. Slice and check the new plate before export. A completed proposal review may include print holds.
 
 ```sh
 build/engineering-slicer live status

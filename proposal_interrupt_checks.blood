@@ -1,0 +1,183 @@
+namespace engineering_slicer
+
+test "proposal interruption native Stop and Retry keep draft edits and leave Apply with the user" {
+    provide {std.sys.Host,std.tasks.PoolTasks,ui.desktop.Host.Memory,ui.WindowHost} {
+        for width in [1060.0f32,1440.0f32] {
+            let s=proposal_test_plate()?
+            let input=input_identity(s.d)
+            let request=proposal_test_request(s)
+            assert live_ok(atomic_reply(mut s,request))
+            let revision=s.revision
+            window_command(mut s,LiveAction{action:"group-revise"})
+            window_command(mut s,LiveAction{action:"group-step",value:"5"})
+            window_command(mut s,LiveAction{action:"group-value",value:"Private rail"})
+            let sh=ui.Window.headless(.Light)
+            let scene=ui.Scene.open<WindowAction>(1051,width,720.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let panel=ui.Id.root().child("root").child("work").child("group-analysis")
+            for op in ["group-stop","group-retry"] {
+                let try_agent=LiveAction{action:op.clone(),revision,target:live_target(s)}
+                assert !live_refusal(s,try_agent).is_empty()
+                scene.invalidate()
+                let _=scene.step(s,mut sh,ui.OutlineText{})
+                let .Some(b)=scene.rect_of(panel.child("-$op-")) else {assert false;return}
+                assert b.x>=width-258.0 && b.x+b.w<=width && b.y>40.0 && b.y+b.h<680.0
+                scene.input(mut s,.Down{x:b.x+6.0,y:b.y+6.0})
+                scene.input(mut s,.Up{x:b.x+6.0,y:b.y+6.0})
+                assert s.events.len()==1 && s.events[0].action==op
+                let event=s.events[0].clone()
+                s.events.clear()
+                window_command(mut s,event)
+                let .Some(group)=s.pending_group else {assert false;return}
+                assert group.editor.draft[4].value=="Private rail" && !inspect_live(s,1).contains("Private rail")
+                assert group.analysis.phase==if op=="group-stop" {"cancelled"} else {"queued"}
+                assert s.revision==revision && s.d.undo.is_empty() && input_identity(s.d)==input
+            }
+            window_command(mut s,LiveAction{action:"group-rebuild"})
+            let .Some(group)=s.pending_group else {assert false;return}
+            assert group.analysis.attempt==1 && group.state.items[1].name=="Private rail"
+            window_command(mut s,LiveAction{action:"group-apply"})
+            assert s.d.undo.len()==1 && s.d.board.items[1].name=="Private rail"
+            assert desktop_action(mut s,LiveAction{action:"undo"},false)?
+            assert input_identity(s.d)==input
+        }
+    }
+}
+
+test "proposal interruption beats an already finished thread then retries without touching the checked program" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        if std.sys.Env.var("ENGINEERING_SLICER_X1C_PROFILES").is_none() {return}
+        let s=proposal_test_plate()?
+        assert desktop_action(mut s,LiveAction{action:"slice"},false)?
+        assert desktop_action(mut s,LiveAction{action:"check-project"},false)?
+        let prior=live_summary(s)
+        assert prior.checked_export_available
+        let original=checked_plate(checked_download(s.d,prior.program_sha256,"supertack")?)?
+        let request=proposal_test_request(s)
+        assert live_ok(atomic_reply(mut s,request))
+        let rev=s.revision
+        let worker=poll_group(mut s,.None)
+        let timer=std.time.Timer.start()
+        let finished=false
+        if worker is .Some(w) {
+            while !w.thread.is_finished() && timer.elapsed_ms()<30000 {std.sys.Clock.sleep(std.time.millis(1))}
+            finished=w.thread.is_finished()
+        }
+        window_command(mut s,LiveAction{action:"group-stop"})
+        window_command(mut s,LiveAction{action:"group-retry"})
+        worker=poll_group(mut s,move worker)
+        let fresh=group_phase(s)=="running"
+        while worker.is_some() && timer.elapsed_ms()<60000 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            worker=poll_group(mut s,move worker)
+        }
+        close_group(move worker)
+        assert finished && fresh
+        let .Some(g)=live_summary(s).group_preview else {assert false;return}
+        assert g.analysis.phase=="complete" && g.analysis.stage=="Complete" && g.analysis.elapsed_ms>0
+        assert g.analysis.estimate.is_some() && g.analysis.attempt==2 && s.revision==rev
+        window_command(mut s,LiveAction{action:"group-stop"})
+        assert group_phase(s)=="complete"
+        window_command(mut s,LiveAction{action:"group-dismiss"})
+        let after=live_summary(s)
+        assert after.checked_export_available && after.program_sha256==prior.program_sha256
+        assert after.dirty==prior.dirty && after.undo==prior.undo && after.input_sha256==prior.input_sha256
+        assert checked_plate(checked_download(s.d,after.program_sha256,"supertack")?)?==original
+    }
+}
+
+test "proposal interruption signals both cancellation channels on pause close stale revision and target replacement" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        for cause in ["pause","request-close","revision","target","group-stop"] {
+            let s=proposal_test_plate()?
+            let original=input_identity(s.d)
+            let request=proposal_test_request(s)
+            assert live_ok(atomic_reply(mut s,request))
+            let worker=poll_group(mut s,.None)
+            let .Some(w)=move worker else {assert false;return}
+            let counter=w.progress.share()
+            defer std.sync.Shared.release_atomic(move counter)
+            let token=w.cancel.share()
+            defer std.tasks.CancelSource.close(move token)
+            if cause=="revision" {s.revision+=1}
+            else if cause=="target" {s.document_number+=1}
+            else {window_command(mut s,LiveAction{action:cause.clone()})}
+            let remaining=poll_group(mut s,.Some(move w))
+            close_group(move remaining)
+            assert token.is_cancelled() && counter.with(|p| p.load(.Acquire))==SLICE_CANCELLED_AT
+            assert !s.dirty && s.d.undo.is_empty() && input_identity(s.d)==original
+            assert s.d.quit==(cause=="request-close") && s.connected==(cause!="pause")
+            if cause=="group-stop" {
+                let .Some(info)=group_info(s) else {assert false;return}
+                assert info.analysis.phase=="cancelled" && info.analysis.estimate.is_none() && info.analysis.review.findings.is_empty()
+            } else {assert s.pending_group.is_none()}
+        }
+    }
+}
+
+test "proposal interruption on a supplied assembly measures mid-toolpath pause close reopen and retry" {
+    provide {std.sys.Host,std.tasks.PoolTasks,std.sys.Threads.Live,ui.desktop.Host.Memory} {
+        let .Some(file)=std.sys.Env.var("ENGINEERING_SLICER_PROPOSAL_PROJECT") else {return}
+        let original=""
+        for op in ["pause","request-close","group-stop"] {
+            let d=workspace_for(file,arguments(["studio",file.clone()])?)?
+            let s=Workbench{session_id:new_session_id()?,d:move d}
+            capture_process(mut s,"Opened plate")
+            let before=input_identity(s.d)
+            if original.is_empty() {original=before.clone()}
+            assert before==original && s.d.board.items.len()>1
+            let request=LiveAction{action:"propose-group",target:live_target(s),revision:s.revision,
+                value:r#"{"label":"Test thicker shells","steps":[{"action":"set","value":"walls=6"},{"action":"set","value":"infill=21"}]}"#}
+            assert live_ok(atomic_reply(mut s,request))
+            let clock=std.time.Timer.start()
+            let worker=poll_group(mut s,.None)
+            let start=clock.elapsed_ms()
+            let stage=""
+            while worker.is_some() && clock.elapsed_ms()<60000 {
+                std.sys.Clock.sleep(std.time.millis(1))
+                worker=poll_group(mut s,move worker)
+                if s.pending_group is .Some(g) {
+                    let percent=std.num.parse_u64(g.analysis.stage.replace("Toolpaths","").replace("%","").trim()) ?? 0
+                    if g.analysis.phase=="running" && g.analysis.stage.starts_with("Toolpaths") && percent>=20 && percent<100 {
+                        stage=g.analysis.stage.clone()
+                        break
+                    }
+                }
+            }
+            let stop=clock.elapsed_ms()
+            window_command(mut s,LiveAction{action:op.clone()})
+            let delivered=clock.elapsed_ms()-stop
+            while worker.is_some() && clock.elapsed_ms()<90000 {
+                worker=poll_group(mut s,move worker)
+                if worker.is_some() {std.sys.Clock.sleep(std.time.millis(1))}
+            }
+            let drained=worker.is_none()
+            close_group(move worker)
+            std.sys.Stdio.eprintln("Proposal interruption · $op · ${s.d.board.items.len()} objects · ${s.d.plan.layers} layers · launch $start ms · $stage at $stop ms · command $delivered ms · drained ${clock.elapsed_ms()-stop} ms")
+            assert drained && !stage.is_empty() && s.d.undo.is_empty() && !s.dirty && input_identity(s.d)==before
+            if op=="pause" {
+                assert !s.connected && s.pending_group.is_none()
+                window_command(mut s,LiveAction{action:"pause"})
+                assert s.connected && !live_ok(atomic_reply(mut s,request))
+            } else if op=="request-close" {
+                assert s.d.quit && s.pending_group.is_none()
+            } else {
+                assert group_phase(s)=="cancelled"
+                window_command(mut s,LiveAction{action:"group-retry"})
+                let retry=poll_group(mut s,.None)
+                while retry.is_some() && clock.elapsed_ms()<150000 {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    retry=poll_group(mut s,move retry)
+                }
+                close_group(move retry)
+                let .Some(group)=group_info(s) else {assert false;return}
+                let a=group.analysis
+                assert a.phase=="complete" && a.attempt==2 && a.estimate.is_some()
+                std.sys.Stdio.eprintln("Proposal retry · ${a.elapsed_ms} ms · ${a.review.status}")
+                window_command(mut s,LiveAction{action:"group-dismiss"})
+                assert s.d.undo.is_empty() && !s.dirty && input_identity(s.d)==before
+            }
+        }
+    }
+}

@@ -10,7 +10,7 @@ BLOOD_THREADS=4 build/everyday-acceptance "$PWD/build/engineering-slicer"
 
 For Build 294 onward, isolated native cases that open a generated editable file also check its entry in the temporary home’s Open Recent list. They verify the picker is closed before the first live edit. The native test suite exercises the picker itself with a memory clipboard.
 
-The runner reports one JSON record with corpus version `everyday218/v86`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
+The runner reports one JSON record with corpus version `everyday218/v87`. Per-case elapsed time includes launching the slicer commands, transient file I/O and checking the results. The run includes the explicit support-matrix row in the report, plus forty-nine fixture cases. With `--headless`, twenty-seven additional cases run for a total of 77.
 
 | Case | Pass condition |
 |---|---|
@@ -696,6 +696,20 @@ Retrying the seven valid steps at that revision must produce one Prepare revisio
 Build 300 also reads the seven changed fields through the isolated live socket and a separate `live-mcp` child with the same private home. Verify both bed centers, the second name and overrides, skirt loops and skirt gap. After undo the same step must still show the original comparison. A second MCP read with the old revision must fail. See `atomic.compared_fields`, `atomic.history_mcp` and `atomic.redo_detail`.
 
 Build 311 then sets a price of 27.5 per kg and stages the seven steps via `slicer_batch` with `atomic` and `preview` enabled. A concurrent agent rename must fail. Compare `atomic.proposed_grams`, `current_cost`, `proposed_cost` and `cost_change` against the checked original and edited programs. The checked plate and redo branch must survive the proposal. The runner exits without applying it. [Headless native tests](../../proposal_revision_checks.blood) separately operate the human controls.
+
+Build 325 checks that the initial proposal reports Queued on attempt one with zero elapsed time. The same live revision must return Complete, a positive `atomic.analysis_ms` and the same `atomic.analysis_attempt`. The runner records the elapsed time through the first poll that collects the worker.
+
+Run `blood test --engine native --frozen -k 'proposal interruption' --show-output` for [headless controls and worker races](../../proposal_interrupt_checks.blood). To include the optional assembly case set `ENGINEERING_SLICER_PROPOSAL_PROJECT` to a standard single-spool editable 3MF with at least two objects and enough layers to observe 20–99% toolpath progress. Select a project where six walls and 21% infill are a valid change. Three fresh workbenches open the same file. They exercise Pause, a close request and Stop followed by Retry. The fixture stays read-only. This test measures the worker and command handlers without launching a window or quitting a real Mac process.
+
+To reproduce the optional case using eight linked rails, start at the repository root with the X1C profiles configured.
+
+```sh
+dir=$(mktemp -d)
+build/engineering-slicer export examples/bolt-rail.obj --machine x1c --plate supertack \
+  --orientation z --limit-flow true --limit-wipes true --copies 8 -o "$dir/rails.3mf"
+ENGINEERING_SLICER_PROPOSAL_PROJECT="$dir/rails.3mf" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --engine native --frozen --timeout 360 -k 'proposal interruption' --show-output
+```
 
 Inspect `atomic` for the revisions, counts, preserved layer and move, and all three input and program digests. This case exercises the grouped command on the private live socket. The next case sends individual commands.
 
